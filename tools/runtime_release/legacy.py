@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 import ipaddress
@@ -523,9 +524,101 @@ def read_secret_file_bindings(actual,renders):
     return validate_secret_file_bindings({'version':1,'roles':{role:roles[role]['source'] for role in sorted(roles)},'bindings':rows})
 
 
-def load_actual_binding(payload,layout,approval_root):
+@dataclass(frozen=True)
+class _CommittedRegistrationApproval:
+    """Migration-only source proof; revalidated, never an expiry bypass flag."""
+    registry: Path
+    plan: Any
+
+    def validate(self, payload, layout, approval_root):
+        from .application import _trusted_directory, _trusted_file
+        try:
+            root=_trusted_directory(self.registry)
+            if (self.plan.kind != 'deploy' or self.plan.metadata.get('profile') != 'legacy-migrate'
+                    or root.name != self.plan.environment
+                    or Path(approval_root) != root.parent/'actual-approvals'/self.plan.environment):
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            assert_registration_ready(root)
+            window_path=_trusted_file(root/'legacy-maintenance-window.json')
+            window=read_private_json(window_path)
+            validate_window(window,environment=self.plan.environment,operation_id=self.plan.operation_id,
+                project=self.plan.project,root=self.plan.metadata['previous_version_root'])
+            if (window.get('target_source_commit') != self.plan.source_commit
+                    or window.get('target_version_root') != self.plan.version_root
+                    or self.plan.metadata.get('previous_source_commit') != LEGACY_SOURCE):
+                fail('LEGACY_WINDOW_INVALID')
+            acceptance_path=_trusted_file(root/'legacy-acceptance.json')
+            accepted=read_private_json(acceptance_path)
+            operation=operation_uuid(accepted['operation_id'])
+            _trusted_directory(root/'journal')
+            journal_path=_trusted_file(root/'journal'/(operation+'.json'))
+            journal=read_private_json(journal_path)
+            if (journal.get('kind') != 'legacy-register' or journal.get('status') != 'COMMITTED'
+                    or journal.get('phase') != 'REGISTERED' or journal.get('operation_id') != operation
+                    or journal.get('environment') != self.plan.environment or journal.get('project') != self.plan.project
+                    or journal.get('version_root') != str(layout.root)
+                    or str(layout.root) != self.plan.metadata['previous_version_root']
+                    or accepted.get('status') != 'ACCEPTED' or accepted.get('source_commit') != LEGACY_SOURCE
+                    or accepted.get('version_root') != str(layout.root)
+                    or accepted.get('manifest_sha256') != journal.get('manifest_sha256')
+                    or accepted.get('sample') != journal.get('sample')
+                    or journal.get('targets',{}).get('legacy-acceptance.json') != accepted):
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            expected={'legacy-acceptance.json','revisions/legacy-'+operation+'.json',
+                'owner/owned-'+operation+'.json','owner/current.json','active-deployment.json',
+                'current-config.json','host-runtime.json'}
+            if set(journal['targets']) != expected or set(journal['published_identities']) != expected:
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            for relative,target in journal['targets'].items():
+                path=_trusted_file(root/relative)
+                if (read_ordinary(path,private=True) != canonical_bytes(target)
+                        or file_identity(path) != journal['published_identities'][relative]):
+                    fail('LEGACY_COMMITTED_REGISTRATION_DRIFT')
+            revision=journal['targets']['revisions/legacy-'+operation+'.json']
+            if (revision.get('revision') != 'legacy-'+operation or revision.get('environment') != self.plan.environment
+                    or revision.get('source',{}).get('source_commit') != LEGACY_SOURCE
+                    or revision.get('source',{}).get('version_root') != str(layout.root)
+                    or revision.get('source',{}).get('material_digest') != journal['manifest_sha256']
+                    or revision.get('role_values') != accepted['sample']['role_values']):
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            input_path=_trusted_file(Path(journal['input_path']))
+            raw=read_ordinary(input_path,private=True)
+            if sha256(raw) != journal['input_sha256'] or file_identity(input_path) != journal['input_identity']:
+                fail('LEGACY_REGISTRATION_INPUT_DRIFT')
+            if (json.loads(raw) != payload or payload.get('operation_id') != operation
+                    or payload.get('environment') != self.plan.environment or payload.get('task') != 'GOV-V2-04A'
+                    or payload.get('source_commit') != LEGACY_SOURCE or payload.get('version_root') != str(layout.root)
+                    or payload.get('manifest_sha256') != journal['manifest_sha256']
+                    or payload.get('window',{}).get('project') != self.plan.project
+                    or set(accepted['sample']['objects']) != set(RUNTIME_ROLE_NAMES)
+                    or any(accepted['sample']['objects'][role].get('id') != payload['container_ids'][role]
+                        for role in RUNTIME_ROLE_NAMES)):
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            old_window=payload['window']
+            if (old_window.get('status') != 'APPROVED' or old_window.get('contract') != 'GOV04'
+                    or old_window.get('exclusive') is not True or old_window.get('operation_id') != operation
+                    or old_window.get('environment') != self.plan.environment
+                    or old_window.get('project') != self.plan.project or old_window.get('source_commit') != LEGACY_SOURCE
+                    or old_window.get('version_root') != str(layout.root)
+                    or journal.get('generated_compose') != accepted.get('generated_compose')):
+                fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+            return {'registration_operation_id':operation,'migration_operation_id':self.plan.operation_id,
+                'registration_journal_sha256':sha256(read_ordinary(journal_path,private=True)),
+                'registration_input_sha256':sha256(raw),'original_actual_binding':accepted['sample']['actual_binding'],
+                'maintenance_window_sha256':sha256(read_ordinary(window_path,private=True)),
+                'maintenance_expires_at':window['expires_at'],'current_checked_at':datetime.now(timezone.utc).isoformat()}
+        except (KeyError,ValueError,TypeError,AttributeError,OSError):
+            fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+
+
+def load_actual_binding(payload,layout,approval_root,*,_registration=None):
     """PM-provisioned private approval, bound sources, never standard fallback."""
     from .application import _trusted_directory,_trusted_file
+    historical=None
+    if _registration is not None:
+        if not isinstance(_registration,_CommittedRegistrationApproval):
+            fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+        historical=_registration.validate(payload,layout,approval_root)
     selector=payload.get('actual_binding')
     if not isinstance(selector,Mapping) or approval_root is None:
         fail('LEGACY_ACTUAL_APPROVAL_REQUIRED')
@@ -547,7 +640,8 @@ def load_actual_binding(payload,layout,approval_root):
             and approval['source_commit']==LEGACY_SOURCE and approval['version_root']==str(layout.root)
             and approval['request_sha256']==sha256(canonical_bytes(request))
             and sampled.tzinfo is not None and expires.tzinfo is not None
-            and opens<=sampled<=datetime.now(timezone.utc)<expires<=window_end)
+            and opens<=sampled<expires<=window_end and sampled<=datetime.now(timezone.utc)
+            and (historical is not None or datetime.now(timezone.utc)<expires))
     except (KeyError,ValueError,TypeError,AttributeError):valid=False
     if not valid:fail('LEGACY_ACTUAL_APPROVAL_INVALID')
     def read_binding(binding,private):
@@ -594,18 +688,24 @@ def load_actual_binding(payload,layout,approval_root):
         proof = GeneratedComposeBinding(dict(generated))
         _verify_generated_compose(proof, layout,
                                   sha256(read_ordinary(_trusted_file(layout.root/'MANIFEST-SHA256.txt'))))
-    return {'values':values,'roles':roles,'sources':sources,'generated_compose':proof,
+    result={'values':values,'roles':roles,'sources':sources,'generated_compose':proof,
             'receipt':{'approval_id':identifier,'approval_sha256':sha256(raw),
                 'source_bindings_sha256':sha256(canonical_bytes(approval['sources'])),
                 'values_sha256':sha256(values_raw),'sampled_at':approval['sampled_at']}}
+    if historical is not None:
+        if result['receipt'] != historical['original_actual_binding']:
+            fail('LEGACY_COMMITTED_REGISTRATION_INVALID')
+        result['migration_authorization']=historical
+    return result
 
 
 class LegacyRuntimeReader:
     """Read-only external snapshot reader; no registry or legacy mutation."""
     child_acquires_control_lock = True
-    def __init__(self, payload, layout, *, approval_root=None):
+    def __init__(self, payload, layout, *, approval_root=None, _registration=None):
         self.payload, self.layout = payload, layout
         self.approval_root=approval_root
+        self._registration=_registration
         from .application import _trusted_directory, _trusted_file
         descriptor = payload['host_runtime']
         if (not isinstance(descriptor.get('path'), list) or not descriptor['path']
@@ -630,7 +730,7 @@ class LegacyRuntimeReader:
     def sample(self, payload, layout):
         from .operations import LegacySubprocessActionAdapter
         from .config import SubprocessComposeRenderer, synthetic_role_snapshots_from_compose
-        actual=load_actual_binding(payload,layout,self.approval_root)
+        actual=load_actual_binding(payload,layout,self.approval_root,_registration=self._registration)
         verify_legacy_source(layout.runtime_root, generated_compose=actual.get('generated_compose'))
         control_raw=read_ordinary(layout.runtime_root / '.env', private=True)
         values = parse_env(control_raw.decode('utf-8'))
@@ -734,11 +834,13 @@ class LegacyRuntimeReader:
                 fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
         if read_ordinary(layout.runtime_root/'.env',private=True)!=control_raw:
             fail('LEGACY_CONTROL_ENV_DRIFT')
-        return {'values': actual_values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
+        result={'values': actual_values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
                 'objects': objects, 'guac_schema_sha256': guac,'actual_binding':actual['receipt'],
                 'runtime_observations':observations,'command_facts':command_facts,
                 'control_env_sha256':sha256(control_raw),'secret_file_bindings':secret_file_bindings}
+        if 'migration_authorization' in actual:result['migration_authorization']=actual['migration_authorization']
+        return result
 
 
 def container_identity(row):
@@ -1303,7 +1405,8 @@ class MigrationRuntime:
         if digest != record['manifest_sha256']:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
         sample = LegacyRuntimeReader(payload, layout,
-            approval_root=self.registry.parent/'actual-approvals'/plan.environment).sample(payload, layout)
+            approval_root=self.registry.parent/'actual-approvals'/plan.environment,
+            _registration=_CommittedRegistrationApproval(self.registry,plan)).sample(payload, layout)
         accepted_bindings=validate_secret_file_bindings(record.get('sample',{}).get('secret_file_bindings'))
         if (validate_secret_file_bindings(sample.get('secret_file_bindings'))!=accepted_bindings
                 or sample['guac_schema_sha256'] != record['guac_schema_sha256']
@@ -1392,6 +1495,11 @@ class MigrationRuntime:
                     return None
                 exit_code = row['State'].get('ExitCode')
                 if exit_code != 0:
+                    if role == 'guacamole' and exit_code == 143:
+                        terminated = self._guacamole_sigterm_receipt(identity, row, intent)
+                        if terminated is None:return None
+                        receipts[role] = terminated
+                        continue
                     conditional=self._conditional_stop_receipt(role,identity,row,intent)
                     if conditional is None:return None
                     receipts[role]=conditional
@@ -1400,6 +1508,91 @@ class MigrationRuntime:
         except (ReleaseError, ValueError, KeyError, TypeError):
             return None
         return receipts
+
+    def _guacamole_events(self, cid, issued, returned):
+        """One exact Docker events read; cap the pipe before parsing or storage."""
+        limit = 256 * 1024
+        process = subprocess.Popen(['docker','events','--since',issued,'--until',returned,
+            '--filter','type=container','--filter','container='+cid,'--format','{{json .}}'],
+            env=self.reader.env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        output = []
+        def read():
+            try:
+                output.append(process.stdout.read(limit + 1))
+                if len(output[0]) > limit:process.kill()
+            except (OSError,ValueError):output.append(None)
+        reader = threading.Thread(target=read,daemon=True)
+        reader.start()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            code = -1
+        finally:
+            reader.join(timeout=5)
+            if not reader.is_alive():process.stdout.close()
+        if reader.is_alive() or code != 0 or len(output) != 1 or output[0] is None or len(output[0]) > limit:
+            return None
+        return output[0]
+
+    def _guacamole_sigterm_receipt(self, identity, row, intent):
+        """Expected SIGTERM is distinct from exit0 and DEF-014 forced stops."""
+        def nanos(value):
+            match=re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)',value)
+            if match is None:raise ValueError
+            stamp=datetime.fromisoformat(match[1]+match[3].replace('Z','+00:00'))
+            return int(stamp.timestamp())*10**9+int((match[2] or '').ljust(9,'0'))
+        try:
+            context=self.operation_context
+            effect=context['migration_effects']['stop-writers']
+            state=row['State']
+            if (context['operation_id'] != self.plan.operation_id or effect['intent'] != intent
+                    or effect['state'] not in {'ISSUED','UNKNOWN'}
+                    or effect['returned'] != {'status':'PASS','code':'LEGACY_WRITERS_STOPPED'}
+                    or state['Status'] != 'exited' or state['OOMKilled'] is not False
+                    or identity['service'] != 'guacamole'):
+                return None
+            issued=nanos(effect['issued_at']);returned=nanos(effect['returned_at']);finished=nanos(state['FinishedAt'])
+            now=datetime.now(timezone.utc)
+            if not issued <= finished <= returned <= nanos(now.isoformat()):return None
+            raw=self._guacamole_events(identity['id'],effect['issued_at'],effect['returned_at'])
+            if raw is None:return None
+            lines=raw.splitlines()
+            if not 1 <= len(lines) <= 128:return None
+            events=[json.loads(line) for line in lines]
+            kills=[];dies=[];stops=[]
+            for event in events:
+                if (not isinstance(event,Mapping) or event.get('Type') != 'container'
+                        or event.get('Actor',{}).get('ID') != identity['id']
+                        or ('id' in event and event['id'] != identity['id'])
+                        or type(event.get('timeNano')) is not int or type(event.get('time')) is not int
+                        or event['time'] != event['timeNano']//10**9
+                        or not issued <= event['timeNano'] <= returned):return None
+                action=event.get('Action');attributes=event['Actor']['Attributes']
+                if action == 'kill':
+                    if attributes.get('signal') != '15':return None
+                    kills.append(event)
+                elif action == 'die':
+                    if attributes.get('exitCode') != '143':return None
+                    dies.append(event)
+                elif action == 'stop':stops.append(event)
+                else:return None
+            if len(kills) != 1 or len(dies) != 1 or len(stops) > 1:return None
+            signal_time=kills[0]['timeNano'];die_time=dies[0]['timeNano']
+            if not signal_time <= finished <= die_time <= returned:return None
+            fresh=self._row(identity['id'])
+            if (container_identity(fresh) != identity or not stopped_state(fresh)
+                    or fresh['State'].get('Status') != 'exited' or fresh['State'].get('ExitCode') != 143
+                    or fresh['State'].get('OOMKilled') is not False
+                    or nanos(fresh['State']['FinishedAt']) != finished):return None
+            return {'id':identity['id'],'exit_code':143,'signal':15,'type':'SIGTERM_EXIT_CONFIRMED',
+                'termination':'SIGTERM_EXIT_CONFIRMED','normal_exit':False,'expected_sigterm':True,
+                'issued_at':effect['issued_at'],'returned_at':effect['returned_at'],
+                'finished_at':state['FinishedAt'],'signal_time_ns':signal_time,'die_time_ns':die_time,
+                'events_sha256':sha256(raw),'events_raw':raw.decode('utf-8')}
+        except (AttributeError,KeyError,TypeError,ValueError,OSError,subprocess.SubprocessError):
+            return None
 
     def _conditional_stop_receipt(self,role,identity,row,intent):
         if role not in {'gateway-worker','revoke-worker','sync-worker'}:return None
