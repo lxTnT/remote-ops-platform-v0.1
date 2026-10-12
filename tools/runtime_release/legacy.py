@@ -32,6 +32,17 @@ WRITERS = ('frontend', 'api', 'sync-worker', 'revoke-worker', 'gateway',
 DATA_ROLES = ('app-mysql', 'gateway-db', 'guac-db', 'guacd')
 MIGRATION_ROLES = (*DATA_ROLES, *WRITERS, 'proxmox-refresh-worker')
 
+# Frozen D-119 adoption authority. Normal future stops collect their own proof.
+GUAC_ADOPTION_CASE = {
+    'operation_id':'9f7d939c-91a6-4dcf-b0b3-1f032ca3ca4b',
+    'plan_sha256':'0ff8813229475ca884565f716e52db69c57c2bcaf8b10e820c2d9ccfeae77b77',
+    'target_source_commit':'514d4e2834d66fc4c72b39226c1e37a15e550832',
+    'target_version_root':'/opt/remote-ops-platform/v0.11.0-rc.4',
+    'raw_sha256':'0d8034143098bd600744cd8ca3c8ddd511a2d67362c3095d5df4dabb3c96173c',
+    'bundle_sha256':'cc9abffd636157b93f7fb14a56941a7d02cd382cb86c680e26dff826fa9d3e20',
+    'index_sha256':'4e38aeb16555e59a2a72cf4c87da83d37d5dd94ad81a21008ce1722d09324e9e',
+}
+
 
 def fail(code: str) -> None:
     raise ReleaseError(code)
@@ -1133,6 +1144,7 @@ class FirstMigration:
         adapter = self.engine.adapter
         external=getattr(adapter, 'migration_runtime', None) or MigrationRuntime(adapter, plan, self.engine.journal_dir.parent)
         external.operation_context=self._context
+        external.operation_high=self.engine._held_high
         return external
 
     def _stage(self, context, phase):
@@ -1488,26 +1500,32 @@ class MigrationRuntime:
 
     def confirm_stopped(self, intent):
         receipts = {}
-        try:
-            for role, identity in intent.items():
+        unknown = False
+        for role, identity in intent.items():
+            try:
                 row = self._row(identity['id'])
                 if container_identity(row) != identity or not stopped_state(row):
-                    return None
+                    unknown = True
+                    continue
                 exit_code = row['State'].get('ExitCode')
                 if exit_code != 0:
                     if role == 'guacamole' and exit_code == 143:
                         terminated = self._guacamole_sigterm_receipt(identity, row, intent)
-                        if terminated is None:return None
+                        if terminated is None:
+                            unknown = True
+                            continue
                         receipts[role] = terminated
                         continue
                     conditional=self._conditional_stop_receipt(role,identity,row,intent)
-                    if conditional is None:return None
+                    if conditional is None:
+                        unknown = True
+                        continue
                     receipts[role]=conditional
                     continue
                 receipts[role] = {'id': identity['id'], 'exit_code': exit_code, 'normal_exit': True}
-        except (ReleaseError, ValueError, KeyError, TypeError):
-            return None
-        return receipts
+            except (ReleaseError, ValueError, KeyError, TypeError):
+                unknown = True
+        return None if unknown else receipts
 
     def _guacamole_events(self, cid, issued, returned):
         """One exact Docker events read; cap the pipe before parsing or storage."""
@@ -1556,8 +1574,10 @@ class MigrationRuntime:
             issued=nanos(effect['issued_at']);returned=nanos(effect['returned_at']);finished=nanos(state['FinishedAt'])
             now=datetime.now(timezone.utc)
             if not issued <= finished <= returned <= nanos(now.isoformat()):return None
-            raw=self._guacamole_events(identity['id'],effect['issued_at'],effect['returned_at'])
-            if raw is None:return None
+            self.before_action()
+            binding=self._guac_proof_binding(identity,row,intent)
+            raw,origin,adoption,persisted=self._guac_proof_bytes(binding)
+            if raw is None or len(raw)>256*1024:return None
             lines=raw.splitlines()
             if not 1 <= len(lines) <= 128:return None
             events=[json.loads(line) for line in lines]
@@ -1586,13 +1606,187 @@ class MigrationRuntime:
                     or fresh['State'].get('Status') != 'exited' or fresh['State'].get('ExitCode') != 143
                     or fresh['State'].get('OOMKilled') is not False
                     or nanos(fresh['State']['FinishedAt']) != finished):return None
+            if not persisted:
+                self._publish_guac_proof(binding,raw,origin,adoption)
             return {'id':identity['id'],'exit_code':143,'signal':15,'type':'SIGTERM_EXIT_CONFIRMED',
                 'termination':'SIGTERM_EXIT_CONFIRMED','normal_exit':False,'expected_sigterm':True,
                 'issued_at':effect['issued_at'],'returned_at':effect['returned_at'],
                 'finished_at':state['FinishedAt'],'signal_time_ns':signal_time,'die_time_ns':die_time,
-                'events_sha256':sha256(raw),'events_raw':raw.decode('utf-8')}
-        except (AttributeError,KeyError,TypeError,ValueError,OSError,subprocess.SubprocessError):
+                'events_sha256':sha256(raw),'events_raw':raw.decode('utf-8'),
+                'events_source':origin,'persistent_proof':str(self._guac_proof_paths()[1])}
+        except (ReleaseError,AttributeError,KeyError,TypeError,ValueError,OSError,subprocess.SubprocessError):
             return None
+
+    def _guac_proof_paths(self):
+        operation_uuid(self.plan.operation_id)
+        directory=self.registry/'journal'/self.plan.operation_id/'stop-proofs'
+        return directory/'guacamole.events.raw',directory/'guacamole.json'
+
+    def _guac_proof_binding(self, identity, row, intent):
+        """Bind history to the real parent journal, never to a caller boolean."""
+        from .application import _trusted_directory,_trusted_file
+        from .locks import HeldLock
+        context=self.operation_context;high=self.operation_high
+        if (os.name=='posix' and not isinstance(high,HeldLock)
+                or high.kind!='high' or not high.active
+                or str(high.path)!=context['high_lock_path']):
+            fail('GUAC_STOP_PROOF_PARENT_INVALID')
+        high.assert_valid()
+        _trusted_directory(self.registry)
+        path=_trusted_file(self.registry/'journal'/(self.plan.operation_id+'.json'))
+        journal=read_private_json(path)
+        effect=context['migration_effects']['stop-writers']
+        if (journal['operation_id']!=context['operation_id'] or journal['plan']!=context['plan']
+                or journal['migration_effects']['stop-writers']!=effect):
+            fail('GUAC_STOP_PROOF_JOURNAL_DRIFT')
+        return {'operation_id':self.plan.operation_id,'plan_sha256':sha256(canonical_bytes(context['plan'])),
+            'target_source_commit':self.plan.source_commit,'target_version_root':self.plan.version_root,
+            'stop_intent_sha256':sha256(canonical_bytes(intent)),'native_return':effect['returned'],
+            'issued_at':effect['issued_at'],'returned_at':effect['returned_at'],
+            'old_object':identity,'finished_at':row['State']['FinishedAt']}
+
+    @staticmethod
+    def _guac_file_ref(path):
+        from .core import file_identity as fd_identity
+        raw=read_ordinary(path,private=True)
+        return {'path':str(path),'sha256':sha256(raw),'bytes':len(raw),
+                'identity':fd_identity(path.lstat())}
+
+    @staticmethod
+    def _guac_read_ref(ref, *, legacy_identity=False, private=True):
+        from .application import _trusted_file
+        from .core import file_identity as fd_identity
+        path=_trusted_file(Path(ref['path']))
+        if legacy_identity:
+            if file_identity(path)!=ref['identity']:fail('GUAC_STOP_PROOF_FILE_DRIFT')
+            raw=read_ordinary(path,private=private)
+            if file_identity(path)!=ref['identity']:fail('GUAC_STOP_PROOF_FILE_DRIFT')
+        else:
+            raw=read_ordinary(path,private=private,expected_identity=ref['identity'])
+            if fd_identity(path.lstat())!=ref['identity']:fail('GUAC_STOP_PROOF_FILE_DRIFT')
+        if sha256(raw)!=ref['sha256'] or 'bytes' in ref and len(raw)!=ref['bytes']:
+            fail('GUAC_STOP_PROOF_FILE_DRIFT')
+        return raw
+
+    def _guac_proof_bytes(self,binding):
+        from .application import _trusted_file
+        raw_path,metadata_path=self._guac_proof_paths()
+        if os.path.lexists(metadata_path):
+            record=read_private_json(_trusted_file(metadata_path))
+            if (record['schema_version']!=1 or record['binding']!=binding
+                    or record['raw']['path']!=str(raw_path)
+                    or record['events_source'] not in {'COLLECTED_DOCKER_EVENTS','ADOPTED_SAVED_DOCKER_EVENTS'}):
+                fail('GUAC_STOP_PROOF_BINDING_INVALID')
+            collected=datetime.fromisoformat(record['collected_at'])
+            if not datetime.fromisoformat(binding['returned_at'])<=collected<=datetime.now(timezone.utc):
+                fail('GUAC_STOP_PROOF_TIME_INVALID')
+            raw=self._guac_read_ref(record['raw'])
+            if record['events_source']=='ADOPTED_SAVED_DOCKER_EVENTS':
+                self._guac_read_ref(record['adoption'])
+                adopted,_=self._adopt_guac_events(binding)
+                if adopted!=raw:fail('GUAC_STOP_PROOF_ADOPTION_DRIFT')
+            elif record['adoption'] is not None:fail('GUAC_STOP_PROOF_BINDING_INVALID')
+            return raw,record['events_source'],record['adoption'],True
+        if os.path.lexists(raw_path):fail('GUAC_STOP_PROOF_PARTIAL')
+        adoption_path=self.registry/'journal'/self.plan.operation_id/'saved-guac-event-adoption.json'
+        if os.path.lexists(adoption_path):
+            raw,ref=self._adopt_guac_events(binding)
+            return raw,'ADOPTED_SAVED_DOCKER_EVENTS',ref,False
+        raw=self._guacamole_events(binding['old_object']['id'],binding['issued_at'],binding['returned_at'])
+        return raw,'COLLECTED_DOCKER_EVENTS',None,False
+
+    def _publish_guac_proof(self,binding,raw,origin,adoption):
+        from .application import _trusted_directory
+        raw_path,metadata_path=self._guac_proof_paths()
+        self.operation_high.assert_valid()
+        parent=raw_path.parent
+        _trusted_directory(parent.parent.parent)
+        for directory in (parent.parent,parent):
+            directory.mkdir(mode=0o700,exist_ok=True)
+            _trusted_directory(directory)
+            if os.name=='posix' and stat.S_IMODE(directory.stat().st_mode)!=0o700:
+                fail('GUAC_STOP_PROOF_DIRECTORY_INVALID')
+        atomic_write(raw_path,raw,replace=False)
+        record={'schema_version':1,'binding':binding,'events_source':origin,
+            'raw':self._guac_file_ref(raw_path),'adoption':adoption,
+            'collector_module_sha256':sha256(read_ordinary(Path(__file__))),
+            'collected_at':datetime.now(timezone.utc).isoformat()}
+        self.operation_high.assert_valid()
+        atomic_write(metadata_path,canonical_bytes(record),replace=False)
+
+    def _adopt_guac_events(self,binding):
+        """One D-119 recovery case; an operator path is never sufficient."""
+        from .application import _trusted_file
+        case=GUAC_ADOPTION_CASE
+        if any(binding[key]!=case[key] for key in ('operation_id','plan_sha256','target_source_commit','target_version_root')):
+            fail('GUAC_STOP_ADOPTION_CASE_INVALID')
+        path=_trusted_file(self.registry/'journal'/self.plan.operation_id/'saved-guac-event-adoption.json')
+        record=read_private_json(path)
+        if (record['schema_version']!=1 or record['type']!='GOV04_GUAC_SAVED_EVENT_ADOPTION'
+                or record['approved_by']!='PM' or not record['decision_ref']
+                or record['binding']!=binding):fail('GUAC_STOP_ADOPTION_INVALID')
+        controller=record['controller']
+        if not re.fullmatch('[0-9a-f]{40}',controller['source_commit']):fail('GUAC_STOP_CONTROLLER_INVALID')
+        root=Path(controller['root'])
+        expected={'tools/remoteops.py',*('tools/runtime_release/'+name+'.py' for name in
+            ('__init__','core','layout','material','config','locks','owner','operations','application','legacy','cli'))}
+        if (set(controller['files'])!=expected
+                or root/'tools/runtime_release/legacy.py'!=Path(__file__).resolve()):
+            fail('GUAC_STOP_CONTROLLER_INVALID')
+        for name,ref in controller['files'].items():
+            if Path(ref['path'])!=root/name:fail('GUAC_STOP_CONTROLLER_INVALID')
+            self._guac_read_ref(ref,private=False)
+        bundle_raw=self._guac_read_ref(record['bundle'],legacy_identity=True)
+        index_raw=self._guac_read_ref(record['index'],legacy_identity=True)
+        if (sha256(bundle_raw)!=case['bundle_sha256'] or sha256(index_raw)!=case['index_sha256']):
+            fail('GUAC_STOP_ADOPTION_INDEX_INVALID')
+        bundle=json.loads(bundle_raw);index=json.loads(index_raw)
+        if index['operation_id']!=binding['operation_id']:fail('GUAC_STOP_ADOPTION_INDEX_INVALID')
+        parent=Path(record['bundle']['path']).parent
+        if (Path(record['bundle']['path']).name!='DEF014-PM-CONDITIONAL-EVIDENCE-BUNDLE.private.json'
+                or Path(record['index']['path'])!=parent/'COMPANY-PARTIAL-EVIDENCE-INDEX.private.json'):
+            fail('GUAC_STOP_ADOPTION_INDEX_INVALID')
+        decision_raw=self._guac_read_ref(record['pm_decision'])
+        decision=json.loads(decision_raw)
+        expected_decision={'schema_version':1,'contract':'D-119','status':'APPROVED','approved_by':'PM',
+            'operation_id':binding['operation_id'],'binding':binding,
+            'controller_source_commit':controller['source_commit'],
+            'controller_closure_sha256':sha256(canonical_bytes({name:ref['sha256']
+                for name,ref in controller['files'].items()})),
+            'raw_sha256':case['raw_sha256'],'bundle_sha256':case['bundle_sha256'],
+            'index_sha256':case['index_sha256']}
+        if (Path(record['pm_decision']['path'])!=parent/'PM-D119-ADOPTION-DECISION.json'
+                or record['decision_ref']!='GOV-V2-04K-D119/sha256:'+sha256(decision_raw)
+                or any(decision.get(key)!=value for key,value in expected_decision.items())):
+            fail('GUAC_STOP_ADOPTION_PM_DECISION_INVALID')
+        refs={'raw':bundle['raw_events']['guacamole'],'journal':bundle['journal'],
+              'unknown':bundle['first_UNKNOWN'],'bundle':record['bundle']}
+        values={}
+        for name,ref in refs.items():
+            file=Path(ref['path'])
+            if file.parent!=parent:fail('GUAC_STOP_ADOPTION_INDEX_INVALID')
+            saved=index['files'][file.name]
+            payload=self._guac_read_ref(ref,legacy_identity=True)
+            current=file.lstat()
+            if (saved['sha256']!=ref['sha256'] or saved['bytes']!=len(payload)
+                    or any(getattr(current,'st_'+key)!=value for key,value in saved['identity'].items())):
+                fail('GUAC_STOP_ADOPTION_INDEX_INVALID')
+            values[name]=payload
+        if sha256(values['raw'])!=case['raw_sha256']:fail('GUAC_STOP_ADOPTION_RAW_INVALID')
+        journal=json.loads(values['journal']);unknown=json.loads(values['unknown'])
+        for previous in (journal,unknown):
+            effect=previous['migration_effects']['stop-writers']
+            if (previous['operation_id']!=binding['operation_id']
+                    or sha256(canonical_bytes(previous['plan']))!=binding['plan_sha256']
+                    or sha256(canonical_bytes(effect['intent']))!=binding['stop_intent_sha256']
+                    or effect['intent']['guacamole']!=binding['old_object']
+                    or effect['returned']!=binding['native_return']
+                    or effect['issued_at']!=binding['issued_at'] or effect['returned_at']!=binding['returned_at']):
+                fail('GUAC_STOP_ADOPTION_JOURNAL_INVALID')
+        saved=bundle['all_seven_actual_stopped']['guacamole']
+        if (saved['finished_at']!=binding['finished_at'] or saved['exit_code']!=143
+                or saved['oom_killed'] is not False):fail('GUAC_STOP_ADOPTION_STATE_INVALID')
+        return values['raw'],self._guac_file_ref(path)
 
     def _conditional_stop_receipt(self,role,identity,row,intent):
         if role not in {'gateway-worker','revoke-worker','sync-worker'}:return None

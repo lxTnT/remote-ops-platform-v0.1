@@ -15,8 +15,8 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from runtime_release import legacy
 from test_runtime_release_actual_repair import row
-from runtime_release.operations import OperationEngine, FakeActionAdapter
-from runtime_release.core import ReleaseError, read_private_json
+from runtime_release.operations import OperationEngine, OperationPlan, FakeActionAdapter
+from runtime_release.core import ReleaseError, read_private_json, canonical_bytes
 from test_runtime_release_first_migration import _WindowsLock
 
 
@@ -48,7 +48,26 @@ class GuacamoleSigtermTests(unittest.TestCase):
                 'issued_at':self.issued.isoformat(),'returned_at':self.returned.isoformat(),
                 'returned':{'status':'PASS','code':'LEGACY_WRITERS_STOPPED'}}}}
         self.runtime.operation_context = self.context
-        self.runtime.plan = SimpleNamespace(operation_id=self.context['operation_id'])
+        temp=TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name).resolve();self.root.chmod(0o700)
+        self.runtime.registry=self.root
+        self.runtime.plan=OperationPlan(self.context['operation_id'],'deploy','synthetic','synthetic',
+            'target',str(self.root/'target'),'a'*40,metadata={'previous_version_root':str(self.root/'old')})
+        self.engine=OperationEngine(root=self.root,environment='synthetic',project='synthetic',
+            adapter=FakeActionAdapter(),journal_dir=self.root/'journal',
+            high_lock_path=self.root/'high.lock',control_lock_path=self.root/'low.lock')
+        self.context.update(plan=self.runtime.plan.as_dict(),high_lock_path=str(self.engine.high_lock_path))
+        window={'status':'APPROVED','contract':'GOV04','exclusive':True,'environment':'synthetic',
+            'operation_id':self.context['operation_id'],'project':'synthetic',
+            'source_commit':legacy.LEGACY_SOURCE,'version_root':str(self.root/'old'),
+            'target_source_commit':'a'*40,'target_version_root':str(self.root/'target'),
+            'opens_at':self.issued.isoformat(),'expires_at':(self.returned+timedelta(hours=24)).isoformat()}
+        (self.root/'legacy-maintenance-window.json').write_bytes(canonical_bytes(window))
+        (self.root/'legacy-maintenance-window.json').chmod(0o600)
+        if os.name!='posix':
+            for item in (patch('runtime_release.operations.HighMutex',_WindowsLock),
+                         patch('runtime_release.core.fsync_directory',lambda path:None)):
+                item.start();self.addCleanup(item.stop)
         self.events = [self.event('kill', self.issued + timedelta(milliseconds=50), signal='15'),
             self.event('die', self.finished + timedelta(milliseconds=10), exitCode='143'),
             self.event('stop', self.finished + timedelta(milliseconds=20))]
@@ -64,7 +83,14 @@ class GuacamoleSigtermTests(unittest.TestCase):
             self.calls.append(argv)
             return EventProcess(payload, code)
         with patch.object(legacy.subprocess, 'Popen', side_effect=launch):
-            return self.runtime.confirm_stopped(self.intent)
+            if getattr(getattr(self.runtime,'operation_high',None),'active',False):
+                return self.runtime.confirm_stopped(self.intent)
+            with self.engine._operation_lock() as high:
+                if os.name!='posix':high.kind='high';high.active=True;high.path=self.engine.high_lock_path
+                self.runtime.operation_high=high
+                self.engine._write_journal(self.runtime.operation_context)
+                try:return self.runtime.confirm_stopped(self.intent)
+                finally:self.runtime.operation_high=None
     def test_guacamole_sigterm143_is_separate_native_result(self):
         result=self.confirm()
         self.assertIsNotNone(result)
@@ -94,6 +120,9 @@ class GuacamoleSigtermTests(unittest.TestCase):
             context=self.context
             context.update(kind='deploy',status='UNKNOWN',phase='UNKNOWN',
                 high_lock_path=str(engine.high_lock_path))
+            self.runtime.registry=root
+            (root/'legacy-maintenance-window.json').write_bytes((self.root/'legacy-maintenance-window.json').read_bytes())
+            (root/'legacy-maintenance-window.json').chmod(0o600)
             patches=[]
             if os.name!='posix':
                 patches=[patch('runtime_release.operations.HighMutex',_WindowsLock),
@@ -101,6 +130,8 @@ class GuacamoleSigtermTests(unittest.TestCase):
             for item in patches:item.start();self.addCleanup(item.stop)
             def forbidden():self.fail('same UUID UNKNOWN must not issue another stop')
             with engine._operation_lock() as high:
+                if os.name!='posix':high.kind='high';high.active=True;high.path=engine.high_lock_path
+                self.runtime.operation_high=high
                 with self.assertRaises(ReleaseError):
                     legacy.FirstMigration(engine)._effect(context,high,'stop-writers',self.intent,
                         forbidden,lambda intent:self.confirm(payload=b''))
@@ -109,6 +140,8 @@ class GuacamoleSigtermTests(unittest.TestCase):
             fresh=read_private_json(root/'journal'/(context['operation_id']+'.json'))
             self.runtime.operation_context=fresh
             with engine._operation_lock() as high:
+                if os.name!='posix':high.kind='high';high.active=True;high.path=engine.high_lock_path
+                self.runtime.operation_high=high
                 legacy.FirstMigration(engine)._effect(fresh,high,'stop-writers',self.intent,
                     forbidden,lambda intent:self.confirm())
             self.assertEqual(fresh['migration_effects']['stop-writers']['state'],'CONFIRMED')
