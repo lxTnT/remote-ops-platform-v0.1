@@ -1502,6 +1502,7 @@ class SupersessionMigration:
         external.operation_context = self.context
         external.operation_high = self.engine._held_high
         external.maintenance_window_validator = self._maintenance_window
+        external.supersession_approval = self.approval
         current = self.approval.get('current', {})
         retained = self.approval.get('retained_data', {})
         views = {}
@@ -2414,6 +2415,64 @@ class MigrationRuntime:
             'restarting': state.get('Restarting', False),
         }
 
+    def _rc5_initial_stop_approval(self, intent, *, admission=False):
+        """Recognize only the already claimed company rc.5 recovery case."""
+        context = getattr(self, 'operation_context', {})
+        approval = getattr(self, 'supersession_approval', {})
+        effect = context.get('supersession_effects', {}).get('supersession-stop-current-writers', {})
+        source = 'a60e446f5d46bad32cf2c326b1da2c3d42fab8c6'
+        root = '/opt/remote-ops-platform/v0.11.0-rc.5'
+        child = '3fc266e8-8a60-435c-b1ec-0833601155d7'
+        if (not isinstance(approval, Mapping)
+                or context.get('operation_id') != child or self.plan.operation_id != child
+                or context.get('kind') != 'deploy'
+                or context.get('supersession_contract') != SUPERSESSION_CONTRACT
+                or context.get('superseded_operation_id') != D122_OPERATION_ID
+                or context.get('approval_sha256') != sha256(canonical_bytes(approval))
+                or context.get('supersession_phase') not in {'TARGET_BOUND', 'WRITERS_STOPPED'}
+                or self.plan.source_commit != source or self.plan.version_root != root
+                or self.plan.metadata.get('profile') != 'legacy-supersession'
+                or self.plan.metadata.get('superseded_operation_id') != D122_OPERATION_ID
+                or self.plan.metadata.get('previous_source_commit') != F2_SOURCE
+                or self.plan.metadata.get('previous_version_root') != F2_VERSION_ROOT
+                or approval.get('contract') != SUPERSESSION_CONTRACT
+                or approval.get('status') != 'APPROVED' or approval.get('approved_by') != 'PM'
+                or approval.get('operation_id') != D122_OPERATION_ID
+                or approval.get('supersession_id') != child
+                or approval.get('environment') != self.plan.environment
+                or approval.get('project') != self.plan.project
+                or approval.get('target', {}).get('source_commit') != source
+                or approval.get('target', {}).get('version_root') != root):
+            return None
+        current = approval.get('current', {})
+        initial = {'objects': current.get('writers'), 'states': current.get('writer_states'),
+                   'version_root': root, 'source_commit': source}
+        if intent != initial or effect.get('intent') != initial:
+            return None
+        if admission and (context.get('supersession_phase') != 'TARGET_BOUND'
+                or effect.get('state') not in {'NOT_ISSUED', 'ISSUED'}
+                or context.get('writers_stopped_receipt') is not None):
+            return None
+        return approval
+
+    @staticmethod
+    def _initial_failed_start_state(row):
+        state = row.get('State') or {}
+        status, running, restarting, pid = (state.get(key) for key in
+                                            ('Status', 'Running', 'Restarting', 'Pid'))
+        if (state.get('Paused') is not False or state.get('OOMKilled') is not False
+                or type(running) is not bool or type(restarting) is not bool
+                or type(pid) is not int or pid < 0):
+            return False
+        if status == 'running':
+            return running and not restarting and pid > 0
+        failed_exit = type(state.get('ExitCode')) is int and state['ExitCode'] == 1
+        if status == 'restarting':
+            return running and restarting and pid == 0 and failed_exit
+        if status == 'exited':
+            return not running and not restarting and pid == 0 and failed_exit
+        return False
+
     def validate_partial_writers(self, intent):
         """Bind all seven current partial application objects before replace."""
         objects = intent.get('objects')
@@ -2421,6 +2480,7 @@ class MigrationRuntime:
         if (not isinstance(objects, Mapping) or set(objects) != set(WRITERS)
                 or not isinstance(states, Mapping) or set(states) != set(WRITERS)):
             fail('SUPERSESSION_WRITER_BINDING_INVALID')
+        approval = self._rc5_initial_stop_approval(intent, admission=True)
         observed = {}
         for role in WRITERS:
             expected = objects[role]
@@ -2428,15 +2488,24 @@ class MigrationRuntime:
             if not isinstance(expected, Mapping) or not isinstance(expected_state, Mapping):
                 fail('SUPERSESSION_WRITER_BINDING_INVALID')
             row = self._service(role)
-            if container_identity(row) != expected or self._writer_state(row) != dict(expected_state):
+            failed_start = approval is not None and role in D122_STARTUP_FAILURE_ROLES
+            if (container_identity(row) != expected
+                    or (not self._initial_failed_start_state(row) if failed_start
+                        else self._writer_state(row) != dict(expected_state))):
                 fail('SUPERSESSION_WRITER_STATE_CHANGED')
             observed[role] = {'object': container_identity(row), 'state': self._writer_state(row)}
+        if approval is not None:
+            # Both the pre-issue gate and the action entry repeat the real
+            # fixed-image/script/log/idle proof; the approval remains history.
+            self.validate_startup_failure_evidence(approval['startup_boundary'], require_stopped=False)
         return observed
 
     def stop_partial_writers(self, intent):
         from .owner import ActionOutcome
         observed = self.validate_partial_writers(intent)
-        running = [role for role in WRITERS if observed[role]['state']['running'] is True]
+        approval = self._rc5_initial_stop_approval(intent, admission=True)
+        running = [role for role in WRITERS if observed[role]['state']['running'] is True
+                   or approval is not None and role in D122_STARTUP_FAILURE_ROLES]
         started_at = datetime.now(timezone.utc)
         if running:
             self.reader.run([
@@ -2516,6 +2585,7 @@ class MigrationRuntime:
 
     def confirm_partial_writers_stopped(self, intent, effect=None):
         try:
+            approval = self._rc5_initial_stop_approval(intent)
             objects, states = {}, {}
             for role in WRITERS:
                 row = self._service(role)
@@ -2524,7 +2594,9 @@ class MigrationRuntime:
                 if (identity != intent['objects'][role]
                         or state['running'] is not False or state['pid'] != 0
                         or state['status'] not in {'created', 'exited'}
-                        or state['paused'] is not False or state['restarting'] is not False):
+                        or state['paused'] is not False or state['restarting'] is not False
+                        or approval is not None and role in D122_STARTUP_FAILURE_ROLES
+                        and row['State'].get('OOMKilled') is not False):
                     return None
                 objects[role], states[role] = identity, state
             event_fields = ((effect or {}).get('returned') or {}).get('fields', {})
@@ -2546,6 +2618,8 @@ class MigrationRuntime:
                             or event.get('signals') != [15]
                             or event.get('exit_codes') != [self._service(role)['State'].get('ExitCode')]):
                         return None
+            if approval is not None:
+                self.validate_startup_failure_evidence(approval['startup_boundary'], require_stopped=True)
             return {'objects': objects, 'states': states, 'events': events, 'stopped': True}
         except (ReleaseError, ValueError, TypeError, KeyError):
             return None
