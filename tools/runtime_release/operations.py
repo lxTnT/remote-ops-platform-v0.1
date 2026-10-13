@@ -665,11 +665,13 @@ class SubprocessActionAdapter:
         control_script: str | os.PathLike[str],
         docker: str = "docker",
         host_path: Sequence[str] | None = None,
+        scoped_on_observer: Callable[[Any], ControlObservation | None] | None = None,
     ):
         self.root = Path(root).resolve()
         self.project = project
         self.control_script = Path(control_script).resolve()
         self.docker = docker
+        self.scoped_on_observer = scoped_on_observer
         self.host_path = tuple(
             host_path
             or (
@@ -750,6 +752,11 @@ class SubprocessActionAdapter:
         return outcome
 
     def observe(self) -> ControlObservation:
+        observer = getattr(self, 'scoped_on_observer', None)
+        if observer is not None:
+            scoped = observer(self)
+            if scoped is not None:
+                return scoped
         outcome = self._control("observation", reason="STATUS")
         if outcome.status != "PASS":
             return ControlObservation(None, None, None, None, True)

@@ -737,7 +737,83 @@ class RuntimeApplication:
             project=project,
             control_script=script,
             host_path=host_path,
+            scoped_on_observer=self._observe_rc5_on,
         ), project
+
+    def _observe_rc5_on(self, adapter):
+        """Fresh ON facts for the one approved, already enabled child only."""
+        from .legacy import MigrationRuntime, D122_OPERATION_ID, SUPERSESSION_CONTRACT
+        unknown = ControlObservation(None,None,None,None,True)
+        child = '3fc266e8-8a60-435c-b1ec-0833601155d7'
+        source = 'a60e446f5d46bad32cf2c326b1da2c3d42fab8c6'
+        root = Path('/opt/remote-ops-platform/v0.11.0-rc.5')
+        if self.environment != 'company-dev' or adapter.root != root:
+            return None
+        try:
+            link = self._read_supersession_link(D122_OPERATION_ID)
+            if link.get('child_operation_id') != child:
+                _fail('RC5_ON_OBSERVATION_SCOPE_INVALID')
+            context = read_private_json(_trusted_file(self.registry_root/'journal'/(child+'.json')))
+            plan = OperationPlan.from_value(context['plan'])
+            enabled = context.get('supersession_effects',{}).get('supersession-enable',{})
+            if (context.get('supersession_contract') != SUPERSESSION_CONTRACT
+                    or context.get('superseded_operation_id') != D122_OPERATION_ID
+                    or context.get('admission_before') is not True
+                    or context.get('supersession_phase') not in {'TARGET_VERIFIED','ACTIVE_SELECTED','COMPLETE'}
+                    or plan.operation_id != child or plan.environment != self.environment
+                    or plan.source_commit != source or Path(plan.version_root) != root
+                    or plan.project != adapter.project
+                    or link.get('approval_sha256') != context.get('approval_sha256')
+                    or link.get('target',{}).get('source_commit') != source
+                    or link.get('target',{}).get('version_root') != str(root)
+                    or enabled.get('intent') != {'version_root':str(root),'source_commit':source,
+                                                'revision':plan.target_revision}
+                    or enabled.get('state') not in {'UNKNOWN','CONFIRMED'}
+                    or enabled.get('returned',{}).get('status') != 'PASS'
+                    or enabled.get('returned',{}).get('code') != 'ENABLE_CONFIRMED'):
+                _fail('RC5_ON_OBSERVATION_SCOPE_INVALID')
+            revision = self.store.read_revision(plan.target_revision)
+            self._validate_target_layout(revision,root)
+            raw = read_ordinary(_trusted_file(root/'.env'),private=True)
+            values = parse_env(raw.decode('utf-8'))
+            if values.get(CONTROLLED_CAPABILITY_KEY) != 'true':
+                _fail('RC5_ON_ENV_UNVERIFIED')
+            status = adapter._control('status',reason='STATUS')
+            if (status.status != 'PASS' or status.code != 'STATUS_OK'
+                    or status.fields.get('RESULT') != 'PASS'
+                    or status.fields.get('FENCE_STATE') != 'CONFIRMED_TRUE'):
+                _fail('RC5_ON_STATUS_UNVERIFIED')
+            external = MigrationRuntime(adapter,plan,self.registry_root)
+            external.operation_context = context
+            row = external._service('proxmox-refresh-worker')
+            if row['State'].get('OOMKilled') is not False:
+                _fail('RC5_ON_WORKER_UNVERIFIED')
+            current = external._worker_receipt(row,created=False)
+            staged = context['worker_staged_receipt']
+            if (current['physical_networks'] != staged['physical_networks']
+                    or current['object']['mounts'] != staged['object']['mounts']):
+                _fail('RC5_ON_WORKER_UNVERIFIED')
+            if current['object']['id'] != staged['object']['id']:
+                previous = external.reader.run(['docker','ps','-aq','--no-trunc',
+                    '--filter','id='+staged['object']['id']]).strip()
+                if previous:
+                    _fail('RC5_ON_WORKER_UNVERIFIED')
+            gate = Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+            for parent in (gate.parent.parent,gate.parent):
+                _trusted_directory(parent,code='RC5_ON_GATE_UNVERIFIED')
+            if os.path.lexists(gate):
+                _fail('RC5_ON_GATE_UNVERIFIED')
+            if read_ordinary(_trusted_file(root/'.env'),private=True) != raw:
+                _fail('RC5_ON_ENV_UNVERIFIED')
+            if os.path.lexists(gate):
+                _fail('RC5_ON_GATE_UNVERIFIED')
+            adapter.last_observation_evidence = {'basis':'FRESH_STATUS_ENV_WORKER_GATE',
+                'admission_basis':'ENABLED_TRUE_IMPLIES_DRAIN_BLOCKED',
+                'child_operation_id':child,'source_commit':source,'version_root':str(root)}
+            return ControlObservation(True,True,'RUNNING',True,False)
+        except (OSError,ReleaseError,KeyError,ValueError,TypeError) as exc:
+            adapter.last_observation_evidence = {'reason':getattr(exc,'code','RC5_ON_OBSERVATION_UNKNOWN')}
+            return unknown
 
     def _legacy_admission_reader(self, fields: Mapping[str, str]) -> bool | None:
         if fields.get("RESULT") != "PASS" or fields.get("CODE") != "STATUS_OK":
