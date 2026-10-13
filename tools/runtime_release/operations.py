@@ -926,10 +926,6 @@ class SubprocessActionAdapter:
                         or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_SCHEMA_UNVERIFIED')
             if phase == 'after':
-                template = ('{"id":"{{.Id}}","image":"{{.Image}}","state":"{{.State.Status}}",'
-                            '"health":"{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",'
-                            '"project":"{{index .Config.Labels "com.docker.compose.project"}}",'
-                            '"service":"{{index .Config.Labels "com.docker.compose.service"}}"}')
                 for service in RUNTIME_ROLE_NAMES:
                     if service == 'proxmox-refresh-worker':
                         continue
@@ -942,25 +938,44 @@ class SubprocessActionAdapter:
                     rows = ids.stdout.splitlines()
                     if ids.returncode != 0 or len(rows) != 1 or not re.fullmatch(r'[0-9a-f]{64}', rows[0]):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    inspect = subprocess.run([self.docker, 'inspect', '--format', template, rows[0]],
-                        env=self._env(), capture_output=True, text=True, timeout=20)
-                    state = json.loads(inspect.stdout)
                     image = rendered['services'][service]['image']
-                    if (inspect.returncode != 0 or state['id'] != rows[0] or state['image'] != expected_images.get(image)
-                            or state['state'] != 'running'
-                            or state['health'] != ('healthy' if rendered['services'][service].get('healthcheck') else 'none')
-                            or state['project'] != plan.project or state['service'] != service):
-                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    from .config import effective_container_commands
                     raw_object = subprocess.run([self.docker, 'inspect', rows[0]], env=self._env(),
                                                 capture_output=True, text=True, timeout=20)
+                    if raw_object.returncode != 0:
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    object_rows = json.loads(raw_object.stdout)
+                    if (not isinstance(object_rows, list) or len(object_rows) != 1
+                            or not isinstance(object_rows[0], Mapping)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    obj = object_rows[0]
+                    state = obj.get('State')
+                    config = obj.get('Config')
+                    if (not isinstance(state, Mapping) or not isinstance(config, Mapping)
+                            or not isinstance(config.get('Labels'), Mapping)
+                            or not isinstance(state.get('Status'), str)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    health = state.get('Health')
+                    if health is not None and (not isinstance(health, Mapping)
+                            or not isinstance(health.get('Status'), str)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    labels = config['Labels']
+                    if (obj.get('Id') != rows[0] or obj.get('Image') != expected_images.get(image)
+                            or state['Status'] != 'running'
+                            or (health['Status'] if health is not None else 'none') != (
+                                'healthy' if rendered['services'][service].get('healthcheck') else 'none')
+                            or labels.get('com.docker.compose.project') != plan.project
+                            or labels.get('com.docker.compose.service') != service):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    from .config import effective_container_commands
                     raw_image = subprocess.run([self.docker, 'image', 'inspect', image], env=self._env(),
                                                capture_output=True, text=True, timeout=20)
-                    if raw_object.returncode != 0 or raw_image.returncode != 0:
+                    if raw_image.returncode != 0:
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    object_rows, image_rows = json.loads(raw_object.stdout), json.loads(raw_image.stdout)
-                    if (len(object_rows) != 1 or len(image_rows) != 1
-                            or object_rows[0]['Id'] != rows[0] or image_rows[0]['Id'] != expected_images[image]):
+                    image_rows = json.loads(raw_image.stdout)
+                    if (not isinstance(image_rows, list) or len(image_rows) != 1
+                            or not isinstance(image_rows[0], Mapping)
+                            or image_rows[0].get('Id') != expected_images[image]
+                            or not isinstance(image_rows[0].get('Config'), Mapping)):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
                     ep, cmd = effective_container_commands(rendered['services'][service], image_rows[0].get('Config') or {})
                     if (object_rows[0]['Config'].get('Entrypoint') != ep
