@@ -1,5 +1,15 @@
 # 项目状态
 
+## 2026-10-13 rc.5迁移与入口恢复结果
+
+本节是业务制品a60e446f5d46bad32cf2c326b1da2c3d42fab8c6的非执行验收凭证；凭证提交不改变SOURCE，不触发重构建/加载。详见[PM迁移接收](../reports/GOV-V2-04K-rc5迁移与入口恢复接收-20261013.md)。
+
+- 本次公司开发环境目录迁移及入口恢复已独立接受：child3fc266e8-8a60-435c-b1ec-0833601155d7 COMPLETE、五effects CONFIRMED，主页/API健康/Guacamole均200，12角色running；根目录/opt/remote-ops-platform/v0.11.0-rc.5的.env和完整Compose为权威，current/active/owned一致。
+- 业务产品v0.11.0-rc.5/SOURCE a60；独立宿主controller fb4299b74cb74de60d5cb9abea35c218da012317未并产品main。API健康字段0.1.0与产品版本分列，匿名管理401不代登录功能验收。
+- 四data保rc.4/F2准确对象与库身份、旧Secret/配置挂载依赖；旧目录不可误删。旧9f7 UNKNOWN及原停止native UNKNOWN/事件缺口按受限采纳保留，不假优雅关闭、不重放。
+- PVE ON及heartbeat不代刷新成功：本轮8实例自然刷新NOT_PASSED/OPEN，名称解析EAI_AGAIN，宿主/worker同失败、现上游SERVFAIL；旧成功URL/Token引用/CA与现配置同，缺权威FQDN/企业搜索域/合法映射。无新值不重探测、不猜写或重控。
+- 已接收证据与四云页正文精确回读revision17/20/43/35；正式发布、医院试用、干净安装和历史恢复未随本次自动通过。原下列执行前摘要保冻结历史时点。
+
 ## 2026-10-13 当前04K部分迁移与rc.5候选
 
 - 当前任务为[同04K](../tasks/GOV-V2-04K-rc4加载与配置连续执行准备-20261012.md)，D119/D120已接收；D121/D122首交7f9独立审查确认动作前窗口/项目绑定两项缺陷，其余来源/配置/数据/锁/父FD/发布链通过结论继承。0b0的R1/R2与续窗已独立通过；仅R3普通登记bootstrap拒不适用参数的b2eed85540d4c14647f733e00d4001edc5a3b5e2已独立通过，累计源码已接受，不代构建或现场通过。

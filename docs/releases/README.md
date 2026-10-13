@@ -1,5 +1,13 @@
 # 版本与部署索引
 
+## 2026-10-13 实际开发部署结果（非执行凭证）
+
+产品v0.11.0-rc.5已按SOURCE a60e446f5d46bad32cf2c326b1da2c3d42fab8c6一次native/完整目录/八load并完成有限迁移。运行根/opt/remote-ops-platform/v0.11.0-rc.5/.env与完整Compose，child3fc COMPLETE、五effects确认、12running及主页/API健康/Guac200，current/active/owned一致；迁移与入口已独立接收。见[PM结果](../reports/GOV-V2-04K-rc5迁移与入口恢复接收-20261013.md)。
+
+四data仍保rc.4/F2原对象和旧依赖，不能删除仍挂载目录。宿主维护controller fb4299b74cb74de60d5cb9abea35c218da012317独立受审、未合产品main，业务材料不改标为controller或凭证提交。API0.1.0仅应用字段。PVE原ON恢复但自然8实例刷新NOT_PASSED/OPEN，缺权威解析信息；正式发布、试用/干净安装和恢复演练未签。本次凭证不重build/load，不新增tag或正式Release。
+
+以下执行前候选说明保a60原冻结历史；其中PREPARING/PENDING不是当前已执行结果。
+
 ## 2026-10-13 rc.5文档集成候选
 
 [v0.11.0-rc.5](v0.11.0-rc.5.md)：PREPARING，非文档代码沿b2eed；0b0已通过，仅R3已独立通过，累计源码已接受，最终SOURCE待冻结提交。rc.4/F2实际材料及四data已存在；部分迁移原UNKNOWN保留。新材料/load/正式替代/入口恢复未执行，不倒改以下旧日期候选记录。
