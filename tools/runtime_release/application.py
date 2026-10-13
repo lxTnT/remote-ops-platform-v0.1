@@ -402,6 +402,8 @@ class RuntimeApplication:
                         key: pending[key] for key in ('kind', 'phase', 'status', 'operation_id')}}
         if not registration and journal is None:
             return None
+        if journal is not None and request.get('maintenance_approval') is not None:
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
         options = {'collector': collector}
         if high_lock_path is not None:
             options['high_lock_path'] = high_lock_path
