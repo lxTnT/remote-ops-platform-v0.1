@@ -630,7 +630,7 @@ class D122SupersessionLinuxTests(unittest.TestCase):
                 "target_source_commit": NEW_SOURCE,
                 "target_version_root": str(new_root),
                 "opens_at": (now - timedelta(minutes=2)).isoformat(),
-                "expires_at": (now + timedelta(minutes=20)).isoformat(),
+                "expires_at": (now - timedelta(seconds=30)).isoformat(),
             },
         }
         approval_path = facts["root"] / "d122-approval.json"
@@ -728,7 +728,12 @@ class D122SupersessionLinuxTests(unittest.TestCase):
             if Path(path)==new_root/'.env':
                 raise ReleaseError('PUBLISH_DIRECTORY_FSYNC_UNKNOWN')
         out,err=io.StringIO(),io.StringIO()
+        class BeforeExpiry(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now-timedelta(seconds=60)
         with patch.object(legacy,'D122_PLAN_SHA256',sha256(canonical_bytes(old_plan))), \
+             patch.object(legacy,'datetime',BeforeExpiry), \
              patch.object(application_module,'atomic_write',partial_prepare):
             code=main(['--registry-root',str(facts['registry']),'--environment','synthetic',
                 '--version-directory',str(old_root),'deploy','supersede','--operation-id',OLD_OPERATION,
@@ -736,6 +741,40 @@ class D122SupersessionLinuxTests(unittest.TestCase):
         self.assertEqual(code,1)
         self.assertEqual((new_root/'.env').read_bytes(),env_bytes)
         self.assertFalse((registry/'journal'/f'{CHILD_OPERATION}.json').exists())
+        original_approval_raw=approval_path.read_bytes()
+        original_approval_identity=file_identity(approval_path.lstat())
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(legacy,'D122_PLAN_SHA256',sha256(canonical_bytes(old_plan))):
+            code=main(['--registry-root',str(facts['registry']),'--environment','synthetic',
+                '--version-directory',str(old_root),'deploy','supersede','--operation-id',OLD_OPERATION,
+                '--approval',str(approval_path)],stdout=out,stderr=err)
+        self.assertEqual(code,1);self.assertEqual(json.loads(err.getvalue())['code'],'SUPERSESSION_WINDOW_INVALID')
+        self.assertFalse((registry/'journal'/f'{CHILD_OPERATION}.json').exists())
+        binding={'old_operation_id':OLD_OPERATION,'old_journal_sha256':sha256(old_raw),
+            'approval_sha256':sha256(original_approval_raw),'approval_identity':original_approval_identity,
+            'child_operation_id':CHILD_OPERATION,'environment':'synthetic','project':old_plan['project'],
+            **{key:target[key] for key in ('source_commit','version_root','revision','revision_fingerprint',
+                                         'env_sha256','compose_sha256','material_sha256')}}
+        renewed={**approval['maintenance_window'],'expires_at':(now+timedelta(hours=2)).isoformat()}
+        renewal={'contract':'GOV-V2-04K-MAINTENANCE-v1','status':'APPROVED','approved_by':'PM',
+                 'binding':binding,'window':renewed}
+        renewal_path=facts['root']/'maintenance-renewal.json';write_json(renewal_path,renewal)
+        for bad_field in ('approval_sha256','child_operation_id','source_commit','project'):
+            bad=copy.deepcopy(renewal);bad['binding'][bad_field]='wrong-binding'
+            bad_path=facts['root']/('bad-renewal-'+bad_field+'.json');write_json(bad_path,bad)
+            out,err=io.StringIO(),io.StringIO()
+            with patch.object(legacy,'D122_PLAN_SHA256',sha256(canonical_bytes(old_plan))):
+                code=main(['--registry-root',str(facts['registry']),'--environment','synthetic',
+                    '--version-directory',str(old_root),'deploy','supersede','--operation-id',OLD_OPERATION,
+                    '--approval',str(approval_path),'--maintenance-approval',str(bad_path)],stdout=out,stderr=err)
+            self.assertEqual(code,1);self.assertEqual(json.loads(err.getvalue())['code'],'SUPERSESSION_MAINTENANCE_INVALID')
+        bad_path.chmod(0o644)
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(legacy,'D122_PLAN_SHA256',sha256(canonical_bytes(old_plan))):
+            code=main(['--registry-root',str(facts['registry']),'--environment','synthetic',
+                '--version-directory',str(old_root),'deploy','supersede','--operation-id',OLD_OPERATION,
+                '--approval',str(approval_path),'--maintenance-approval',str(bad_path)],stdout=out,stderr=err)
+        self.assertEqual(code,1)
 
         protocol=json.loads(protocol_path.read_bytes());protocol['unknown_start_once']=True
         protocol_path.write_bytes(canonical_bytes(protocol))
@@ -748,6 +787,7 @@ class D122SupersessionLinuxTests(unittest.TestCase):
                 "deploy", "supersede",
                 "--operation-id", OLD_OPERATION,
                 "--approval", str(approval_path),
+                '--maintenance-approval',str(renewal_path),
             ],
             cwd=source,
             env={**os.environ, "REMOTEOPS_TEST_ISOLATED": "GOV-V2-04K"},
@@ -775,7 +815,9 @@ class D122SupersessionLinuxTests(unittest.TestCase):
         with patch.object(legacy,'D122_PLAN_SHA256',sha256(canonical_bytes(old_plan))), \
              patch.object(config_module,'atomic_write',partial_current):
             code=main(['--registry-root',str(facts['registry']),'--environment','synthetic',
-                '--version-directory',str(old_root),'deploy','resume','--operation-id',OLD_OPERATION],
+                '--version-directory',str(old_root),'deploy','resume','--operation-id',OLD_OPERATION,
+                '--maintenance-approval',str(renewal_path)],
+                # Renewal remains explicit on every call that can issue new effects.
                 stdout=out,stderr=err)
         self.assertEqual(code,0,err.getvalue())
         self.assertEqual(json.loads(out.getvalue())['status'],'FINALIZATION_PENDING',out.getvalue())
@@ -816,6 +858,10 @@ class D122SupersessionLinuxTests(unittest.TestCase):
         self.assertEqual(child["kind"], "deploy")
         self.assertEqual(child["supersession_phase"], "COMPLETE")
         self.assertTrue(child["original_unknown_preserved"])
+        self.assertEqual(approval_path.read_bytes(),original_approval_raw)
+        for effect in child['supersession_effects'].values():
+            self.assertEqual(effect['maintenance_authority']['kind'],'RENEWAL')
+            self.assertEqual(effect['maintenance_authority']['sha256'],sha256(renewal_path.read_bytes()))
         self.assertEqual(old_path.read_bytes(), old_raw)
         self.assertEqual(
             json.loads((registry / "active-deployment.json").read_bytes())["operation_id"],

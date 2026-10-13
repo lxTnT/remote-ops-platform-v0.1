@@ -1628,6 +1628,9 @@ class RuntimeApplication:
         if not isinstance(old_plan, Mapping):
             _fail('SUPERSESSION_OLD_PLAN_INVALID')
         old_plan = dict(old_plan)
+        if (approval.get('project') != old_plan.get('project')
+                or old_plan.get('environment') != self.environment):
+            _fail('SUPERSESSION_PROJECT_INVALID')
         old_effects = old_context.get('migration_effects')
         start_effect = old_effects.get('start-writers') if isinstance(old_effects, Mapping) else None
         if (
@@ -1796,7 +1799,7 @@ class RuntimeApplication:
                 _fail('SUPERSESSION_WINDOW_INVALID')
         return approval, old_context, approval_raw, content_file_identity(approval_file.lstat())
 
-    def _prepare_supersession_config_under_high(self, approval, old_context, high):
+    def _prepare_supersession_config_under_high(self, approval, old_context, high, maintenance=None):
         """Prepare the approved candidate using the existing config primitives.
 
         The effective F2 revision supplies business/Secret/HOST facts; only
@@ -1807,7 +1810,7 @@ class RuntimeApplication:
         high.assert_valid()
         if self.engine._held_high is not high:
             _fail('OPERATION_LOCK_REQUIRED')
-        if not SupersessionMigration(self.engine, approval, old_context)._maintenance_window(None):
+        if not SupersessionMigration(self.engine, approval, old_context, maintenance)._maintenance_window(None):
             _fail('SUPERSESSION_WINDOW_INVALID')
         target = approval['target']
         root = _trusted_directory(Path(target['version_root']), code='SUPERSESSION_TARGET_INVALID')
@@ -1908,7 +1911,69 @@ class RuntimeApplication:
         atomic_write(metadata_path, canonical_bytes(configured))
         high.assert_valid()
 
-    def _resume_supersession(self, supersession_id: str) -> Mapping[str, Any]:
+    def _read_maintenance_approval(self, path, approval, old, approval_raw, approval_identity, high=None):
+        """Explicit same-target renewal; never modify or replace the old authority."""
+        if path is None:
+            return None
+        source = _trusted_file(Path(path), code='SUPERSESSION_MAINTENANCE_INVALID')
+        identity = content_file_identity(source.lstat())
+        raw = read_ordinary(source, expected_uid=0, private=True, expected_identity=identity)
+        try:
+            document = json.loads(raw)
+        except (ValueError, UnicodeError):
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
+        target = approval['target']
+        expected = {'old_operation_id':old['operation_id'],
+            'old_journal_sha256':approval['old']['journal_sha256'],
+            'approval_sha256':sha256(approval_raw), 'approval_identity':dict(approval_identity),
+            'child_operation_id':approval['supersession_id'],
+            'environment':old['plan']['environment'], 'project':old['plan']['project'],
+            **{key:target[key] for key in ('source_commit','version_root','revision','revision_fingerprint',
+                                         'env_sha256','compose_sha256','material_sha256')}}
+        if (not isinstance(document, Mapping)
+                or document.get('contract') != 'GOV-V2-04K-MAINTENANCE-v1'
+                or document.get('status') != 'APPROVED' or document.get('approved_by') != 'PM'
+                or document.get('binding') != expected or not isinstance(document.get('window'), Mapping)):
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
+        window = document['window']
+        if (window.get('status') != 'APPROVED' or window.get('contract') != 'GOV04'
+                or window.get('exclusive') is not True
+                or window.get('environment') != expected['environment']
+                or window.get('project') != expected['project']
+                or window.get('operation_id') != expected['child_operation_id']
+                or window.get('target_source_commit') != expected['source_commit']
+                or window.get('target_version_root') != expected['version_root']):
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
+        try:
+            opens = datetime.fromisoformat(str(window['opens_at']).replace('Z','+00:00'))
+            expires = datetime.fromisoformat(str(window['expires_at']).replace('Z','+00:00'))
+            if opens.tzinfo is None or expires.tzinfo is None or opens >= expires:
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
+        # Existing explicit claim, if any, must still be the original one.
+        existing = self._find_supersession(old['operation_id'])
+        if existing is not None and existing != expected['child_operation_id']:
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
+        reference = {'kind':'RENEWAL', 'source_path':str(source), 'sha256':sha256(raw),
+                     'source_identity':identity, 'binding':expected}
+        if high is not None:
+            high.assert_valid()
+            if self.engine._held_high is not high:
+                _fail('OPERATION_LOCK_REQUIRED')
+            directory = self.registry_root / 'journal' / expected['child_operation_id'] / 'maintenance-approvals'
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _trusted_directory(directory)
+            snapshot = directory / (sha256(raw)+'.json')
+            if snapshot.exists():
+                if read_ordinary(_trusted_file(snapshot), private=True) != raw:
+                    _fail('SUPERSESSION_MAINTENANCE_INVALID')
+            else:
+                atomic_write(snapshot, raw, replace=False)
+            reference.update(path=str(snapshot), identity=content_file_identity(snapshot.lstat()))
+        return {'window':dict(window), 'reference':reference}
+
+    def _resume_supersession(self, supersession_id: str, maintenance_approval: Path | None = None) -> Mapping[str, Any]:
         from .legacy import SupersessionMigration
         path = self.registry_root / 'journal' / (str(supersession_id) + '.json')
         journal = read_private_json(path, expected_uid=0)
@@ -1920,6 +1985,12 @@ class RuntimeApplication:
         if link.get('child_operation_id') != str(supersession_id):
             _fail('SUPERSESSION_LINK_INVALID')
         if journal.get('status') == 'COMPLETE':
+            if maintenance_approval is not None:
+                approval_path = Path(journal['approval_path'])
+                approval_raw = read_ordinary(_trusted_file(approval_path), private=True)
+                self._read_maintenance_approval(maintenance_approval, json.loads(approval_raw),
+                    read_private_json(self.registry_root/'journal'/f"{journal['superseded_operation_id']}.json"),
+                    approval_raw, content_file_identity(approval_path.lstat()))
             return _redact_projection(self._supersession_result(journal))
         approval_path = Path(str(journal.get('approval_path', '')))
         approval, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
@@ -1932,11 +2003,13 @@ class RuntimeApplication:
         context = dict(journal)
         with self.engine._operation_lock() as high:
             self.engine._assert_no_pending_except({str(journal['superseded_operation_id']), str(supersession_id)})
-            runner = SupersessionMigration(self.engine, approval, old_context)
+            maintenance = self._read_maintenance_approval(maintenance_approval, approval, old_context,
+                approval_raw, approval_identity, high)
+            runner = SupersessionMigration(self.engine, approval, old_context, maintenance)
             runner.run(context, high)
         return _redact_projection(self._supersession_result(context))
 
-    def supersede(self, *, operation_id: str, approval: Path) -> Mapping[str, Any]:
+    def supersede(self, *, operation_id: str, approval: Path, maintenance_approval: Path | None = None) -> Mapping[str, Any]:
         from .legacy import SupersessionMigration, WRITERS
         self._ensure_runtime()
         approval_value, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
@@ -1960,8 +2033,10 @@ class RuntimeApplication:
             approval_value, old_context, approval_raw, approval_identity = (
                 rebound, rebound_old, rebound_raw, rebound_identity
             )
+            maintenance = self._read_maintenance_approval(maintenance_approval, approval_value, old_context,
+                approval_raw, approval_identity, high)
             if not path.exists():
-                self._prepare_supersession_config_under_high(approval_value, old_context, high)
+                self._prepare_supersession_config_under_high(approval_value, old_context, high, maintenance)
             approval_value, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
                 operation_id, approval, expected_supersession=supersession_id,
             )
@@ -2058,18 +2133,18 @@ class RuntimeApplication:
                 operation_id, context, approval_value, approval_raw, approval_identity,
             )
             context['supersession_link'] = dict(link)
-            runner = SupersessionMigration(self.engine, approval_value, old_context)
+            runner = SupersessionMigration(self.engine, approval_value, old_context, maintenance)
             runner.run(context, high)
         return _redact_projection(self._supersession_result(context))
 
-    def resume(self, operation_id: str) -> Mapping[str, Any]:
+    def resume(self, operation_id: str, maintenance_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
         # D-122 continuations use a separate immutable journal.  An old
         # operation id may locate that journal, but the old UNKNOWN journal is
         # never rewritten and its external effects are never replayed.
         candidate = self._find_supersession(operation_id)
         if candidate is not None:
-            return self._resume_supersession(candidate)
+            return self._resume_supersession(candidate, maintenance_approval)
         direct = self.registry_root / 'journal' / (str(operation_id) + '.json')
         try:
             if direct.exists():
@@ -2078,9 +2153,11 @@ class RuntimeApplication:
                         or direct_value.get('supersession_contract') != 'GOV-V2-04K-SUPERSESSION-v1'):
                     direct_value = None
                 if direct_value is not None:
-                    return self._resume_supersession(str(operation_id))
+                    return self._resume_supersession(str(operation_id), maintenance_approval)
         except (OSError, ReleaseError, ValueError, TypeError):
             _fail('SUPERSESSION_JOURNAL_INVALID')
+        if maintenance_approval is not None:
+            _fail('SUPERSESSION_MAINTENANCE_INVALID')
         result = self.engine.resume(operation_id)
         return _redact_projection(result.__dict__ if isinstance(result, OwnerResult) else result.as_dict())
 
@@ -2139,11 +2216,13 @@ class RuntimeApplication:
         if command == "deploy apply":
             return self.apply({"plan": str(request["plan"])})
         if command == "deploy resume":
-            return self.resume(str(request["operation_id"]))
+            return self.resume(str(request["operation_id"]),
+                Path(request['maintenance_approval']) if request.get('maintenance_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
                 approval=Path(str(request["approval"])),
+                maintenance_approval=Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,
             )
         _fail("COMMAND_INVALID")
         raise AssertionError

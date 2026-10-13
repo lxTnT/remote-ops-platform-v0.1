@@ -1393,11 +1393,12 @@ class SupersessionMigration:
     state and evidence validated by ``RuntimeApplication.supersede``.
     """
 
-    def __init__(self, engine, approval: Mapping[str, Any], old_context: Mapping[str, Any]):
+    def __init__(self, engine, approval: Mapping[str, Any], old_context: Mapping[str, Any], maintenance=None):
         self.engine = engine
         self.approval = dict(approval)
         self.old_context = dict(old_context)
         self.context: dict[str, Any] | None = None
+        self.maintenance = maintenance
 
     def _stage(self, context: dict[str, Any], phase: str) -> None:
         if phase not in SUPERSESSION_PHASES:
@@ -1455,6 +1456,13 @@ class SupersessionMigration:
             if before_action is not None:
                 high.assert_valid()
                 before_action()
+            high.assert_valid()
+            if not self._maintenance_window(self.engine._context_plan(context)):
+                fail('LEGACY_WINDOW_INVALID')
+            selected = getattr(self, 'maintenance', None)
+            existing['maintenance_authority'] = (dict(selected['reference']) if selected else {
+                'kind':'INLINE', 'approval_sha256':context.get('approval_sha256'),
+                'approval_identity':context.get('approval_identity')})
             existing['state'] = 'ISSUED'
             existing['issued_at'] = datetime.now(timezone.utc).isoformat()
             self.engine._write_journal(context)
@@ -1505,8 +1513,9 @@ class SupersessionMigration:
         external.current_views = views
         return external
 
-    def _maintenance_window(self, _plan) -> bool:
-        value = self.approval.get('maintenance_window')
+    def _maintenance_window(self, plan) -> bool:
+        selected = getattr(self, 'maintenance', None)
+        value = selected['window'] if selected else self.approval.get('maintenance_window')
         if not isinstance(value, Mapping):
             value = self.approval.get('maintenance')
         if not isinstance(value, Mapping):
@@ -1517,16 +1526,25 @@ class SupersessionMigration:
         except (KeyError, TypeError, ValueError):
             return False
         target = self.approval.get('target')
+        old_plan = self.old_context.get('plan', {})
+        if plan is None:
+            expected = {'environment':old_plan.get('environment'), 'project':old_plan.get('project'),
+                'operation_id':self.approval.get('supersession_id'),
+                'source_commit':target.get('source_commit') if isinstance(target, Mapping) else None,
+                'version_root':target.get('version_root') if isinstance(target, Mapping) else None}
+        else:
+            expected = {key:getattr(plan,key,None) for key in
+                ('environment','project','operation_id','source_commit','version_root')}
         return (
             value.get('status') == 'APPROVED'
             and value.get('contract') == 'GOV04'
             and value.get('exclusive') is True
-            and value.get('environment') == self.approval.get('environment')
-            and value.get('project') == self.approval.get('project')
-            and value.get('operation_id') == self.approval.get('supersession_id')
+            and value.get('environment') == self.approval.get('environment') == expected['environment']
+            and value.get('project') == self.approval.get('project') == expected['project']
+            and value.get('operation_id') == self.approval.get('supersession_id') == expected['operation_id']
             and isinstance(target, Mapping)
-            and value.get('target_source_commit') == target.get('source_commit')
-            and value.get('target_version_root') == target.get('version_root')
+            and value.get('target_source_commit') == target.get('source_commit') == expected['source_commit']
+            and value.get('target_version_root') == target.get('version_root') == expected['version_root']
             and opens.tzinfo is not None and expires.tzinfo is not None
             and opens <= datetime.now(timezone.utc) < expires
         )

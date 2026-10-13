@@ -39,6 +39,11 @@ class SupersessionEffectTests(unittest.TestCase):
         runner.engine = engine
         runner.approval = {}
         runner.old_context = {}
+        from test_runtime_release_maintenance_renewal import MaintenanceBoundaryTests
+        authorized, plan, _ = MaintenanceBoundaryTests.fixture(self)
+        runner.approval = authorized.approval
+        runner.old_context = authorized.old_context
+        engine._context_plan = lambda context: plan
         context = {"supersession_effects": {}}
         high = _High()
         calls = []
