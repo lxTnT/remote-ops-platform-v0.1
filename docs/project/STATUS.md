@@ -1,5 +1,15 @@
 # 项目状态
 
+## 2026-10-13 当前04K部分迁移与rc.5候选
+
+- 当前任务为[同04K](../tasks/GOV-V2-04K-rc4加载与配置连续执行准备-20261012.md)，D119/D120已接收；D121/D122首交7f9独立审查确认动作前窗口/项目绑定两项缺陷，其余来源/配置/数据/锁/父FD/发布链通过结论继承。0b0的R1/R2与续窗已独立通过；仅R3普通登记bootstrap拒不适用参数的b2eed85540d4c14647f733e00d4001edc5a3b5e2已独立通过，累计源码已接受，不代构建或现场通过。
+- 公司事实沿2026-10-13上海13:40:33只读刷新：原9f7 UNKNOWN/WORKER_STAGED/start-writers UNKNOWN，四data原确认CID且healthy/nonOOM；frontend健康、Guac运行，API/sync/Gateway restarting exit1，其余应用worker/PVE created。站点四路503、PVE OFF/无pending/inflight；高低锁无持有者，原maintenance上海10:53:42已过期。原current/active历史指针不能冒实际12容器已同源完成。
+- [rc.5](../releases/v0.11.0-rc.5.md)为文档集成候选PREPARING：非文档字节沿b2eed；最终SOURCE待一次冻结提交产生，新native/镜像/JAR/加载/正式配置与真实有限替代均未执行。四data明确保rc.4/F2创建来源，7writer和PVE才用新真实材料，不假全12相同创建root/SHA。
+- DEV-FAST-20261012按结果连续执行、未变证据继承；原批准/链接/UNKNOWN/数据保留，显式续窗只授权同child/实际目标的新时段。材料和当前必要事实齐备后由PM绑定窗口，本次不启动倒计时、试用或正式发布。
+
+以下旧日期章节保持原时点，不覆盖本段当前事实。
+
+
 ## 当前：2026-10-12 正式登记接收与D-117源码收口
 
 [04F正式登记与配置](../reports/GOV-V2-04F-正式登记与配置接收-20261012.md)已接收：F/rc.3真实REGISTERED/COMMITTED、target import/prepare为CONFIGURED，原current/active/owned仍旧1ff，未迁移。旧approval/input、rc.3材料/配置及未执行a022计划保留，不重新登记或修改历史批准。
