@@ -5,7 +5,7 @@ from datetime import datetime,timedelta,timezone
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).parents[1]))
 from runtime_release import legacy
 from runtime_release.application import RuntimeApplication
@@ -28,6 +28,9 @@ class FailedStartTests(unittest.TestCase):
         assert len(cls.script)==34107 and sha256(cls.script)=='3dece946d39d478b224744680900032fc434d759f3146ee8a7e0dfeef1730183'
 
     def setUp(self):
+        if os.name=='nt':
+            sync=patch('runtime_release.core.fsync_directory',lambda path:None)
+            sync.start();self.addCleanup(sync.stop)  # Linux durability is inherited; Windows directory sync is synthetic.
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.directory=Path(self.tmp.name);self.rows={};self.calls=[];self.bad_script=False;self.idle=True
         for index,role in enumerate((*legacy.WRITERS,*legacy.DATA_ROLES),1):
