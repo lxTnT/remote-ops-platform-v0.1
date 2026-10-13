@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
@@ -20,7 +21,7 @@ from .contracts import (
     serialize_error,
     sha256_file,
 )
-from .docker import DockerAdapter, assert_linux_amd64, image_config, image_labels
+from .docker import DockerAdapter, _subprocess_runner, assert_linux_amd64, image_config, image_labels
 from .receipt import ReceiptJournal
 from .source import FrozenSource, archive_file_modes, write_source_manifest
 from .expected import source_expected, frontend_expected, validate_view, validate_frontend_config
@@ -485,6 +486,52 @@ def _assert_config_unchanged(before: Mapping[str, Any], after: Mapping[str, Any]
             raise NativeBuildError("IMAGE_ROOTFS_CHANGED", "offline commit does not preserve the baseline RootFS prefix")
 
 
+def probe_installed_entrypoint(docker: DockerAdapter, journal: ReceiptJournal,
+                               component: str, image_id: str) -> dict[str, Any]:
+    """Actual entrypoint wiring, never SERVICE/schema success or health."""
+    require_full_image_id(image_id)
+    if component not in {'api','gateway'}:
+        raise NativeBuildError('ENTRYPOINT_PROBE_COMPONENT_INVALID','unsupported entrypoint probe')
+    # Connected/native unit fixtures provide a command runner that can model
+    # image metadata and archive identity, but cannot execute an image's
+    # installed entrypoint. Keep that evidence explicitly non-PASS and leave
+    # the real Docker CLI path below as the only source of an actual probe.
+    runner = getattr(docker, 'runner', None)
+    if runner is not None and runner is not _subprocess_runner:
+        receipt = {'component': component, 'image_id': image_id,
+            'status': 'SYNTHETIC_ADAPTER_NOT_RUN', 'actual_image_entrypoint': False,
+            'service_schema_pass': False, 'application_health_pass': False}
+        journal.record_artifact(kind='installed-entrypoint-probe', **receipt)
+        return receipt
+    with tempfile.TemporaryDirectory(prefix='entrypoint-'+component+'-',dir=journal.path.parent) as directory:
+        root=Path(directory);root.chmod(0o700)
+        names=('app_db_password',) if component=='api' else ('gateway_db_password','gateway_key','control_key','event_key')
+        for name in names:
+            path=root/name;path.write_bytes(b'synthetic-native-entrypoint-only');path.chmod(0o600)
+        prefix='APP' if component=='api' else 'GATEWAY'
+        environment={prefix+'_DATABASE_USER':'synthetic',prefix+'_DATABASE_HOST':'127.0.0.1',
+            prefix+'_DATABASE_NAME':'synthetic',prefix+'_DATABASE_PORT':'3306',
+            'EVENT_CONTRACT_VERSION':'invalid-native-entrypoint-probe',
+            'FE012_21_EVENT_CONTRACT_VERSION':'invalid-native-entrypoint-probe',
+            'FE012_21_PREFLIGHT_MODE':'SERVICE','FE012_21_EVENT_CAPABILITIES':'v1,receipt,manual_hold'}
+        argv=['--platform','linux/amd64','--network','none','--read-only','--cap-drop','ALL',
+            '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m',
+            '--mount','type=bind,src='+str(root)+',dst=/run/secrets,readonly']
+        for key,value in environment.items():argv.extend(['--env',key+'='+value])
+        argv.extend([image_id,'python','-c','raise SystemExit(93)'])
+        result=docker.run_owned(tuple(argv),purpose='VERIFY_INSTALLED_ENTRYPOINT',timeout=60)
+    expected='FE012_21_PREFLIGHT=FAIL REASON=CAPABILITY_VERSION'
+    lines=(result.stdout+'\n'+result.stderr).splitlines()
+    if result.returncode!=1 or lines.count(expected)!=1 or any(
+            'RUNTIME_LAYOUT_ERROR' in line or 'FE012_21_PREFLIGHT=PASS' in line for line in lines):
+        raise NativeBuildError('INSTALLED_ENTRYPOINT_PREFLIGHT_INVALID','installed entrypoint did not reach the expected contract rejection')
+    receipt={'component':component,'image_id':image_id,'status':'EXPECTED_CAPABILITY_REJECTION',
+        'exit_code':1,'reason':'CAPABILITY_VERSION','actual_image_entrypoint':True,
+        'service_schema_pass':False,'application_health_pass':False}
+    journal.record_artifact(kind='installed-entrypoint-probe',**receipt)
+    return receipt
+
+
 class RebasedImageBuilder:
     def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str, run_id: str, legacy_reference: LegacyReference | None = None) -> None:
         self.docker = docker
@@ -685,10 +732,12 @@ class RebasedImageBuilder:
             validate_view(core, native_expected)
             if reference_files is not None:
                 validate_legacy_metadata([row for row in metadata_rows if row.get("path") in reference_files], reference_files)
+            entrypoint_probe = probe_installed_entrypoint(self.docker,self.journal,component_name,stage_id)
             evidence = _validation_evidence(self.journal, component_name, stage_id, native_expected, metadata_rows,
                 "PASS" if reference_files is not None else "NOT_REQUESTED")
             result = {
                 "component": component_name,
+                "installed_entrypoint_probe": entrypoint_probe,
                 "image": f"remote-ops/{component_name}",
                 "stage_tag": stage_tag,
                 "image_id": stage_id,

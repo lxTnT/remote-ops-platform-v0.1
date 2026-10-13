@@ -22,8 +22,10 @@ from .core import (
     ReleaseError,
     atomic_write,
     canonical_bytes,
+    file_identity,
     read_ordinary,
     read_private_json,
+    sha256,
 )
 from .config import ConfigPlan, CurrentConfigStore, RevisionStore
 from .locks import (
@@ -97,6 +99,388 @@ def _observe(value: ControlObservation | Mapping[str, Any]) -> ControlObservatio
         admission=value.get("admission"),
         inflight=value.get("inflight", False),
     )
+
+
+_SUPERSESSION_CONTRACT = 'GOV-V2-04K-SUPERSESSION-v1'
+_SUPERSESSION_WRITERS = {
+    'frontend', 'api', 'sync-worker', 'revoke-worker', 'gateway',
+    'gateway-worker', 'guacamole',
+}
+_SUPERSESSION_DATA = {'app-mysql', 'gateway-db', 'guac-db', 'guacd'}
+DATA_ROLES_FOR_SUPERSESSION = tuple(sorted(_SUPERSESSION_DATA))
+
+
+def validate_supersession_link(
+    journal_dir: str | os.PathLike[str], operation_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Validate the complete immutable D-122 old->child authority link.
+
+    This function is shared by the public old-resume route and pending
+    operation arbitration.  It intentionally validates the approval bytes,
+    old snapshot, child plan, target/config binding and completion provenance;
+    callers may add live material checks but cannot replace this contract with
+    a status flag.
+    """
+    try:
+        old_id = str(uuid.UUID(str(operation_id)))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise OperationError('OPERATION_ID_INVALID') from exc
+    root = Path(journal_dir)
+    old_path = root / f'{old_id}.json'
+    link_path = root / old_id / 'supersession-link.json'
+    for path, code in ((old_path, 'SUPERSESSION_OLD_JOURNAL_MISSING'),
+                       (link_path, 'SUPERSESSION_LINK_INVALID')):
+        if path.is_symlink() or not path.is_file():
+            raise OperationError(code)
+    try:
+        old_raw = read_ordinary(old_path, private=True)
+        old = json.loads(old_raw)
+        link = read_private_json(link_path)
+    except (OSError, ValueError, TypeError, ReleaseError) as exc:
+        raise OperationError('SUPERSESSION_LINK_INVALID') from exc
+    if not isinstance(old, dict) or not isinstance(link, dict):
+        raise OperationError('SUPERSESSION_LINK_INVALID')
+    try:
+        child_id = str(uuid.UUID(str(link['child_operation_id'])))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise OperationError('SUPERSESSION_LINK_INVALID') from exc
+    child_path = root / f'{child_id}.json'
+    if child_path.is_symlink() or not child_path.is_file():
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_MISSING')
+    try:
+        child = read_private_json(child_path)
+    except (OSError, ValueError, TypeError, ReleaseError) as exc:
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_INVALID') from exc
+    if not isinstance(child, dict):
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_INVALID')
+    initial_ref = link.get('child_initial_snapshot')
+    initial_path = root / child_id / 'initial.json'
+    if (not isinstance(initial_ref, dict) or initial_ref.get('path') != str(initial_path)
+            or initial_path.is_symlink() or not initial_path.is_file()):
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_INVALID')
+    try:
+        initial_raw = read_ordinary(initial_path, private=True, expected_identity=initial_ref['identity'])
+        initial = json.loads(initial_raw)
+    except (OSError, ReleaseError, ValueError, KeyError) as exc:
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_INVALID') from exc
+    if (sha256(initial_raw) != initial_ref.get('sha256')
+            or sha256(initial_raw) != link.get('child_journal_initial_sha256')
+            or not isinstance(initial, dict) or initial.get('plan') != child.get('plan')
+            or initial.get('approval_sha256') != child.get('approval_sha256')
+            or initial.get('old_journal_sha256') != child.get('old_journal_sha256')
+            or initial.get('data_receipt') != child.get('data_receipt')
+            or initial.get('admission_before') != child.get('admission_before')
+            or initial.get('migration_baseline') != child.get('migration_baseline')):
+        raise OperationError('SUPERSESSION_CHILD_JOURNAL_INVALID')
+    target = link.get('target')
+    child_plan = child.get('plan')
+    old_plan = old.get('plan')
+    old_effects = old.get('migration_effects')
+    if not isinstance(target, dict) or not isinstance(child_plan, dict) or not isinstance(old_plan, dict):
+        raise OperationError('SUPERSESSION_LINK_INVALID')
+    target_keys = ('revision', 'version_root', 'source_commit', 'env_sha256', 'compose_sha256')
+    if (
+        link.get('contract') != _SUPERSESSION_CONTRACT
+        or link.get('old_operation_id') != old_id
+        or link.get('child_operation_id') != child_id
+        or link.get('child_journal_path') != str(child_path)
+        or any(not isinstance(target.get(key), str) or not target.get(key) for key in target_keys)
+        or link.get('old_journal_sha256') != sha256(old_raw)
+        or link.get('old_journal_identity') != file_identity(old_path.lstat())
+        or link.get('old_plan_sha256') != sha256(canonical_bytes(old_plan))
+        or link.get('old_effects_sha256') != sha256(canonical_bytes(old_effects))
+        or not re.fullmatch(r'[0-9a-f]{40}', str(target.get('source_commit')))
+        or not Path(str(target.get('version_root'))).is_absolute()
+        or not isinstance(link.get('approval_sha256'), str)
+        or not isinstance(link.get('approval_identity'), dict)
+        or not isinstance(link.get('child_journal_initial_sha256'), str)
+        or not isinstance(link.get('child_journal_initial_identity'), dict)
+    ):
+        raise OperationError('SUPERSESSION_LINK_INVALID')
+    if (
+        child.get('kind') != 'deploy'
+        or child.get('supersession_contract') != _SUPERSESSION_CONTRACT
+        or child.get('operation_id') != child_id
+        or child.get('superseded_operation_id') != old_id
+        or child.get('old_journal_sha256') != link.get('old_journal_sha256')
+        or child.get('old_plan_sha256') != link.get('old_plan_sha256')
+        or child.get('old_effects_sha256') != link.get('old_effects_sha256')
+        or child.get('original_unknown_preserved') is not True
+        or child_plan.get('kind') != 'deploy'
+        or child_plan.get('target_revision') != target.get('revision')
+        or child_plan.get('version_root') != target.get('version_root')
+        or child_plan.get('source_commit') != target.get('source_commit')
+        or child_plan.get('metadata', {}).get('profile') != 'legacy-supersession'
+        or child_plan.get('metadata', {}).get('target_env_sha256') != target.get('env_sha256')
+        or child_plan.get('metadata', {}).get('target_compose_sha256') != target.get('compose_sha256')
+    ):
+        raise OperationError('SUPERSESSION_CHILD_PLAN_INVALID')
+    child_link = child.get('supersession_link')
+    child_link_target = child_link.get('target') if isinstance(child_link, dict) else None
+    if (
+        not isinstance(child_link, dict)
+        or child_link.get('contract') != _SUPERSESSION_CONTRACT
+        or child_link.get('old_operation_id') != old_id
+        or child_link.get('child_operation_id') != child_id
+        or child_link.get('approval_sha256') != link.get('approval_sha256')
+        or child.get('phase') != 'PREPARED' and (
+            child_link.get('child_journal_initial_sha256') != link.get('child_journal_initial_sha256')
+            or child_link.get('child_journal_initial_identity') != link.get('child_journal_initial_identity')
+        )
+        or not isinstance(child_link_target, dict)
+        or child_link_target.get('source_commit') != target.get('source_commit')
+        or child_link_target.get('version_root') != target.get('version_root')
+    ):
+        raise OperationError('SUPERSESSION_LINK_INVALID')
+    approval_path_value = link.get('approval_path')
+    if not isinstance(approval_path_value, str) or not Path(approval_path_value).is_absolute():
+        raise OperationError('SUPERSESSION_APPROVAL_INVALID')
+    approval_path = Path(approval_path_value)
+    if approval_path.is_symlink() or not approval_path.is_file():
+        raise OperationError('SUPERSESSION_APPROVAL_INVALID')
+    try:
+        approval_raw = read_ordinary(approval_path, private=True)
+        approval = json.loads(approval_raw)
+    except (OSError, ValueError, TypeError, UnicodeError, ReleaseError) as exc:
+        raise OperationError('SUPERSESSION_APPROVAL_INVALID') from exc
+    if not isinstance(approval, dict):
+        raise OperationError('SUPERSESSION_APPROVAL_INVALID')
+    approval_old = approval.get('old')
+    approval_target = approval.get('target')
+    approval_current = approval.get('current')
+    retained = approval.get('retained_data')
+    boundary = approval.get('startup_boundary')
+    from .legacy import D122_OPERATION_ID, D122_PLAN_SHA256, F2_VERSION_ROOT
+    if (old_id != D122_OPERATION_ID or not isinstance(approval_old, dict)
+            or approval_old.get('plan_sha256') != D122_PLAN_SHA256
+            or approval_old.get('version_root') != F2_VERSION_ROOT):
+        raise OperationError('SUPERSESSION_AUTHORITY_INVALID')
+    if (
+        link.get('approval_sha256') != sha256(approval_raw)
+        or link.get('approval_identity') != file_identity(approval_path.lstat())
+        or approval.get('contract') != _SUPERSESSION_CONTRACT
+        or approval.get('status') != 'APPROVED'
+        or approval.get('approved_by') != 'PM'
+        or approval.get('operation_id') != old_id
+        or approval.get('supersession_id') != child_id
+        or not isinstance(approval_old, dict)
+        or not isinstance(approval_target, dict)
+        or not isinstance(approval_current, dict)
+        or not isinstance(retained, dict)
+        or not isinstance(boundary, dict)
+        or approval_old.get('plan') != old_plan
+        or approval_old.get('journal_sha256') != link.get('old_journal_sha256')
+        or approval_old.get('journal_identity') != link.get('old_journal_identity')
+        or approval_old.get('plan_sha256') != link.get('old_plan_sha256')
+        or approval_old.get('effects_sha256') != link.get('old_effects_sha256')
+        or not isinstance(old_effects, dict)
+        or not isinstance(old_effects.get('start-writers'), dict)
+        or old_effects.get('start-writers', {}).get('state') != 'UNKNOWN'
+        or approval_old.get('start_effect') != old_effects.get('start-writers')
+        or old_plan.get('source_commit') != '514d4e2834d66fc4c72b39226c1e37a15e550832'
+        or old_plan.get('metadata', {}).get('previous_source_commit') != '1ff539a5d7bf2404860ec3a9ddf094932f763e8a'
+        or approval_target.get('revision') != target.get('revision')
+        or approval_target.get('version_root') != target.get('version_root')
+        or approval_target.get('source_commit') != target.get('source_commit')
+        or approval_target.get('env_sha256') != target.get('env_sha256')
+        or approval_target.get('compose_sha256') != target.get('compose_sha256')
+        or any(approval_target.get(key) != target.get(key)
+               for key in ('revision_fingerprint', 'material_sha256', 'config_identity', 'config_sha256'))
+        or str(Path(str(target.get('version_root'))).resolve()) == str(Path(str(old_plan.get('version_root'))).resolve())
+        or target.get('source_commit') == old_plan.get('source_commit')
+        or old.get('status') != 'UNKNOWN'
+        or old.get('migration_phase', old.get('phase')) != 'WORKER_STAGED'
+        or retained.get('receipt_sha256') != sha256(canonical_bytes(old.get('data_receipt')))
+        or retained.get('objects') != (old.get('data_receipt') or {}).get('objects')
+        or not isinstance(retained.get('dependencies'), dict)
+        or set(retained.get('dependencies', {})) != _SUPERSESSION_DATA
+        or not isinstance(approval_current.get('writers'), dict)
+        or set(approval_current.get('writers', {})) != _SUPERSESSION_WRITERS
+        or not isinstance(approval_current.get('writer_states'), dict)
+        or set(approval_current.get('writer_states', {})) != _SUPERSESSION_WRITERS
+        or approval_current.get('data_receipt_sha256') != retained.get('receipt_sha256')
+        or not isinstance(approval_current.get('worker'), dict)
+        or not isinstance(boundary.get('roles'), dict)
+        or set(boundary.get('roles', {})) != {'api', 'sync-worker', 'gateway'}
+        or not isinstance(approval.get('maintenance_window', approval.get('maintenance')), dict)
+    ):
+        raise OperationError('SUPERSESSION_LINK_INVALID')
+    data_objects = (old.get('data_receipt') or {}).get('objects', {})
+    for role in _SUPERSESSION_DATA:
+        dependency = retained.get('dependencies', {}).get(role)
+        actual = data_objects.get(role)
+        if (
+            not isinstance(dependency, dict) or not isinstance(actual, dict)
+            or any(dependency.get(key) != actual.get(key)
+                   for key in ('image_id', 'config_sha256', 'mounts', 'networks', 'source_commit'))
+        ):
+            raise OperationError('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+    conditions = boundary.get('current_conditions', boundary.get('conditions'))
+    boundary_objects = boundary.get('current_objects')
+    if not isinstance(conditions, dict) or not isinstance(boundary_objects, dict):
+        raise OperationError('SUPERSESSION_CURRENT_CONDITIONS_INVALID')
+    if any(conditions.get(key) is not value for key, value in {
+        'active_business': False, 'unfinished_transactions': 0,
+        'sync_running': 0, 'revoke_inflight': 0,
+        'undelivered_outbox': 0, 'pve_off': True,
+    }.items()):
+        raise OperationError('SUPERSESSION_CURRENT_CONDITIONS_INVALID')
+    for role in ('api', 'sync-worker', 'gateway'):
+        if boundary_objects.get(role) != approval_current['writers'].get(role):
+            raise OperationError('SUPERSESSION_CURRENT_OBJECT_BINDING_INVALID')
+        failure = boundary['roles'].get(role)
+        if (
+            not isinstance(failure, dict)
+            or failure.get('code') != 'LAYOUT_PARENT_INVALID'
+            or failure.get('before_service') is not True
+            or not isinstance(failure.get('script_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', failure['script_sha256'])
+            or not isinstance(failure.get('log_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', failure['log_sha256'])
+            or not isinstance(failure.get('log_identity'), dict)
+        ):
+            raise OperationError('SUPERSESSION_STARTUP_FAILURE_INVALID')
+        previous = approval_current.get('writers', {}).get(role)
+        if (
+            not isinstance(previous, dict)
+            or failure.get('old_image_id') != previous.get('image_id')
+            or failure.get('old_source_commit') != previous.get('source_commit')
+            or failure.get('before_state') != approval_current.get('writer_states', {}).get(role)
+        ):
+            raise OperationError('SUPERSESSION_STARTUP_FAILURE_INVALID')
+    for role, state in approval_current['writer_states'].items():
+        if (
+            not isinstance(state, dict)
+            or set(state) != {'status', 'running', 'pid', 'paused', 'restarting'}
+            or state.get('status') not in {'running', 'restarting', 'created', 'exited'}
+            or type(state.get('running')) is not bool
+            or type(state.get('pid')) is not int
+            or type(state.get('paused')) is not bool
+            or type(state.get('restarting')) is not bool
+        ):
+            raise OperationError('SUPERSESSION_WRITER_BINDING_INVALID')
+    old_worker = (old.get('worker_staged_receipt') or {}).get('object')
+    if not isinstance(old_worker, dict) or approval_current.get('worker') != old_worker:
+        raise OperationError('SUPERSESSION_WORKER_OBJECT_INVALID')
+    def completion_snapshot(name):
+        refs = child.get('completion_publication')
+        expected = root / child_id / 'completion' / (name+'.snapshot')
+        if (not isinstance(refs, dict) or set(refs) != {'active','current','owner','env','compose'}
+                or not isinstance(refs.get(name), dict) or refs[name].get('path') != str(expected)
+                or expected.is_symlink() or not expected.is_file()):
+            raise OperationError('SUPERSESSION_COMPLETION_INVALID')
+        ref = refs[name]
+        try:
+            raw = read_ordinary(expected, private=True, expected_identity=ref['identity'])
+        except (OSError, ReleaseError, KeyError) as exc:
+            raise OperationError('SUPERSESSION_COMPLETION_INVALID') from exc
+        if sha256(raw) != ref.get('sha256'):
+            raise OperationError('SUPERSESSION_COMPLETION_INVALID')
+        return raw
+    target_root = Path(str(target.get('version_root')))
+    if target_root.is_symlink() or not target_root.is_dir() or (target_root / 'config').is_symlink() or not (target_root / 'config').is_dir():
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    env_path = target_root / '.env'
+    compose_path = target_root / 'docker-compose.yml'
+    configured_path = target_root / 'config' / 'CONFIGURED.json'
+    if any(path.is_symlink() or not path.is_file() for path in (env_path, compose_path, configured_path)):
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    try:
+        env_raw = completion_snapshot('env') if child.get('status') == 'COMPLETE' else read_ordinary(env_path, private=True)
+        compose_raw = completion_snapshot('compose') if child.get('status') == 'COMPLETE' else read_ordinary(compose_path, private=True)
+        configured = read_private_json(configured_path)
+    except (OSError, ReleaseError, ValueError, TypeError) as exc:
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID') from exc
+    if (
+        sha256(env_raw) != target.get('env_sha256')
+        or sha256(compose_raw) != target.get('compose_sha256')
+        or not isinstance(configured, dict)
+        or configured.get('status') != 'CONFIGURED'
+        or configured.get('target_revision') != target.get('revision')
+        or configured.get('source_commit') != target.get('source_commit')
+        or configured.get('version_root') != str(target_root)
+        or configured.get('env_sha256') != target.get('env_sha256')
+        or configured.get('compose_sha256') != target.get('compose_sha256')
+    ):
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    if target.get('revision_fingerprint') is not None and configured.get('revision_fingerprint') != target.get('revision_fingerprint'):
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    material_sha = target.get('material_sha256')
+    if material_sha is not None:
+        manifest_path = target_root / 'MANIFEST-SHA256.txt'
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise OperationError('SUPERSESSION_TARGET_MATERIAL_INVALID')
+        if sha256(read_ordinary(manifest_path)) != material_sha:
+            raise OperationError('SUPERSESSION_TARGET_MATERIAL_INVALID')
+    if child.get('status') != 'COMPLETE':
+        return link, old, child, approval
+    registry_root = Path(journal_dir).parent
+    effects_path = root / child_id / 'effects.json'
+    owner_child_path = registry_root / 'owner' / f'owned-{child_id}.json'
+    required_files = (effects_path, owner_child_path)
+    if any(path.is_symlink() or not path.is_file() for path in required_files):
+        raise OperationError('SUPERSESSION_PUBLICATION_INVALID')
+    try:
+        effects_value = read_private_json(effects_path)
+        active_value = json.loads(completion_snapshot('active'))
+        current_value = json.loads(completion_snapshot('current'))
+        owner_current = json.loads(completion_snapshot('owner'))
+        owner_child = read_private_json(owner_child_path)
+    except (OSError, ReleaseError, ValueError, TypeError) as exc:
+        raise OperationError('SUPERSESSION_PUBLICATION_INVALID') from exc
+    expected_target = {
+        'source_commit': target.get('source_commit'),
+        'version_root': target.get('version_root'),
+        'config_revision': target.get('revision'),
+    }
+    if (
+        not isinstance(effects_value, dict)
+        or effects_value.get('status') != 'EFFECTS_CONFIRMED'
+        or effects_value.get('operation_id') != child_id
+        or effects_value.get('source_commit') != target.get('source_commit')
+        or effects_value.get('target_revision') != target.get('revision')
+        or effects_value.get('version_root') != target.get('version_root')
+        or not isinstance(active_value, dict)
+        or active_value.get('operation_id') != child_id
+        or active_value.get('source_commit') != target.get('source_commit')
+        or active_value.get('version_root') != target.get('version_root')
+        or active_value.get('config_revision_at_selection') != target.get('revision')
+        or not isinstance(current_value, dict)
+        or current_value.get('revision') != target.get('revision')
+        or not isinstance(owner_current, dict)
+        or not isinstance(owner_child, dict)
+        or any(value.get(key) != expected_target.get(key) for value in (owner_current, owner_child) for key in ('source_commit', 'version_root', 'config_revision'))
+        or owner_child.get('operation_id') != child_id
+    ):
+        raise OperationError('SUPERSESSION_PUBLICATION_INVALID')
+    if child.get('status') == 'COMPLETE':
+        public_summary = effects_value.get('supersession')
+        if (
+            not isinstance(public_summary, dict)
+            or public_summary.get('admission_before') != child.get('admission_before')
+            or public_summary.get('data_receipt') != child.get('data_receipt')
+            or public_summary.get('writers_stopped_receipt') != child.get('writers_stopped_receipt')
+            or public_summary.get('writers_replaced_receipt') != child.get('writers_replaced_receipt')
+            or public_summary.get('worker_staged_receipt') != child.get('worker_staged_receipt')
+            or public_summary.get('worker_final_receipt') != child.get('worker_final_receipt')
+            or public_summary.get('database_gate_receipt') != child.get('database_gate_receipt')
+        ):
+            raise OperationError('SUPERSESSION_PUBLICATION_INVALID')
+        effects = child.get('supersession_effects')
+        if (
+            child.get('effect_completed') is not True
+            or child.get('active_published') is not True
+            or child.get('supersession_phase') != 'COMPLETE'
+            or not isinstance(effects, dict)
+            or not {'supersession-stop-current-writers', 'supersession-replace-writers', 'supersession-stage-worker', 'supersession-start-writers'} <= set(effects)
+            or any(not isinstance(value, dict) or value.get('state') != 'CONFIRMED' for value in effects.values())
+            or child.get('admission_before') is True and (
+                not isinstance(effects.get('supersession-enable'), dict)
+                or effects['supersession-enable'].get('state') != 'CONFIRMED'
+            )
+        ):
+            raise OperationError('SUPERSESSION_COMPLETION_INVALID')
+    return link, old, child, approval
 
 
 class ActionAdapter(Protocol):
@@ -549,6 +933,8 @@ class SubprocessActionAdapter:
                 for service in RUNTIME_ROLE_NAMES:
                     if service == 'proxmox-refresh-worker':
                         continue
+                    if plan.metadata.get('profile') == 'legacy-supersession' and service in DATA_ROLES_FOR_SUPERSESSION:
+                        continue  # These four use the bound dependency reader below.
                     ids = subprocess.run([self.docker, 'ps', '-aq', '--no-trunc', '--filter',
                         'label=com.docker.compose.project=' + plan.project, '--filter',
                         'label=com.docker.compose.service=' + service], env=self._env(),
@@ -580,9 +966,55 @@ class SubprocessActionAdapter:
                     if (object_rows[0]['Config'].get('Entrypoint') != ep
                             or object_rows[0]['Config'].get('Cmd') != cmd):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_CONFIG_UNVERIFIED')
+                plan_metadata = getattr(plan, 'metadata', {}) or {}
+                if plan_metadata.get('profile') == 'legacy-supersession':
+                    context = getattr(self, 'supersession_context', None)
+                    if (not isinstance(context, Mapping) or context.get('plan') != plan.as_dict()
+                            or context.get('operation_id') != plan.operation_id):
+                        return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_RECEIPT_REQUIRED')
+                    retained = context.get('data_receipt')
+                    objects = retained.get('objects') if isinstance(retained, Mapping) else None
+                    if not isinstance(objects, Mapping) or not set(DATA_ROLES_FOR_SUPERSESSION) <= set(objects):
+                        return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_RECEIPT_REQUIRED')
+                    for role in DATA_ROLES_FOR_SUPERSESSION:
+                        expected = objects[role]
+                        if not isinstance(expected, Mapping):
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_RECEIPT_INVALID')
+                        cid = expected.get('id')
+                        if not isinstance(cid, str) or not re.fullmatch(r'[0-9a-f]{64}', cid):
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_IDENTITY_INVALID')
+                        checked = subprocess.run([self.docker, 'inspect', cid], env=self._env(),
+                            capture_output=True, text=True, timeout=20)
+                        if checked.returncode != 0:
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_IDENTITY_INVALID')
+                        rows = json.loads(checked.stdout)
+                        if not isinstance(rows, list) or len(rows) != 1:
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_IDENTITY_INVALID')
+                        row = rows[0]; state = row.get('State') or {}; config = row.get('Config') or {}
+                        labels = config.get('Labels') or {}
+                        if (row.get('Id') != cid or row.get('Image') != expected.get('image_id')
+                                or labels.get('com.docker.compose.project') != plan.project
+                                or labels.get('com.docker.compose.service') != role
+                                or state.get('Running') is not True
+                                or role != 'guacd' and state.get('Health', {}).get('Status') != 'healthy'):
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_IDENTITY_INVALID')
+                        mounts = sorted(({'type': item.get('Type'),
+                            'source': item.get('Name') if item.get('Type') == 'volume' else item.get('Source'),
+                            'target': item.get('Destination'), 'rw': item.get('RW')}
+                            for item in row.get('Mounts') or []), key=lambda item: item['target'])
+                        networks = {name: {'id': value.get('NetworkID', '')}
+                                    for name, value in sorted((row.get('NetworkSettings', {}).get('Networks') or {}).items())}
+                        if mounts != expected.get('mounts') or networks != expected.get('networks'):
+                            return ActionOutcome('UNKNOWN', 'SUPERSESSION_RETAINED_DATA_DEFINITION_CHANGED')
+                    retained_verified = True
+                else:
+                    retained_verified = False
+            else:
+                retained_verified = False
             return ActionOutcome('PASS', 'DEPLOYMENT_VERIFIED', fields={
                 'source_verified': True, 'images_verified': True, 'schema_verified': True,
-                'dependencies_verified': True, 'healthy': True})
+                'dependencies_verified': True, 'healthy': True,
+                'retained_data_verified': retained_verified})
         except (OSError, ValueError, KeyError, TypeError, ReleaseError, subprocess.TimeoutExpired):
             return ActionOutcome('UNKNOWN', 'DEPLOYMENT_VALIDATION_UNKNOWN')
 
@@ -893,6 +1325,13 @@ class OperationEngine:
         adapter = self.target_adapter_factory(plan) if self.target_adapter_factory else self.adapter
         if adapter is None:
             _raise('TARGET_ADAPTER_UNKNOWN')
+        if plan.metadata.get('profile') == 'legacy-supersession':
+            self._assert_operation_lock()
+            _link, _old, child, _approval = validate_supersession_link(
+                self.journal_dir, str(plan.metadata.get('superseded_operation_id')))
+            if child.get('plan') != context.get('plan') or child.get('operation_id') != plan.operation_id:
+                _raise('SUPERSESSION_CHILD_PLAN_INVALID')
+            adapter.supersession_context = child
         self.adapter = adapter
         self._bound_target = target
 
@@ -1644,8 +2083,13 @@ class OperationEngine:
             context["phase"] = "CONFIG_COMMITTED"
             context["status"] = "IN_PROGRESS"
             self._write_journal(context)
-            context["phase"] = "COMPLETE"
-            context["status"] = "COMPLETE"
+            if plan.metadata.get('profile') == 'legacy-supersession':
+                context['revision_published'] = True
+                context['phase'] = 'CONFIG_COMMITTED'
+                context['status'] = 'IN_PROGRESS'
+            else:
+                context["phase"] = "COMPLETE"
+                context["status"] = "COMPLETE"
         self._write_journal(context)
 
     def _publish_active(
@@ -1666,8 +2110,7 @@ class OperationEngine:
             self._unknown(context, 'DEPLOY_ACTIVATION_RECEIPT_REQUIRED')
             return
         try:
-            self.active_store.write_active_selection(
-                {
+            selection = {
                     "environment_ref": self.environment,
                     "project": plan.project,
                     "version_root": plan.version_root,
@@ -1675,8 +2118,15 @@ class OperationEngine:
                     "config_revision_at_selection": plan.target_revision,
                     "previous_version_root": plan.metadata.get("previous_version_root"),
                     "operation_id": plan.operation_id,
-                }
-            )
+            }
+            if plan.metadata.get('profile') == 'legacy-supersession':
+                selection.update({
+                    'supersession_contract': 'GOV-V2-04K-SUPERSESSION-v1',
+                    'superseded_operation_id': plan.metadata.get('superseded_operation_id'),
+                    'retained_data_source': 'APPROVED_CURRENT_DATA_RECEIPT',
+                    'retained_data_receipt_sha256': plan.metadata.get('retained_data_sha256'),
+                })
+            self.active_store.write_active_selection(selection)
             context['active_published'] = True
             self._write_journal(context)
         except ReleaseError:
@@ -1794,6 +2244,20 @@ class OperationEngine:
         return project
 
     def _assert_no_pending(self, *, exclude: str | None = None) -> None:
+        self._assert_no_pending_except(
+            {exclude} if exclude is not None else set()
+        )
+
+    def _assert_no_pending_except(self, allowed: Iterable[str] = ()) -> None:
+        """Reject live journals except an explicitly bound continuation.
+
+        The ordinary public apply/resume path still calls ``_assert_no_pending``
+        and therefore keeps its single-operation rule.  A bounded recovery
+        operation may need to keep the original UNKNOWN journal immutable while
+        it owns a separate continuation journal; that caller supplies the
+        exact UUIDs it has already bound and nothing else is exempted.
+        """
+        allowed_ids = {str(value) for value in allowed}
         for path in (
             self.journal_dir.glob("*.json") if self.journal_dir.exists() else ()
         ):
@@ -1815,8 +2279,20 @@ class OperationEngine:
                     raise ValueError
             except (ValueError, TypeError):
                 _raise("OPERATION_IN_PROGRESS")
-            if operation_id == exclude:
+            if operation_id in allowed_ids:
                 continue
+            if payload.get('status') == 'UNKNOWN':
+                # The link is stored beneath this exact old operation id.  We
+                # never discover a child by scanning ambient journals.
+                try:
+                    _link, _old, child, _approval = validate_supersession_link(
+                        self.journal_dir, str(operation_id)
+                    )
+                    linked = child.get('status') == 'COMPLETE'
+                except OperationError:
+                    linked = False
+                if linked:
+                    continue
             if payload.get("status") not in {"COMMITTED", "COMPLETE", "PASS"}:
                 _raise("OPERATION_IN_PROGRESS")
 

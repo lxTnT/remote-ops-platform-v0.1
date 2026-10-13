@@ -81,6 +81,7 @@ _COMMANDS = {
     "deploy plan",
     "deploy apply",
     "deploy resume",
+    "deploy supersede",
     "pve status",
     "pve enable",
     "pve disable",
@@ -867,7 +868,7 @@ class RuntimeApplication:
             current_projection["source_commit"] = self.store.read_revision(
                 current.revision
             ).source.source_commit
-        return {
+        result = {
             "status": "OK",
             "environment": self.environment,
             "version_root": str(self.version_root),
@@ -892,6 +893,25 @@ class RuntimeApplication:
                 if key in actual
             },
         }
+
+        old_id = active.get('superseded_operation_id') if isinstance(active, Mapping) else None
+        if not old_id and isinstance(journal, Mapping):
+            old_id = journal.get('superseded_operation_id')
+        if old_id:
+            from .operations import validate_supersession_link
+            _link, old, child, _approval = validate_supersession_link(self.registry_root / 'journal', str(old_id))
+            result['supersession'] = {
+                'original_operation_id': old_id, 'original_status': old['status'],
+                'original_phase': old.get('migration_phase'), 'original_history_preserved': True,
+                'operation_id': child['operation_id'], 'status': child['status'],
+                'phase': child.get('supersession_phase'),
+                'retained_dependencies': {role: {
+                    'material_source_commit': child['plan']['metadata']['previous_source_commit'],
+                    'creation_version_root': child['plan']['metadata']['previous_version_root'],
+                    'image_id': obj['image_id'], 'container_source_label': obj.get('source_commit'),
+                } for role, obj in child['data_receipt']['objects'].items()},
+            }
+        return result
 
     def logs(self, services: Sequence[str] = ()) -> Mapping[str, Any]:
         self._ensure_runtime()
@@ -1421,8 +1441,646 @@ class RuntimeApplication:
                 _fail("CONFIG_PLAN_STALE")
         return _redact_projection(self.engine.apply(operation_plan).as_dict())
 
+    def _find_supersession(self, operation_id: str) -> str | None:
+        """Read the one explicit old->child link; never scan ambient journals."""
+        try:
+            operation_id = str(uuid.UUID(str(operation_id)))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        path = self.registry_root / 'journal' / operation_id / 'supersession-link.json'
+        if not path.exists() and not path.is_symlink():
+            return None
+        link = self._read_supersession_link(operation_id)
+        return str(link['child_operation_id'])
+
+    def _read_supersession_link(self, operation_id: str) -> Mapping[str, Any]:
+        """Validate the explicit immutable link through the shared gate."""
+        from .operations import OperationError, validate_supersession_link
+        try:
+            link, _old, _child, _approval = validate_supersession_link(
+                self.registry_root / 'journal', operation_id
+            )
+        except OperationError as exc:
+            _fail(exc.code)
+        return link
+
+    def _write_supersession_link(
+        self, operation_id: str, child: Mapping[str, Any], approval: Mapping[str, Any],
+        approval_raw: bytes, approval_identity: Mapping[str, int],
+    ) -> Mapping[str, Any]:
+        """Create or prove the single O_EXCL old->child binding."""
+        old_path = _trusted_file(
+            self.registry_root / 'journal' / f'{operation_id}.json',
+            code='SUPERSESSION_OLD_JOURNAL_MISSING',
+        )
+        old_raw = read_ordinary(old_path, expected_uid=0, private=True)
+        child_id = str(child['operation_id'])
+        child_path = _trusted_file(
+            self.registry_root / 'journal' / f'{child_id}.json',
+            code='SUPERSESSION_CHILD_JOURNAL_MISSING',
+        )
+        target = approval['target']
+        link = {
+            'contract': 'GOV-V2-04K-SUPERSESSION-v1',
+            'old_operation_id': operation_id,
+            'child_operation_id': child_id,
+            'child_journal_path': str(child_path),
+            'child_journal_initial_sha256': sha256(read_ordinary(child_path, private=True)),
+            'child_journal_initial_identity': content_file_identity(child_path.lstat()),
+            'old_journal_sha256': sha256(old_raw),
+            'old_journal_identity': content_file_identity(old_path.lstat()),
+            'old_plan_sha256': sha256(canonical_bytes(json.loads(old_raw).get('plan'))),
+            'old_effects_sha256': sha256(canonical_bytes(json.loads(old_raw).get('migration_effects'))),
+            'approval_path': str(Path(str(child.get('approval_path'))).resolve()),
+            'approval_sha256': sha256(approval_raw),
+            'approval_identity': dict(approval_identity),
+            'target': {
+                'revision': target['revision'],
+                'version_root': target['version_root'],
+                'source_commit': target['source_commit'],
+                'env_sha256': target['env_sha256'],
+                'compose_sha256': target['compose_sha256'],
+                **{
+                    key: target[key] for key in
+                    ('revision_fingerprint', 'material_sha256', 'config_identity', 'config_sha256')
+                    if target.get(key) is not None
+                },
+            },
+        }
+        link_path = self.registry_root / 'journal' / operation_id / 'supersession-link.json'
+        link_path.parent.mkdir(mode=0o700, exist_ok=True)
+        if link_path.exists() or link_path.is_symlink():
+            existing = self._read_supersession_link(operation_id)
+            if (existing.get('approval_sha256') != link['approval_sha256']
+                    or existing.get('target') != link['target']
+                    or existing.get('child_operation_id') != child_id):
+                _fail('SUPERSESSION_ALREADY_BOUND')
+            return existing
+        initial_path = self.registry_root / 'journal' / child_id / 'initial.json'
+        initial_path.parent.mkdir(mode=0o700, exist_ok=True)
+        _trusted_directory(initial_path.parent)
+        initial_raw = read_ordinary(child_path, private=True)
+        if initial_path.exists():
+            if read_ordinary(_trusted_file(initial_path), private=True) != initial_raw:
+                _fail('SUPERSESSION_ALREADY_CLAIMED')
+        else:
+            atomic_write(initial_path, initial_raw, replace=False)
+        link['child_initial_snapshot'] = {'path':str(initial_path), 'sha256':sha256(initial_raw),
+                                         'identity':content_file_identity(initial_path.lstat())}
+        atomic_write(link_path, canonical_bytes(link), mode=0o600, replace=False)
+        return self._read_supersession_link(operation_id)
+
+    @staticmethod
+    def _supersession_result(context: Mapping[str, Any]) -> Mapping[str, Any]:
+        target = context.get('plan', {}) if isinstance(context.get('plan'), Mapping) else {}
+        return {
+            'status': context.get('status', 'UNKNOWN'),
+            'code': context.get('detail', ''),
+            'phase': context.get('phase', 'UNKNOWN'),
+            'kind': 'deploy',
+            'operation_id': context.get('operation_id'),
+            'superseded_operation_id': context.get('superseded_operation_id'),
+            'target_revision': target.get('target_revision'),
+            'target_source_commit': target.get('source_commit'),
+            'target_version_root': target.get('version_root'),
+            'journal_path': context.get('journal_path'),
+            'old_history_immutable': True,
+            'original_unknown_preserved': True,
+            'original_status': 'UNKNOWN',
+            'original_phase': 'WORKER_STAGED',
+            'supersession_status': context.get('supersession_phase', context.get('phase', 'UNKNOWN')),
+            'retained_data_source': 'APPROVED_CURRENT_DATA_RECEIPT',
+        }
+
+    def _validate_supersession_approval(
+        self, operation_id: str, approval_path: Path, *, expected_supersession: str | None = None, require_prepared: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], bytes, Mapping[str, int]]:
+        """Validate the complete D-122 approval and all immutable bindings."""
+        from .legacy import (
+            DATA_ROLES, D122_OPERATION_ID, D122_PLAN_SHA256, D122_STARTUP_FAILURE_ROLES,
+            F2_SOURCE, F2_VERSION_ROOT, LEGACY_SOURCE, WRITERS,
+            SUPERSESSION_CONTRACT,
+        )
+        try:
+            operation_id = str(uuid.UUID(operation_id))
+        except (ValueError, TypeError, AttributeError):
+            _fail('OPERATION_ID_INVALID')
+        approval_file = _trusted_file(approval_path, code='SUPERSESSION_APPROVAL_INVALID')
+        approval_raw = read_ordinary(approval_file, expected_uid=0, private=True)
+        try:
+            approval = json.loads(approval_raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _fail('SUPERSESSION_APPROVAL_INVALID')
+        if not isinstance(approval, Mapping):
+            _fail('SUPERSESSION_APPROVAL_INVALID')
+        approval = dict(approval)
+        sid = approval.get('supersession_id')
+        try:
+            sid = str(uuid.UUID(str(sid)))
+        except (ValueError, TypeError, AttributeError):
+            _fail('SUPERSESSION_ID_INVALID')
+        if expected_supersession is not None and sid != expected_supersession:
+            _fail('SUPERSESSION_APPROVAL_CHANGED')
+        if (
+            approval.get('contract') != SUPERSESSION_CONTRACT
+            or approval.get('status') != 'APPROVED'
+            or approval.get('approved_by') != 'PM'
+            or approval.get('operation_id') != operation_id
+            or operation_id == sid
+            or approval.get('environment') != self.environment
+        ):
+            _fail('SUPERSESSION_APPROVAL_INVALID')
+        old = approval.get('old')
+        target = approval.get('target')
+        current = approval.get('current')
+        retained = approval.get('retained_data')
+        boundary = approval.get('startup_boundary')
+        window = approval.get('maintenance_window', approval.get('maintenance'))
+        if not all(isinstance(value, Mapping) for value in (old, target, current, retained, boundary, window)):
+            _fail('SUPERSESSION_APPROVAL_INVALID')
+        old = dict(old)
+        target = dict(target)
+        current = dict(current)
+        retained = dict(retained)
+        boundary = dict(boundary)
+        window = dict(window)
+        if (operation_id != D122_OPERATION_ID or old.get('plan_sha256') != D122_PLAN_SHA256
+                or old.get('version_root') != F2_VERSION_ROOT):
+            _fail('SUPERSESSION_AUTHORITY_INVALID')
+        old_path = self.registry_root / 'journal' / (operation_id + '.json')
+        old_file = _trusted_file(old_path, code='SUPERSESSION_OLD_JOURNAL_MISSING')
+        old_raw = read_ordinary(old_file, expected_uid=0, private=True)
+        old_context = json.loads(old_raw)
+        if not isinstance(old_context, Mapping):
+            _fail('SUPERSESSION_OLD_JOURNAL_INVALID')
+        old_context = dict(old_context)
+        if (
+            old.get('journal_sha256') != sha256(old_raw)
+            or old.get('journal_identity') != content_file_identity(old_file.lstat())
+            or old.get('plan_sha256') != sha256(canonical_bytes(old_context.get('plan')))
+            or old.get('effects_sha256') != sha256(canonical_bytes(old_context.get('migration_effects')))
+            or old_context.get('operation_id') != operation_id
+            or old_context.get('status') != 'UNKNOWN'
+            or old_context.get('migration_phase', old_context.get('phase')) != 'WORKER_STAGED'
+        ):
+            _fail('SUPERSESSION_OLD_HISTORY_INVALID')
+        old_plan = old_context.get('plan')
+        if not isinstance(old_plan, Mapping):
+            _fail('SUPERSESSION_OLD_PLAN_INVALID')
+        old_plan = dict(old_plan)
+        old_effects = old_context.get('migration_effects')
+        start_effect = old_effects.get('start-writers') if isinstance(old_effects, Mapping) else None
+        if (
+            old_plan.get('kind') != 'deploy'
+            or old_plan.get('metadata', {}).get('profile') != 'legacy-migrate'
+            or old_plan.get('source_commit') != F2_SOURCE
+            or old.get('source_commit') != F2_SOURCE
+            or old_plan.get('metadata', {}).get('previous_source_commit') != LEGACY_SOURCE
+            or old.get('version_root') != old_plan.get('version_root')
+            or not isinstance(start_effect, Mapping)
+            or start_effect.get('state') != 'UNKNOWN'
+            or old.get('start_effect') != start_effect
+            or not isinstance(old_context.get('migration_baseline'), Mapping)
+            or not isinstance(old_context.get('data_receipt'), Mapping)
+        ):
+            _fail('SUPERSESSION_OLD_STATE_INVALID')
+        if old.get('effects') is not None and old.get('effects') != old_effects:
+            _fail('SUPERSESSION_OLD_EFFECTS_INVALID')
+        if (old_effects.get('stop-writers', {}).get('state') not in {'CONFIRMED', 'CONDITIONAL_CONFIRMED'}
+                or old_effects.get('recreate-data', {}).get('state') != 'CONFIRMED'
+                or old_effects.get('stage-worker', {}).get('state') != 'CONFIRMED'
+                or not isinstance(old_context.get('database_gate_receipt'), Mapping)
+                or any(old_context['database_gate_receipt'].get(key) is not True
+                       for key in ('backend_h', 'gateway_h', 'guac_auth', 'guac_schema'))):
+            _fail('SUPERSESSION_OLD_STATE_INVALID')
+        if old.get('plan') != old_plan:
+            _fail('SUPERSESSION_OLD_PLAN_INVALID')
+        if old.get('data_receipt_sha256') is not None and old.get('data_receipt_sha256') != sha256(canonical_bytes(old_context['data_receipt'])):
+            _fail('SUPERSESSION_DATA_RECEIPT_INVALID')
+        # The approval must bind the current stopped/idle facts, not merely a
+        # boolean saying that a prior probe succeeded.
+        if retained.get('receipt_sha256') != sha256(canonical_bytes(old_context['data_receipt'])):
+            _fail('SUPERSESSION_DATA_RECEIPT_INVALID')
+        if retained.get('objects') != old_context['data_receipt'].get('objects'):
+            _fail('SUPERSESSION_DATA_OBJECT_BINDING_INVALID')
+        dependencies = retained.get('dependencies')
+        if not isinstance(dependencies, Mapping) or set(dependencies) != set(DATA_ROLES):
+            _fail('SUPERSESSION_DATA_DEPENDENCY_SET_INVALID')
+        for role in DATA_ROLES:
+            dep = dependencies.get(role)
+            actual = old_context['data_receipt'].get('objects', {}).get(role)
+            if not isinstance(dep, Mapping) or not isinstance(actual, Mapping):
+                _fail('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+            if any(dep.get(key) != actual.get(key) for key in ('image_id', 'config_sha256', 'mounts', 'networks', 'source_commit')):
+                _fail('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+        source = target.get('source_commit')
+        target_root_value = target.get('version_root')
+        revision_id = target.get('revision')
+        if (
+            not isinstance(source, str) or not _HEX40.fullmatch(source)
+            or source in {LEGACY_SOURCE, F2_SOURCE}
+            or not isinstance(target_root_value, str) or not Path(target_root_value).is_absolute()
+            or str(Path(target_root_value).resolve()) == str(Path(str(old_plan.get('version_root'))).resolve())
+            or not isinstance(revision_id, str) or not revision_id
+        ):
+            _fail('SUPERSESSION_TARGET_IDENTITY_INVALID')
+        target_root = _trusted_directory(Path(target_root_value), code='SUPERSESSION_TARGET_INVALID')
+        if require_prepared:
+            revision = self.store.read_revision(revision_id)
+            if (
+                revision.source.source_commit != source
+                or str(Path(revision.source.version_root).resolve()) != str(target_root.resolve())
+                or target.get('revision_fingerprint') not in {None, revision.fingerprint}
+            ):
+                _fail('SUPERSESSION_TARGET_IDENTITY_INVALID')
+            # The existing material verifier remains authoritative for the new
+            # candidate.  This check is deliberately before any effect or publish.
+            self.material_verifier(target_root, expected_source=source)
+            self._validate_target_layout(revision, target_root)
+            env_path = _trusted_file(target_root / '.env', code='SUPERSESSION_TARGET_CONFIG_INVALID')
+            compose_path = _trusted_file(target_root / 'docker-compose.yml', code='SUPERSESSION_TARGET_CONFIG_INVALID')
+            env_raw = read_ordinary(env_path, expected_uid=0, private=True)
+            compose_raw = read_ordinary(compose_path, expected_uid=0, private=True)
+            if target.get('env_sha256') != sha256(env_raw) or target.get('compose_sha256') != sha256(compose_raw):
+                _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+            configured_path = _trusted_file(
+                target_root / 'config' / 'CONFIGURED.json',
+                code='SUPERSESSION_TARGET_CONFIG_INVALID',
+            )
+            configured = read_private_json(configured_path, expected_uid=0)
+            if (
+                configured.get('status') != 'CONFIGURED'
+                or configured.get('target_revision') != revision_id
+                or configured.get('source_commit') != source
+                or configured.get('version_root') != str(target_root)
+                or configured.get('revision_fingerprint') != revision.fingerprint
+                or configured.get('env_sha256') != sha256(env_raw)
+                or configured.get('compose_sha256') != sha256(compose_raw)
+            ):
+                _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+            values = parse_env(env_raw.decode('utf-8'), schema=None, allow_unknown=True)
+            if values.get('COMPOSE_PROJECT_NAME') != old_plan.get('project') or target.get('project') != old_plan.get('project'):
+                _fail('SUPERSESSION_PROJECT_INVALID')
+            material_sha256 = target.get('material_sha256', target.get('manifest_sha256'))
+            if material_sha256 is not None:
+                manifest = _trusted_file(target_root / 'MANIFEST-SHA256.txt', code='SUPERSESSION_TARGET_INVALID')
+                if material_sha256 != sha256(read_ordinary(manifest)):
+                    _fail('SUPERSESSION_TARGET_INVALID')
+            revision_path = _trusted_file(
+                self.store.revisions / f'{revision_id}.json',
+                code='SUPERSESSION_TARGET_CONFIG_INVALID',
+            )
+            if target.get('config_identity') is not None and target.get('config_identity') != content_file_identity(revision_path.lstat()):
+                _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+            if target.get('config_sha256') is not None and target.get('config_sha256') != sha256(read_ordinary(revision_path, private=True)):
+                _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+        # Startup evidence is intentionally explicit and role limited.  The
+        # runtime reader repeats the stopped-object checks before its first new
+        # action; these fields bind the accepted failure to the old image and
+        # source rather than treating every exit 1 as recoverable.
+        if set(boundary.get('roles', {})) != set(D122_STARTUP_FAILURE_ROLES):
+            _fail('SUPERSESSION_STARTUP_FAILURE_SET_INVALID')
+        if boundary.get('current_conditions') is None and boundary.get('conditions') is None:
+            _fail('SUPERSESSION_CURRENT_CONDITIONS_MISSING')
+        old_worker = current.get('worker')
+        if not isinstance(old_worker, Mapping):
+            _fail('SUPERSESSION_WORKER_OBJECT_MISSING')
+        writers = current.get('writers')
+        writer_states = current.get('writer_states')
+        if (
+            not isinstance(writers, Mapping)
+            or set(writers) != set(WRITERS)
+            or not isinstance(writer_states, Mapping)
+            or set(writer_states) != set(WRITERS)
+        ):
+            _fail('SUPERSESSION_WRITER_BINDING_INVALID')
+        for role in WRITERS:
+            state = writer_states.get(role)
+            if (
+                not isinstance(writers.get(role), Mapping)
+                or not isinstance(state, Mapping)
+                or set(state) != {'status', 'running', 'pid', 'paused', 'restarting'}
+                or state.get('status') not in {'running', 'created', 'exited', 'restarting'}
+                or state.get('status') == 'restarting' and role not in D122_STARTUP_FAILURE_ROLES
+                or type(state.get('running')) is not bool
+                or type(state.get('pid')) is not int
+                or type(state.get('paused')) is not bool
+                or type(state.get('restarting')) is not bool
+            ):
+                _fail('SUPERSESSION_WRITER_BINDING_INVALID')
+        boundary_objects = boundary.get('current_objects')
+        if not isinstance(boundary_objects, Mapping):
+            _fail('SUPERSESSION_CURRENT_OBJECTS_MISSING')
+        for role in D122_STARTUP_FAILURE_ROLES:
+            if boundary_objects.get(role) != writers.get(role):
+                _fail('SUPERSESSION_CURRENT_OBJECT_BINDING_INVALID')
+        previous_worker_receipt = old_context.get('worker_staged_receipt')
+        previous_worker = (
+            previous_worker_receipt.get('object')
+            if isinstance(previous_worker_receipt, Mapping)
+            else old_context.get('migration_baseline', {}).get('objects', {}).get('proxmox-refresh-worker')
+        )
+        if not isinstance(previous_worker, Mapping) or old_worker != previous_worker:
+            _fail('SUPERSESSION_WORKER_OBJECT_INVALID')
+        if current.get('data_receipt_sha256', retained.get('receipt_sha256')) != retained.get('receipt_sha256'):
+            _fail('SUPERSESSION_CURRENT_BINDING_INVALID')
+        # Fresh target maintenance is bound by bytes and file identity when
+        # callers provide those fields; the runner performs the time/project/
+        # target check immediately before each target mutation.
+        window_path = self.registry_root / LEGACY_WINDOW_FILE
+        if window.get('sha256') is not None or window.get('identity') is not None:
+            window_file = _trusted_file(window_path, code='SUPERSESSION_WINDOW_INVALID')
+            window_raw = read_ordinary(window_file, expected_uid=0, private=True)
+            if (window.get('sha256') != sha256(window_raw)
+                    or window.get('identity') != content_file_identity(window_file.lstat())):
+                _fail('SUPERSESSION_WINDOW_INVALID')
+        return approval, old_context, approval_raw, content_file_identity(approval_file.lstat())
+
+    def _prepare_supersession_config_under_high(self, approval, old_context, high):
+        """Prepare the approved candidate using the existing config primitives.
+
+        The effective F2 revision supplies business/Secret/HOST facts; only
+        verified generated material fields and their role projections change.
+        Immutable staging allows the same input to finish partial publication.
+        """
+        from .legacy import SupersessionMigration, effective_plan
+        high.assert_valid()
+        if self.engine._held_high is not high:
+            _fail('OPERATION_LOCK_REQUIRED')
+        if not SupersessionMigration(self.engine, approval, old_context)._maintenance_window(None):
+            _fail('SUPERSESSION_WINDOW_INVALID')
+        target = approval['target']
+        root = _trusted_directory(Path(target['version_root']), code='SUPERSESSION_TARGET_INVALID')
+        material = self.material_verifier(root, expected_source=target['source_commit'])
+        if target.get('material_sha256') != sha256(read_ordinary(root / 'MANIFEST-SHA256.txt')):
+            _fail('SUPERSESSION_TARGET_MATERIAL_INVALID')
+        old_plan = effective_plan(old_context, self.store)
+        previous = self.store.read_revision(old_plan.target_revision)
+        old_root = _trusted_directory(Path(old_plan.version_root))
+        old_env = parse_env(read_ordinary(old_root / '.env', private=True).decode('utf-8'))
+        capability = old_env.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if capability not in {'true', 'false'} or old_env != dict(previous.values):
+            _fail('SUPERSESSION_OLD_CONFIG_INVALID')
+        if sha256(read_ordinary(old_root / '.env', private=True)) != old_plan.metadata['target_env_sha256']:
+            _fail('SUPERSESSION_OLD_CONFIG_INVALID')
+        if sha256(read_ordinary(old_root / 'docker-compose.yml', private=True)) != old_plan.metadata['target_compose_sha256']:
+            _fail('SUPERSESSION_OLD_CONFIG_INVALID')
+        generated = self._material_config_fields(material.version_record, root)
+        source = SourceIdentity(str(root), target['source_commit'], sha256(canonical_bytes(material.version_record)))
+        values = {**previous.values, **generated}
+        roles = project_generated_material_role_expectations(
+            previous.role_values, base_values=previous.values, target_values=values,
+            base_source=previous.source, target_source=source,
+        )
+        revision = ConfigRevision.from_values(
+            target['revision'], self.environment, source, values,
+            parent_revision=previous.revision, role_values=roles,
+            capability_rules=previous.capability_rules,
+        )
+        if target.get('revision_fingerprint') != revision.fingerprint:
+            _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+        self._validate_target_layout(revision, root)
+        self._ensure_renderer()
+        class PreparedCapability:
+            def resolve(self, **request):
+                return CapabilityObservation(CONTROLLED_CAPABILITY_KEY, capability == 'true',
+                    'inherit_active', True, request['source_commit'], request['config_revision'])
+        rendered = build_compose_render(
+            read_ordinary(root / 'templates/docker-compose.yml').decode('utf-8'),
+            revision, renderer=self.renderer, capability_resolver=PreparedCapability(),
+        )
+        env_data = rendered.env_text.encode('utf-8')
+        compose_data = rendered.compose_text.encode('utf-8')
+        if (target.get('env_sha256') != sha256(env_data)
+                or target.get('compose_sha256') != sha256(compose_data)):
+            _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
+        current = self.store.current()
+        if current is None or current.revision != old_context['plan']['base_revision']:
+            _fail('SUPERSESSION_CURRENT_REVISION_INVALID')
+        stage = self.registry_root / 'preparations' / approval['supersession_id']
+        stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted_directory(stage)
+        metadata = {
+            'operation_id': approval['supersession_id'], 'status': 'STAGED',
+            'base_revision': current.revision, 'target_revision': revision.revision,
+            'source_commit': source.source_commit, 'version_root': str(root),
+            'revision_fingerprint': revision.fingerprint,
+            'env_sha256': sha256(env_data), 'compose_sha256': sha256(compose_data),
+            'render_sha256': rendered.compose_fingerprint,
+            'approval_sha256': sha256(canonical_bytes(approval)),
+        }
+        metadata_path = stage / 'metadata.json'
+        if metadata_path.exists():
+            saved = read_private_json(metadata_path)
+            if {**saved, 'status': 'STAGED'} != metadata:
+                _fail('CONFIG_PREPARE_STALE')
+        for name, data in (('.env', env_data), ('docker-compose.yml', compose_data)):
+            high.assert_valid()
+            staged = stage / name
+            if staged.exists():
+                if read_ordinary(staged, private=True) != data:
+                    _fail('CONFIG_PREPARE_STALE')
+            else:
+                atomic_write(staged, data, replace=False)
+        if not metadata_path.exists():
+            atomic_write(metadata_path, canonical_bytes(metadata), replace=False)
+        self.store.revisions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted_directory(self.store.revisions)
+        self.store._write_immutable_revision(revision)
+        for name, data in (('.env', env_data), ('docker-compose.yml', compose_data)):
+            high.assert_valid()
+            destination = root / name
+            if destination.exists():
+                if read_ordinary(destination, private=True) != data:
+                    _fail('CONFIG_PREPARE_EXTERNAL_DRIFT')
+            else:
+                atomic_write(destination, data, replace=False)
+        configured = {**metadata, 'status': 'CONFIGURED'}
+        config_dir = root / 'config'
+        config_dir.mkdir(mode=0o700, exist_ok=True)
+        _trusted_directory(config_dir)
+        configured_path = config_dir / 'CONFIGURED.json'
+        if configured_path.exists():
+            if read_private_json(configured_path) != configured:
+                _fail('CONFIG_PREPARE_EXTERNAL_DRIFT')
+        else:
+            atomic_write(configured_path, canonical_bytes(configured), replace=False)
+        atomic_write(metadata_path, canonical_bytes(configured))
+        high.assert_valid()
+
+    def _resume_supersession(self, supersession_id: str) -> Mapping[str, Any]:
+        from .legacy import SupersessionMigration
+        path = self.registry_root / 'journal' / (str(supersession_id) + '.json')
+        journal = read_private_json(path, expected_uid=0)
+        if (journal.get('kind') != 'deploy'
+                or journal.get('supersession_contract') != 'GOV-V2-04K-SUPERSESSION-v1'
+                or journal.get('operation_id') != str(supersession_id)):
+            _fail('SUPERSESSION_JOURNAL_INVALID')
+        link = self._read_supersession_link(str(journal.get('superseded_operation_id')))
+        if link.get('child_operation_id') != str(supersession_id):
+            _fail('SUPERSESSION_LINK_INVALID')
+        if journal.get('status') == 'COMPLETE':
+            return _redact_projection(self._supersession_result(journal))
+        approval_path = Path(str(journal.get('approval_path', '')))
+        approval, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
+            str(journal.get('superseded_operation_id')), approval_path,
+            expected_supersession=str(supersession_id),
+        )
+        if (journal.get('approval_sha256') != sha256(approval_raw)
+                or journal.get('approval_identity') != approval_identity):
+            _fail('SUPERSESSION_APPROVAL_CHANGED')
+        context = dict(journal)
+        with self.engine._operation_lock() as high:
+            self.engine._assert_no_pending_except({str(journal['superseded_operation_id']), str(supersession_id)})
+            runner = SupersessionMigration(self.engine, approval, old_context)
+            runner.run(context, high)
+        return _redact_projection(self._supersession_result(context))
+
+    def supersede(self, *, operation_id: str, approval: Path) -> Mapping[str, Any]:
+        from .legacy import SupersessionMigration, WRITERS
+        self._ensure_runtime()
+        approval_value, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
+            operation_id, approval, require_prepared=False,
+        )
+        supersession_id = str(approval_value['supersession_id'])
+        existing_id = self._find_supersession(operation_id)
+        if existing_id is not None and existing_id != supersession_id:
+            _fail('SUPERSESSION_ALREADY_BOUND')
+        path = self.registry_root / 'journal' / (supersession_id + '.json')
+        with self.engine._operation_lock() as high:
+            self.engine._assert_no_pending_except({str(operation_id), supersession_id})
+            # Re-read all bindings under the high lock.  The first validation
+            # prevents needless setup work; this one makes the old->child
+            # claim and its approval bytes a single authoritative decision.
+            rebound, rebound_old, rebound_raw, rebound_identity = self._validate_supersession_approval(
+                operation_id, approval, expected_supersession=supersession_id, require_prepared=False,
+            )
+            if sha256(rebound_raw) != sha256(approval_raw) or rebound_identity != approval_identity:
+                _fail('SUPERSESSION_APPROVAL_CHANGED')
+            approval_value, old_context, approval_raw, approval_identity = (
+                rebound, rebound_old, rebound_raw, rebound_identity
+            )
+            if not path.exists():
+                self._prepare_supersession_config_under_high(approval_value, old_context, high)
+            approval_value, old_context, approval_raw, approval_identity = self._validate_supersession_approval(
+                operation_id, approval, expected_supersession=supersession_id,
+            )
+            if path.exists() or path.is_symlink():
+                current = read_private_json(path, expected_uid=0)
+                if (current.get('kind') != 'deploy'
+                        or current.get('supersession_contract') != 'GOV-V2-04K-SUPERSESSION-v1'
+                        or current.get('superseded_operation_id') != operation_id
+                        or current.get('approval_sha256') != sha256(approval_raw)
+                        or current.get('approval_identity') != approval_identity):
+                    _fail('SUPERSESSION_ALREADY_CLAIMED')
+                context = dict(current)
+            else:
+                old_plan = old_context['plan']
+                target = approval_value['target']
+                current_revision = self.store.current()
+                if current_revision is None or old_plan.get('base_revision') != current_revision.revision:
+                    _fail('SUPERSESSION_CURRENT_REVISION_INVALID')
+                plan = OperationPlan(
+                    operation_id=supersession_id,
+                    kind='deploy',
+                    environment=self.environment,
+                    project=str(old_plan['project']),
+                    target_revision=str(target['revision']),
+                    version_root=str(target['version_root']),
+                    source_commit=str(target['source_commit']),
+                    services=tuple(WRITERS),
+                    need_drain=('pve',),
+                    base_revision=str(old_plan['base_revision']),
+                    final_state='preserve',
+                    metadata={
+                        'profile': 'legacy-supersession',
+                        'previous_version_root': str(old_plan['version_root']),
+                        'previous_source_commit': str(old_plan['source_commit']),
+                        'target_env_sha256': target['env_sha256'],
+                        'target_compose_sha256': target['compose_sha256'],
+                        'superseded_operation_id': operation_id,
+                        'supersession_id': supersession_id,
+                        'approval_sha256': sha256(approval_raw),
+                        'retained_data_sha256': approval_value['retained_data']['receipt_sha256'],
+                    },
+                )
+                context = {
+                    'version': 1,
+                    'kind': 'deploy',
+                    'supersession_contract': 'GOV-V2-04K-SUPERSESSION-v1',
+                    'operation_id': supersession_id,
+                    'superseded_operation_id': operation_id,
+                    'environment': self.environment,
+                    'status': 'IN_PROGRESS',
+                    'phase': 'PREPARED',
+                    'supersession_phase': 'PREPARED',
+                    'high_lock_path': str(self.engine.high_lock_path),
+                    'approval_path': str(approval.resolve()),
+                    'approval_sha256': sha256(approval_raw),
+                    'approval_identity': approval_identity,
+                    'old_journal_sha256': approval_value['old']['journal_sha256'],
+                    'old_plan_sha256': approval_value['old']['plan_sha256'],
+                    'old_effects_sha256': approval_value['old']['effects_sha256'],
+                    'supersession_link': {
+                        'contract': 'GOV-V2-04K-SUPERSESSION-v1',
+                        'old_operation_id': operation_id,
+                        'child_operation_id': supersession_id,
+                        'old_journal_sha256': approval_value['old']['journal_sha256'],
+                        'old_plan_sha256': approval_value['old']['plan_sha256'],
+                        'old_effects_sha256': approval_value['old']['effects_sha256'],
+                        'approval_sha256': sha256(approval_raw),
+                        'target_source_commit': target['source_commit'],
+                        'target_version_root': target['version_root'],
+                        'target': {
+                            'revision': target['revision'],
+                            'version_root': target['version_root'],
+                            'source_commit': target['source_commit'],
+                            'env_sha256': target['env_sha256'],
+                            'compose_sha256': target['compose_sha256'],
+                        },
+                    },
+                    'original_unknown_preserved': True,
+                    'old_journal_identity': approval_value['old']['journal_identity'],
+                    'plan': plan.as_dict(),
+                    'admission_before': old_context.get('admission_before'),
+                    'migration_baseline': old_context['migration_baseline'],
+                    'data_receipt': old_context['data_receipt'],
+                    'previous_worker_staged_receipt': old_context.get('worker_staged_receipt'),
+                    'supersession_effects': {},
+                    'external_effects_confirmed': False,
+                    'effect_completed': False,
+                    'active_published': False,
+                    'detail': '',
+                }
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                atomic_write(path, canonical_bytes(context), mode=0o600, replace=False)
+            link = self._write_supersession_link(
+                operation_id, context, approval_value, approval_raw, approval_identity,
+            )
+            context['supersession_link'] = dict(link)
+            runner = SupersessionMigration(self.engine, approval_value, old_context)
+            runner.run(context, high)
+        return _redact_projection(self._supersession_result(context))
+
     def resume(self, operation_id: str) -> Mapping[str, Any]:
         self._ensure_runtime()
+        # D-122 continuations use a separate immutable journal.  An old
+        # operation id may locate that journal, but the old UNKNOWN journal is
+        # never rewritten and its external effects are never replayed.
+        candidate = self._find_supersession(operation_id)
+        if candidate is not None:
+            return self._resume_supersession(candidate)
+        direct = self.registry_root / 'journal' / (str(operation_id) + '.json')
+        try:
+            if direct.exists():
+                direct_value = read_private_json(direct)
+                if (direct_value.get('kind') != 'deploy'
+                        or direct_value.get('supersession_contract') != 'GOV-V2-04K-SUPERSESSION-v1'):
+                    direct_value = None
+                if direct_value is not None:
+                    return self._resume_supersession(str(operation_id))
+        except (OSError, ReleaseError, ValueError, TypeError):
+            _fail('SUPERSESSION_JOURNAL_INVALID')
         result = self.engine.resume(operation_id)
         return _redact_projection(result.__dict__ if isinstance(result, OwnerResult) else result.as_dict())
 
@@ -1482,6 +2140,11 @@ class RuntimeApplication:
             return self.apply({"plan": str(request["plan"])})
         if command == "deploy resume":
             return self.resume(str(request["operation_id"]))
+        if command == "deploy supersede":
+            return self.supersede(
+                operation_id=str(request["operation_id"]),
+                approval=Path(str(request["approval"])),
+            )
         _fail("COMMAND_INVALID")
         raise AssertionError
 
@@ -2007,6 +2670,44 @@ class RuntimeApplication:
             "owner_uid": 0,
             "operation_id": plan.operation_id,
         }
+        supersession_summary = None
+        if plan.metadata.get('profile') == 'legacy-supersession':
+            context = read_private_json(
+                self.registry_root / 'journal' / f'{plan.operation_id}.json',
+                expected_uid=0,
+            )
+            if (
+                context.get('kind') != 'deploy'
+                or context.get('supersession_contract') != 'GOV-V2-04K-SUPERSESSION-v1'
+                or context.get('superseded_operation_id') != plan.metadata.get('superseded_operation_id')
+                or context.get('original_unknown_preserved') is not True
+                or context.get('status') not in {'IN_PROGRESS', 'COMPLETE', 'UNKNOWN', 'FINALIZATION_PENDING'}
+                or not isinstance(context.get('data_receipt'), Mapping)
+                or not isinstance(context.get('writers_stopped_receipt'), Mapping)
+                or not isinstance(context.get('writers_replaced_receipt'), Mapping)
+                or not isinstance(context.get('worker_staged_receipt'), Mapping)
+                or not isinstance(context.get('worker_final_receipt'), Mapping)
+                or not isinstance(context.get('database_gate_receipt'), Mapping)
+                or not isinstance(context.get('activation_receipt'), Mapping)
+            ):
+                return ActionOutcome('UNKNOWN', 'SUPERSESSION_EFFECT_PROVENANCE_INVALID')
+            supersession_summary = {
+                'contract': 'GOV-V2-04K-SUPERSESSION-v1',
+                'superseded_operation_id': context['superseded_operation_id'],
+                'original_status': 'UNKNOWN',
+                'original_phase': 'WORKER_STAGED',
+                'admission_before': context.get('admission_before'),
+                'retained_data_source': 'APPROVED_CURRENT_DATA_RECEIPT',
+                'data_receipt': context['data_receipt'],
+                'writers_stopped_receipt': context['writers_stopped_receipt'],
+                'database_gate_receipt': context['database_gate_receipt'],
+                'writers_replaced_receipt': context['writers_replaced_receipt'],
+                'worker_staged_receipt': context['worker_staged_receipt'],
+                'worker_final_receipt': context['worker_final_receipt'],
+                'activation_receipt': context['activation_receipt'],
+                'supersession_effects': context.get('supersession_effects', {}),
+            }
+            payload['supersession'] = supersession_summary
         raw = canonical_bytes(payload)
         owned_path = owner_dir / f"owned-{plan.operation_id}.json"
         if owned_path.exists():
@@ -2032,6 +2733,8 @@ class RuntimeApplication:
             'compose_identity': self._effect_identity(root / 'docker-compose.yml'),
             'control_observation': control_observation,
         }
+        if supersession_summary is not None:
+            receipt['supersession'] = supersession_summary
         if plan.metadata.get('profile')=='legacy-migrate':
             from .legacy import effective_plan
             context=read_private_json(self.registry_root/'journal'/(plan.operation_id+'.json'))
@@ -2078,6 +2781,40 @@ class RuntimeApplication:
                 if verified.status != 'PASS' or not all(verified.fields.get(key) is True for key in
                         ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
                     return ActionOutcome('UNKNOWN', 'EFFECT_DEPLOYMENT_DRIFT')
+            if plan.metadata.get('profile') == 'legacy-supersession':
+                context = read_private_json(
+                    self.registry_root / 'journal' / f'{plan.operation_id}.json',
+                    expected_uid=0,
+                )
+                summary = receipt.get('supersession')
+                if (
+                    not isinstance(summary, Mapping)
+                    or summary.get('contract') != 'GOV-V2-04K-SUPERSESSION-v1'
+                    or summary.get('superseded_operation_id') != plan.metadata.get('superseded_operation_id')
+                    or summary.get('original_status') != 'UNKNOWN'
+                    or summary.get('admission_before') != context.get('admission_before')
+                    or summary.get('retained_data_source') != 'APPROVED_CURRENT_DATA_RECEIPT'
+                    or summary.get('data_receipt') != context.get('data_receipt')
+                    or summary.get('writers_stopped_receipt') != context.get('writers_stopped_receipt')
+                    or summary.get('writers_replaced_receipt') != context.get('writers_replaced_receipt')
+                    or summary.get('worker_staged_receipt') != context.get('worker_staged_receipt')
+                    or summary.get('worker_final_receipt') != context.get('worker_final_receipt')
+                    or summary.get('database_gate_receipt') != context.get('database_gate_receipt')
+                    or summary.get('activation_receipt') != context.get('activation_receipt')
+                ):
+                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_EFFECT_PROVENANCE_INVALID')
+                active = self.store.read_active_selection()
+                selected = (isinstance(active, Mapping) and active.get('operation_id') == plan.operation_id
+                    and active.get('source_commit') == plan.source_commit
+                    and active.get('config_revision_at_selection') == plan.target_revision)
+                before_selection = (not context.get('active_published') and isinstance(active, Mapping)
+                    and active.get('source_commit') == self.store.read_revision(plan.base_revision).source.source_commit
+                    and active.get('version_root') == self.store.read_revision(plan.base_revision).source.version_root)
+                if not (selected or before_selection):
+                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_ACTIVE_PUBLICATION_INVALID')
+                owner = read_private_json(self.registry_root / 'owner' / 'current.json', expected_uid=0)
+                if owner.get('supersession') != summary:
+                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_OWNER_PUBLICATION_INVALID')
             if plan.metadata.get('profile')=='legacy-migrate':
                 from .legacy import effective_plan, MigrationRuntime
                 context=read_private_json(self.registry_root/'journal'/(plan.operation_id+'.json'))

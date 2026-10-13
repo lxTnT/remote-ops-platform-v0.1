@@ -83,6 +83,9 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--plan", required=True)
     resume = deploy.add_parser("resume")
     resume.add_argument("--operation-id", required=True)
+    supersede = deploy.add_parser("supersede")
+    supersede.add_argument("--operation-id", required=True)
+    supersede.add_argument("--approval", required=True)
     commands.add_parser("status")
     logs = commands.add_parser("logs")
     logs.add_argument("--services", nargs="*", default=[])
@@ -109,6 +112,16 @@ def _public(value: dict[str, Any]) -> dict[str, Any]:
         "version_root",
         "project",
         "revision",
+        "target_revision",
+        "target_source_commit",
+        "target_version_root",
+        "superseded_operation_id",
+        "old_history_immutable",
+        "original_unknown_preserved",
+        "original_status",
+        "original_phase",
+        "supersession_status",
+        "retained_data_source",
         "last_committed_revision",
         "config_revision_at_selection",
         "affected_services",
@@ -157,6 +170,8 @@ def _public(value: dict[str, Any]) -> dict[str, Any]:
             "operation_id",
         },
         "journal": {"status", "phase", "operation_id", "target_revision", "kind"},
+        "supersession": {"original_operation_id", "original_status", "original_phase",
+                          "original_history_preserved", "operation_id", "status", "phase"},
     }
     for name, allowed in sections.items():
         section = value.get(name)
@@ -166,6 +181,15 @@ def _public(value: dict[str, Any]) -> dict[str, Any]:
                 for key, item in section.items()
                 if key in allowed and isinstance(item, (str, int, bool, type(None)))
             }
+    supersession = value.get('supersession')
+    if isinstance(supersession, dict) and isinstance(supersession.get('retained_dependencies'), dict):
+        dependencies = {}
+        for role, fields in supersession['retained_dependencies'].items():
+            if role in {'app-mysql','gateway-db','guac-db','guacd'} and isinstance(fields, dict):
+                dependencies[role] = {key: item for key,item in fields.items()
+                    if key in {'material_source_commit','creation_version_root','image_id','container_source_label'}
+                    and isinstance(item, (str,type(None)))}
+        result.setdefault('supersession', {})['retained_dependencies'] = dependencies
     return result
 
 

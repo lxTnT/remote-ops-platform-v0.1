@@ -4,6 +4,21 @@ set -euo pipefail
 # FE-012-21 is a forward-only schema contract. SERVICE and
 # FORWARD_MIGRATION run in the image; --host-preflight is an independent,
 # read-only validator and must prove the primary schema before Compose acts.
+mode="${1:-SERVICE}"
+host_only=0
+case "$mode" in
+  FORWARD_MIGRATION|SERVICE) ;;
+  *) echo "FE012_21_PREFLIGHT=FAIL REASON=INVALID_MODE" >&2; exit 64 ;;
+esac
+if (( $# > 2 )) || { (( $# == 2 )) && [[ "$2" != "--host-preflight" ]]; }; then
+  echo "FE012_21_PREFLIGHT=FAIL REASON=INVALID_ARGUMENTS" >&2
+  exit 64
+fi
+[[ "${2:-}" == "--host-preflight" ]] && host_only=1
+
+# Only the host validator consumes a frozen package/layout. The image installs
+# this same schema contract in /usr/local/bin without a host version directory.
+if (( host_only )); then
 layout_bootstrap_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 layout_bootstrap_python=/usr/bin/python3
 if [[ ! -x "$layout_bootstrap_python" ]]; then layout_bootstrap_python=/usr/local/bin/python3; fi
@@ -58,13 +73,7 @@ script_dir="$layout_bootstrap_script_dir"
 source "$script_dir/layout_common.sh"
 script_dir="$LAYOUT_SCRIPT_ROOT"
 package_root="$LAYOUT_RUNTIME_ROOT"
-mode="${1:-SERVICE}"
-host_only=0
-[[ "${2:-}" == "--host-preflight" ]] && host_only=1
-case "$mode" in
-  FORWARD_MIGRATION|SERVICE) ;;
-  *) echo "FE012_21_PREFLIGHT=FAIL REASON=INVALID_MODE" >&2; exit 64 ;;
-esac
+fi
 
 contract_version="${EVENT_CONTRACT_VERSION:-${FE012_21_EVENT_CONTRACT_VERSION:-}}"
 [[ "$contract_version" == "v1" ]] \

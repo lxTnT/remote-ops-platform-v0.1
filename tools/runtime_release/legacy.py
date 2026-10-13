@@ -27,10 +27,24 @@ from .layout import resolve_layout
 from .locks import HighMutex, DEFAULT_HIGH_LOCK_PATH, DEFAULT_CONTROL_LOCK_PATH
 
 LEGACY_SOURCE = '1ff539a5d7bf2404860ec3a9ddf094932f763e8a'
+F2_SOURCE = '514d4e2834d66fc4c72b39226c1e37a15e550832'
+F2_VERSION_ROOT = '/opt/remote-ops-platform/v0.11.0-rc.4'
+D122_OPERATION_ID = '9f7d939c-91a6-4dcf-b0b3-1f032ca3ca4b'
+D122_PLAN_SHA256 = '0ff8813229475ca884565f716e52db69c57c2bcaf8b10e820c2d9ccfeae77b77'
 WRITERS = ('frontend', 'api', 'sync-worker', 'revoke-worker', 'gateway',
            'gateway-worker', 'guacamole')
 DATA_ROLES = ('app-mysql', 'gateway-db', 'guac-db', 'guacd')
 MIGRATION_ROLES = (*DATA_ROLES, *WRITERS, 'proxmox-refresh-worker')
+
+# D-122 is a deliberately narrow continuation of one immutable partial
+# operation.  It is not a second migration protocol and must never be used to
+# turn an arbitrary pending journal into a new target.
+SUPERSESSION_CONTRACT = 'GOV-V2-04K-SUPERSESSION-v1'
+SUPERSESSION_PHASES = (
+    'PREPARED', 'TARGET_BOUND', 'WRITERS_STOPPED', 'WRITERS_REPLACED', 'WORKER_STAGED', 'SERVICES_SWITCHED',
+    'TARGET_VERIFIED', 'ACTIVE_SELECTED', 'COMPLETE',
+)
+D122_STARTUP_FAILURE_ROLES = ('api', 'sync-worker', 'gateway')
 
 # Frozen D-119 adoption authority. Normal future stops collect their own proof.
 GUAC_ADOPTION_CASE = {
@@ -1369,10 +1383,459 @@ class FirstMigration:
             engine._unknown(context, exc.code if isinstance(exc, ReleaseError) else 'LEGACY_MIGRATION_UNKNOWN')
 
 
+class SupersessionMigration:
+    """Continue one known partial migration on a separately bound target.
+
+    The original operation is intentionally not resumed or rewritten.  This
+    runner has its own journal and effect names.  Every new external action is
+    issued at most once; an ISSUED/UNKNOWN effect can only be confirmed on a
+    later invocation.  The class is deliberately finite and only accepts the
+    state and evidence validated by ``RuntimeApplication.supersede``.
+    """
+
+    def __init__(self, engine, approval: Mapping[str, Any], old_context: Mapping[str, Any]):
+        self.engine = engine
+        self.approval = dict(approval)
+        self.old_context = dict(old_context)
+        self.context: dict[str, Any] | None = None
+
+    def _stage(self, context: dict[str, Any], phase: str) -> None:
+        if phase not in SUPERSESSION_PHASES:
+            fail('SUPERSESSION_PHASE_INVALID')
+        context.update(supersession_phase=phase, phase=phase, status='IN_PROGRESS', detail='')
+        self.engine._write_journal(context)
+
+    def _seal_completion(self, context, high):
+        from .application import _trusted_directory, _trusted_file
+        from .core import file_identity as identity
+        high.assert_valid()
+        root = self.engine.journal_dir.parent
+        directory = root / 'journal' / context['operation_id'] / 'completion'
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        _trusted_directory(directory)
+        paths = {'active':root/'active-deployment.json', 'current':root/'current-config.json',
+                 'owner':root/'owner/current.json', 'env':Path(context['plan']['version_root'])/'.env',
+                 'compose':Path(context['plan']['version_root'])/'docker-compose.yml'}
+        refs = {}
+        for name, path in paths.items():
+            high.assert_valid()
+            raw = read_ordinary(_trusted_file(path),private=True)
+            snapshot = directory / (name+'.snapshot')
+            if snapshot.exists():
+                if read_ordinary(_trusted_file(snapshot),private=True) != raw:
+                    fail('SUPERSESSION_COMPLETION_PUBLICATION_DRIFT')
+            else:
+                atomic_write(snapshot,raw,replace=False)
+            refs[name] = {'path':str(snapshot), 'sha256':sha256(raw),
+                          'identity':identity(snapshot.lstat())}
+        context['completion_publication'] = refs
+        context.update(status='COMPLETE', phase='COMPLETE', supersession_phase='COMPLETE',detail='')
+        self.engine._write_journal(context)
+
+    @staticmethod
+    def _outcome(value):
+        from .operations import _outcome
+        return _outcome(value)
+
+    def _effect(self, context, high, name, intent, action, confirm, before_action=None):
+        effects = context.setdefault('supersession_effects', {})
+        existing = effects.get(name)
+        if existing is None:
+            existing = {'state': 'NOT_ISSUED', 'intent': dict(intent)}
+            effects[name] = existing
+            self.engine._write_journal(context)
+        elif existing.get('intent') != intent:
+            fail('SUPERSESSION_EFFECT_IDENTITY_CHANGED')
+        state = existing.get('state')
+        if state == 'CONFIRMED':
+            return existing.get('receipt')
+        if state == 'FAILED':
+            fail(existing.get('code') or 'SUPERSESSION_EFFECT_FAILED')
+        if state == 'NOT_ISSUED':
+            if before_action is not None:
+                high.assert_valid()
+                before_action()
+            existing['state'] = 'ISSUED'
+            existing['issued_at'] = datetime.now(timezone.utc).isoformat()
+            self.engine._write_journal(context)
+            high.assert_valid()
+            try:
+                outcome = self._outcome(action())
+                existing['returned'] = {
+                    'status': outcome.status, 'code': outcome.code,
+                    'fields': dict(outcome.fields),
+                }
+            except Exception:
+                existing['returned'] = {
+                    'status': 'UNKNOWN', 'code': 'SUPERSESSION_EXTERNAL_ACTION_UNKNOWN',
+                    'fields': {},
+                }
+            existing['returned_at'] = datetime.now(timezone.utc).isoformat()
+            self.engine._write_journal(context)
+        high.assert_valid()
+        try:
+            receipt = confirm(existing['intent'])
+        except Exception:
+            receipt = None
+        if receipt is None:
+            existing['state'] = 'UNKNOWN'
+            self.engine._write_journal(context)
+            fail('SUPERSESSION_EXTERNAL_EFFECT_UNKNOWN')
+        existing['state'] = 'CONFIRMED'
+        existing['receipt'] = receipt
+        self.engine._write_journal(context)
+        return receipt
+
+    def _external(self, plan):
+        adapter = self.engine.adapter
+        external = getattr(adapter, 'migration_runtime', None) or MigrationRuntime(
+            adapter, plan, self.engine.journal_dir.parent
+        )
+        external.operation_context = self.context
+        external.operation_high = self.engine._held_high
+        external.maintenance_window_validator = self._maintenance_window
+        current = self.approval.get('current', {})
+        retained = self.approval.get('retained_data', {})
+        views = {}
+        if isinstance(retained, Mapping) and isinstance(retained.get('objects'), Mapping):
+            views.update(retained['objects'])
+        if isinstance(current, Mapping) and self.context.get('supersession_phase') in {'PREPARED', 'TARGET_BOUND', 'WRITERS_STOPPED'}:
+            if isinstance(current.get('writers'), Mapping):
+                views.update(current['writers'])
+        external.current_views = views
+        return external
+
+    def _maintenance_window(self, _plan) -> bool:
+        value = self.approval.get('maintenance_window')
+        if not isinstance(value, Mapping):
+            value = self.approval.get('maintenance')
+        if not isinstance(value, Mapping):
+            return False
+        try:
+            opens = datetime.fromisoformat(str(value['opens_at']).replace('Z', '+00:00'))
+            expires = datetime.fromisoformat(str(value['expires_at']).replace('Z', '+00:00'))
+        except (KeyError, TypeError, ValueError):
+            return False
+        target = self.approval.get('target')
+        return (
+            value.get('status') == 'APPROVED'
+            and value.get('contract') == 'GOV04'
+            and value.get('exclusive') is True
+            and value.get('environment') == self.approval.get('environment')
+            and value.get('project') == self.approval.get('project')
+            and value.get('operation_id') == self.approval.get('supersession_id')
+            and isinstance(target, Mapping)
+            and value.get('target_source_commit') == target.get('source_commit')
+            and value.get('target_version_root') == target.get('version_root')
+            and opens.tzinfo is not None and expires.tzinfo is not None
+            and opens <= datetime.now(timezone.utc) < expires
+        )
+
+    def _startup_boundary(self, external) -> None:
+        boundary = self.approval.get('startup_boundary')
+        if not isinstance(boundary, Mapping):
+            fail('SUPERSESSION_STARTUP_BOUNDARY_MISSING')
+        conditions = boundary.get('current_conditions', boundary.get('conditions'))
+        if not isinstance(conditions, Mapping):
+            fail('SUPERSESSION_CURRENT_CONDITIONS_MISSING')
+        required = {
+            'active_business': False,
+            'unfinished_transactions': 0,
+            'sync_running': 0,
+            'revoke_inflight': 0,
+            'undelivered_outbox': 0,
+            'pve_off': True,
+        }
+        for key, expected in required.items():
+            if conditions.get(key) is not expected:
+                fail('SUPERSESSION_CURRENT_CONDITIONS_INVALID')
+        failures = boundary.get('roles')
+        if not isinstance(failures, Mapping) or set(failures) != set(D122_STARTUP_FAILURE_ROLES):
+            fail('SUPERSESSION_STARTUP_FAILURE_SET_INVALID')
+        current_writers = self.approval.get('current', {}).get('writers', {})
+        for role in D122_STARTUP_FAILURE_ROLES:
+            item = failures.get(role)
+            old = current_writers.get(role) if isinstance(current_writers, Mapping) else None
+            if not isinstance(item, Mapping) or not isinstance(old, Mapping):
+                fail('SUPERSESSION_STARTUP_FAILURE_INVALID')
+            if (
+                item.get('code') != 'LAYOUT_PARENT_INVALID'
+                or item.get('before_service') is not True
+                or item.get('old_image_id') != old.get('image_id')
+                or item.get('old_source_commit') != old.get('source_commit')
+                or item.get('before_state') != (self.approval.get('current', {}).get('writer_states', {}).get(role))
+                or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('script_sha256', '')))
+                or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('log_sha256', '')))
+                or not isinstance(item.get('log_identity'), Mapping)
+            ):
+                fail('SUPERSESSION_STARTUP_FAILURE_INVALID')
+        # The live reader proves the bounded stopped state and exact current
+        # object identities when a production adapter is in use.  Synthetic
+        # adapters may provide the same check through the approval facts.
+        current_objects = boundary.get('current_objects')
+        if not isinstance(current_objects, Mapping):
+            fail('SUPERSESSION_CURRENT_OBJECTS_MISSING')
+        for role in D122_STARTUP_FAILURE_ROLES:
+            expected = current_objects.get(role)
+            if not isinstance(expected, Mapping):
+                fail('SUPERSESSION_CURRENT_OBJECT_INVALID')
+            try:
+                row = external._service(role)
+                if container_identity(row) != expected:
+                    fail('SUPERSESSION_CURRENT_OBJECT_INVALID')
+            except (ReleaseError, OSError, ValueError, TypeError, KeyError):
+                fail('SUPERSESSION_CURRENT_OBJECT_INVALID')
+
+    def _retained_data(self, external, context) -> None:
+        data = context.get('data_receipt')
+        retained = self.approval.get('retained_data')
+        if not isinstance(data, Mapping) or not isinstance(retained, Mapping):
+            fail('SUPERSESSION_DATA_RECEIPT_MISSING')
+        if retained.get('receipt_sha256') != sha256(canonical_bytes(data)):
+            fail('SUPERSESSION_DATA_RECEIPT_INVALID')
+        if retained.get('objects') != data.get('objects'):
+            fail('SUPERSESSION_DATA_OBJECT_BINDING_INVALID')
+        dependencies = retained.get('dependencies')
+        if not isinstance(dependencies, Mapping) or set(dependencies) != set(DATA_ROLES):
+            fail('SUPERSESSION_DATA_DEPENDENCY_SET_INVALID')
+        for role in DATA_ROLES:
+            dependency = dependencies.get(role)
+            actual = data.get('objects', {}).get(role)
+            if not isinstance(dependency, Mapping) or not isinstance(actual, Mapping):
+                fail('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+            for key in ('image_id', 'config_sha256', 'mounts', 'networks'):
+                if dependency.get(key) != actual.get(key):
+                    fail('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+            if dependency.get('source_commit') != actual.get('source_commit'):
+                fail('SUPERSESSION_DATA_DEPENDENCY_INVALID')
+        external.assert_data(data)
+        external.validate_retained_data_compatibility(retained, data)
+
+    def _replace_writers(self, context, high, external, plan):
+        current = self.approval.get('current')
+        if not isinstance(current, Mapping):
+            fail('SUPERSESSION_CURRENT_OBJECTS_MISSING')
+        intent = {
+            'objects': current.get('writers'),
+            'states': context['writers_stopped_receipt']['states'],
+            'stop_receipt_sha256': sha256(canonical_bytes(context['writers_stopped_receipt'])),
+            'startup_failure_roles': list(D122_STARTUP_FAILURE_ROLES),
+            'version_root': plan.version_root,
+            'source_commit': plan.source_commit,
+            'revision': plan.target_revision,
+            'env_sha256': plan.metadata['target_env_sha256'],
+            'compose_sha256': plan.metadata['target_compose_sha256'],
+        }
+        def before():
+            external.assert_partial_writers_stopped(context['writers_stopped_receipt'])
+        def action():
+            with high.control(self.engine.control_lock_path):
+                return external.replace_partial_writers(plan, intent)
+        def confirm(_intent):
+            fresh = self._external(plan)
+            retained = self.approval.get('retained_data', {})
+            fresh.current_views = dict(retained.get('objects', {})) if isinstance(retained, Mapping) else {}
+            return fresh.confirm_replaced_writers(_intent)
+        receipt = self._effect(
+            context, high, 'supersession-replace-writers', intent,
+            action, confirm, before,
+        )
+        context['writers_replaced_receipt'] = receipt
+
+    def _stop_writers(self, context, high, external, plan):
+        current = self.approval.get('current')
+        if not isinstance(current, Mapping):
+            fail('SUPERSESSION_CURRENT_OBJECTS_MISSING')
+        intent = {
+            'objects': current.get('writers'),
+            'states': current.get('writer_states'),
+            'version_root': plan.version_root,
+            'source_commit': plan.source_commit,
+        }
+        def before():
+            self._startup_boundary(external)
+            external.validate_partial_writers(intent)
+            external.validate_startup_failure_evidence(self.approval['startup_boundary'], require_stopped=False)
+            if external.supersession_current_conditions() is None:
+                fail('SUPERSESSION_CURRENT_CONDITIONS_INVALID')
+        def action():
+            with high.control(self.engine.control_lock_path):
+                return external.stop_partial_writers(intent)
+        def confirm(_intent):
+            effect = context.get('supersession_effects', {}).get('supersession-stop-current-writers', {})
+            return external.confirm_partial_writers_stopped(_intent, effect)
+        receipt = self._effect(
+            context, high, 'supersession-stop-current-writers', intent,
+            action, confirm, before,
+        )
+        context['writers_stopped_receipt'] = receipt
+        context['startup_failure_receipt'] = external.validate_startup_failure_evidence(
+            self.approval['startup_boundary']
+        )
+        self.engine._write_journal(context)
+
+    def _stage_worker(self, context, high, external, plan):
+        current = self.approval.get('current', {})
+        previous = current.get('worker') if isinstance(current, Mapping) else None
+        if previous is None:
+            previous = context.get('worker_staged_receipt', {}).get('object')
+        if not isinstance(previous, Mapping):
+            fail('SUPERSESSION_WORKER_OBJECT_MISSING')
+        intent = {
+            'previous': previous,
+            'version_root': plan.version_root,
+            'source_commit': plan.source_commit,
+            'project': plan.project,
+            'revision': plan.target_revision,
+            'env_sha256': plan.metadata['target_env_sha256'],
+            'compose_sha256': plan.metadata['target_compose_sha256'],
+            'data_receipt': context['data_receipt'],
+            'control_lock_path': str(self.engine.control_lock_path),
+        }
+        def before():
+            with high.control(self.engine.control_lock_path) as low:
+                external.validate_stage_worker(plan, intent, low)
+        def action():
+            with high.control(self.engine.control_lock_path) as low:
+                return external.stage_worker(plan, intent, low)
+        def confirm(_intent):
+            with high.control(self.engine.control_lock_path) as low:
+                return external.confirm_worker(_intent, low)
+        receipt = self._effect(context, high, 'supersession-stage-worker', intent,
+                               action, confirm, before)
+        context['worker_staged_receipt'] = receipt
+
+    def _start_writers(self, context, high, external, plan):
+        intent = {
+            'roles': list(WRITERS), 'version_root': plan.version_root,
+            'source_commit': plan.source_commit, 'revision': plan.target_revision,
+            'env_sha256': plan.metadata['target_env_sha256'],
+            'compose_sha256': plan.metadata['target_compose_sha256'],
+        }
+        def before():
+            external.assert_replaced_writers(context['writers_replaced_receipt'])
+        def action():
+            with high.control(self.engine.control_lock_path):
+                return self.engine.adapter.up(WRITERS, root=Path(plan.version_root), project=plan.project)
+        self._effect(context, high, 'supersession-start-writers', intent, action,
+                     external.confirm_writers, before)
+
+    def run(self, context: dict[str, Any], high) -> None:
+        self.context = context
+        engine = self.engine
+        try:
+            plan = engine._context_plan(context)
+            engine._bind_target(context)
+            phase = context.get('supersession_phase', 'PREPARED')
+            if phase == 'PREPARED':
+                external = self._external(plan)
+                self._retained_data(external, context)
+                self._startup_boundary(external)
+                self._stage(context, 'TARGET_BOUND')
+                phase = 'TARGET_BOUND'
+            external = self._external(plan)
+            if phase == 'TARGET_BOUND':
+                self._retained_data(external, context)
+                self._stop_writers(context, high, external, plan)
+                self._stage(context, 'WRITERS_STOPPED')
+                phase = 'WRITERS_STOPPED'
+            if phase == 'WRITERS_STOPPED':
+                self._retained_data(external, context)
+                self._replace_writers(context, high, external, plan)
+                self._stage(context, 'WRITERS_REPLACED')
+                external = self._external(plan)
+                phase = 'WRITERS_REPLACED'
+            if phase == 'WRITERS_REPLACED':
+                self._retained_data(external, context)
+                external.assert_replaced_writers(context['writers_replaced_receipt'])
+                gates = external.database_gates(
+                    plan, context['data_receipt'],
+                    self.old_context.get('migration_baseline', {}),
+                )
+                if not all(gates.get(key) is True for key in
+                           ('backend_h', 'gateway_h', 'guac_auth', 'guac_schema')):
+                    fail('SUPERSESSION_DATABASE_GATES_FAILED')
+                context['database_gate_receipt'] = gates
+                self._stage_worker(context, high, external, plan)
+                self._stage(context, 'WORKER_STAGED')
+                phase = 'WORKER_STAGED'
+            if phase == 'WORKER_STAGED':
+                self._retained_data(external, context)
+                with high.control(engine.control_lock_path) as low:
+                    external.assert_staged_worker(context['worker_staged_receipt'], low)
+                self._start_writers(context, high, external, plan)
+                self._stage(context, 'SERVICES_SWITCHED')
+                phase = 'SERVICES_SWITCHED'
+            if phase == 'SERVICES_SWITCHED':
+                engine._bind_target(context)
+                plan = engine._context_plan(context)
+                external = self._external(plan)
+                validation = self._outcome(engine.adapter.validate_deployment(plan, 'after'))
+                context['target_validation'] = {'status':validation.status, 'code':validation.code,
+                                                'fields':dict(validation.fields)}
+                engine._write_journal(context)
+                if validation.status != 'PASS' or not all(
+                    validation.fields.get(key) is True for key in
+                    ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')
+                ):
+                    fail(validation.code or 'SUPERSESSION_TARGET_UNVERIFIED')
+                self._retained_data(external, context)
+                with high.control(engine.control_lock_path) as low:
+                    external.assert_staged_worker(context['worker_staged_receipt'], low)
+                context['activation_receipt'] = dict(validation.fields)
+                self._stage(context, 'TARGET_VERIFIED')
+                phase = 'TARGET_VERIFIED'
+            if phase == 'TARGET_VERIFIED':
+                admission_before = context.get('admission_before')
+                if type(admission_before) is not bool:
+                    fail('SUPERSESSION_ADMISSION_INVALID')
+                if admission_before:
+                    intent = {'version_root': plan.version_root, 'source_commit': plan.source_commit,
+                              'revision': plan.target_revision}
+                    self._effect(
+                        context, high, 'supersession-enable', intent,
+                        lambda: engine._control_call('enable', high, engine._journal_path(plan.operation_id)),
+                        lambda _intent: external.confirm_control(True),
+                        external.before_action,
+                    )
+                elif external.confirm_control(False) is None:
+                    fail('SUPERSESSION_CONTROL_OFF_STATE_CHANGED')
+                context['external_effects_confirmed'] = True
+                context['worker_final_receipt'] = external.final_worker(
+                    context['worker_staged_receipt'], admission_before
+                )
+                engine._write_journal(context)
+                if not engine._complete_effects(context, plan):
+                    return
+                engine._publish_active(context, allow_retry=True)
+                if not context.get('active_published'):
+                    return
+                self._stage(context, 'ACTIVE_SELECTED')
+                phase = 'ACTIVE_SELECTED'
+            if phase == 'ACTIVE_SELECTED':
+                external = self._external(plan)
+                external.assert_final_worker(context['worker_final_receipt'], context['admission_before'])
+                if engine._complete_effects(context, plan):
+                    engine._publish_revision(context, allow_retry=True)
+                    if context.get('revision_published'):
+                        self._seal_completion(context, high)
+        except (ReleaseError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+            code = exc.code if isinstance(exc, ReleaseError) else 'SUPERSESSION_UNKNOWN'
+            context['status'] = 'UNKNOWN' if code.endswith('UNKNOWN') or 'EXTERNAL' in code else 'FAILED'
+            context['phase'] = 'UNKNOWN' if context['status'] == 'UNKNOWN' else 'FAILED'
+            context['detail'] = code
+            engine._write_journal(context)
+
+
 class MigrationRuntime:
     """Concrete Docker and original H/mysql consumers for the finite stages."""
     def __init__(self, adapter, plan, registry):
         self.adapter, self.plan, self.registry = adapter, plan, registry
+        # D-122 supplies a separately approved target maintenance window while
+        # the immutable legacy window remains bound to the original operation.
+        # The default path below is unchanged for ordinary migrations.
+        self.maintenance_window_validator = None
+        self.current_views = {}
         self.reader = LegacyRuntimeReader.__new__(LegacyRuntimeReader)
         self.reader.env = adapter._env()
         self.root = Path(plan.version_root)
@@ -1388,6 +1851,11 @@ class MigrationRuntime:
         return self._rendered
 
     def before_action(self):
+        validator = getattr(self, 'maintenance_window_validator', None)
+        if callable(validator):
+            if validator(self.plan) is not True:
+                fail('LEGACY_WINDOW_INVALID')
+            return
         plan = self.plan
         window = read_private_json(self.registry / 'legacy-maintenance-window.json')
         validate_window(window, environment=plan.environment, operation_id=plan.operation_id,
@@ -1458,6 +1926,18 @@ class MigrationRuntime:
         return bind_physical_networks(self.reader,rows[0])
 
     def _service(self, role):
+        views = getattr(self, 'current_views', {})
+        current = views.get(role) if isinstance(views, Mapping) else None
+        if isinstance(current, Mapping):
+            ids = self.reader.run(['docker', 'ps', '-aq', '--no-trunc', '--filter',
+                'label=com.docker.compose.project=' + self.plan.project, '--filter',
+                'label=com.docker.compose.service=' + role]).decode('ascii').splitlines()
+            if ids != [current.get('id')]:
+                fail('SUPERSESSION_CURRENT_OBJECT_INVALID')
+            row = self._row(current.get('id'))
+            if container_identity(row) != current:
+                fail('SUPERSESSION_CURRENT_OBJECT_INVALID')
+            return row
         raw = self.reader.run(['docker', 'ps', '-aq', '--no-trunc', '--filter',
             'label=com.docker.compose.project=' + self.plan.project, '--filter',
             'label=com.docker.compose.service=' + role]).decode('ascii').splitlines()
@@ -1905,6 +2385,216 @@ class MigrationRuntime:
             if not stopped_state(row) or container_identity(row) != baseline['objects'][role]:
                 fail('LEGACY_WRITER_STATE_CHANGED')
 
+    @staticmethod
+    def _writer_state(row):
+        state = row.get('State') or {}
+        return {
+            'status': state.get('Status'),
+            'running': state.get('Running'),
+            'pid': state.get('Pid'),
+            'paused': state.get('Paused', False),
+            'restarting': state.get('Restarting', False),
+        }
+
+    def validate_partial_writers(self, intent):
+        """Bind all seven current partial application objects before replace."""
+        objects = intent.get('objects')
+        states = intent.get('states')
+        if (not isinstance(objects, Mapping) or set(objects) != set(WRITERS)
+                or not isinstance(states, Mapping) or set(states) != set(WRITERS)):
+            fail('SUPERSESSION_WRITER_BINDING_INVALID')
+        observed = {}
+        for role in WRITERS:
+            expected = objects[role]
+            expected_state = states[role]
+            if not isinstance(expected, Mapping) or not isinstance(expected_state, Mapping):
+                fail('SUPERSESSION_WRITER_BINDING_INVALID')
+            row = self._service(role)
+            if container_identity(row) != expected or self._writer_state(row) != dict(expected_state):
+                fail('SUPERSESSION_WRITER_STATE_CHANGED')
+            observed[role] = {'object': container_identity(row), 'state': self._writer_state(row)}
+        return observed
+
+    def stop_partial_writers(self, intent):
+        from .owner import ActionOutcome
+        observed = self.validate_partial_writers(intent)
+        running = [role for role in WRITERS if observed[role]['state']['running'] is True]
+        started_at = datetime.now(timezone.utc)
+        if running:
+            self.reader.run([
+                'docker', 'stop', '--time', '60',
+                *[intent['objects'][role]['id'] for role in running],
+            ], timeout=480)
+        finished_at = datetime.now(timezone.utc)
+        events = {}
+        for role in running:
+            if role in D122_STARTUP_FAILURE_ROLES:
+                continue  # Only the separate fixed pre-service proof accepts these.
+            cid = intent['objects'][role]['id']
+            raw = self.reader.run([
+                'docker', 'events', '--since', started_at.isoformat(),
+                '--until', finished_at.isoformat(), '--filter', f'container={cid}',
+                '--format', '{{json .}}',
+            ], timeout=60)
+            if len(raw) > 262144 or not 1 <= len(raw.splitlines()) <= 128:
+                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+            parsed = []
+            for line in raw.splitlines():
+                try:
+                    parsed.append(json.loads(line))
+                except (ValueError, TypeError):
+                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+            signals = []
+            exit_codes = []
+            for event in parsed:
+                if (not isinstance(event, Mapping) or event.get('Type') != 'container'
+                        or event.get('Actor', {}).get('ID') != cid
+                        or event.get('Action') not in {'kill', 'die', 'stop'}
+                        or type(event.get('timeNano')) is not int or type(event.get('time')) is not int
+                        or event['time'] != event['timeNano']//10**9
+                        or not int(started_at.timestamp()*10**9) <= event['timeNano'] <= int(finished_at.timestamp()*10**9)):
+                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+                action = str(event.get('Action', event.get('status', '')))
+                attrs = event.get('Actor', {}).get('Attributes', {}) if isinstance(event, Mapping) else {}
+                if action == 'kill':
+                    if str(attrs.get('signal', '')) != '15':
+                        return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+                    signals.append(15)
+                if action == 'die' and attrs.get('exitCode') is not None:
+                    try:
+                        exit_codes.append(int(attrs['exitCode']))
+                    except (ValueError, TypeError):
+                        pass
+            row = self._service(role)
+            if (signals != [15] or len(exit_codes) != 1 or exit_codes[0] not in {0,143}
+                    or row['State'].get('ExitCode') != exit_codes[0]
+                    or row['State'].get('OOMKilled') is not False or not stopped_state(row)):
+                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+            kills = [item['timeNano'] for item in parsed if item['Action']=='kill']
+            dies = [item['timeNano'] for item in parsed if item['Action']=='die']
+            if kills[0] > dies[0]:
+                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+            events[role] = {
+                'container_id': cid, 'events_sha256': sha256(raw),
+                'event_bytes': len(raw), 'signals': signals,
+                'exit_codes': exit_codes, 'normal_exit': exit_codes[0] == 0,
+                'expected_sigterm': exit_codes[0] == 143,
+                'started_at': started_at.isoformat(), 'finished_at': finished_at.isoformat(),
+            }
+            directory = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs'
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            from .application import _trusted_directory, _trusted_file
+            _trusted_directory(directory)
+            payload = {'operation_id':self.plan.operation_id,
+                'intent_sha256':sha256(canonical_bytes(intent)), 'receipt':events[role],
+                'events_raw':raw.decode('utf-8')}
+            proof = directory / (role+'.json')
+            if proof.exists():
+                if read_private_json(_trusted_file(proof)) != payload:
+                    fail('SUPERSESSION_WRITER_STOP_RECEIPT_DRIFT')
+            else:
+                atomic_write(proof,canonical_bytes(payload),replace=False)
+        return ActionOutcome('PASS', 'SUPERSESSION_WRITERS_STOPPED', fields={'events': events})
+
+    def confirm_partial_writers_stopped(self, intent, effect=None):
+        try:
+            objects, states = {}, {}
+            for role in WRITERS:
+                row = self._service(role)
+                identity = container_identity(row)
+                state = self._writer_state(row)
+                if (identity != intent['objects'][role]
+                        or state['running'] is not False or state['pid'] != 0
+                        or state['status'] not in {'created', 'exited'}
+                        or state['paused'] is not False or state['restarting'] is not False):
+                    return None
+                objects[role], states[role] = identity, state
+            event_fields = ((effect or {}).get('returned') or {}).get('fields', {})
+            events = event_fields.get('events', {})
+            events = dict(events)
+            for role in WRITERS:
+                if intent['states'][role].get('running') is True and role not in D122_STARTUP_FAILURE_ROLES:
+                    proof = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs' / (role+'.json')
+                    if proof.exists():
+                        from .application import _trusted_file
+                        saved = read_private_json(_trusted_file(proof))
+                        if (saved.get('operation_id') != self.plan.operation_id
+                                or saved.get('intent_sha256') != sha256(canonical_bytes(intent))
+                                or sha256(saved.get('events_raw','').encode()) != saved.get('receipt',{}).get('events_sha256')):
+                            return None
+                        events[role] = saved['receipt']
+                    event = events.get(role)
+                    if (not isinstance(event, Mapping) or event.get('container_id') != objects[role]['id']
+                            or event.get('signals') != [15]
+                            or event.get('exit_codes') != [self._service(role)['State'].get('ExitCode')]):
+                        return None
+            return {'objects': objects, 'states': states, 'events': events, 'stopped': True}
+        except (ReleaseError, ValueError, TypeError, KeyError):
+            return None
+
+    def assert_partial_writers_stopped(self, receipt):
+        if not isinstance(receipt, Mapping) or receipt.get('stopped') is not True:
+            fail('SUPERSESSION_WRITER_STOP_RECEIPT_INVALID')
+        effect = self.operation_context.get('supersession_effects', {}).get('supersession-stop-current-writers', {})
+        intent = effect.get('intent')
+        if not isinstance(intent, Mapping) or effect.get('state') != 'CONFIRMED':
+            fail('SUPERSESSION_WRITER_STOP_RECEIPT_INVALID')
+        current = self.confirm_partial_writers_stopped(intent, effect)
+        if current is None or current != receipt:
+            fail('SUPERSESSION_WRITER_STOP_RECEIPT_DRIFT')
+
+    def replace_partial_writers(self, plan, intent):
+        """Replace only the seven already bound application containers.
+
+        ``--no-start`` leaves the new objects stopped.  The subsequent
+        supersession-start effect owns the only start attempt, so a partial
+        replacement can be confirmed without guessing whether Compose ran.
+        """
+        from .owner import ActionOutcome
+        self.validate_partial_writers(intent)
+        self.reader.run([
+            'docker', 'compose', '--project-name', plan.project,
+            '--project-directory', plan.version_root, '--env-file', str(self.root / '.env'),
+            '-f', str(self.root / 'docker-compose.yml'), 'up', '--no-start',
+            '--force-recreate', '--pull', 'never', '--no-build', '--no-deps', *WRITERS,
+        ], timeout=120)
+        return ActionOutcome('PASS', 'SUPERSESSION_WRITERS_REPLACED')
+
+    def confirm_replaced_writers(self, intent):
+        try:
+            old_objects = intent['objects']
+            objects, states = {}, {}
+            for role in WRITERS:
+                row = self._service(role)
+                identity = container_identity(row)
+                state = self._writer_state(row)
+                if (identity['id'] == old_objects[role]['id']
+                        or identity['source_commit'] != self.plan.source_commit
+                        or state['running'] is not False or state['pid'] != 0
+                        or state['status'] not in {'created', 'exited'}
+                        or state['paused'] is not False or state['restarting'] is not False):
+                    return None
+                objects[role], states[role] = identity, state
+            return {'objects': objects, 'states': states, 'replaced': True,
+                    'source_commit': self.plan.source_commit,
+                    'version_root': self.plan.version_root}
+        except (ReleaseError, ValueError, TypeError, KeyError):
+            return None
+
+    def assert_replaced_writers(self, receipt):
+        try:
+            if (not isinstance(receipt, Mapping)
+                    or set(receipt.get('objects', {})) != set(WRITERS)
+                    or set(receipt.get('states', {})) != set(WRITERS)):
+                fail('SUPERSESSION_WRITER_RECEIPT_INVALID')
+            for role in WRITERS:
+                row = self._service(role)
+                if (container_identity(row) != receipt['objects'][role]
+                        or self._writer_state(row) != receipt['states'][role]):
+                    fail('SUPERSESSION_WRITER_RECEIPT_DRIFT')
+        except (ReleaseError, ValueError, TypeError, KeyError):
+            fail('SUPERSESSION_WRITER_RECEIPT_DRIFT')
+
     def _database_identity(self, role, cid):
         if role not in {'app-mysql', 'gateway-db'}:
             fail('LEGACY_DATABASE_ROLE_INVALID')
@@ -1971,6 +2661,130 @@ class MigrationRuntime:
                 fail('LEGACY_DATA_IDENTITY_CHANGED')
             if role in HOST_FIELDS and self._database_identity(role, row['Id']) != receipt['databases'][role]:
                 fail('LEGACY_DATABASE_IDENTITY_INVALID')
+
+    def supersession_current_conditions(self):
+        context = {**self.operation_context, 'migration_baseline': {
+            'objects': self.operation_context['data_receipt']['objects']}}
+        return self._conditional_current_conditions(context)
+
+    def validate_startup_failure_evidence(self, boundary, *, require_stopped=True):
+        """Recheck the three bounded pre-service failures against current F2 objects."""
+        import io, tarfile
+        from .application import _trusted_file
+        failures = boundary.get('roles') if isinstance(boundary, Mapping) else None
+        current = boundary.get('current_objects') if isinstance(boundary, Mapping) else None
+        if not isinstance(failures, Mapping) or not isinstance(current, Mapping):
+            fail('SUPERSESSION_STARTUP_EVIDENCE_INVALID')
+        receipts = {}
+        for role in D122_STARTUP_FAILURE_ROLES:
+            failure = failures.get(role)
+            expected = current.get(role)
+            if not isinstance(failure, Mapping) or not isinstance(expected, Mapping):
+                fail('SUPERSESSION_STARTUP_EVIDENCE_INVALID')
+            row = self._service(role)
+            identity = container_identity(row)
+            if (
+                identity != expected
+                or identity.get('image_id') != failure.get('old_image_id')
+                or identity.get('source_commit') != failure.get('old_source_commit')
+                or require_stopped and not stopped_state(row)
+            ):
+                fail('SUPERSESSION_STARTUP_EVIDENCE_INVALID')
+            images = {'api': 'sha256:ebd07cee1528bc6aa05bbacaf0b8e5d0f09bf61c11d268e42639e9a0e58471b9',
+                      'sync-worker': 'sha256:ebd07cee1528bc6aa05bbacaf0b8e5d0f09bf61c11d268e42639e9a0e58471b9',
+                      'gateway': 'sha256:dfeeebb62f9eeda7fbedfa818db09a6e2b81d411e4d1ce900d8b7e482a979725'}
+            expected_script = '3dece946d39d478b224744680900032fc434d759f3146ee8a7e0dfeef1730183'
+            if identity['image_id'] != images[role] or failure.get('script_sha256') != expected_script:
+                fail('SUPERSESSION_STARTUP_EVIDENCE_INVALID')
+            archive_raw = self.reader.run(['docker', 'cp', row['Id'] +
+                ':/usr/local/bin/fe012-21-contract-preflight', '-'], timeout=30)
+            if len(archive_raw) > 131072:
+                fail('SUPERSESSION_STARTUP_SCRIPT_INVALID')
+            try:
+                with tarfile.open(fileobj=io.BytesIO(archive_raw), mode='r:') as archive:
+                    members = archive.getmembers()
+                    if len(members) != 1 or not members[0].isfile() or members[0].size != 34107:
+                        fail('SUPERSESSION_STARTUP_SCRIPT_INVALID')
+                    script = archive.extractfile(members[0]).read()
+            except (tarfile.TarError, OSError, AttributeError):
+                fail('SUPERSESSION_STARTUP_SCRIPT_INVALID')
+            if sha256(script) != expected_script:
+                fail('SUPERSESSION_STARTUP_SCRIPT_INVALID')
+            log_path = _trusted_file(Path(failure.get('log_path', '')),
+                                     code='SUPERSESSION_STARTUP_LOG_INVALID')
+            log_raw = read_ordinary(log_path, private=True, expected_identity=failure['log_identity'])
+            if (len(log_raw) > 262144 or sha256(log_raw) != failure.get('log_sha256')
+                    or b'LAYOUT_PARENT_INVALID' not in log_raw or b'FE012_21_PREFLIGHT=PASS' in log_raw):
+                fail('SUPERSESSION_STARTUP_LOG_INVALID')
+            receipts[role] = {
+                'container_id': row['Id'],
+                'image_id': identity['image_id'],
+                'source_commit': identity['source_commit'],
+                'script_sha256': failure['script_sha256'],
+                'log_sha256': sha256(log_raw),
+                'log_identity': failure['log_identity'],
+                'code': failure['code'],
+                'before_service': failure['before_service'],
+            }
+        current = self.supersession_current_conditions()
+        if current is None:
+            fail('SUPERSESSION_CURRENT_CONDITIONS_INVALID')
+        return {'roles': receipts, 'current_conditions': current}
+
+    def validate_retained_data_compatibility(self, retained, data):
+        """Derive compatibility from actual old/new definitions, not JSON claims."""
+        from .config import SubprocessComposeRenderer, validate_rendered_runtime_secrets
+        old_root = Path(self.plan.metadata['previous_version_root'])
+        old_values = parse_env(read_ordinary(old_root / '.env', private=True).decode('utf-8'))
+        old_rendered = SubprocessComposeRenderer(command_path=self.adapter.host_path).render_json(
+            read_ordinary(old_root / 'docker-compose.yml', private=True).decode('utf-8'),
+            old_values, project_directory=str(old_root))
+        new_rendered = self.rendered()
+        validate_rendered_runtime_secrets(old_rendered)
+        validate_rendered_runtime_secrets(new_rendered)
+        def image_ids(root):
+            return {item['image']: item['image_id'] for item in
+                    json.loads(read_ordinary(root / 'offline-images/MANIFEST.json'))}
+        old_images, new_images = image_ids(old_root), image_ids(self.root)
+        if retained.get('objects') != data.get('objects'):
+            fail('SUPERSESSION_DATA_OBJECT_BINDING_INVALID')
+        for role in DATA_ROLES:
+            previous = old_rendered['services'][role]
+            target = new_rendered['services'][role]
+            row = self._service(role)
+            if row['State'].get('Health', {}).get('Status') != 'healthy':
+                fail('SUPERSESSION_DATA_HEALTH_CHANGED')
+            old_id = old_images.get(previous['image'])
+            new_id = new_images.get(target['image'])
+            if not old_id or old_id != new_id or row['Image'] != old_id:
+                fail('SUPERSESSION_DATA_DEFINITION_CHANGED')
+            image = json.loads(self.reader.run(['docker', 'image', 'inspect', previous['image']]))[0]
+            if image.get('Id') != old_id:
+                fail('SUPERSESSION_DATA_DEFINITION_CHANGED')
+            validate_container(row, role=role, project=self.plan.project,
+                service=previous, rendered=old_rendered, image=image, cid=row['Id'])
+            labels = row['Config'].get('Labels') or {}
+            if (labels.get('com.docker.compose.project.working_dir') != str(old_root)
+                    or labels.get('com.docker.compose.project.config_files') != str(old_root / 'docker-compose.yml')):
+                fail('SUPERSESSION_DATA_CREATION_SOURCE_CHANGED')
+            def semantic(service):
+                result = dict(service)
+                result['image'] = old_id
+                result['labels'] = dict(result.get('labels') or {})
+                # This is the one material SOURCE marker. All other service
+                # fields, including Secret uses and environment, stay strict.
+                result['labels'].pop('org.opencontainers.image.revision', None)
+                return result
+            if semantic(previous) != semantic(target):
+                fail('SUPERSESSION_DATA_DEFINITION_CHANGED')
+            for secret in previous.get('secrets', []):
+                name = secret if isinstance(secret, str) else secret['source']
+                if old_rendered['secrets'][name] != new_rendered['secrets'][name]:
+                    fail('SUPERSESSION_DATA_SECRET_CHANGED')
+            if old_rendered.get('networks') != new_rendered.get('networks'):
+                fail('SUPERSESSION_DATA_NETWORK_CHANGED')
+            if old_rendered.get('volumes') != new_rendered.get('volumes'):
+                fail('SUPERSESSION_DATA_VOLUME_CHANGED')
 
     def _old_target_mount_handoff(self,role,previous,current):
         """Only an admitted G7 use may change its readonly Secret bind source."""
