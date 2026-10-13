@@ -2599,7 +2599,7 @@ class MigrationRuntime:
                     'expected_sigterm':signal==15 and code==143,
                     'started_at':capture['started_at'], 'finished_at':capture['finished_at'],
                     'container_finished_at':row['State']['FinishedAt'],
-                    'graceful_shutdown_verified':True, 'event_trace':'VERIFIED'}
+                    'graceful_shutdown_verified':code==0, 'event_trace':'VERIFIED'}
         except (ReleaseError, OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -2890,6 +2890,25 @@ class MigrationRuntime:
         ], timeout=120)
         return ActionOutcome('PASS', 'SUPERSESSION_WRITERS_REPLACED')
 
+    def _writer_source_matches_target(self, role, row):
+        """Keep material, creation and immutable image origins distinct."""
+        if role != 'guacamole':
+            return container_identity(row)['source_commit'] == self.plan.source_commit
+        service = self.rendered()['services'][role]
+        rows = json.loads(read_ordinary(self.root/'offline-images/MANIFEST.json'))
+        matches = [item for item in rows if item.get('image') == service['image']]
+        if len(matches) != 1:
+            return False
+        material = matches[0]
+        images = json.loads(self.reader.run(['docker','image','inspect',row['Image']]))
+        if (len(images) != 1 or material.get('source_commit') != self.plan.source_commit
+                or material.get('build_mode') != 'official'
+                or material.get('image_id') != row['Image']
+                or images[0].get('Id') != row['Image']):
+            return False
+        return container_identity(row)['source_commit'] == (
+            images[0].get('Config',{}).get('Labels') or {}).get('org.opencontainers.image.revision')
+
     def confirm_replaced_writers(self, intent):
         try:
             old_objects = intent['objects']
@@ -2899,7 +2918,7 @@ class MigrationRuntime:
                 identity = container_identity(row)
                 state = self._writer_state(row)
                 if (identity['id'] == old_objects[role]['id']
-                        or identity['source_commit'] != self.plan.source_commit
+                        or not self._writer_source_matches_target(role,row)
                         or state['running'] is not False or state['pid'] != 0
                         or state['status'] not in {'created', 'exited'}
                         or state['paused'] is not False or state['restarting'] is not False):
