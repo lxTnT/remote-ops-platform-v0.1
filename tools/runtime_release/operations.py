@@ -1492,6 +1492,7 @@ class OperationEngine:
                     self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
                     return self._result(context)
             if plan.kind == "config":
+                self._bind_target(context)
                 self._apply_config(context, high)
             elif plan.kind == "deploy":
                 if plan.metadata.get('profile') == 'legacy-migrate':
@@ -1539,7 +1540,7 @@ class OperationEngine:
             return self.owner_controller.resume(operation_id, parent_lock=high)
         if context.get('kind') == 'pve':
             return self._resume_control(context, high)
-        if context.get('kind') == 'deploy' and context.get('observation_target'):
+        if context.get('kind') in {'deploy', 'config'} and context.get('observation_target'):
             try:
                 self._bind_target(context)
             except (ReleaseError, OSError, ValueError):

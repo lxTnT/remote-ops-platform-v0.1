@@ -37,6 +37,7 @@ from .config import (
     reconcile_config,
     render_role_expectations,
     project_generated_material_role_expectations,
+    validate_pve_host_projection,
     validate_plan,
 )
 from .material import verify_release
@@ -241,7 +242,7 @@ def _redact_projection(value: Any) -> Any:
             name = str(key).upper()
             if any(
                 token in name
-                for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY")
+                for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY", "PVE_HOST_MAPPING")
             ):
                 result[str(key)] = "REDACTED"
             else:
@@ -742,6 +743,9 @@ class RuntimeApplication:
 
     def _observe_rc5_on(self, adapter):
         """Fresh ON facts for the one approved, already enabled child only."""
+        observed = self._observe_config_control(adapter)
+        if observed is not None:
+            return observed
         from .legacy import MigrationRuntime, D122_OPERATION_ID, SUPERSESSION_CONTRACT
         unknown = ControlObservation(None,None,None,None,True)
         child = '3fc266e8-8a60-435c-b1ec-0833601155d7'
@@ -813,6 +817,106 @@ class RuntimeApplication:
             return ControlObservation(True,True,'RUNNING',True,False)
         except (OSError,ReleaseError,KeyError,ValueError,TypeError) as exc:
             adapter.last_observation_evidence = {'reason':getattr(exc,'code','RC5_ON_OBSERVATION_UNKNOWN')}
+            return unknown
+
+    def _observe_config_control(self, adapter):
+        """Observe a normal current config operation using fresh native facts."""
+        plan = getattr(adapter, 'config_operation_plan', None)
+        current = self.store.current() if hasattr(self.store, 'current') else None
+        if plan is None:
+            if current is None:
+                return None
+            revision = self.store.read_revision(current.revision)
+            if revision.pve_host_mapping is None:
+                return None
+            plan = OperationPlan(str(uuid.uuid4()), 'config', self.environment,
+                adapter.project, revision.revision, version_root=revision.source.version_root,
+                source_commit=revision.source.source_commit)
+        unknown = ControlObservation(None, None, None, None, True)
+        try:
+            if (plan.kind != 'config' or plan.environment != self.environment
+                    or Path(plan.version_root) != adapter.root or plan.project != adapter.project
+                    or current is None or current.revision not in {plan.base_revision, plan.target_revision}):
+                _fail('CONFIG_CONTROL_SCOPE_INVALID')
+            revision = self.store.read_revision(plan.target_revision)
+            self._validate_target_layout(revision, adapter.root)
+            raw = read_ordinary(_trusted_file(adapter.root / '.env'), private=True)
+            enabled = parse_env(raw.decode('utf-8')).get(CONTROLLED_CAPABILITY_KEY)
+            if enabled not in {'true', 'false'}:
+                _fail('CONFIG_CONTROL_ENV_INVALID')
+            status = adapter._control('status', reason='STATUS')
+            fence = 'CONFIRMED_TRUE' if enabled == 'true' else 'CONFIRMED_FALSE'
+            if (status.status != 'PASS' or status.code != 'STATUS_OK'
+                    or status.fields.get('RESULT') != 'PASS' or status.fields.get('FENCE_STATE') != fence):
+                _fail('CONFIG_CONTROL_STATUS_UNKNOWN')
+            from .legacy import MigrationRuntime, validate_container
+            external = MigrationRuntime(adapter, plan, self.registry_root)
+            api = external._service('api')
+            ids = external._worker_ids()
+            if len(ids) != 1:
+                _fail('CONFIG_CONTROL_WORKER_UNKNOWN')
+            worker = external._row(ids[0])
+            state = worker['State']
+            stopped = (state.get('Status') in {'created', 'exited'}
+                and state.get('Running') is False and state.get('Pid') == 0)
+            service = dict(external.rendered()['services']['proxmox-refresh-worker'])
+            # Disable stops the old worker before publishing/recreating it.
+            # Its retained boolean ENV may differ from the newly disabled file.
+            if stopped:
+                worker_env = dict(entry.split('=', 1) for entry in worker['Config']['Env'])
+                value = worker_env.get(CONTROLLED_CAPABILITY_KEY)
+                if value not in {'true', 'false'}:
+                    _fail('CONFIG_CONTROL_WORKER_UNKNOWN')
+                service['environment'] = {**service.get('environment', {}), CONTROLLED_CAPABILITY_KEY: value}
+            image = json.loads(external.reader.run(['docker', 'image', 'inspect', service['image']]))[0]
+            manifest = json.loads(read_ordinary(adapter.root / 'offline-images/MANIFEST.json'))
+            if image['Id'] != {item['image']: item['image_id'] for item in manifest}.get(service['image']):
+                _fail('CONFIG_CONTROL_WORKER_UNKNOWN')
+            validate_container(worker, role='proxmox-refresh-worker', project=plan.project,
+                service=service, rendered=external.rendered(), image=image, cid=ids[0])
+            labels = worker['Config']['Labels']
+            if (labels.get('org.opencontainers.image.revision') != plan.source_commit
+                    or labels.get('com.docker.compose.project.working_dir') != str(adapter.root)
+                    or labels.get('com.docker.compose.project.config_files') != str(adapter.root / 'docker-compose.yml')
+                    or state.get('Paused', False) is not False or state.get('Restarting', False) is not False
+                    or state.get('OOMKilled') is not False):
+                _fail('CONFIG_CONTROL_WORKER_UNKNOWN')
+            if enabled == 'true':
+                external._worker_receipt(worker, created=False)
+                worker_state = 'RUNNING'
+            elif stopped:
+                worker_state = 'STOPPED'
+            else:
+                _fail('CONFIG_CONTROL_DRAIN_UNKNOWN')
+            gate = Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+            for parent in (gate.parent.parent, gate.parent):
+                _trusted_directory(parent, code='CONFIG_CONTROL_GATE_UNKNOWN')
+            if os.path.lexists(gate):
+                _fail('CONFIG_CONTROL_GATE_UNKNOWN')
+            # Direct read-only backend function: no inspect/apply attestation,
+            # audit, fence mutation or enable/disable operation is fabricated.
+            code = (
+                'import sys\nfrom app.cli import _control_session_factory\n'
+                'from app.proxmox.control import drain_snapshot\n'
+                'engine,sessions=_control_session_factory()\n'
+                'try:\n'
+                ' with sessions() as session:\n'
+                '  print("\\t".join(drain_snapshot(session,worker_container_id=sys.argv[1],worker_env_state=sys.argv[2])))\n'
+                'finally:\n engine.dispose()\n'
+            )
+            expected = (fence + '\t' + ('BLOCKED' if enabled == 'true' else 'CONFIRMED')).encode()
+            result = external.reader.run(['docker', 'exec', api['Id'],
+                '/usr/local/bin/remote-ops-runtime-env', 'python', '-c', code,
+                ids[0], 'ENABLED' if enabled == 'true' else 'STOPPED'], timeout=30)
+            if result.strip() != expected or os.path.lexists(gate):
+                _fail('CONFIG_CONTROL_DRAIN_UNKNOWN')
+            if read_ordinary(_trusted_file(adapter.root / '.env'), private=True) != raw:
+                _fail('CONFIG_CONTROL_ENV_CHANGED')
+            adapter.last_observation_evidence = {'basis': 'STATUS_ENV_WORKER_BACKEND_DRAIN_GATE',
+                'source_commit': plan.source_commit, 'revision': plan.target_revision}
+            return ControlObservation(enabled == 'true', enabled == 'true', worker_state, enabled == 'true', False)
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError):
+            adapter.last_observation_evidence = {'reason': 'CONFIG_CONTROL_OBSERVATION_UNKNOWN'}
             return unknown
 
     def _legacy_admission_reader(self, fields: Mapping[str, str]) -> bool | None:
@@ -930,6 +1034,8 @@ class RuntimeApplication:
             if project != plan.project:
                 _fail("COMPOSE_PROJECT_INVALID")
         self.adapter = adapter
+        if plan.kind == 'config':
+            adapter.config_operation_plan = plan
         if self.owner_controller is not None:
             self.owner_controller.adapter = adapter
         return adapter
@@ -1052,6 +1158,9 @@ class RuntimeApplication:
             values=values,
             role_values=payload.get("role_values", {}),
             sampled_at=payload.get("sampled_at"),
+            pve_host_mapping=payload.get('pve_host_mapping',
+                self.store.read_revision(self.store.current().revision).pve_host_mapping
+                if self.store.current() is not None else None),
         )
         from .config import import_actual
 
@@ -1380,6 +1489,7 @@ class RuntimeApplication:
                 parent_revision=current_revision.revision,
                 role_values=current_revision.role_values,
                 capability_rules=current_revision.capability_rules,
+                pve_host_mapping=current_revision.pve_host_mapping,
             )
             self.store.revisions.mkdir(mode=0o700, exist_ok=True)
             _write_private_json(
@@ -1917,6 +2027,7 @@ class RuntimeApplication:
             target['revision'], self.environment, source, values,
             parent_revision=previous.revision, role_values=roles,
             capability_rules=previous.capability_rules,
+            pve_host_mapping=previous.pve_host_mapping,
         )
         if target.get('revision_fingerprint') != revision.fingerprint:
             _fail('SUPERSESSION_TARGET_CONFIG_INVALID')
@@ -2327,6 +2438,7 @@ class RuntimeApplication:
             source=base.source,
             role_values=base.role_values,
             capability_rules=base.capability_rules,
+            pve_host_mapping=base.pve_host_mapping,
         )
         return plan
 
@@ -2354,6 +2466,7 @@ class RuntimeApplication:
             source=base.source,
             role_values=base.role_values,
             capability_rules=base.capability_rules,
+            pve_host_mapping=base.pve_host_mapping,
         )
         return plan
 
@@ -2411,6 +2524,14 @@ class RuntimeApplication:
             schema=DEFAULT_SCHEMA,
         )
         actual.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if current_revision.pve_host_mapping is not None:
+            self._ensure_renderer()
+            rendered = self.renderer.render_json(
+                read_ordinary(self.version_root / 'docker-compose.yml', private=True).decode('utf-8'),
+                parse_env(read_ordinary(env_path, private=True).decode('utf-8')),
+                project_directory=str(self.version_root),
+            )
+            validate_pve_host_projection(rendered, current_revision.pve_host_mapping)
         return actual
 
     def _fields_need_pve(self, fields: Sequence[str]) -> bool:
@@ -2443,6 +2564,7 @@ class RuntimeApplication:
                 base_values=base.values, target_values=actual_values,
                 approved_fields=config_plan.allowed_fields),
             capability_rules=base.capability_rules,
+            pve_host_mapping=base.pve_host_mapping,
         )
         before = build_compose_render(
             template,
@@ -2499,6 +2621,8 @@ class RuntimeApplication:
                     )
                 ),
                 "target_compose_fingerprint": after.compose_fingerprint,
+                "base_pve_host_mapping": base.pve_host_mapping,
+                "target_pve_host_mapping": target.pve_host_mapping,
             },
         )
 
@@ -2803,6 +2927,15 @@ class RuntimeApplication:
                 or staged.get("compose_sha256") != sha256(compose_raw)
             ):
                 return ActionOutcome("UNKNOWN", "EFFECT_FILES_READBACK_MISMATCH")
+            if revision.pve_host_mapping is not None or plan.metadata.get('base_pve_host_mapping') is not None:
+                self._ensure_renderer()
+                rendered = self.renderer.render_json(compose_raw.decode('utf-8'),
+                    parse_env(env_raw.decode('utf-8')), project_directory=str(root))
+                validate_pve_host_projection(rendered, revision.pve_host_mapping)
+                from .legacy import MigrationRuntime
+                external = MigrationRuntime(self.engine.effect_adapter(plan), plan, self.registry_root)
+                for role in ('api', 'revoke-worker', 'proxmox-refresh-worker'):
+                    external._service(role)
         current = self.store.current()
         if (current.revision if current else '') not in {
             plan.base_revision,
@@ -2933,6 +3066,19 @@ class RuntimeApplication:
             if receipt.get('control_observation') is not None:
                 if dict(self.engine.effect_adapter(plan).observe().__dict__) != receipt['control_observation']:
                     return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
+            if plan.kind == 'config' and (plan.metadata.get('target_pve_host_mapping') is not None
+                    or plan.metadata.get('base_pve_host_mapping') is not None):
+                revision = self.store.read_revision(plan.target_revision)
+                self._ensure_renderer()
+                rendered = self.renderer.render_json(
+                    read_ordinary(root / 'docker-compose.yml', private=True).decode('utf-8'),
+                    parse_env(read_ordinary(root / '.env', private=True).decode('utf-8')),
+                    project_directory=str(root))
+                validate_pve_host_projection(rendered, revision.pve_host_mapping)
+                from .legacy import MigrationRuntime
+                external = MigrationRuntime(self.engine.effect_adapter(plan), plan, self.registry_root)
+                for role in ('api', 'revoke-worker', 'proxmox-refresh-worker'):
+                    external._service(role)
             if plan.kind == 'deploy':
                 verified = self.engine.effect_adapter(plan).validate_deployment(plan, 'after')
                 if verified.status != 'PASS' or not all(verified.fields.get(key) is True for key in

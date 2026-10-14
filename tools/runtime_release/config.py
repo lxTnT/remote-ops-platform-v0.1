@@ -2200,6 +2200,67 @@ def _validate_role_render_projection(
                     raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
 
 
+PVE_HOST_MAPPING_FIELD = 'PVE_HOST_MAPPING'
+PVE_HOST_MAPPING_ROLES = ('api', 'revoke-worker', 'proxmox-refresh-worker')
+
+
+def normalize_pve_host_mapping(value, values):
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {'hostname','address'}:
+        raise _error('PVE_HOST_MAPPING_INVALID')
+    hostname = value['hostname']
+    address = value['address']
+    from urllib.parse import urlsplit
+    import ipaddress
+    if (not isinstance(hostname,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',hostname)
+            or hostname.lower() != (urlsplit(values.get('APP_PROXMOX_API_BASE_URL','')).hostname or '').lower()
+            or not isinstance(address,str)):
+        raise _error('PVE_HOST_MAPPING_INVALID')
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        raise _error('PVE_HOST_MAPPING_INVALID') from None
+    if parsed.is_unspecified or parsed.is_multicast or parsed.is_loopback:
+        raise _error('PVE_HOST_MAPPING_INVALID')
+    return {'hostname':hostname.lower(),'address':str(parsed)}
+
+
+def _pve_mapping_compose(text, mapping):
+    if mapping is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    for role in PVE_HOST_MAPPING_ROLES:
+        hits = [i for i,line in enumerate(lines) if line.rstrip() == '  '+role+':']
+        if len(hits) != 1:
+            raise _error('PVE_HOST_MAPPING_ROLE_MISSING')
+        start = hits[0]
+        end = next((i for i in range(start+1,len(lines)) if re.match(r'^  [A-Za-z0-9_-]+:',lines[i]) or lines[i] and not lines[i][0].isspace()),len(lines))
+        if any(re.match(r'^    extra_hosts:',line) for line in lines[start+1:end]):
+            raise _error('PVE_HOST_MAPPING_TEMPLATE_CONFLICT')
+        lines[start+1:start+1] = ['    extra_hosts:\n','      '+json.dumps(mapping['hostname'])+': '+json.dumps(mapping['address'])+'\n']
+    return ''.join(lines)
+
+
+def validate_pve_host_projection(rendered, mapping):
+    for role in PVE_HOST_MAPPING_ROLES:
+        service = rendered.get('services',{}).get(role,{})
+        hosts = service.get('extra_hosts') or {}
+        if isinstance(hosts,list):
+            normalized = {}
+            for entry in hosts:
+                if not isinstance(entry,str) or not ('=' in entry or ':' in entry):
+                    raise _error('PVE_HOST_MAPPING_READBACK_INVALID')
+                name,address = entry.split('=',1) if '=' in entry else entry.split(':',1)
+                if name in normalized:
+                    raise _error('PVE_HOST_MAPPING_READBACK_INVALID')
+                normalized[name] = address
+            hosts = normalized
+        expected = {} if mapping is None else {mapping['hostname']:mapping['address']}
+        if hosts != expected:
+            raise _error('PVE_HOST_MAPPING_READBACK_INVALID')
+
+
 @dataclass(frozen=True)
 class ConfigDraft:
     environment: str
@@ -2213,6 +2274,7 @@ class ConfigDraft:
         default_factory=dict, repr=False, compare=False
     )
     sampled_at: str | None = None
+    pve_host_mapping: Mapping[str, str] | None = field(default=None, repr=False)
 
     @property
     def fingerprint(self) -> str:
@@ -2228,6 +2290,7 @@ class ConfigDraft:
             "environment": self.environment,
             "source": self.source.to_mapping(),
             "values": dict(sorted(self.values.items())),
+            **({"pve_host_mapping":dict(self.pve_host_mapping)} if self.pve_host_mapping is not None else {}),
             "field_sources": dict(sorted(self.field_sources.items())),
             "database_clients": [
                 client.to_mapping() for client in self.database_clients
@@ -2255,6 +2318,7 @@ class ActualConfigSnapshot:
         default_factory=dict
     )
     sampled_at: str | None = None
+    pve_host_mapping: Mapping[str, str] | None = field(default=None, repr=False)
 
 
 def import_actual(
@@ -2267,6 +2331,7 @@ def import_actual(
     sampled_at: str | None = None,
     require_complete: bool = True,
 ) -> ConfigDraft:
+    pve_host_mapping = getattr(values_or_text, 'pve_host_mapping', None)
     if isinstance(values_or_text, ActualConfigSnapshot):
         if values_or_text.environment != environment or values_or_text.source != source:
             raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
@@ -2324,6 +2389,7 @@ def import_actual(
         },
         actual_capability_facts=capability_facts,
         sampled_at=sampled_at,
+        pve_host_mapping=normalize_pve_host_mapping(pve_host_mapping, normalized),
     )
 
 
@@ -2338,6 +2404,7 @@ class ConfigRevision:
     parent_revision: str | None = None
     role_values: Mapping[str, RoleSnapshot] = field(default_factory=dict)
     capability_rules: Mapping[str, CapabilityRule] = field(default_factory=dict)
+    pve_host_mapping: Mapping[str, str] | None = field(default=None, repr=False)
 
     @classmethod
     def from_values(
@@ -2351,10 +2418,12 @@ class ConfigRevision:
         role_values: Mapping[str, RoleSnapshot] | None = None,
         capability_rules: Mapping[str, CapabilityRule] | None = None,
         schema: ConfigSchema = DEFAULT_SCHEMA,
+        pve_host_mapping: Mapping[str,str] | None = None,
     ) -> "ConfigRevision":
         if CONTROLLED_CAPABILITY_KEY in values:
             raise _error("CONTROL_FIELD_STATIC_VALUE_FORBIDDEN")
         normalized = schema.normalize(values)
+        mapping = normalize_pve_host_mapping(pve_host_mapping,normalized)
         if not role_values:
             raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
         clients = map_database_clients(normalized)
@@ -2376,6 +2445,7 @@ class ConfigRevision:
             "environment": environment,
             "source": source.to_mapping(),
             "values": dict(sorted(normalized.items())),
+            **({"pve_host_mapping":mapping} if mapping is not None else {}),
             "role_values": {
                 key: value.to_mapping() for key, value in sorted(snapshots.items())
             },
@@ -2388,6 +2458,7 @@ class ConfigRevision:
             environment=environment,
             source=source,
             values=normalized,
+            pve_host_mapping=mapping,
             config_digest=sha256(canonical_bytes(body)),
             parent_revision=parent_revision,
             role_values=snapshots,
@@ -2406,6 +2477,7 @@ class ConfigRevision:
             parent_revision=parent_revision,
             role_values=draft.role_values,
             capability_rules=draft.capability_rules,
+            pve_host_mapping=draft.pve_host_mapping,
         )
 
     @classmethod
@@ -2454,6 +2526,7 @@ class ConfigRevision:
                 role_values=role_values,
                 capability_rules=capability_rules,
                 schema=schema,
+                pve_host_mapping=value.get("pve_host_mapping"),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise _error("CONFIG_REVISION_INVALID") from exc
@@ -2469,6 +2542,7 @@ class ConfigRevision:
             "source": self.source.to_mapping(),
             "config_digest": self.config_digest,
             "values": dict(sorted(self.values.items())),
+            **({"pve_host_mapping":dict(self.pve_host_mapping)} if self.pve_host_mapping is not None else {}),
             "role_values": {
                 key: value.to_mapping()
                 for key, value in sorted(self.role_values.items())
@@ -2496,6 +2570,7 @@ class ConfigRevision:
             "environment": self.environment,
             "source": self.source.to_mapping(),
             "values": dict(sorted(self.values.items())),
+            **({"pve_host_mapping":dict(self.pve_host_mapping)} if self.pve_host_mapping is not None else {}),
             "role_values": {
                 key: value.to_mapping()
                 for key, value in sorted(self.role_values.items())
@@ -2722,7 +2797,7 @@ def create_plan(
     schema: ConfigSchema = DEFAULT_SCHEMA,
 ) -> ConfigPlan:
     fields = tuple(sorted(set(allowed_fields)))
-    if any(schema.field(name) is None for name in fields):
+    if any(schema.field(name) is None and name != PVE_HOST_MAPPING_FIELD for name in fields):
         raise _error("CONFIG_UNKNOWN_KEY")
     if base.environment != target.environment or base.source != target.source:
         raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
@@ -2745,6 +2820,7 @@ def create_plan(
         role_values=base.role_values,
         capability_rules=base.capability_rules,
         schema=schema,
+        pve_host_mapping=base.pve_host_mapping,
     )
     changed_fields = {
         key
@@ -2755,6 +2831,9 @@ def create_plan(
         for key in set(left) | set(right)
         if str(left.get(key)) != str(right.get(key))
     }
+    if base.pve_host_mapping != target.pve_host_mapping:
+        if PVE_HOST_MAPPING_FIELD not in fields:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
     unsupported = {
         key
         for key in changed_fields
@@ -2797,6 +2876,7 @@ def validate_plan(
     role_values: Mapping[str, RoleSnapshot],
     capability_rules: Mapping[str, CapabilityRule],
     schema: ConfigSchema = DEFAULT_SCHEMA,
+    pve_host_mapping: Mapping[str,str] | None = None,
 ) -> None:
     if current_revision != plan.base_revision:
         raise _error("CONFIG_PLAN_STALE")
@@ -2824,6 +2904,7 @@ def validate_plan(
         "environment": plan.environment,
         "source": source.to_mapping(),
         "values": dict(sorted(normalized.items())),
+        **({"pve_host_mapping":normalize_pve_host_mapping(pve_host_mapping,normalized)} if pve_host_mapping is not None else {}),
         "role_values": {
             key: value.to_mapping() for key, value in sorted(snapshots.items())
         },
@@ -3022,6 +3103,9 @@ def build_compose_render(
     role_values: Mapping[str, RoleSnapshot] | None = None,
     role_expectations: Mapping[str, RoleSnapshot] | None = None,
 ) -> RenderedConfiguration:
+    mapping_values = values.values if isinstance(values,(ConfigRevision,ConfigDraft)) else values
+    mapping = normalize_pve_host_mapping(getattr(values,"pve_host_mapping",None),mapping_values)
+    compose_text = _pve_mapping_compose(compose_text,mapping)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
@@ -3045,6 +3129,7 @@ def build_compose_render(
         parse_env(env_text, schema=schema),
         project_directory=render_source.version_root if render_source is not None else None,
     )
+    validate_pve_host_projection(rendered,mapping)
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,

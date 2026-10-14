@@ -953,6 +953,16 @@ def validate_container(row, *, role, project, service, rendered, image, cid):
                      for item in row['Mounts']}
     if actual_mounts != expected_mounts:
         fail('LEGACY_OBJECT_CONFIG_INVALID')
+    expected_hosts = service.get('extra_hosts') or {}
+    if isinstance(expected_hosts, list):
+        expected_hosts = dict(entry.split('=', 1) if '=' in entry else entry.split(':', 1)
+                              for entry in expected_hosts)
+    actual_hosts = row.get('HostConfig', {}).get('ExtraHosts') or []
+    if (not isinstance(expected_hosts, Mapping) or not isinstance(actual_hosts, list)
+            or any(not isinstance(entry, str) or ':' not in entry for entry in actual_hosts)
+            or len(actual_hosts) != len(expected_hosts)
+            or dict(entry.split(':', 1) for entry in actual_hosts) != expected_hosts):
+        fail('PVE_HOST_MAPPING_READBACK_INVALID')
     expected_ports = {}
     for item in service.get('ports', []):
         key = str(item['target']) + '/' + item.get('protocol', 'tcp')
@@ -1054,7 +1064,7 @@ def resolve_config(app, plan, context, high):
         target = prepared if values == dict(prepared.values) else ConfigRevision.from_values(
             'legacy-location-' + plan.operation_id, prepared.environment, prepared.source, values,
             parent_revision=prepared.revision, role_values=prepared.role_values,
-            capability_rules=prepared.capability_rules)
+            capability_rules=prepared.capability_rules, pve_host_mapping=prepared.pve_host_mapping)
         enabled = parse_env(before_env.decode('utf-8'))[CONTROLLED_CAPABILITY_KEY] == 'true'
         class PreparedCapability:
             def resolve(self, **request):
