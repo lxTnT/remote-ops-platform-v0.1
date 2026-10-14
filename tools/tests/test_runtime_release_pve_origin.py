@@ -17,7 +17,7 @@ from test_runtime_release_pve_mapping import MAPPING
 
 
 class NativeDaemon:
-    def __init__(self,fixture):
+    def __init__(self,fixture,all_roles=False):
         self.fixture=fixture
         self.root=fixture.target
         self.rows={}
@@ -30,7 +30,9 @@ class NativeDaemon:
             control_script=self.root/'scripts/proxmox-refresh-control.sh')
         self.adapter._control=self.control
         self.adapter.up=self.up
-        for role in config.PVE_HOST_MAPPING_ROLES:self.create(role,start=role!='proxmox-refresh-worker')
+        self.image_config={'Cmd':['synthetic-default']}
+        for role in (config.RUNTIME_ROLE_NAMES if all_roles else config.PVE_HOST_MAPPING_ROLES):
+            self.create(role,start=role!='proxmox-refresh-worker')
         spec=importlib.util.spec_from_file_location('original_fixture_env',self.root/'scripts/proxmox-refresh-env.py')
         self.original_env=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.original_env)
@@ -44,7 +46,7 @@ class NativeDaemon:
         service=rendered['services'][role]
         self.serial+=1
         cid=format(self.serial,'064x')
-        entrypoint,command=config.effective_container_commands(service,{})
+        entrypoint,command=config.effective_container_commands(service,self.image_config)
         mounts=[]
         for value in service.get('volumes',[]):
             name=rendered['volumes'][value['source']]['name'] if value['type']=='volume' else value['source']
@@ -99,10 +101,13 @@ class NativeDaemon:
             return ActionOutcome('PASS','DISABLE_DRAIN_CONFIRMED',fields={'RESULT':'PASS',
                 'FENCE_STATE':'CONFIRMED_FALSE','DRAIN_STATE':'CONFIRMED','RESIDUAL_PRESENT':'false'})
         assert action=='enable'
+        previous=self.rows['proxmox-refresh-worker']
+        already_enabled=(previous['State']['Running'] is True and any(
+            value==config.CONTROLLED_CAPABILITY_KEY+'=true' for value in previous['Config']['Env']))
         raw=(self.root/'.env').read_bytes()
         atomic_write(self.root/'.env',self.original_env.enabled_bytes(raw),expected=raw)
         self.db_enabled=True
-        self.create('proxmox-refresh-worker',start=True)
+        if not already_enabled:self.create('proxmox-refresh-worker',start=True)
         return ActionOutcome('PASS','ENABLE_CONFIRMED',fields={'RESULT':'PASS','FENCE_STATE':'CONFIRMED_TRUE'})
 
     def up(self,services,*,root,project):
@@ -121,10 +126,13 @@ class NativeDaemon:
         if args[:2]==['docker','inspect']:
             return canonical_bytes([next(row for row in self.rows.values() if row['Id']==args[2])])
         if args[:3]==['docker','image','inspect']:
-            return canonical_bytes([{'Id':self.images[args[3]],'Config':{}}])
+            return canonical_bytes([{'Id':self.images[args[3]],'Config':self.image_config}])
         if args[:3]==['docker','network','inspect']:
             return canonical_bytes([{'Name':args[3],'Id':sha256(args[3].encode())}])
         if args[:2]==['docker','exec']:
+            if args[3]=='sh':return b'synthetic_db\tsynthetic_server\n1\n'
+            if 'CONFIRMED_FALSE_IDLE' in args[6]:
+                return b'CONFIRMED_FALSE_IDLE' if not self.db_enabled else b'BLOCKED'
             assert 'drain_snapshot' in args[6] and 'commit()' not in args[6]
             return b'CONFIRMED_TRUE\tBLOCKED' if self.db_enabled else b'CONFIRMED_FALSE\tCONFIRMED'
         assert args[:2]==['docker','compose'] and args[-1]=='proxmox-refresh-worker' and '--no-start' in args and '--no-deps' in args

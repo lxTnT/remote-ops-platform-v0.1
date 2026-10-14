@@ -65,6 +65,8 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--output", required=True)
     apply = config.add_parser("apply")
     apply.add_argument("--plan", required=True)
+    continuation = config.add_parser('continue')
+    continuation.add_argument('--approval', required=True)
     reconcile = config.add_parser("reconcile")
     reconcile.add_argument(
         "--action-choice", choices=["adopt", "restore"], required=True

@@ -78,6 +78,7 @@ _COMMANDS = {
     "config prepare",
     "config plan",
     "config apply",
+    "config continue",
     "config reconcile",
     "deploy plan",
     "deploy apply",
@@ -2458,6 +2459,11 @@ class RuntimeApplication:
         command = request.get("command")
         if command not in _COMMANDS:
             _fail("COMMAND_INVALID")
+        if command == 'config continue':
+            self._ensure_runtime()
+            from .config_continuation import ConfigContinuation
+            approval=read_private_json(_trusted_file(Path(str(request['approval']))))
+            return _redact_projection(ConfigContinuation(self,approval).run().as_dict())
         if command == "status":
             return self.status()
         if command == "logs":
