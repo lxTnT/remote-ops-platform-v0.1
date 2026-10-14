@@ -828,32 +828,10 @@ class RuntimeApplication:
                 return None
             revision = self.store.read_revision(current.revision)
             if revision.pve_host_mapping is None:
-                # A committed mapping removal must still reconstruct the
-                # ordinary config observer. Follow its explicit owner link;
-                # never discover a continuation by scanning old journals.
-                owner_path = self.registry_root / 'owner/current.json'
-                if not owner_path.exists():
-                    return None
                 try:
-                    owner = read_private_json(_trusted_file(owner_path))
-                    operation_id = str(uuid.UUID(owner['operation_id']))
-                    context = read_private_json(_trusted_file(
-                        self.registry_root / 'journal' / (operation_id+'.json')))
-                    if context.get('kind') != 'config':
+                    plan = self._committed_config_origin(adapter, revision)
+                    if plan is None:
                         return None
-                    plan = OperationPlan.from_value(context['plan'])
-                    if (context.get('status') != 'COMMITTED' or context.get('effect_completed') is not True
-                            or context.get('operation_id') != operation_id or plan.operation_id != operation_id
-                            or plan.target_revision != current.revision
-                            or revision.source.source_commit != plan.source_commit
-                            or revision.source.version_root != plan.version_root
-                            or owner.get('producer') != 'config_apply' or owner.get('completed') is not True
-                            or owner.get('trusted') is not True or owner.get('accepted') is not True
-                            or owner.get('config_revision') != current.revision
-                            or owner.get('source_commit') != plan.source_commit
-                            or owner.get('version_root') != plan.version_root
-                            or owner.get('raw_sha256') != sha256(read_ordinary(adapter.root/'.env', private=True))):
-                        _fail('CONFIG_CONTROL_SCOPE_INVALID')
                 except (OSError, ReleaseError, KeyError, ValueError, TypeError):
                     return ControlObservation(None, None, None, None, True)
             else:
@@ -950,6 +928,100 @@ class RuntimeApplication:
         except (OSError, ReleaseError, KeyError, ValueError, TypeError):
             adapter.last_observation_evidence = {'reason': 'CONFIG_CONTROL_OBSERVATION_UNKNOWN'}
             return unknown
+
+    def _config_origin_path(self, revision):
+        return self.registry_root / 'config-origins' / (revision.revision+'.json')
+
+    def _committed_config_origin(self, adapter, revision):
+        """Stable config authority plus separately advancing control authority."""
+        path = self._config_origin_path(revision)
+        owner_path = self.registry_root / 'owner/current.json'
+        if not path.exists():
+            # Historical deployments have no new config-origin record. A
+            # normal config/control owner must never fall back after losing it.
+            if owner_path.exists():
+                owner = read_private_json(_trusted_file(owner_path))
+                if owner.get('producer') in {'control_complete', 'owner_restore'}:
+                    _fail('CONFIG_ORIGIN_MISSING')
+                if owner.get('producer') == 'config_apply':
+                    operation = str(uuid.UUID(owner['operation_id']))
+                    context = read_private_json(_trusted_file(self.registry_root/'journal'/(operation+'.json')))
+                    if context.get('kind') == 'config':
+                        _fail('CONFIG_ORIGIN_MISSING')
+                    historical = context.get('plan', {})
+                    if (context.get('kind') != 'deploy' or historical.get('target_revision') != revision.revision
+                            or historical.get('source_commit') != revision.source.source_commit
+                            or historical.get('version_root') != revision.source.version_root):
+                        _fail('CONFIG_ORIGIN_MISSING')
+                elif owner.get('producer') != 'initial_import':
+                    _fail('CONFIG_ORIGIN_MISSING')
+            return None
+        _trusted_directory(path.parent)
+        origin = read_private_json(_trusted_file(path))
+        operation = str(uuid.UUID(origin['operation_id']))
+        context = read_private_json(_trusted_file(self.registry_root/'journal'/(operation+'.json')))
+        plan = OperationPlan.from_value(context['plan'])
+        effects = read_ordinary(_trusted_file(self.registry_root/'journal'/operation/'effects.json'), private=True)
+        if (origin.get('version') != 1 or origin.get('environment') != self.environment
+                or origin.get('revision') != revision.revision or origin.get('revision_fingerprint') != revision.fingerprint
+                or origin.get('source_commit') != revision.source.source_commit
+                or origin.get('version_root') != revision.source.version_root or origin.get('project') != adapter.project
+                or origin.get('plan_sha256') != sha256(canonical_bytes(plan.as_dict()))
+                or origin.get('effects_sha256') != sha256(effects)
+                or context.get('operation_id') != operation or plan.operation_id != operation
+                or context.get('status') != 'COMMITTED' or context.get('effect_completed') is not True
+                or plan.kind != 'config' or plan.target_revision != revision.revision
+                or plan.environment != self.environment or plan.project != adapter.project
+                or plan.source_commit != revision.source.source_commit
+                or plan.version_root != revision.source.version_root or Path(plan.version_root) != adapter.root):
+            _fail('CONFIG_ORIGIN_INVALID')
+        effect = json.loads(effects)
+        if (effect.get('operation_id') != operation or effect.get('target_revision') != revision.revision
+                or effect.get('source_commit') != plan.source_commit or effect.get('version_root') != plan.version_root
+                or effect.get('status') != 'EFFECTS_CONFIRMED'):
+            _fail('CONFIG_ORIGIN_INVALID')
+        owner = read_private_json(_trusted_file(owner_path))
+        owner_operation = str(uuid.UUID(owner['operation_id']))
+        owner_raw = bytes.fromhex(owner['raw_hex'])
+        current_raw = read_ordinary(_trusted_file(adapter.root/'.env'), private=True)
+        historical_values = parse_env(owner_raw.decode('utf-8'))
+        current_values = parse_env(current_raw.decode('utf-8'))
+        historical_capability = historical_values.pop(CONTROLLED_CAPABILITY_KEY, None)
+        current_capability = current_values.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if (owner.get('trusted') is not True or owner.get('completed') is not True or owner.get('accepted') is not True
+                or owner.get('owner_uid') != 0 or owner.get('key') != CONTROLLED_CAPABILITY_KEY
+                or owner.get('config_revision') != revision.revision or owner.get('source_commit') != plan.source_commit
+                or owner.get('version_root') != plan.version_root or owner.get('raw_sha256') != sha256(owner_raw)
+                or historical_capability not in {'true', 'false'} or current_capability not in {'true', 'false'}
+                or owner.get('value') is not (historical_capability == 'true')
+                or historical_values != dict(revision.values) or current_values != dict(revision.values)):
+            _fail('CONFIG_CONTROL_OWNER_INVALID')
+        producer = owner.get('producer')
+        if producer == 'config_apply':
+            if owner_operation != operation:
+                _fail('CONFIG_CONTROL_OWNER_INVALID')
+        elif producer in {'control_complete', 'owner_restore'}:
+            control = read_private_json(_trusted_file(self.registry_root/'journal'/(owner_operation+'.json')))
+            if (control.get('operation_id') != owner_operation or control.get('environment') != self.environment
+                    or control.get('project') != adapter.project or control.get('config_revision') != revision.revision
+                    or control.get('source_commit') != plan.source_commit or control.get('version_root') != plan.version_root):
+                _fail('CONFIG_CONTROL_OWNER_INVALID')
+            if producer == 'control_complete':
+                expected = 'ENABLE_CONFIRMED' if control.get('action') == 'enable' else 'DISABLE_DRAIN_CONFIRMED'
+                if (control.get('kind') != 'pve' or control.get('action') not in {'enable', 'disable'}
+                        or control.get('status') not in {'PASS', 'FINALIZATION_PENDING'}
+                        or control.get('revision_fingerprint') != revision.fingerprint
+                        or control.get('control_code') != expected or control.get('control_receipt', {}).get('RESULT') != 'PASS'
+                        or control.get('target_env_sha256') != sha256(owner_raw)
+                        or control.get('target_env_hex') != owner_raw.hex()):
+                    _fail('CONFIG_CONTROL_OWNER_INVALID')
+            elif (control.get('kind') != 'owner' or control.get('operation') != 'owner-restore'
+                    or control.get('status') != 'COMMITTED' or control.get('owner_published') is not True
+                    or control.get('target_sha256') != sha256(owner_raw) or control.get('target_raw_hex') != owner_raw.hex()):
+                _fail('CONFIG_CONTROL_OWNER_INVALID')
+        else:
+            _fail('CONFIG_CONTROL_OWNER_INVALID')
+        return plan
 
     def _legacy_admission_reader(self, fields: Mapping[str, str]) -> bool | None:
         if fields.get("RESULT") != "PASS" or fields.get("CODE") != "STATUS_OK":
@@ -3072,6 +3144,20 @@ class RuntimeApplication:
                 return ActionOutcome("UNKNOWN", "EFFECT_RECEIPT_MISMATCH")
         else:
             atomic_write(receipt_path, receipt_raw, mode=0o600, replace=False)
+        if plan.kind == 'config':
+            origin_path = self._config_origin_path(revision)
+            origin_path.parent.mkdir(mode=0o700, exist_ok=True)
+            _trusted_directory(origin_path.parent)
+            origin = {'version': 1, 'environment': self.environment, 'revision': revision.revision,
+                'revision_fingerprint': revision.fingerprint, 'source_commit': plan.source_commit,
+                'version_root': plan.version_root, 'project': plan.project, 'operation_id': plan.operation_id,
+                'plan_sha256': sha256(canonical_bytes(plan.as_dict())), 'effects_sha256': sha256(receipt_raw)}
+            raw = canonical_bytes(origin)
+            if origin_path.exists():
+                if read_ordinary(_trusted_file(origin_path), private=True) != raw:
+                    return ActionOutcome('UNKNOWN', 'CONFIG_ORIGIN_CONFLICT')
+            else:
+                atomic_write(origin_path, raw, mode=0o600, replace=False)
         return ActionOutcome(
             "PASS", "EFFECTS_CONFIRMED", fields={"effect_completed": True}
         )
@@ -3173,6 +3259,8 @@ class RuntimeApplication:
         if root != self.version_root or self._project_for_revision(revision) != self.engine.project:
             _fail('CONTROL_SOURCE_IDENTITY_INVALID')
         self._validate_target_layout(revision, root)
+        from types import SimpleNamespace
+        self._committed_config_origin(SimpleNamespace(root=root, project=self.engine.project), revision)
         return {'version_root': str(root), 'source_commit': revision.source.source_commit,
                 'config_revision': current.revision, 'revision_fingerprint': revision.fingerprint}
 

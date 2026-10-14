@@ -12,8 +12,8 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 sys.path.insert(0, str(Path(__file__).parent))
 from runtime_release import legacy
 from runtime_release.config import SourceIdentity, validate_pve_host_projection
-from runtime_release.core import canonical_bytes, sha256
-from runtime_release.operations import ActionOutcome, OperationEngine, SubprocessActionAdapter
+from runtime_release.core import canonical_bytes
+from runtime_release.operations import ActionOutcome, OperationEngine
 import test_runtime_release_pve_mapping as mapping_fixture
 MAPPING = mapping_fixture.MAPPING
 
@@ -149,22 +149,8 @@ class NativePveConfigTests(unittest.TestCase):
                     patch.object(legacy.MigrationRuntime,'rendered',lambda external:rendered), \
                     patch.object(legacy.LegacyRuntimeReader,'run',daemon):
                 result = engine.apply(plan)
-                if result.status == 'COMMITTED' and target is None:
-                    fixture.app.store.current = lambda:SimpleNamespace(revision='r2')
-                    owner = fixture.app.registry_root/'owner/current.json'
-                    owner.parent.mkdir(parents=True)
-                    owner.write_bytes(canonical_bytes({'operation_id':plan.operation_id,
-                        'producer':'config_apply','completed':True,'trusted':True,'accepted':True,
-                        'config_revision':'r2','source_commit':plan.source_commit,'version_root':str(root),
-                        'raw_sha256':sha256(fixture.read(root/'.env'))}))
-                    owner.chmod(0o600)
-                    rebuilt = SubprocessActionAdapter(root=root,project='synthetic',
-                        control_script=root/'scripts/control',scoped_on_observer=fixture.app._observe_rc5_on)
-                    rebuilt._control = fixture.adapter._control
-                    observed = rebuilt.observe()
-                    self.assertFalse(observed.db_enabled)
-                    self.assertTrue(observed.env_enabled)
-                    self.assertEqual(observed.worker_state,'STOPPED')
+                # Durable source/control ownership lifecycle is exercised by
+                # the public origin fixture using the real completion writers.
             self.assertTrue(fixture.enabled)
             return result, trace, rows, fixture
 
