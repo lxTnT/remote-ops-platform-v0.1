@@ -60,6 +60,7 @@ _RUNTIME_RELEASE_FILES = tuple(
         "layout",
         "material",
         "config",
+        "config_continuation",
         "locks",
         "owner",
         "operations",
