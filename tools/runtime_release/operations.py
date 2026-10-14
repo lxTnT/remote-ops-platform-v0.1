@@ -506,6 +506,10 @@ class ActionAdapter(Protocol):
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
 
+    def config_worker_snapshot(self, plan: 'OperationPlan', low: HeldLock) -> Mapping[str, Any]: ...
+
+    def stage_config_worker(self, plan: 'OperationPlan', intent: Mapping[str, Any], low: HeldLock) -> ActionOutcome: ...
+
     def validate_deployment(self, plan: 'OperationPlan', phase: str) -> ActionOutcome: ...
 
 
@@ -644,6 +648,17 @@ class FakeActionAdapter(FakeControlAdapter):
         self.logs_calls.append(result)
         return []
 
+    def config_worker_snapshot(self, plan, low):
+        low.assert_valid()
+        self.calls.append('config_worker_snapshot')
+        return {'synthetic': True}
+
+    def stage_config_worker(self, plan, intent, low):
+        low.assert_valid()
+        self.calls.append('stage_config_worker')
+        self.worker_state = 'STOPPED'
+        return ActionOutcome('PASS', 'CONFIG_WORKER_STAGED_STOPPED')
+
 
     def validate_deployment(self, plan: OperationPlan, phase: str) -> ActionOutcome:
         self.calls.append('validate_' + phase)
@@ -665,11 +680,13 @@ class SubprocessActionAdapter:
         control_script: str | os.PathLike[str],
         docker: str = "docker",
         host_path: Sequence[str] | None = None,
+        scoped_on_observer: Callable[[Any], ControlObservation | None] | None = None,
     ):
         self.root = Path(root).resolve()
         self.project = project
         self.control_script = Path(control_script).resolve()
         self.docker = docker
+        self.scoped_on_observer = scoped_on_observer
         self.host_path = tuple(
             host_path
             or (
@@ -747,9 +764,17 @@ class SubprocessActionAdapter:
             "CONTROL_COMMAND_FAILED" if completed.returncode != 0 else "",
             fields,
         )
+        sink = getattr(self, 'control_receipt_sink', None)
+        if sink is not None and action == 'enable':
+            sink(action, journal_path, outcome, sha256((completed.stdout or '').encode('utf-8')))
         return outcome
 
     def observe(self) -> ControlObservation:
+        observer = getattr(self, 'scoped_on_observer', None)
+        if observer is not None:
+            scoped = observer(self)
+            if scoped is not None:
+                return scoped
         outcome = self._control("observation", reason="STATUS")
         if outcome.status != "PASS":
             return ControlObservation(None, None, None, None, True)
@@ -798,6 +823,14 @@ class SubprocessActionAdapter:
     def read_admission(self) -> bool | None:
         """Return only an admission observation supplied by the control path."""
         return self.observe().admission
+
+    def config_worker_snapshot(self, plan, low):
+        from .legacy import MigrationRuntime
+        return MigrationRuntime(self, plan, self.root).config_worker_snapshot(low)
+
+    def stage_config_worker(self, plan, intent, low):
+        from .legacy import MigrationRuntime
+        return MigrationRuntime(self, plan, self.root).stage_config_worker(intent, low)
 
     def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
         if not services or any(
@@ -926,10 +959,6 @@ class SubprocessActionAdapter:
                         or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_SCHEMA_UNVERIFIED')
             if phase == 'after':
-                template = ('{"id":"{{.Id}}","image":"{{.Image}}","state":"{{.State.Status}}",'
-                            '"health":"{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",'
-                            '"project":"{{index .Config.Labels "com.docker.compose.project"}}",'
-                            '"service":"{{index .Config.Labels "com.docker.compose.service"}}"}')
                 for service in RUNTIME_ROLE_NAMES:
                     if service == 'proxmox-refresh-worker':
                         continue
@@ -942,25 +971,44 @@ class SubprocessActionAdapter:
                     rows = ids.stdout.splitlines()
                     if ids.returncode != 0 or len(rows) != 1 or not re.fullmatch(r'[0-9a-f]{64}', rows[0]):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    inspect = subprocess.run([self.docker, 'inspect', '--format', template, rows[0]],
-                        env=self._env(), capture_output=True, text=True, timeout=20)
-                    state = json.loads(inspect.stdout)
                     image = rendered['services'][service]['image']
-                    if (inspect.returncode != 0 or state['id'] != rows[0] or state['image'] != expected_images.get(image)
-                            or state['state'] != 'running'
-                            or state['health'] != ('healthy' if rendered['services'][service].get('healthcheck') else 'none')
-                            or state['project'] != plan.project or state['service'] != service):
-                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    from .config import effective_container_commands
                     raw_object = subprocess.run([self.docker, 'inspect', rows[0]], env=self._env(),
                                                 capture_output=True, text=True, timeout=20)
+                    if raw_object.returncode != 0:
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    object_rows = json.loads(raw_object.stdout)
+                    if (not isinstance(object_rows, list) or len(object_rows) != 1
+                            or not isinstance(object_rows[0], Mapping)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    obj = object_rows[0]
+                    state = obj.get('State')
+                    config = obj.get('Config')
+                    if (not isinstance(state, Mapping) or not isinstance(config, Mapping)
+                            or not isinstance(config.get('Labels'), Mapping)
+                            or not isinstance(state.get('Status'), str)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    health = state.get('Health')
+                    if health is not None and (not isinstance(health, Mapping)
+                            or not isinstance(health.get('Status'), str)):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    labels = config['Labels']
+                    if (obj.get('Id') != rows[0] or obj.get('Image') != expected_images.get(image)
+                            or state['Status'] != 'running'
+                            or (health['Status'] if health is not None else 'none') != (
+                                'healthy' if rendered['services'][service].get('healthcheck') else 'none')
+                            or labels.get('com.docker.compose.project') != plan.project
+                            or labels.get('com.docker.compose.service') != service):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    from .config import effective_container_commands
                     raw_image = subprocess.run([self.docker, 'image', 'inspect', image], env=self._env(),
                                                capture_output=True, text=True, timeout=20)
-                    if raw_object.returncode != 0 or raw_image.returncode != 0:
+                    if raw_image.returncode != 0:
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
-                    object_rows, image_rows = json.loads(raw_object.stdout), json.loads(raw_image.stdout)
-                    if (len(object_rows) != 1 or len(image_rows) != 1
-                            or object_rows[0]['Id'] != rows[0] or image_rows[0]['Id'] != expected_images[image]):
+                    image_rows = json.loads(raw_image.stdout)
+                    if (not isinstance(image_rows, list) or len(image_rows) != 1
+                            or not isinstance(image_rows[0], Mapping)
+                            or image_rows[0].get('Id') != expected_images[image]
+                            or not isinstance(image_rows[0].get('Config'), Mapping)):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
                     ep, cmd = effective_container_commands(rendered['services'][service], image_rows[0].get('Config') or {})
                     if (object_rows[0]['Config'].get('Entrypoint') != ep
@@ -1470,6 +1518,7 @@ class OperationEngine:
                     self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
                     return self._result(context)
             if plan.kind == "config":
+                self._bind_target(context)
                 self._apply_config(context, high)
             elif plan.kind == "deploy":
                 if plan.metadata.get('profile') == 'legacy-migrate':
@@ -1517,7 +1566,7 @@ class OperationEngine:
             return self.owner_controller.resume(operation_id, parent_lock=high)
         if context.get('kind') == 'pve':
             return self._resume_control(context, high)
-        if context.get('kind') == 'deploy' and context.get('observation_target'):
+        if context.get('kind') in {'deploy', 'config'} and context.get('observation_target'):
             try:
                 self._bind_target(context)
             except (ReleaseError, OSError, ValueError):
@@ -1808,6 +1857,17 @@ class OperationEngine:
         context["phase"] = "QUIESCED"
         context["admission_before"] = admission_before
         self._write_journal(context)
+        stage_off_worker = (admission_before is False
+            and 'proxmox-refresh-worker' in plan.services
+            and (plan.metadata.get('base_pve_host_mapping') is not None
+                 or plan.metadata.get('target_pve_host_mapping') is not None))
+        if stage_off_worker:
+            try:
+                with high.control(self.control_lock_path) as low:
+                    context['config_worker_before'] = self.adapter.config_worker_snapshot(plan, low)
+                self._write_journal(context)
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError, AttributeError):
+                return self._unknown(context, 'CONFIG_WORKER_SNAPSHOT_UNKNOWN')
         if self.file_publisher is not None and requires_file_io:
             context["resume_action"] = "files_publish"
             self._write_journal(context)
@@ -1849,6 +1909,19 @@ class OperationEngine:
                 )
         context["phase"] = "SERVICES_APPLIED"
         self._write_journal(context)
+        if stage_off_worker:
+            context['config_worker_stage_intent'] = context['config_worker_before']
+            self._write_journal(context)
+            try:
+                with high.control(self.control_lock_path) as low:
+                    result = _outcome(self.adapter.stage_config_worker(
+                        plan, context['config_worker_before'], low))
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError, AttributeError):
+                return self._unknown(context, 'CONFIG_WORKER_STAGE_UNKNOWN')
+            if result.status != 'PASS' or result.code != 'CONFIG_WORKER_STAGED_STOPPED':
+                return self._record_outcome(context, result, 'UNKNOWN')
+            context['config_worker_staged'] = dict(result.fields)
+            self._write_journal(context)
         if "pve" not in plan.need_drain:
             context["pve_effect"] = "UNCHANGED_NO_DRAIN"
         elif admission_before:
@@ -2281,6 +2354,13 @@ class OperationEngine:
                 _raise("OPERATION_IN_PROGRESS")
             if operation_id in allowed_ids:
                 continue
+            if payload.get('status')=='FAILED' and operation_id=='bbe2ff2f-86f1-4e39-9cb9-ab36903051a3':
+                try:
+                    from .config_continuation import completed_link
+                    linked=completed_link(self.journal_dir,read_ordinary(path,private=True))
+                except (ReleaseError,OSError,KeyError,ValueError,TypeError):
+                    linked=False
+                if linked:continue
             if payload.get('status') == 'UNKNOWN':
                 # The link is stored beneath this exact old operation id.  We
                 # never discover a child by scanning ambient journals.

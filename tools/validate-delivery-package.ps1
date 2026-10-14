@@ -248,6 +248,7 @@ function Assert-FlatV2Package {
         'scripts/runtime_release/layout.py',
         'scripts/runtime_release/material.py',
         'scripts/runtime_release/config.py',
+        'scripts/runtime_release/config_continuation.py',
         'scripts/runtime_release/locks.py',
         'scripts/runtime_release/owner.py',
         'scripts/runtime_release/operations.py',

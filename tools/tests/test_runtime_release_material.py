@@ -185,12 +185,63 @@ class MaterialTests(unittest.TestCase):
             "scripts/runtime-layout.py",
             "scripts/layout_common.sh",
             "scripts/runtime_release/cli.py",
+            "scripts/runtime_release/config_continuation.py",
             "scripts/app-entrypoint.sh",
             "scripts/guacamole-entrypoint.sh",
         ):
             self.assertTrue((output / relative).is_file(), relative)
         verified = verify_release(output, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
         self.assertEqual(verified.status, "MATERIAL_READY")
+
+    def test_packaged_continuation_source_hash_receiver_and_cli_import(self):
+        target = self.root / 'releases' / 'continuation-closure'
+        with patch('runtime_release.material.fsync_directory'):
+            result = prepare_release(self.native, output_root=target, source_commit=SOURCE,
+                version='v2.0.0-rc.1', source_root=self.source_root, change_notes='notes\n')
+        relative = 'scripts/runtime_release/config_continuation.py'
+        source = self.source_root / 'tools/runtime_release/config_continuation.py'
+        packaged = target / relative
+        self.assertEqual(packaged.read_bytes(), source.read_bytes())
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.assertIn(digest + '  ' + relative, (target / 'MANIFEST-SHA256.txt').read_text())
+        self.assertIn(relative, result.manifest)
+        verify_release(target, expected_source=SOURCE, expected_version='v2.0.0-rc.1')
+        # A fresh isolated interpreter imports exclusively from the produced
+        # package, then exercises the actual parser's new command dependency.
+        code = ('import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);'
+            'from runtime_release.cli import _parser;'
+            'from runtime_release.config_continuation import ConfigContinuation;'
+            'import runtime_release.config_continuation as module;'
+            'assert Path(module.__file__).resolve()==Path(sys.argv[2]).resolve();'
+            'args=_parser().parse_args(["config","continue","--approval","/synthetic/approval.json"]);'
+            'assert args.family=="config" and args.action=="continue";print("PACKAGE_CONTINUE_IMPORT_PASS")')
+        completed = subprocess.run([sys.executable, '-I', '-B', '-c', code,
+            str(target/'scripts'), str(packaged)], capture_output=True, text=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), 'PACKAGE_CONTINUE_IMPORT_PASS')
+        original_manifest = (target/'MANIFEST-SHA256.txt').read_bytes()
+        original_payload = packaged.read_bytes()
+        packaged.write_bytes(original_payload + b'\n# changed\n')
+        with self.assertRaises(ReleaseError):
+            verify_release(target, expected_source=SOURCE, expected_version='v2.0.0-rc.1')
+
+        packaged.write_bytes(original_payload)
+        packaged.unlink()
+        (target/'MANIFEST-SHA256.txt').write_bytes(b'\n'.join(line for line in original_manifest.splitlines()
+            if not line.endswith(('  '+relative).encode())) + b'\n')
+        with self.assertRaises(ReleaseError):
+            verify_release(target, expected_source=SOURCE, expected_version='v2.0.0-rc.1')
+
+        if shutil.which('pwsh'):
+            archive = self.root / 'missing-continuation.zip'
+            with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as stream:
+                for path in sorted(target.rglob('*')):
+                    if path.is_file():stream.write(path, path.relative_to(target).as_posix())
+            validator = Path(__file__).parents[2] / 'tools/validate-delivery-package.ps1'
+            received = subprocess.run(['pwsh','-NoLogo','-NoProfile','-File',str(validator),'-ZipPath',str(archive)],
+                capture_output=True,text=True,encoding='utf-8',errors='replace',check=False)
+            self.assertNotEqual(received.returncode,0)
+            self.assertIn(relative, received.stdout + received.stderr)
 
     def test_native_unknown_and_wrong_source_are_fail_closed(self):
         unknown = json.loads((self.native / "result.json").read_text())
@@ -227,6 +278,7 @@ class MaterialTests(unittest.TestCase):
     def test_fixed_runtime_closure_missing_entry_is_rejected(self):
         for relative in (
             "tools/runtime_release/cli.py",
+            "tools/runtime_release/config_continuation.py",
             "deploy/p2-003/scripts/layout_common.sh",
             "deploy/p2-003/scripts/guacamole-entrypoint.sh",
         ):

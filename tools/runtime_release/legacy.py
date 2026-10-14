@@ -40,6 +40,11 @@ MIGRATION_ROLES = (*DATA_ROLES, *WRITERS, 'proxmox-refresh-worker')
 # operation.  It is not a second migration protocol and must never be used to
 # turn an arbitrary pending journal into a new target.
 SUPERSESSION_CONTRACT = 'GOV-V2-04K-SUPERSESSION-v1'
+RC5_STOP_ADOPTION_INPUTS = {
+    'call_sha256':'49ce59993dfab7b826f5b2da958766a69fab301b8ce5b74c73c814a62f5ef866',
+    'controller_root':'/var/lib/remote-ops-gov-v2-04k-controllers/3a09fd50af54af1883f94de24131eca349a955f7/source',
+    'closure_sha256':'2c41bf893b2fe17a3163a6bf173e6b9c4d3aba746e2f48d3ec83f8e0072d9b25',
+}
 SUPERSESSION_PHASES = (
     'PREPARED', 'TARGET_BOUND', 'WRITERS_STOPPED', 'WRITERS_REPLACED', 'WORKER_STAGED', 'SERVICES_SWITCHED',
     'TARGET_VERIFIED', 'ACTIVE_SELECTED', 'COMPLETE',
@@ -948,6 +953,16 @@ def validate_container(row, *, role, project, service, rendered, image, cid):
                      for item in row['Mounts']}
     if actual_mounts != expected_mounts:
         fail('LEGACY_OBJECT_CONFIG_INVALID')
+    expected_hosts = service.get('extra_hosts') or {}
+    if isinstance(expected_hosts, list):
+        expected_hosts = dict(entry.split('=', 1) if '=' in entry else entry.split(':', 1)
+                              for entry in expected_hosts)
+    actual_hosts = row.get('HostConfig', {}).get('ExtraHosts') or []
+    if (not isinstance(expected_hosts, Mapping) or not isinstance(actual_hosts, list)
+            or any(not isinstance(entry, str) or ':' not in entry for entry in actual_hosts)
+            or len(actual_hosts) != len(expected_hosts)
+            or dict(entry.split(':', 1) for entry in actual_hosts) != expected_hosts):
+        fail('PVE_HOST_MAPPING_READBACK_INVALID')
     expected_ports = {}
     for item in service.get('ports', []):
         key = str(item['target']) + '/' + item.get('protocol', 'tcp')
@@ -1049,7 +1064,7 @@ def resolve_config(app, plan, context, high):
         target = prepared if values == dict(prepared.values) else ConfigRevision.from_values(
             'legacy-location-' + plan.operation_id, prepared.environment, prepared.source, values,
             parent_revision=prepared.revision, role_values=prepared.role_values,
-            capability_rules=prepared.capability_rules)
+            capability_rules=prepared.capability_rules, pve_host_mapping=prepared.pve_host_mapping)
         enabled = parse_env(before_env.decode('utf-8'))[CONTROLLED_CAPABILITY_KEY] == 'true'
         class PreparedCapability:
             def resolve(self, **request):
@@ -1502,6 +1517,7 @@ class SupersessionMigration:
         external.operation_context = self.context
         external.operation_high = self.engine._held_high
         external.maintenance_window_validator = self._maintenance_window
+        external.supersession_approval = self.approval
         current = self.approval.get('current', {})
         retained = self.approval.get('retained_data', {})
         views = {}
@@ -1987,6 +2003,86 @@ class MigrationRuntime:
                         env_sha256=sha256(read_ordinary(self.root / '.env', private=True)))
         return observed
 
+    def config_worker_snapshot(self, low):
+        """Bind the drained object before publishing an OFF configuration."""
+        self._require_low(low)
+        ids = self._worker_ids()
+        if len(ids) != 1:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        row = self._row(ids[0])
+        if not stopped_state(row):
+            fail('CONFIG_WORKER_NOT_STOPPED')
+        service = dict(self.rendered()['services']['proxmox-refresh-worker'])
+        value = dict(entry.split('=', 1) for entry in row['Config']['Env']).get(CONTROLLED_CAPABILITY_KEY)
+        if value not in {'true', 'false'}:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        service['environment'] = {**service.get('environment', {}), CONTROLLED_CAPABILITY_KEY: value}
+        image = json.loads(self.reader.run(['docker', 'image', 'inspect', service['image']]))[0]
+        expected = {item['image']: item['image_id'] for item in json.loads(read_ordinary(self.root/'offline-images/MANIFEST.json'))}
+        labels = row['Config']['Labels']
+        if (image['Id'] != expected.get(service['image'])
+                or labels.get('org.opencontainers.image.revision') != self.plan.source_commit
+                or labels.get('com.docker.compose.project.working_dir') != str(self.root)
+                or labels.get('com.docker.compose.project.config_files') != str(self.root/'docker-compose.yml')
+                or row['State'].get('OOMKilled') is not False):
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        validate_container(row, role='proxmox-refresh-worker', project=self.plan.project,
+            service=service, rendered=self.rendered(), image=image, cid=ids[0])
+        result = {'object': container_identity(row),
+                  'extra_hosts': row.get('HostConfig', {}).get('ExtraHosts') or []}
+        low.assert_valid()
+        return result
+
+    def stage_config_worker(self, intent, low):
+        """Replace just the bound OFF worker, without starting it."""
+        self._require_low(low)
+        from .owner import ActionOutcome
+        if (self.plan.kind != 'config' or 'proxmox-refresh-worker' not in self.plan.services
+                or (self.plan.metadata.get('base_pve_host_mapping') is None
+                    and self.plan.metadata.get('target_pve_host_mapping') is None)):
+            fail('CONFIG_WORKER_STAGE_SCOPE_INVALID')
+        previous = intent['object']
+        if self._worker_ids() != [previous['id']]:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        row = self._row(previous['id'])
+        if (container_identity(row) != previous or not stopped_state(row)
+                or (row.get('HostConfig', {}).get('ExtraHosts') or []) != intent['extra_hosts']):
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        gate = Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+        from .application import _trusted_directory
+        for parent in (gate.parent.parent, gate.parent):
+            _trusted_directory(parent)
+        if os.path.lexists(gate):
+            fail('CONFIG_WORKER_STAGE_INFLIGHT')
+        api = self._service('api')
+        # The original bounded drain function rolls back its read transaction.
+        # No native mutation proof or control operation is fabricated.
+        code = ('from app.cli import _control_session_factory\n'
+                'from app.proxmox.control import drain_snapshot\n'
+                'import sys\nengine,sessions=_control_session_factory()\n'
+                'try:\n with sessions() as s:\n'
+                '  print("\\t".join(drain_snapshot(s,worker_container_id=sys.argv[1],worker_env_state="STOPPED")))\n'
+                'finally:\n engine.dispose()\n')
+        raw = self.reader.run(['docker', 'exec', api['Id'], '/usr/local/bin/remote-ops-runtime-env',
+            'python', '-c', code, previous['id']], timeout=30)
+        if raw.strip() != b'CONFIRMED_FALSE\tCONFIRMED' or os.path.lexists(gate):
+            fail('CONFIG_WORKER_STAGE_DRAIN_UNKNOWN')
+        low.assert_valid()
+        self.reader.run(['docker', 'compose', '--project-name', self.plan.project,
+            '--project-directory', str(self.root), '--env-file', str(self.root/'.env'),
+            '-f', str(self.root/'docker-compose.yml'), 'up', '--no-start', '--force-recreate',
+            '--no-deps', '--no-build', '--pull', 'never', 'proxmox-refresh-worker'], timeout=120)
+        low.assert_valid()
+        current = self._service('proxmox-refresh-worker')
+        receipt = self._worker_receipt(current, created=True)
+        if (receipt['object']['mounts'] != previous['mounts']
+                or receipt['object']['networks'] != previous['networks']):
+            fail('CONFIG_WORKER_STAGE_BINDINGS_CHANGED')
+        if current['Id'] == previous['id'] or self.reader.run([
+                'docker', 'ps', '-aq', '--no-trunc', '--filter', 'id='+previous['id']]).strip():
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        return ActionOutcome('PASS', 'CONFIG_WORKER_STAGED_STOPPED', fields={'worker_receipt': receipt})
+
     def stop_writers(self, intent):
         from .owner import ActionOutcome
         for role, identity in intent.items():
@@ -2414,6 +2510,64 @@ class MigrationRuntime:
             'restarting': state.get('Restarting', False),
         }
 
+    def _rc5_initial_stop_approval(self, intent, *, admission=False):
+        """Recognize only the already claimed company rc.5 recovery case."""
+        context = getattr(self, 'operation_context', {})
+        approval = getattr(self, 'supersession_approval', {})
+        effect = context.get('supersession_effects', {}).get('supersession-stop-current-writers', {})
+        source = 'a60e446f5d46bad32cf2c326b1da2c3d42fab8c6'
+        root = '/opt/remote-ops-platform/v0.11.0-rc.5'
+        child = '3fc266e8-8a60-435c-b1ec-0833601155d7'
+        if (not isinstance(approval, Mapping)
+                or context.get('operation_id') != child or self.plan.operation_id != child
+                or context.get('kind') != 'deploy'
+                or context.get('supersession_contract') != SUPERSESSION_CONTRACT
+                or context.get('superseded_operation_id') != D122_OPERATION_ID
+                or context.get('approval_sha256') != sha256(canonical_bytes(approval))
+                or context.get('supersession_phase') not in {'TARGET_BOUND', 'WRITERS_STOPPED'}
+                or self.plan.source_commit != source or self.plan.version_root != root
+                or self.plan.metadata.get('profile') != 'legacy-supersession'
+                or self.plan.metadata.get('superseded_operation_id') != D122_OPERATION_ID
+                or self.plan.metadata.get('previous_source_commit') != F2_SOURCE
+                or self.plan.metadata.get('previous_version_root') != F2_VERSION_ROOT
+                or approval.get('contract') != SUPERSESSION_CONTRACT
+                or approval.get('status') != 'APPROVED' or approval.get('approved_by') != 'PM'
+                or approval.get('operation_id') != D122_OPERATION_ID
+                or approval.get('supersession_id') != child
+                or approval.get('environment') != self.plan.environment
+                or approval.get('project') != self.plan.project
+                or approval.get('target', {}).get('source_commit') != source
+                or approval.get('target', {}).get('version_root') != root):
+            return None
+        current = approval.get('current', {})
+        initial = {'objects': current.get('writers'), 'states': current.get('writer_states'),
+                   'version_root': root, 'source_commit': source}
+        if intent != initial or effect.get('intent') != initial:
+            return None
+        if admission and (context.get('supersession_phase') != 'TARGET_BOUND'
+                or effect.get('state') not in {'NOT_ISSUED', 'ISSUED'}
+                or context.get('writers_stopped_receipt') is not None):
+            return None
+        return approval
+
+    @staticmethod
+    def _initial_failed_start_state(row):
+        state = row.get('State') or {}
+        status, running, restarting, pid = (state.get(key) for key in
+                                            ('Status', 'Running', 'Restarting', 'Pid'))
+        if (state.get('Paused') is not False or state.get('OOMKilled') is not False
+                or type(running) is not bool or type(restarting) is not bool
+                or type(pid) is not int or pid < 0):
+            return False
+        if status == 'running':
+            return running and not restarting and pid > 0
+        failed_exit = type(state.get('ExitCode')) is int and state['ExitCode'] == 1
+        if status == 'restarting':
+            return running and restarting and pid == 0 and failed_exit
+        if status == 'exited':
+            return not running and not restarting and pid == 0 and failed_exit
+        return False
+
     def validate_partial_writers(self, intent):
         """Bind all seven current partial application objects before replace."""
         objects = intent.get('objects')
@@ -2421,6 +2575,7 @@ class MigrationRuntime:
         if (not isinstance(objects, Mapping) or set(objects) != set(WRITERS)
                 or not isinstance(states, Mapping) or set(states) != set(WRITERS)):
             fail('SUPERSESSION_WRITER_BINDING_INVALID')
+        approval = self._rc5_initial_stop_approval(intent, admission=True)
         observed = {}
         for role in WRITERS:
             expected = objects[role]
@@ -2428,94 +2583,333 @@ class MigrationRuntime:
             if not isinstance(expected, Mapping) or not isinstance(expected_state, Mapping):
                 fail('SUPERSESSION_WRITER_BINDING_INVALID')
             row = self._service(role)
-            if container_identity(row) != expected or self._writer_state(row) != dict(expected_state):
+            failed_start = approval is not None and role in D122_STARTUP_FAILURE_ROLES
+            if (container_identity(row) != expected
+                    or (not self._initial_failed_start_state(row) if failed_start
+                        else self._writer_state(row) != dict(expected_state))):
                 fail('SUPERSESSION_WRITER_STATE_CHANGED')
             observed[role] = {'object': container_identity(row), 'state': self._writer_state(row)}
+        if approval is not None:
+            # Both the pre-issue gate and the action entry repeat the real
+            # fixed-image/script/log/idle proof; the approval remains history.
+            self.validate_startup_failure_evidence(approval['startup_boundary'], require_stopped=False)
         return observed
+
+    def _normal_stop_signal(self, row):
+        images = json.loads(self.reader.run(['docker', 'image', 'inspect', row['Image']]))
+        if len(images) != 1 or images[0].get('Id') != row['Image']:
+            fail('SUPERSESSION_STOP_SIGNAL_INVALID')
+        def number(value):
+            if value in (None, '', 'SIGTERM', 'TERM', '15', 15):
+                return 15
+            if value in ('SIGQUIT', 'QUIT', '3', 3):
+                return 3
+            fail('SUPERSESSION_STOP_SIGNAL_INVALID')
+        image_signal = number(images[0].get('Config', {}).get('StopSignal'))
+        container_signal = number(row.get('Config', {}).get('StopSignal'))
+        if container_signal != image_signal:
+            fail('SUPERSESSION_STOP_SIGNAL_INVALID')
+        return container_signal
+
+    def _stop_proof_directory(self):
+        from .application import _trusted_directory
+        directory = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted_directory(directory)
+        if os.name == 'posix' and stat.S_IMODE(directory.stat().st_mode) != 0o700:
+            fail('SUPERSESSION_WRITER_STOP_RECEIPT_DRIFT')
+        return directory
+
+    @staticmethod
+    def _stop_file_reference(path):
+        from .core import file_identity
+        return {'path':str(path), 'sha256':sha256(read_ordinary(path,private=True)),
+                'bytes':path.stat().st_size, 'identity':file_identity(path.lstat())}
+
+    @staticmethod
+    def _stop_read_reference(reference, *, private=True):
+        from .application import _trusted_file
+        path = _trusted_file(Path(reference['path']))
+        raw = read_ordinary(path,private=private,expected_identity=reference['identity'])
+        if sha256(raw) != reference['sha256'] or len(raw) != reference['bytes']:
+            fail('SUPERSESSION_WRITER_STOP_RECEIPT_DRIFT')
+        return raw
+
+    def _normal_stop_event_receipt(self, role, intent, capture):
+        try:
+            row = self._service(role)
+            cid = intent['objects'][role]['id']
+            if (container_identity(row) != intent['objects'][role] or not stopped_state(row)
+                    or row['State'].get('OOMKilled') is not False
+                    or capture['operation_id'] != self.plan.operation_id
+                    or capture['intent_sha256'] != sha256(canonical_bytes(intent))
+                    or capture.get('complete_raw') is not True
+                    or capture['signal'] != self._normal_stop_signal(row)):
+                return None
+            raw = self._stop_read_reference(capture['raw'])
+            command = json.loads(self._stop_read_reference(capture['command_return']))
+            if (command.get('returncode') != 0 or command.get('operation_id') != self.plan.operation_id
+                    or command.get('intent_sha256') != capture['intent_sha256']
+                    or command.get('started_at') != capture['started_at']
+                    or command.get('finished_at') != capture['finished_at']
+                    or command.get('argv', [])[:4] != ['docker','stop','--time','60']
+                    or cid not in command['argv'][4:]):
+                return None
+            self._stop_read_reference(command['stdout'])
+            begin = datetime.fromisoformat(capture['started_at'])
+            end = datetime.fromisoformat(capture['finished_at'])
+            finished = datetime.fromisoformat(row['State']['FinishedAt'].replace('Z','+00:00'))
+            if begin.tzinfo is None or end.tzinfo is None or not begin <= finished <= end:
+                return None
+            if not 1 <= len(raw.splitlines()) <= 128:
+                return None
+            parsed = [json.loads(line) for line in raw.splitlines()]
+            for event in parsed:
+                if (not isinstance(event, Mapping) or event.get('Type') != 'container'
+                        or event.get('Actor', {}).get('ID') != cid
+                        or event.get('Action') not in {'kill','die','stop'}
+                        or type(event.get('timeNano')) is not int or type(event.get('time')) is not int
+                        or event['time'] != event['timeNano']//10**9
+                        or not int(begin.timestamp()*10**9) <= event['timeNano'] <= int(end.timestamp()*10**9)):
+                    return None
+            kills = [e for e in parsed if e['Action']=='kill']
+            dies = [e for e in parsed if e['Action']=='die']
+            stops = [e for e in parsed if e['Action']=='stop']
+            if len(kills) != 1 or len(dies) != 1 or len(stops) != 1:
+                return None
+            signal = capture['signal']
+            code = row['State']['ExitCode']
+            if (str(kills[0]['Actor'].get('Attributes',{}).get('signal')) != str(signal)
+                    or type(code) is not int or code not in ({0} if signal==3 else {0,143})
+                    or str(dies[0]['Actor'].get('Attributes',{}).get('exitCode')) != str(code)
+                    or not kills[0]['timeNano'] <= dies[0]['timeNano'] <= stops[0]['timeNano']):
+                return None
+            return {'container_id':cid, 'events_sha256':sha256(raw), 'event_bytes':len(raw),
+                    'signals':[signal], 'exit_codes':[code], 'normal_exit':code==0,
+                    'expected_sigterm':signal==15 and code==143,
+                    'started_at':capture['started_at'], 'finished_at':capture['finished_at'],
+                    'container_finished_at':row['State']['FinishedAt'],
+                    'graceful_shutdown_verified':code==0, 'event_trace':'VERIFIED'}
+        except (ReleaseError, OSError, ValueError, TypeError, KeyError):
+            return None
 
     def stop_partial_writers(self, intent):
         from .owner import ActionOutcome
         observed = self.validate_partial_writers(intent)
-        running = [role for role in WRITERS if observed[role]['state']['running'] is True]
+        approval = self._rc5_initial_stop_approval(intent, admission=True)
+        running = [role for role in WRITERS if observed[role]['state']['running'] is True
+                   or approval is not None and role in D122_STARTUP_FAILURE_ROLES]
+        normal = {role:self._normal_stop_signal(self._service(role)) for role in running
+                  if role not in D122_STARTUP_FAILURE_ROLES}
+        directory = self._stop_proof_directory()
+        argv = ['docker','stop','--time','60',*[intent['objects'][role]['id'] for role in running]]
         started_at = datetime.now(timezone.utc)
-        if running:
-            self.reader.run([
-                'docker', 'stop', '--time', '60',
-                *[intent['objects'][role]['id'] for role in running],
-            ], timeout=480)
+        command_intent = {'operation_id':self.plan.operation_id,
+            'intent_sha256':sha256(canonical_bytes(intent)), 'argv':argv,
+            'started_at':started_at.isoformat(), 'normal_signals':normal}
+        atomic_write(directory/'command-intent.json',canonical_bytes(command_intent),replace=False)
+        stdout = self.reader.run(argv,timeout=480) if running else b''
         finished_at = datetime.now(timezone.utc)
-        events = {}
-        for role in running:
-            if role in D122_STARTUP_FAILURE_ROLES:
-                continue  # Only the separate fixed pre-service proof accepts these.
+        atomic_write(directory/'docker-stop.stdout',stdout,replace=False)
+        command_return = {**command_intent, 'finished_at':finished_at.isoformat(),
+            'returncode':0, 'basis':'CHECKED_READER_RETURN',
+            'stdout':self._stop_file_reference(directory/'docker-stop.stdout')}
+        atomic_write(directory/'command-return.json',canonical_bytes(command_return),replace=False)
+        captures = {}
+        # Save every normal actor before interpreting any event. Invalid or
+        # empty first-actor evidence must never discard the remaining actors.
+        for role, signal in normal.items():
             cid = intent['objects'][role]['id']
-            raw = self.reader.run([
-                'docker', 'events', '--since', started_at.isoformat(),
-                '--until', finished_at.isoformat(), '--filter', f'container={cid}',
-                '--format', '{{json .}}',
-            ], timeout=60)
-            if len(raw) > 262144 or not 1 <= len(raw.splitlines()) <= 128:
-                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-            parsed = []
-            for line in raw.splitlines():
-                try:
-                    parsed.append(json.loads(line))
-                except (ValueError, TypeError):
-                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-            signals = []
-            exit_codes = []
-            for event in parsed:
-                if (not isinstance(event, Mapping) or event.get('Type') != 'container'
-                        or event.get('Actor', {}).get('ID') != cid
-                        or event.get('Action') not in {'kill', 'die', 'stop'}
-                        or type(event.get('timeNano')) is not int or type(event.get('time')) is not int
-                        or event['time'] != event['timeNano']//10**9
-                        or not int(started_at.timestamp()*10**9) <= event['timeNano'] <= int(finished_at.timestamp()*10**9)):
-                    return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-                action = str(event.get('Action', event.get('status', '')))
-                attrs = event.get('Actor', {}).get('Attributes', {}) if isinstance(event, Mapping) else {}
-                if action == 'kill':
-                    if str(attrs.get('signal', '')) != '15':
-                        return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-                    signals.append(15)
-                if action == 'die' and attrs.get('exitCode') is not None:
-                    try:
-                        exit_codes.append(int(attrs['exitCode']))
-                    except (ValueError, TypeError):
-                        pass
+            try:
+                raw = self.reader.run(['docker','events','--since',started_at.isoformat(),
+                    '--until',finished_at.isoformat(),'--filter',f'container={cid}',
+                    '--format','{{json .}}'],timeout=60)
+                error = None
+            except ReleaseError as exc:
+                raw = b''
+                error = exc.code
+            atomic_write(directory/(role+'.events.raw'),raw[:262144],replace=False)
+            capture = {'operation_id':self.plan.operation_id,
+                'intent_sha256':command_intent['intent_sha256'], 'signal':signal,
+                'started_at':started_at.isoformat(), 'finished_at':finished_at.isoformat(),
+                'raw':self._stop_file_reference(directory/(role+'.events.raw')),
+                'complete_raw':len(raw)<=262144 and error is None,
+                'observed_bytes':len(raw), 'observed_sha256':sha256(raw), 'read_error':error,
+                'command_return':self._stop_file_reference(directory/'command-return.json')}
+            atomic_write(directory/(role+'.capture.json'),canonical_bytes(capture),replace=False)
+            captures[role] = capture
+        events = {}
+        invalid = False
+        for role,capture in captures.items():
+            receipt = self._normal_stop_event_receipt(role,intent,capture)
+            if receipt is None:
+                invalid = True
+                continue
+            events[role] = receipt
+            atomic_write(directory/(role+'.json'),canonical_bytes({
+                'operation_id':self.plan.operation_id, 'intent_sha256':command_intent['intent_sha256'],
+                'capture':self._stop_file_reference(directory/(role+'.capture.json')),
+                'receipt':receipt}),replace=False)
+        if invalid:
+            return ActionOutcome('UNKNOWN','SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
+        return ActionOutcome('PASS','SUPERSESSION_WRITERS_STOPPED',fields={'events':events})
+
+    def _adopt_rc5_issued_stop(self, intent, effect):
+        """Confirm one already issued stop without inventing missing events."""
+        from .application import _trusted_file
+        from .core import file_identity
+        from .locks import HeldLock
+        approval = self._rc5_initial_stop_approval(intent)
+        if approval is None or effect.get('state') not in {'UNKNOWN','CONFIRMED'}:
+            return None
+        path = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs' / 'PM-STOP-ADOPTION.json'
+        if not path.exists():
+            return None
+        high = self.operation_high
+        if (high.kind != 'high' or not high.active
+                or os.name == 'posix' and not isinstance(high,HeldLock)):
+            fail('SUPERSESSION_STOP_ADOPTION_INVALID')
+        high.assert_valid()
+        saved_reference = (effect.get('receipt') or {}).get('conditional_adoption')
+        raw = (self._stop_read_reference(saved_reference) if saved_reference else
+               read_ordinary(_trusted_file(path),private=True))
+        reference = {'path':str(path),'sha256':sha256(raw),'bytes':len(raw),
+                     'identity':file_identity(path.lstat())}
+        if saved_reference is not None and reference != saved_reference:
+            fail('SUPERSESSION_STOP_ADOPTION_DRIFT')
+        record = json.loads(raw)
+        if (record.get('contract') != 'GOV-V2-04K-RC5-STOP-ADOPTION-v1'
+                or record.get('status') != 'APPROVED' or record.get('approved_by') != 'PM'
+                or record.get('operation_id') != D122_OPERATION_ID
+                or record.get('child_operation_id') != self.plan.operation_id
+                or record.get('target_source_commit') != self.plan.source_commit
+                or record.get('target_version_root') != self.plan.version_root
+                or record.get('event_trace') != 'EVENT_TRACE_UNAVAILABLE'
+                or record.get('graceful_shutdown_verified') is not False):
+            fail('SUPERSESSION_STOP_ADOPTION_INVALID')
+        historical = {key:effect.get(key) for key in ('intent','issued_at','returned_at','returned')}
+        if (record.get('effect') != historical
+                or historical['issued_at'] != '2026-10-13T11:17:10.278278+00:00'
+                or historical['returned_at'] != '2026-10-13T11:17:12.292030+00:00'
+                or historical['returned'] != {'status':'UNKNOWN',
+                    'code':'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED','fields':{}}):
+            fail('SUPERSESSION_STOP_ADOPTION_EFFECT_INVALID')
+        refs = record['references']
+        required = {'authority','approval','link','unknown','old_journal','actual_call',
+                    'execution_result','execution_stdout','controller','site_binding',
+                    'site_current','writers','images','event_query_summary',
+                    'event_raw_frontend','event_raw_guacamole','clock_query_summary'}
+        if set(refs) != required:
+            fail('SUPERSESSION_STOP_ADOPTION_EVIDENCE_MISSING')
+        payloads = {key:self._stop_read_reference(ref,private=key!='site_current')
+                    for key,ref in refs.items()}
+        context = self.operation_context
+        if (refs['approval']['path'] != context['approval_path']
+                or refs['approval']['identity'] != context['approval_identity']
+                or sha256(payloads['approval']) != context['approval_sha256']
+                or json.loads(payloads['approval']) != approval):
+            fail('SUPERSESSION_STOP_ADOPTION_APPROVAL_INVALID')
+        link = json.loads(payloads['link'])
+        if (Path(refs['link']['path']) != self.registry/'journal'/D122_OPERATION_ID/'supersession-link.json'
+                or link.get('old_operation_id') != D122_OPERATION_ID
+                or link.get('child_operation_id') != self.plan.operation_id
+                or link.get('approval_sha256') != context['approval_sha256']
+                or sha256(payloads['old_journal']) != approval['old']['journal_sha256']
+                or refs['old_journal']['identity'] != approval['old']['journal_identity']):
+            fail('SUPERSESSION_STOP_ADOPTION_HISTORY_INVALID')
+        unknown = json.loads(payloads['unknown'])
+        if (unknown.get('operation_id') != self.plan.operation_id
+                or unknown.get('status') != 'UNKNOWN' or unknown.get('supersession_phase') != 'TARGET_BOUND'
+                or unknown.get('plan') != context['plan']
+                or unknown.get('data_receipt') != context['data_receipt']
+                or {key:unknown['supersession_effects']['supersession-stop-current-writers'].get(key)
+                    for key in historical} != historical):
+            fail('SUPERSESSION_STOP_ADOPTION_UNKNOWN_INVALID')
+        call = json.loads(payloads['actual_call'])
+        controller = json.loads(payloads['controller'])['controller']
+        controller_root = Path(RC5_STOP_ADOPTION_INPUTS['controller_root'])
+        names = {'tools/remoteops.py',*('tools/runtime_release/'+name+'.py' for name in
+            ('__init__','core','layout','material','config','locks','owner','operations','application','legacy','cli'))}
+        if (sha256(payloads['actual_call']) != RC5_STOP_ADOPTION_INPUTS['call_sha256']
+                or controller.get('source_commit') != '3a09fd50af54af1883f94de24131eca349a955f7'
+                or controller.get('root') != str(controller_root)
+                or set(controller.get('files',{})) != names
+                or call.get('controller') != controller
+                or call.get('target_artifact_source') != self.plan.source_commit
+                or call.get('child') != self.plan.operation_id):
+            fail('SUPERSESSION_STOP_ADOPTION_CONTROLLER_INVALID')
+        for name,ref in controller['files'].items():
+            if Path(ref['path']) != controller_root/name:
+                fail('SUPERSESSION_STOP_ADOPTION_CONTROLLER_INVALID')
+            self._stop_read_reference(ref,private=False)
+        if sha256(canonical_bytes({name:ref['sha256'] for name,ref in controller['files'].items()})) != RC5_STOP_ADOPTION_INPUTS['closure_sha256']:
+            fail('SUPERSESSION_STOP_ADOPTION_CONTROLLER_INVALID')
+        execution = json.loads(payloads['execution_result'])
+        if (execution.get('exit') != 0 or execution.get('journal') != unknown
+                or execution.get('stdout_sha256') != sha256(payloads['execution_stdout'])):
+            fail('SUPERSESSION_STOP_ADOPTION_CONTROL_FLOW_INVALID')
+        queries = json.loads(payloads['event_query_summary'])
+        clock_queries = json.loads(payloads['clock_query_summary'])
+        if (record.get('original_stop_query_persisted') is not False
+                or any(queries[role].get('event_count') != 0
+                       or queries[role].get('events') != []
+                       or clock_queries['roles'][role].get('event_count') != 0
+                       or payloads['event_raw_'+role] != b''
+                       for role in ('frontend','guacamole'))):
+            fail('SUPERSESSION_STOP_ADOPTION_EVENT_GAP_INVALID')
+        authority = payloads['authority'].decode('utf-8')
+        if ('当前已发停止的确认与证据缺口裁定' not in authority
+                or 'graceful_shutdown_verified=false' not in authority
+                or '本次可以按受限综合证明确认已停止' not in authority):
+            fail('SUPERSESSION_STOP_ADOPTION_AUTHORITY_INVALID')
+        site = json.loads(payloads['site_binding'])
+        if (refs['site_current']['path'] != site['site']
+                or sha256(payloads['site_current']) != site['maintenance_sha256']):
+            fail('SUPERSESSION_STOP_ADOPTION_MAINTENANCE_INVALID')
+        snapshots = json.loads(payloads['writers'])
+        images = json.loads(payloads['images'])
+        if set(snapshots) != set(WRITERS) or set(images) != {'frontend','guacamole'}:
+            fail('SUPERSESSION_STOP_ADOPTION_OBJECTS_INVALID')
+        events = {}
+        begin = datetime.fromisoformat(historical['issued_at'])
+        end = datetime.fromisoformat(historical['returned_at'])
+        for role in WRITERS:
             row = self._service(role)
-            if (signals != [15] or len(exit_codes) != 1 or exit_codes[0] not in {0,143}
-                    or row['State'].get('ExitCode') != exit_codes[0]
-                    or row['State'].get('OOMKilled') is not False or not stopped_state(row)):
-                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-            kills = [item['timeNano'] for item in parsed if item['Action']=='kill']
-            dies = [item['timeNano'] for item in parsed if item['Action']=='die']
-            if kills[0] > dies[0]:
-                return ActionOutcome('UNKNOWN', 'SUPERSESSION_NORMAL_STOP_EVENTS_UNVERIFIED')
-            events[role] = {
-                'container_id': cid, 'events_sha256': sha256(raw),
-                'event_bytes': len(raw), 'signals': signals,
-                'exit_codes': exit_codes, 'normal_exit': exit_codes[0] == 0,
-                'expected_sigterm': exit_codes[0] == 143,
-                'started_at': started_at.isoformat(), 'finished_at': finished_at.isoformat(),
-            }
-            directory = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs'
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            from .application import _trusted_directory, _trusted_file
-            _trusted_directory(directory)
-            payload = {'operation_id':self.plan.operation_id,
-                'intent_sha256':sha256(canonical_bytes(intent)), 'receipt':events[role],
-                'events_raw':raw.decode('utf-8')}
-            proof = directory / (role+'.json')
-            if proof.exists():
-                if read_private_json(_trusted_file(proof)) != payload:
-                    fail('SUPERSESSION_WRITER_STOP_RECEIPT_DRIFT')
-            else:
-                atomic_write(proof,canonical_bytes(payload),replace=False)
-        return ActionOutcome('PASS', 'SUPERSESSION_WRITERS_STOPPED', fields={'events': events})
+            saved = snapshots[role]
+            if (container_identity(row) != intent['objects'][role]
+                    or saved['object'] != intent['objects'][role]
+                    or not stopped_state(row) or row['State'].get('OOMKilled') is not False
+                    or saved['state'] != self._writer_state(row)
+                    or saved['exit_code'] != row['State']['ExitCode']
+                    or saved['finished_at'] != row['State']['FinishedAt']):
+                fail('SUPERSESSION_STOP_ADOPTION_STATE_INVALID')
+            if role in {'frontend','guacamole'}:
+                code = 0 if role=='frontend' else 143
+                signal = 3 if role=='frontend' else 15
+                finished = datetime.fromisoformat(saved['finished_at'].replace('Z','+00:00'))
+                if (row['State']['ExitCode'] != code or not begin <= finished <= end
+                        or self._normal_stop_signal(row) != signal
+                        or images[role]['Id'] != row['Image']
+                        or images[role]['Config'].get('StopSignal') != row['Config'].get('StopSignal')):
+                    fail('SUPERSESSION_STOP_ADOPTION_NORMAL_STATE_INVALID')
+                events[role] = {'container_id':row['Id'],'exit_codes':[code],
+                    'signals':None,'event_trace':'EVENT_TRACE_UNAVAILABLE',
+                    'graceful_shutdown_verified':False,'normal_exit':code==0,
+                    'container_finished_at':saved['finished_at'],
+                    'confirmation_basis':'PM_CONTROL_FLOW_AND_STATE_ADOPTION'}
+            elif role in D122_STARTUP_FAILURE_ROLES:
+                if row['State']['Status'] != 'exited' or row['State']['ExitCode'] != 1:
+                    fail('SUPERSESSION_STOP_ADOPTION_STATE_INVALID')
+            elif row['State']['Status'] != 'created' or row['State']['ExitCode'] != 0:
+                fail('SUPERSESSION_STOP_ADOPTION_STATE_INVALID')
+        self.assert_data(context['data_receipt'])
+        self.validate_startup_failure_evidence(approval['startup_boundary'],require_stopped=True)
+        high.assert_valid()
+        return {'reference':reference,'events':events}
 
     def confirm_partial_writers_stopped(self, intent, effect=None):
         try:
+            approval = self._rc5_initial_stop_approval(intent)
             objects, states = {}, {}
             for role in WRITERS:
                 row = self._service(role)
@@ -2524,12 +2918,13 @@ class MigrationRuntime:
                 if (identity != intent['objects'][role]
                         or state['running'] is not False or state['pid'] != 0
                         or state['status'] not in {'created', 'exited'}
-                        or state['paused'] is not False or state['restarting'] is not False):
+                        or state['paused'] is not False or state['restarting'] is not False
+                        or approval is not None and role in D122_STARTUP_FAILURE_ROLES
+                        and row['State'].get('OOMKilled') is not False):
                     return None
                 objects[role], states[role] = identity, state
-            event_fields = ((effect or {}).get('returned') or {}).get('fields', {})
-            events = event_fields.get('events', {})
-            events = dict(events)
+            events = {}
+            adoption = None
             for role in WRITERS:
                 if intent['states'][role].get('running') is True and role not in D122_STARTUP_FAILURE_ROLES:
                     proof = self.registry / 'journal' / self.plan.operation_id / 'supersession-stop-proofs' / (role+'.json')
@@ -2537,16 +2932,23 @@ class MigrationRuntime:
                         from .application import _trusted_file
                         saved = read_private_json(_trusted_file(proof))
                         if (saved.get('operation_id') != self.plan.operation_id
-                                or saved.get('intent_sha256') != sha256(canonical_bytes(intent))
-                                or sha256(saved.get('events_raw','').encode()) != saved.get('receipt',{}).get('events_sha256')):
+                                or saved.get('intent_sha256') != sha256(canonical_bytes(intent))):
                             return None
-                        events[role] = saved['receipt']
-                    event = events.get(role)
-                    if (not isinstance(event, Mapping) or event.get('container_id') != objects[role]['id']
-                            or event.get('signals') != [15]
-                            or event.get('exit_codes') != [self._service(role)['State'].get('ExitCode')]):
-                        return None
-            return {'objects': objects, 'states': states, 'events': events, 'stopped': True}
+                        capture = json.loads(self._stop_read_reference(saved['capture']))
+                        receipt = self._normal_stop_event_receipt(role,intent,capture)
+                        if receipt is None or receipt != saved.get('receipt'):
+                            return None
+                        events[role] = receipt
+                    else:
+                        if adoption is None:
+                            adoption = self._adopt_rc5_issued_stop(intent,effect or {})
+                        if adoption is None or role not in adoption['events']:
+                            return None
+                        events[role] = adoption['events'][role]
+            if approval is not None:
+                self.validate_startup_failure_evidence(approval['startup_boundary'], require_stopped=True)
+            return {'objects': objects, 'states': states, 'events': events, 'stopped': True,
+                    **({'conditional_adoption':adoption['reference']} if adoption else {})}
         except (ReleaseError, ValueError, TypeError, KeyError):
             return None
 
@@ -2578,6 +2980,25 @@ class MigrationRuntime:
         ], timeout=120)
         return ActionOutcome('PASS', 'SUPERSESSION_WRITERS_REPLACED')
 
+    def _writer_source_matches_target(self, role, row):
+        """Keep material, creation and immutable image origins distinct."""
+        if role != 'guacamole':
+            return container_identity(row)['source_commit'] == self.plan.source_commit
+        service = self.rendered()['services'][role]
+        rows = json.loads(read_ordinary(self.root/'offline-images/MANIFEST.json'))
+        matches = [item for item in rows if item.get('image') == service['image']]
+        if len(matches) != 1:
+            return False
+        material = matches[0]
+        images = json.loads(self.reader.run(['docker','image','inspect',row['Image']]))
+        if (len(images) != 1 or material.get('source_commit') != self.plan.source_commit
+                or material.get('build_mode') != 'official'
+                or material.get('image_id') != row['Image']
+                or images[0].get('Id') != row['Image']):
+            return False
+        return container_identity(row)['source_commit'] == (
+            images[0].get('Config',{}).get('Labels') or {}).get('org.opencontainers.image.revision')
+
     def confirm_replaced_writers(self, intent):
         try:
             old_objects = intent['objects']
@@ -2587,7 +3008,7 @@ class MigrationRuntime:
                 identity = container_identity(row)
                 state = self._writer_state(row)
                 if (identity['id'] == old_objects[role]['id']
-                        or identity['source_commit'] != self.plan.source_commit
+                        or not self._writer_source_matches_target(role,row)
                         or state['running'] is not False or state['pid'] != 0
                         or state['status'] not in {'created', 'exited'}
                         or state['paused'] is not False or state['restarting'] is not False):
