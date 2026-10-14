@@ -78,6 +78,8 @@ class NativeDaemon:
                 'Paused':False,'Restarting':False,'OOMKilled':False,'ExitCode':0,
                 'StartedAt':'2026-10-14T00:00:00Z' if start else '0001-01-01T00:00:00Z',
                 'Health':{'Status':'healthy' if start else 'starting'}}}
+        if not service.get('healthcheck') or service.get('healthcheck',{}).get('disable') is True:
+            self.rows[role]['State'].pop('Health')
 
     def control(self,action,*,reason,**kwargs):
         self.calls.append(action)

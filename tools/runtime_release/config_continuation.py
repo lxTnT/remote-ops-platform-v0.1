@@ -166,8 +166,12 @@ class ConfigContinuation:
             if (container_identity(row) != container_identity(expected) or row['State'].get('Running') is not True
                     or row['State'].get('OOMKilled') is not False):
                 fail('CONFIG_CONTINUATION_OBJECT_DRIFT')
-            if role in plan.services and row['State'].get('Health',{}).get('Status') != 'healthy':
+            healthcheck=rendered['services'][role].get('healthcheck')
+            needs_health=isinstance(healthcheck,dict) and healthcheck.get('disable') is not True
+            if role in plan.services and needs_health and row['State'].get('Health',{}).get('Status') != 'healthy':
                 fail('CONFIG_CONTINUATION_HEALTH_PENDING')
+            if role in plan.services and not needs_health and row['State'].get('Health') is not None:
+                fail('CONFIG_CONTINUATION_OBJECT_DRIFT')
         if enable_state:
             observed = self.app.adapter.observe()
             if (observed.env_enabled is not True or observed.db_enabled is not True
