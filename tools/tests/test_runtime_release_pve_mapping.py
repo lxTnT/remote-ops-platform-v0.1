@@ -141,6 +141,7 @@ class PveConfigObserverTests(unittest.TestCase):
         self.adapter.root = self.root
         self.adapter.config_operation_plan = self.plan
         self.enabled = True
+        self.db_enabled = True
         self.gate = False
         self.drain = None
         self.status_bad = False
@@ -162,7 +163,7 @@ class PveConfigObserverTests(unittest.TestCase):
             self.calls.append(action)
             self.assertEqual(action, 'status')
             return ActionOutcome('PASS', 'STATUS_OK', fields={'RESULT': 'PASS',
-                'FENCE_STATE': 'wrong' if self.status_bad else 'CONFIRMED_TRUE' if self.enabled else 'CONFIRMED_FALSE'})
+                'FENCE_STATE': 'wrong' if self.status_bad else 'CONFIRMED_TRUE' if self.db_enabled else 'CONFIRMED_FALSE'})
         self.adapter._control = control
 
     def observe(self):
@@ -196,14 +197,15 @@ class PveConfigObserverTests(unittest.TestCase):
         self.assertIn('drain_snapshot', args[6])
         self.assertNotIn('attestation', args[6])
         self.assertNotIn('commit()', args[6])
-        return self.drain or (b'CONFIRMED_TRUE\tBLOCKED' if self.enabled else b'CONFIRMED_FALSE\tCONFIRMED')
+        return self.drain or (b'CONFIRMED_TRUE\tBLOCKED' if self.db_enabled else b'CONFIRMED_FALSE\tCONFIRMED')
 
     def test_normal_on_and_off_use_read_only_backend_and_keep_stopped_env(self):
         self.assertTrue(self.observe().admission)
-        self.enabled = False
+        self.db_enabled = False
         self.row['State'].update(Status='exited', Running=False, Pid=0)
         observed = self.observe()
         self.assertFalse(observed.admission)
+        self.assertTrue(observed.env_enabled)
         self.assertEqual(observed.worker_state, 'STOPPED')
         self.assertEqual(self.row['Config']['Env'], [config.CONTROLLED_CAPABILITY_KEY+'=true'])
 
@@ -220,6 +222,7 @@ class PveConfigObserverTests(unittest.TestCase):
             self.assertTrue(observed.inflight)
         self.setUp()
         self.enabled = False
+        self.db_enabled = False
         self.row['State'].update(Status='exited', Running=False, Pid=0)
         self.drain = b'CONFIRMED_FALSE\tPENDING'
         self.assertIsNone(self.observe().admission)

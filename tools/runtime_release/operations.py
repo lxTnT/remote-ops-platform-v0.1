@@ -506,6 +506,10 @@ class ActionAdapter(Protocol):
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
 
+    def config_worker_snapshot(self, plan: 'OperationPlan', low: HeldLock) -> Mapping[str, Any]: ...
+
+    def stage_config_worker(self, plan: 'OperationPlan', intent: Mapping[str, Any], low: HeldLock) -> ActionOutcome: ...
+
     def validate_deployment(self, plan: 'OperationPlan', phase: str) -> ActionOutcome: ...
 
 
@@ -643,6 +647,17 @@ class FakeActionAdapter(FakeControlAdapter):
         result = tuple(services)
         self.logs_calls.append(result)
         return []
+
+    def config_worker_snapshot(self, plan, low):
+        low.assert_valid()
+        self.calls.append('config_worker_snapshot')
+        return {'synthetic': True}
+
+    def stage_config_worker(self, plan, intent, low):
+        low.assert_valid()
+        self.calls.append('stage_config_worker')
+        self.worker_state = 'STOPPED'
+        return ActionOutcome('PASS', 'CONFIG_WORKER_STAGED_STOPPED')
 
 
     def validate_deployment(self, plan: OperationPlan, phase: str) -> ActionOutcome:
@@ -805,6 +820,14 @@ class SubprocessActionAdapter:
     def read_admission(self) -> bool | None:
         """Return only an admission observation supplied by the control path."""
         return self.observe().admission
+
+    def config_worker_snapshot(self, plan, low):
+        from .legacy import MigrationRuntime
+        return MigrationRuntime(self, plan, self.root).config_worker_snapshot(low)
+
+    def stage_config_worker(self, plan, intent, low):
+        from .legacy import MigrationRuntime
+        return MigrationRuntime(self, plan, self.root).stage_config_worker(intent, low)
 
     def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
         if not services or any(
@@ -1831,6 +1854,17 @@ class OperationEngine:
         context["phase"] = "QUIESCED"
         context["admission_before"] = admission_before
         self._write_journal(context)
+        stage_off_worker = (admission_before is False
+            and 'proxmox-refresh-worker' in plan.services
+            and (plan.metadata.get('base_pve_host_mapping') is not None
+                 or plan.metadata.get('target_pve_host_mapping') is not None))
+        if stage_off_worker:
+            try:
+                with high.control(self.control_lock_path) as low:
+                    context['config_worker_before'] = self.adapter.config_worker_snapshot(plan, low)
+                self._write_journal(context)
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError, AttributeError):
+                return self._unknown(context, 'CONFIG_WORKER_SNAPSHOT_UNKNOWN')
         if self.file_publisher is not None and requires_file_io:
             context["resume_action"] = "files_publish"
             self._write_journal(context)
@@ -1872,6 +1906,19 @@ class OperationEngine:
                 )
         context["phase"] = "SERVICES_APPLIED"
         self._write_journal(context)
+        if stage_off_worker:
+            context['config_worker_stage_intent'] = context['config_worker_before']
+            self._write_journal(context)
+            try:
+                with high.control(self.control_lock_path) as low:
+                    result = _outcome(self.adapter.stage_config_worker(
+                        plan, context['config_worker_before'], low))
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError, AttributeError):
+                return self._unknown(context, 'CONFIG_WORKER_STAGE_UNKNOWN')
+            if result.status != 'PASS' or result.code != 'CONFIG_WORKER_STAGED_STOPPED':
+                return self._record_outcome(context, result, 'UNKNOWN')
+            context['config_worker_staged'] = dict(result.fields)
+            self._write_journal(context)
         if "pve" not in plan.need_drain:
             context["pve_effect"] = "UNCHANGED_NO_DRAIN"
         elif admission_before:

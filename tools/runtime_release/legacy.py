@@ -2003,6 +2003,86 @@ class MigrationRuntime:
                         env_sha256=sha256(read_ordinary(self.root / '.env', private=True)))
         return observed
 
+    def config_worker_snapshot(self, low):
+        """Bind the drained object before publishing an OFF configuration."""
+        self._require_low(low)
+        ids = self._worker_ids()
+        if len(ids) != 1:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        row = self._row(ids[0])
+        if not stopped_state(row):
+            fail('CONFIG_WORKER_NOT_STOPPED')
+        service = dict(self.rendered()['services']['proxmox-refresh-worker'])
+        value = dict(entry.split('=', 1) for entry in row['Config']['Env']).get(CONTROLLED_CAPABILITY_KEY)
+        if value not in {'true', 'false'}:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        service['environment'] = {**service.get('environment', {}), CONTROLLED_CAPABILITY_KEY: value}
+        image = json.loads(self.reader.run(['docker', 'image', 'inspect', service['image']]))[0]
+        expected = {item['image']: item['image_id'] for item in json.loads(read_ordinary(self.root/'offline-images/MANIFEST.json'))}
+        labels = row['Config']['Labels']
+        if (image['Id'] != expected.get(service['image'])
+                or labels.get('org.opencontainers.image.revision') != self.plan.source_commit
+                or labels.get('com.docker.compose.project.working_dir') != str(self.root)
+                or labels.get('com.docker.compose.project.config_files') != str(self.root/'docker-compose.yml')
+                or row['State'].get('OOMKilled') is not False):
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        validate_container(row, role='proxmox-refresh-worker', project=self.plan.project,
+            service=service, rendered=self.rendered(), image=image, cid=ids[0])
+        result = {'object': container_identity(row),
+                  'extra_hosts': row.get('HostConfig', {}).get('ExtraHosts') or []}
+        low.assert_valid()
+        return result
+
+    def stage_config_worker(self, intent, low):
+        """Replace just the bound OFF worker, without starting it."""
+        self._require_low(low)
+        from .owner import ActionOutcome
+        if (self.plan.kind != 'config' or 'proxmox-refresh-worker' not in self.plan.services
+                or (self.plan.metadata.get('base_pve_host_mapping') is None
+                    and self.plan.metadata.get('target_pve_host_mapping') is None)):
+            fail('CONFIG_WORKER_STAGE_SCOPE_INVALID')
+        previous = intent['object']
+        if self._worker_ids() != [previous['id']]:
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        row = self._row(previous['id'])
+        if (container_identity(row) != previous or not stopped_state(row)
+                or (row.get('HostConfig', {}).get('ExtraHosts') or []) != intent['extra_hosts']):
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        gate = Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+        from .application import _trusted_directory
+        for parent in (gate.parent.parent, gate.parent):
+            _trusted_directory(parent)
+        if os.path.lexists(gate):
+            fail('CONFIG_WORKER_STAGE_INFLIGHT')
+        api = self._service('api')
+        # The original bounded drain function rolls back its read transaction.
+        # No native mutation proof or control operation is fabricated.
+        code = ('from app.cli import _control_session_factory\n'
+                'from app.proxmox.control import drain_snapshot\n'
+                'import sys\nengine,sessions=_control_session_factory()\n'
+                'try:\n with sessions() as s:\n'
+                '  print("\\t".join(drain_snapshot(s,worker_container_id=sys.argv[1],worker_env_state="STOPPED")))\n'
+                'finally:\n engine.dispose()\n')
+        raw = self.reader.run(['docker', 'exec', api['Id'], '/usr/local/bin/remote-ops-runtime-env',
+            'python', '-c', code, previous['id']], timeout=30)
+        if raw.strip() != b'CONFIRMED_FALSE\tCONFIRMED' or os.path.lexists(gate):
+            fail('CONFIG_WORKER_STAGE_DRAIN_UNKNOWN')
+        low.assert_valid()
+        self.reader.run(['docker', 'compose', '--project-name', self.plan.project,
+            '--project-directory', str(self.root), '--env-file', str(self.root/'.env'),
+            '-f', str(self.root/'docker-compose.yml'), 'up', '--no-start', '--force-recreate',
+            '--no-deps', '--no-build', '--pull', 'never', 'proxmox-refresh-worker'], timeout=120)
+        low.assert_valid()
+        current = self._service('proxmox-refresh-worker')
+        receipt = self._worker_receipt(current, created=True)
+        if (receipt['object']['mounts'] != previous['mounts']
+                or receipt['object']['networks'] != previous['networks']):
+            fail('CONFIG_WORKER_STAGE_BINDINGS_CHANGED')
+        if current['Id'] == previous['id'] or self.reader.run([
+                'docker', 'ps', '-aq', '--no-trunc', '--filter', 'id='+previous['id']]).strip():
+            fail('CONFIG_WORKER_STAGE_IDENTITY_INVALID')
+        return ActionOutcome('PASS', 'CONFIG_WORKER_STAGED_STOPPED', fields={'worker_receipt': receipt})
+
     def stop_writers(self, intent):
         from .owner import ActionOutcome
         for role, identity in intent.items():

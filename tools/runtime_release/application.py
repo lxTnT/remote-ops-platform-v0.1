@@ -828,10 +828,38 @@ class RuntimeApplication:
                 return None
             revision = self.store.read_revision(current.revision)
             if revision.pve_host_mapping is None:
-                return None
-            plan = OperationPlan(str(uuid.uuid4()), 'config', self.environment,
-                adapter.project, revision.revision, version_root=revision.source.version_root,
-                source_commit=revision.source.source_commit)
+                # A committed mapping removal must still reconstruct the
+                # ordinary config observer. Follow its explicit owner link;
+                # never discover a continuation by scanning old journals.
+                owner_path = self.registry_root / 'owner/current.json'
+                if not owner_path.exists():
+                    return None
+                try:
+                    owner = read_private_json(_trusted_file(owner_path))
+                    operation_id = str(uuid.UUID(owner['operation_id']))
+                    context = read_private_json(_trusted_file(
+                        self.registry_root / 'journal' / (operation_id+'.json')))
+                    if context.get('kind') != 'config':
+                        return None
+                    plan = OperationPlan.from_value(context['plan'])
+                    if (context.get('status') != 'COMMITTED' or context.get('effect_completed') is not True
+                            or context.get('operation_id') != operation_id or plan.operation_id != operation_id
+                            or plan.target_revision != current.revision
+                            or revision.source.source_commit != plan.source_commit
+                            or revision.source.version_root != plan.version_root
+                            or owner.get('producer') != 'config_apply' or owner.get('completed') is not True
+                            or owner.get('trusted') is not True or owner.get('accepted') is not True
+                            or owner.get('config_revision') != current.revision
+                            or owner.get('source_commit') != plan.source_commit
+                            or owner.get('version_root') != plan.version_root
+                            or owner.get('raw_sha256') != sha256(read_ordinary(adapter.root/'.env', private=True))):
+                        _fail('CONFIG_CONTROL_SCOPE_INVALID')
+                except (OSError, ReleaseError, KeyError, ValueError, TypeError):
+                    return ControlObservation(None, None, None, None, True)
+            else:
+                plan = OperationPlan(str(uuid.uuid4()), 'config', self.environment,
+                    adapter.project, revision.revision, version_root=revision.source.version_root,
+                    source_commit=revision.source.source_commit)
         unknown = ControlObservation(None, None, None, None, True)
         try:
             if (plan.kind != 'config' or plan.environment != self.environment
@@ -845,10 +873,12 @@ class RuntimeApplication:
             if enabled not in {'true', 'false'}:
                 _fail('CONFIG_CONTROL_ENV_INVALID')
             status = adapter._control('status', reason='STATUS')
-            fence = 'CONFIRMED_TRUE' if enabled == 'true' else 'CONFIRMED_FALSE'
+            fence = status.fields.get('FENCE_STATE')
             if (status.status != 'PASS' or status.code != 'STATUS_OK'
-                    or status.fields.get('RESULT') != 'PASS' or status.fields.get('FENCE_STATE') != fence):
+                    or status.fields.get('RESULT') != 'PASS'
+                    or fence not in {'CONFIRMED_TRUE', 'CONFIRMED_FALSE'}):
                 _fail('CONFIG_CONTROL_STATUS_UNKNOWN')
+            db_enabled = fence == 'CONFIRMED_TRUE'
             from .legacy import MigrationRuntime, validate_container
             external = MigrationRuntime(adapter, plan, self.registry_root)
             api = external._service('api')
@@ -881,7 +911,9 @@ class RuntimeApplication:
                     or state.get('Paused', False) is not False or state.get('Restarting', False) is not False
                     or state.get('OOMKilled') is not False):
                 _fail('CONFIG_CONTROL_WORKER_UNKNOWN')
-            if enabled == 'true':
+            if db_enabled:
+                if enabled != 'true':
+                    _fail('CONFIG_CONTROL_ENV_INVALID')
                 external._worker_receipt(worker, created=False)
                 worker_state = 'RUNNING'
             elif stopped:
@@ -904,17 +936,17 @@ class RuntimeApplication:
                 '  print("\\t".join(drain_snapshot(session,worker_container_id=sys.argv[1],worker_env_state=sys.argv[2])))\n'
                 'finally:\n engine.dispose()\n'
             )
-            expected = (fence + '\t' + ('BLOCKED' if enabled == 'true' else 'CONFIRMED')).encode()
+            expected = (fence + '\t' + ('BLOCKED' if db_enabled else 'CONFIRMED')).encode()
             result = external.reader.run(['docker', 'exec', api['Id'],
                 '/usr/local/bin/remote-ops-runtime-env', 'python', '-c', code,
-                ids[0], 'ENABLED' if enabled == 'true' else 'STOPPED'], timeout=30)
+                ids[0], 'ENABLED' if db_enabled else 'STOPPED'], timeout=30)
             if result.strip() != expected or os.path.lexists(gate):
                 _fail('CONFIG_CONTROL_DRAIN_UNKNOWN')
             if read_ordinary(_trusted_file(adapter.root / '.env'), private=True) != raw:
                 _fail('CONFIG_CONTROL_ENV_CHANGED')
             adapter.last_observation_evidence = {'basis': 'STATUS_ENV_WORKER_BACKEND_DRAIN_GATE',
                 'source_commit': plan.source_commit, 'revision': plan.target_revision}
-            return ControlObservation(enabled == 'true', enabled == 'true', worker_state, enabled == 'true', False)
+            return ControlObservation(enabled == 'true', db_enabled, worker_state, db_enabled, False)
         except (OSError, ReleaseError, KeyError, ValueError, TypeError):
             adapter.last_observation_evidence = {'reason': 'CONFIG_CONTROL_OBSERVATION_UNKNOWN'}
             return unknown
