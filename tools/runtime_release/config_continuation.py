@@ -20,11 +20,75 @@ def fail(code):
     raise ReleaseError(code)
 
 
+def completed_link(journal_dir, old_raw):
+    """Follow just the explicit link beneath this fixed failed operation."""
+    root=Path(journal_dir)
+    link=read_private_json(root/FAILED_OPERATION/'config-continuation-completed.json')
+    child_id=str(uuid.UUID(link['operation_id']))
+    if child_id==FAILED_OPERATION:fail('CONFIG_CONTINUATION_LINK_INVALID')
+    child=read_private_json(root/(child_id+'.json'))
+    plan=OperationPlan.from_value(child['plan'])
+    original=OperationPlan.from_value(json.loads(old_raw)['plan'])
+    approval_raw=read_ordinary(root/child_id/'continuation-approval.json',private=True)
+    approval=json.loads(approval_raw)
+    effects=read_ordinary(root/child_id/'effects.json',private=True)
+    native_raw=read_ordinary(root/child_id/'native-enable-return.json',private=True)
+    native=json.loads(native_raw)
+    effect=json.loads(effects)
+    expected_metadata={**original.metadata,'continued_failed_operation_id':FAILED_OPERATION,'continuation_contract':CONTRACT}
+    if (link.get('contract')!=CONTRACT or link.get('failed_operation_id')!=FAILED_OPERATION
+            or link.get('failed_journal_sha256')!=sha256(old_raw) or json.loads(old_raw).get('status')!='FAILED'
+            or link.get('approval_sha256')!=sha256(approval_raw) or approval.get('approved_by')!='PM'
+            or approval.get('contract')!=CONTRACT or approval.get('operation_id')!=child_id
+            or approval.get('failed_journal_sha256')!=sha256(old_raw)
+            or approval.get('original_plan_sha256')!=sha256(canonical_bytes(original.as_dict()))
+            or child.get('status')!='COMMITTED' or child.get('effect_completed') is not True
+            or child.get('continuation_contract')!=CONTRACT or child.get('continued_failed_operation_id')!=FAILED_OPERATION
+            or child.get('failed_journal_sha256')!=sha256(old_raw) or child.get('enable_state')!='CONFIRMED'
+            or plan.as_dict()!=replace(original,operation_id=child_id,metadata=expected_metadata).as_dict()
+            or link.get('plan_sha256')!=sha256(canonical_bytes(plan.as_dict()))
+            or link.get('effects_sha256')!=sha256(effects) or effect.get('status')!='EFFECTS_CONFIRMED'
+            or link.get('native_return_sha256')!=sha256(native_raw)
+            or native.get('operation_id')!=child_id or native.get('action')!='enable'
+            or native.get('plan_sha256')!=sha256(canonical_bytes(plan.as_dict()))
+            or native.get('status')!='PASS' or native.get('code')!='ENABLE_CONFIRMED'
+            or native.get('source_commit')!=plan.source_commit or native.get('version_root')!=plan.version_root
+            or native.get('fields',{}).get('RESULT')!='PASS' or native.get('fields',{}).get('FENCE_STATE')!='CONFIRMED_TRUE'
+            or effect.get('operation_id')!=child_id or effect.get('target_revision')!=plan.target_revision
+            or effect.get('source_commit')!=plan.source_commit or effect.get('version_root')!=plan.version_root):
+        fail('CONFIG_CONTINUATION_LINK_INVALID')
+    origin_raw=read_ordinary(root.parent/'config-origins'/(plan.target_revision+'.json'),private=True)
+    origin=json.loads(origin_raw)
+    if (link.get('origin_sha256')!=sha256(origin_raw) or origin.get('operation_id')!=child_id
+            or origin.get('revision')!=plan.target_revision or origin.get('source_commit')!=plan.source_commit
+            or origin.get('version_root')!=plan.version_root or origin.get('project')!=plan.project
+            or origin.get('revision_fingerprint')!=approval.get('target_fingerprint')
+            or origin.get('plan_sha256')!=link['plan_sha256'] or origin.get('effects_sha256')!=link['effects_sha256']):
+        fail('CONFIG_CONTINUATION_LINK_INVALID')
+    return True
+
+
 class ConfigContinuation:
     def __init__(self, app, approval):
         self.app = app
         self.engine = app.engine
         self.approval = approval
+
+    def _publish_link(self,plan,old_raw):
+        root=self.app.registry_root/'journal'
+        approval_raw=canonical_bytes(self.approval)
+        effects=read_ordinary(root/plan.operation_id/'effects.json',private=True)
+        origin=read_ordinary(self.app.registry_root/'config-origins'/(plan.target_revision+'.json'),private=True)
+        native=read_ordinary(root/plan.operation_id/'native-enable-return.json',private=True)
+        link={'contract':CONTRACT,'failed_operation_id':FAILED_OPERATION,'operation_id':plan.operation_id,
+            'failed_journal_sha256':sha256(old_raw),'approval_sha256':sha256(approval_raw),
+            'plan_sha256':sha256(canonical_bytes(plan.as_dict())),'effects_sha256':sha256(effects),'origin_sha256':sha256(origin),
+            'native_return_sha256':sha256(native)}
+        path=root/FAILED_OPERATION/'config-continuation-completed.json';raw=canonical_bytes(link)
+        if path.exists():
+            if read_ordinary(path,private=True)!=raw:fail('CONFIG_CONTINUATION_LINK_INVALID')
+        else:atomic_write(path,raw,replace=False)
+        completed_link(root,old_raw)
 
     def _inputs(self):
         from .application import _trusted_file, _trusted_directory
@@ -152,6 +216,7 @@ class ConfigContinuation:
                         or context.get('failed_journal_sha256') != sha256(old_raw)):
                     fail('CONFIG_CONTINUATION_BINDING_INVALID')
                 if context.get('status') == 'COMMITTED':
+                    self._publish_link(plan,old_raw)
                     return self.engine._result(context)
             else:
                 if self.app.store.current().revision != plan.base_revision:
@@ -161,15 +226,46 @@ class ConfigContinuation:
                     'failed_journal_sha256':sha256(old_raw),'admission_before':True,
                     'enable_state':'NOT_STARTED','confirmed_existing_effects':['disable','publish','up']})
                 self.engine._write_journal(context)
+            approval_path=self.app.registry_root/'journal'/plan.operation_id/'continuation-approval.json'
+            approval_path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            approval_raw=canonical_bytes(self.approval)
+            if approval_path.exists():
+                if read_ordinary(approval_path,private=True)!=approval_raw:fail('CONFIG_CONTINUATION_APPROVAL_INVALID')
+            else:atomic_write(approval_path,approval_raw,replace=False)
             self.engine._bind_target(context)
+            proof_path=self.app.registry_root/'journal'/plan.operation_id/'native-enable-return.json'
+            proof_path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            def receipt_sink(action,journal_path,outcome,stdout_sha256):
+                if (action!='enable' or journal_path!=path or outcome.status!='PASS'
+                        or outcome.code!='ENABLE_CONFIRMED' or outcome.fields.get('RESULT')!='PASS'
+                        or outcome.fields.get('FENCE_STATE')!='CONFIRMED_TRUE'):
+                    return
+                proof={'version':1,'operation_id':plan.operation_id,'plan_sha256':sha256(canonical_bytes(plan.as_dict())),
+                    'action':action,'journal_path':str(path),'source_commit':plan.source_commit,
+                    'version_root':plan.version_root,'project':plan.project,'target_revision':plan.target_revision,
+                    'status':outcome.status,'code':outcome.code,'fields':dict(outcome.fields),'stdout_sha256':stdout_sha256}
+                raw=canonical_bytes(proof)
+                if proof_path.exists():
+                    if read_ordinary(proof_path,private=True)!=raw:fail('CONFIG_CONTINUATION_RECEIPT_INVALID')
+                else:atomic_write(proof_path,raw,replace=False)
+            self.app.adapter.control_receipt_sink=receipt_sink
             root=Path(plan.version_root)
             for name,key in (('.env','env'),('docker-compose.yml','compose')):
                 if sha256(read_ordinary(root/name,private=True))!=metadata[key+'_sha256']:
                     fail('CONFIG_CONTINUATION_CONFIG_DRIFT')
             if context['enable_state'] in {'INTENT','UNKNOWN','CONFIRMED'}:
                 try:
+                    proof=read_private_json(proof_path)
+                    if (proof.get('operation_id')!=plan.operation_id or proof.get('action')!='enable'
+                            or proof.get('plan_sha256')!=sha256(canonical_bytes(plan.as_dict()))
+                            or proof.get('journal_path')!=str(path) or proof.get('source_commit')!=plan.source_commit
+                            or proof.get('version_root')!=plan.version_root or proof.get('project')!=plan.project
+                            or proof.get('target_revision')!=plan.target_revision or proof.get('status')!='PASS'
+                            or proof.get('code')!='ENABLE_CONFIRMED' or proof.get('fields',{}).get('RESULT')!='PASS'
+                            or proof.get('fields',{}).get('FENCE_STATE')!='CONFIRMED_TRUE'):
+                        fail('CONFIG_CONTINUATION_RECEIPT_INVALID')
                     self._confirm(plan,baseline,receipt,enable_state=True)
-                except ReleaseError:
+                except (OSError,ReleaseError,KeyError,ValueError,TypeError):
                     self.engine._unknown(context,'CONFIG_CONTINUATION_ENABLE_UNKNOWN')
                     return self.engine._result(context)
                 context['enable_state']='CONFIRMED'
@@ -191,6 +287,10 @@ class ConfigContinuation:
                 context['enable_state']='INTENT'
                 self.engine._write_journal(context)
                 returned=self.engine._control_call('enable',high,path)
+                # Non-subprocess injected adapters expose the same explicit
+                # external native-response boundary in isolated fixtures.
+                if returned.status=='PASS' and returned.code=='ENABLE_CONFIRMED' and not proof_path.exists():
+                    receipt_sink('enable',path,returned,sha256(canonical_bytes(returned.fields)))
                 context['enable_returned']={'status':returned.status,'code':returned.code,'fields':dict(returned.fields)}
                 if returned.status!='PASS' or returned.code!='ENABLE_CONFIRMED':
                     context['enable_state']='UNKNOWN'
@@ -217,6 +317,7 @@ class ConfigContinuation:
             context['phase']='FEATURES_RESTORED';context['external_effects_confirmed']=True
             self.engine._write_journal(context)
             if self.engine._complete_effects(context,plan):self.engine._publish_revision(context)
+            if context.get('status')=='COMMITTED':self._publish_link(plan,old_raw)
             if read_ordinary(self.app.registry_root/'journal'/(FAILED_OPERATION+'.json'),private=True)!=old_raw:
                 fail('CONFIG_CONTINUATION_HISTORY_CHANGED')
             return self.engine._result(context)

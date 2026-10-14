@@ -5,6 +5,8 @@ import os
 import sys
 import unittest
 import uuid
+import subprocess
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +18,19 @@ from runtime_release.operations import ActionOutcome, SubprocessActionAdapter
 import test_runtime_release_public_chain as public_fixture
 from test_runtime_release_pve_origin import NativeDaemon
 from test_runtime_release_pve_mapping import MAPPING
+
+
+class NativeReceiptProducerTests(unittest.TestCase):
+    def test_real_subprocess_parser_persists_native_success_before_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);journal=root/'operation.json';seen=[]
+            adapter=SubprocessActionAdapter(root=root,project='synthetic',control_script=root/'control')
+            adapter.control_receipt_sink=lambda action,path,outcome,digest:seen.append((action,path,outcome.code,digest))
+            raw='RESULT: PASS\nCODE: ENABLE_CONFIRMED\nCONTROL_CODE: CONTROL_CHANGED\nFENCE_STATE: CONFIRMED_TRUE\nDRAIN_STATE: NOT_ATTEMPTED\nRESIDUAL_PRESENT: false\n'
+            with patch('runtime_release.operations.subprocess.run',return_value=subprocess.CompletedProcess([],0,raw,'')):
+                result=adapter._control('enable',reason='ACTIVATION_BEGIN',journal_path=journal)
+            self.assertEqual(result.code,'ENABLE_CONFIRMED')
+            self.assertEqual(seen,[('enable',journal,'ENABLE_CONFIRMED',sha256(raw.encode()))])
 
 
 @unittest.skipUnless(os.name=='posix' and os.environ.get('REMOTEOPS_TEST_COMPOSE'),'real Linux public producer/consumer/locks')
@@ -65,8 +80,12 @@ class ConfigContinuationTests(unittest.TestCase):
                 if action=='enable' and refuse_once[0]:
                     refuse_once[0]=False;daemon.calls.append('refused-enable')
                     return ActionOutcome('FAIL','CONTROL_PRECONDITION_CHANGED',fields={'RESULT':'FAIL','CONTROL_CODE':'NOT_ATTEMPTED'})
+                if action=='enable' and mode=='intent':
+                    raise RuntimeError('SYNTHETIC_CRASH_BEFORE_NATIVE_CALL')
                 result=original_control(action,**kw)
-                if action=='enable' and mode=='unknown':
+                if action=='enable' and mode in {'unknown','unrelated'} and getattr(daemon.adapter,'control_receipt_sink',None) is not None:
+                    sink=getattr(daemon.adapter,'control_receipt_sink',None)
+                    if sink and mode=='unknown':sink(action,kw['journal_path'],result,sha256(canonical_bytes(result.fields)))
                     return ActionOutcome('UNKNOWN','CONTROL_OPERATION_UNKNOWN',fields={'RESULT':'UNKNOWN'})
                 return result
             daemon.control=native
@@ -106,6 +125,16 @@ class ConfigContinuationTests(unittest.TestCase):
             if mode=='bad':
                 fixture.command('config','continue','--approval',str(ap),expect=1)
                 self.assertEqual(daemon.calls.count('disable'),previous.count('disable'))
+            elif mode in {'intent','unrelated'}:
+                if mode=='intent':
+                    fixture.command('config','continue','--approval',str(ap),expect=1)
+                    daemon.db_enabled=True  # Unrelated ON after the pre-call crash.
+                else:
+                    self.assertEqual(fixture.command('config','continue','--approval',str(ap))['status'],'UNKNOWN')
+                calls=daemon.calls.count('enable')
+                self.assertEqual(fixture.command('config','continue','--approval',str(ap))['status'],'UNKNOWN')
+                self.assertEqual(daemon.calls.count('enable'),calls)
+                self.assertEqual(fixture.app.store.current().revision,'seed')
             else:
                 result=fixture.command('config','continue','--approval',str(ap))
                 if mode=='unknown':
@@ -119,9 +148,22 @@ class ConfigContinuationTests(unittest.TestCase):
                 self.assertEqual(fixture.app.store.current().revision,'target')
                 self.assertTrue(daemon.db_enabled)
                 self.assertTrue(fixture.command('status')['actual']['db_enabled'])
+                # Completed-link must unblock actual ordinary consumers.
+                fixture.command('pve','disable')
+                self.assertFalse(fixture.command('status')['actual']['db_enabled'])
+                fixture.command('pve','enable')
+                later=fixture.root/'ordinary-next-plan.json'
+                fixture.command('config','plan','--base-revision','target','--target-revision','target',
+                    '--fields','PVE_HOST_MAPPING','--output',str(later))
+                link=reg/'journal'/FAILED_OPERATION/'config-continuation-completed.json'
+                original_link=link.read_bytes();bad=json.loads(original_link);bad['effects_sha256']='0'*64
+                link.write_bytes(canonical_bytes(bad));link.chmod(0o600)
+                fixture.command('config','plan','--base-revision','target','--target-revision','target',
+                    '--fields','PVE_HOST_MAPPING','--output',str(fixture.root/'bad-link-plan.json'),expect=1)
+                link.write_bytes(original_link);link.chmod(0o600)
                 newcalls=daemon.calls[len(previous):]
-                self.assertEqual(newcalls.count('enable'),1)
-                self.assertNotIn('disable',newcalls)
+                self.assertEqual(newcalls.count('enable'),2)
+                self.assertEqual(newcalls.count('disable'),1)
                 self.assertFalse(any(isinstance(call,tuple) and call[0]=='up' for call in newcalls))
             self.assertEqual(old_path.read_bytes(),old)
 
@@ -129,6 +171,8 @@ class ConfigContinuationTests(unittest.TestCase):
     def test_bad_original_binding_refuses_without_effect(self):self.run_case('bad')
     def test_unknown_enable_confirms_actual_true_and_does_not_replay(self):self.run_case('unknown')
     def test_completion_interruption_resumes_metadata_only(self):self.run_case('finalize')
+    def test_intent_before_native_call_does_not_adopt_unrelated_on(self):self.run_case('intent')
+    def test_missing_receipt_on_state_remains_unknown(self):self.run_case('unrelated')
 
 
 if __name__=='__main__':unittest.main()

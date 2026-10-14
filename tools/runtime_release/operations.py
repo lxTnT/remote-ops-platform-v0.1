@@ -764,6 +764,9 @@ class SubprocessActionAdapter:
             "CONTROL_COMMAND_FAILED" if completed.returncode != 0 else "",
             fields,
         )
+        sink = getattr(self, 'control_receipt_sink', None)
+        if sink is not None and action == 'enable':
+            sink(action, journal_path, outcome, sha256((completed.stdout or '').encode('utf-8')))
         return outcome
 
     def observe(self) -> ControlObservation:
@@ -2351,6 +2354,13 @@ class OperationEngine:
                 _raise("OPERATION_IN_PROGRESS")
             if operation_id in allowed_ids:
                 continue
+            if payload.get('status')=='FAILED' and operation_id=='bbe2ff2f-86f1-4e39-9cb9-ab36903051a3':
+                try:
+                    from .config_continuation import completed_link
+                    linked=completed_link(self.journal_dir,read_ordinary(path,private=True))
+                except (ReleaseError,OSError,KeyError,ValueError,TypeError):
+                    linked=False
+                if linked:continue
             if payload.get('status') == 'UNKNOWN':
                 # The link is stored beneath this exact old operation id.  We
                 # never discover a child by scanning ambient journals.
