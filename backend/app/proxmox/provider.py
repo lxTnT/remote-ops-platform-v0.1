@@ -1,7 +1,7 @@
 """Read-only Proxmox VM status providers.
 
-Only the status endpoint is represented here.  The business layer depends on
-the provider protocol and never constructs Proxmox URLs or headers itself.
+Only fixed status/discovery GETs are represented here. The business layer
+depends on the provider protocol and never constructs URLs or headers itself.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import math
 import os
 import socket
 import ssl
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,7 +22,14 @@ from pathlib import Path
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 
 from app.core.config import Settings
 from app.db.models import ProxmoxStatus
@@ -65,6 +73,9 @@ class ProxmoxProviderError(Exception):
 
 
 class ProxmoxProvider(Protocol):
+    def discover_vms(self) -> tuple[ProxmoxVmSnapshot, ...]:
+        """Read one bounded, token-visible QEMU collection."""
+
     def get_vm_status(
         self, node: str, vm_id: int, *, timeout_seconds: float | None = None
     ) -> ProxmoxVmSnapshot:
@@ -141,6 +152,7 @@ class HttpProxmoxProvider:
     ) -> None:
         self._settings = settings
         self._opener = opener or urlopen
+        self._discovery_opener = opener
         self._ssl_context: ssl.SSLContext | None = None
 
     def _configured_ssl_context(self) -> ssl.SSLContext:
@@ -249,6 +261,120 @@ class HttpProxmoxProvider:
 
         return self._normalize(node=node, vm_id=vm_id, payload=payload)
 
+    def discover_vms(self) -> tuple[ProxmoxVmSnapshot, ...]:
+        from app.registration_source import NODE, SourceError, strict_json
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        if self._settings.proxmox_api_base_url is None or self._settings.proxmox_api_token is None:
+            raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED)
+        base = _safe_base_url(self._settings.proxmox_api_base_url)
+        context = self._configured_ssl_context()
+        request = Request(
+            base + "/cluster/resources?type=vm",
+            method="GET",
+            headers={
+                "Accept": "application/json",
+                "Authorization": "PVEAPIToken="
+                + self._settings.proxmox_api_token.get_secret_value(),
+            },
+        )
+        opener = (
+            self._discovery_opener
+            or build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=context)).open
+        )
+        try:
+            # Only the injected test opener accepts a context argument.
+            kwargs = {"timeout": min(float(self._settings.proxmox_timeout_seconds), 10.0)}
+            deadline = time.monotonic() + kwargs["timeout"]
+            if self._discovery_opener is not None:
+                kwargs["context"] = context
+            with opener(request, **kwargs) as response:
+                body = bytearray()
+                while len(body) <= 2 * 1024 * 1024:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    sock = getattr(
+                        getattr(getattr(response, "fp", None), "raw", None), "_sock", None
+                    )
+                    if sock is not None:
+                        sock.settimeout(remaining)
+                    block = getattr(response, "read1", response.read)(
+                        min(65536, 2 * 1024 * 1024 + 1 - len(body))
+                    )
+                    if not block:
+                        break
+                    body.extend(block)
+                payload = strict_json(bytes(body), maximum=2 * 1024 * 1024)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise SourceError()
+            data = payload["data"]
+            if len(data) > 1000:
+                raise SourceError()
+            result, seen = [], set()
+            at = _utcnow()
+            for item in data:
+                if not isinstance(item, dict):
+                    raise SourceError()
+                node, vmid, name = item.get("node"), item.get("vmid"), item.get("name")
+                if (
+                    not isinstance(node, str)
+                    or not NODE.fullmatch(node)
+                    or node in {".", ".."}
+                    or type(vmid) is not int
+                    or not 0 <= vmid <= 2**31 - 1
+                    or not isinstance(name, str)
+                    or not name.strip()
+                    or not 1 <= len(name) <= 255
+                    or any(ord(c) < 32 for c in name)
+                    or item.get("type") not in {"qemu", "lxc"}
+                    or not isinstance(item.get("status"), str)
+                    or (node, vmid) in seen
+                    or item.get("template", 0) not in (0, 1, False, True)
+                ):
+                    raise SourceError()
+                seen.add((node, vmid))
+                if item["type"] != "qemu" or item.get("template"):
+                    continue
+                result.append(
+                    ProxmoxVmSnapshot(
+                        node,
+                        vmid,
+                        name.strip(),
+                        _status(item["status"]),
+                        None,
+                        None,
+                        None,
+                        None,
+                        at,
+                    )
+                )
+            return tuple(sorted(result, key=lambda x: (x.node, x.vm_id)))
+        except HTTPError as exc:
+            reason = {
+                401: ProxmoxFailureReason.UNAUTHORIZED,
+                403: ProxmoxFailureReason.FORBIDDEN,
+                404: ProxmoxFailureReason.NOT_FOUND,
+            }.get(exc.code, ProxmoxFailureReason.PROVIDER_UNAVAILABLE)
+        except TimeoutError:
+            reason = ProxmoxFailureReason.TIMEOUT
+        except ssl.SSLError:
+            reason = ProxmoxFailureReason.TLS_ERROR
+        except URLError as exc:
+            reason = (
+                ProxmoxFailureReason.TLS_ERROR
+                if isinstance(exc.reason, ssl.SSLError)
+                else ProxmoxFailureReason.TIMEOUT
+                if isinstance(exc.reason, TimeoutError)
+                else ProxmoxFailureReason.PROVIDER_UNAVAILABLE
+            )
+        except (OSError, ValueError, TypeError, SourceError):
+            reason = ProxmoxFailureReason.MALFORMED_RESPONSE
+        raise ProxmoxProviderError(reason) from None
+
     @staticmethod
     def _normalize(*, node: str, vm_id: int, payload: object) -> ProxmoxVmSnapshot:
         if not isinstance(payload, Mapping) or not isinstance(payload.get("data"), Mapping):
@@ -281,6 +407,7 @@ class FakeProxmoxProvider:
         self.snapshots = dict(snapshots or {})
         self.failures = dict(failures or {})
         self.calls: list[tuple[str, int]] = []
+        self.discovery_calls = 0
 
     def get_vm_status(
         self, node: str, vm_id: int, *, timeout_seconds: float | None = None
@@ -294,6 +421,12 @@ class FakeProxmoxProvider:
         if snapshot is None:
             raise ProxmoxProviderError(ProxmoxFailureReason.NOT_FOUND)
         return snapshot
+
+    def discover_vms(self) -> tuple[ProxmoxVmSnapshot, ...]:
+        self.discovery_calls += 1
+        if self.failures:
+            raise ProxmoxProviderError(next(iter(self.failures.values())))
+        return tuple(sorted(self.snapshots.values(), key=lambda x: (x.node, x.vm_id)))
 
 
 __all__ = [

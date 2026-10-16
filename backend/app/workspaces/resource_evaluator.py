@@ -144,6 +144,8 @@ class RemoteEnvironmentEvaluation:
     @property
     def acquisition_error_code(self) -> str:
         """Return the stable fail-closed error for a non-requestable environment."""
+        if any("CATALOG_OPTION_SOURCE_UNAVAILABLE" in item.reason_codes for item in self.members):
+            return "CATALOG_OPTION_SOURCE_UNAVAILABLE"
 
         hard_error = self.hard_error_code
         if hard_error is not None:
@@ -173,6 +175,7 @@ class RemoteEnvironmentEvaluation:
 
 CONFIGURATION_MEMBER_REASONS: Final[frozenset[str]] = frozenset(
     {
+        "CATALOG_OPTION_SOURCE_UNAVAILABLE",
         "INSTANCE_ASSIGNMENT_INVALID",
         "INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE",
         "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE",
@@ -502,6 +505,10 @@ def _member_evaluation(
         _append_reason(reasons, "INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE")
     if not instance.guacamole_connection_id:
         _append_reason(reasons, "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE")
+    from app.workspaces.registration import admission_reason
+
+    if source_reason := admission_reason(instance):
+        _append_reason(reasons, source_reason)
     if environment.workspace_policy == WorkspacePolicy.POOL and (
         pool is None
         or not pool.compatibility_key

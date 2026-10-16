@@ -23,6 +23,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from app.catalog_inventory import CatalogError
 from app.core.config import Settings
 from app.db.models import (
     AuditLog,
@@ -81,10 +82,6 @@ class Fixture:
 
 class FixtureError(ValueError):
     """Raised without rendering fixture values."""
-
-
-class CatalogError(ValueError):
-    """Raised without rendering catalog values."""
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -264,7 +261,31 @@ def evaluate_readiness(
             ).all()
             if value
         }
-        validate_catalog_bindings(inventory, expected_connection_ids=expected_connection_ids)
+        declared_ids: set[str] = set()
+        if settings.registration_source_json:
+            from app.registration_source import SourceError, parse_source
+
+            try:
+                source = parse_source(settings.registration_source_json)
+            except SourceError:
+                raise CatalogError("CATALOG_OPTION_SOURCE_UNAVAILABLE") from None
+            declared_ids = source.connection_ids
+            for declaration in source.declared:
+                record = inventory.records.get(declaration["connection_id"])
+                if (
+                    record is None
+                    or not record.nla
+                    or (
+                        record.ignore_certificate
+                        and declaration["certificate_policy"] != "TEST_DEDICATED_EXCEPTION"
+                    )
+                ):
+                    raise CatalogError("CATALOG_DECLARED_POLICY_INVALID")
+        validate_catalog_bindings(
+            inventory,
+            expected_connection_ids=expected_connection_ids,
+            declared_connection_ids=declared_ids,
+        )
         validate_catalog(
             catalog_path,
             connection_id=fixture.connection_id,

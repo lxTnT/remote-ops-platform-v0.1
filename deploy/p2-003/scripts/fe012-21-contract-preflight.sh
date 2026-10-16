@@ -5,6 +5,8 @@ set -euo pipefail
 # FORWARD_MIGRATION run in the image; --host-preflight is an independent,
 # read-only validator and must prove the primary schema before Compose acts.
 mode="${1:-SERVICE}"
+# The native receipt must report the mode actually executed by this entrypoint.
+export FE012_21_PREFLIGHT_MODE="$mode"
 host_only=0
 case "$mode" in
   FORWARD_MIGRATION|SERVICE) ;;
@@ -266,7 +268,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = {"20261003_0024"} if role == "backend" else {"0003_fe01221_event_contract"}
+expected_revisions = {"20261016_0025"} if role == "backend" else {"0003_fe01221_event_contract"}
 known_reasons = {
     "TABLE_MISSING",
     "SCHEMA_COLUMNS_MISSING",
@@ -281,7 +283,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261003_0024"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261016_0025"})
 _CONTROL_COLUMNS = {
     "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
     "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
@@ -346,7 +348,12 @@ def require_backend_control_schema(
     ).scalar_one()
     if singleton != 1:
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261003_0024":
+    marker = {c["name"]: c for c in inspector.get_columns("workspace_instances")}.get("registration_source_marker")
+    if (marker is None or not isinstance(marker.get("type"), types.String)
+            or marker["type"].length != 36 or marker.get("nullable") is not True
+            or not _null_default(marker.get("default"))):
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    if revision == "20261016_0025":
         columns = reflected["proxmox_refresh_control"]
         if not columns.keys() >= _RUNTIME_COLUMNS:
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -527,7 +534,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261003_0024"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261016_0025"})
 _CONTROL_COLUMNS = {
     "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
     "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
@@ -592,7 +599,12 @@ def require_backend_control_schema(
     ).scalar_one()
     if singleton != 1:
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261003_0024":
+    marker = {c["name"]: c for c in inspector.get_columns("workspace_instances")}.get("registration_source_marker")
+    if (marker is None or not isinstance(marker.get("type"), types.String)
+            or marker["type"].length != 36 or marker.get("nullable") is not True
+            or not _null_default(marker.get("default"))):
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    if revision == "20261016_0025":
         columns = reflected["proxmox_refresh_control"]
         if not columns.keys() >= _RUNTIME_COLUMNS:
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -646,7 +658,7 @@ try:
         raise RuntimeError("DATABASE_URL_MISSING")
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
-    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20261003_0024"}
+    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20261016_0025"}
     required = (
         {
             "gateway_event_outbox": {

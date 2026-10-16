@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     workspace_release_finalize_batch_size: int = Field(default=100, ge=1, le=1000)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     proxmox_api_base_url: AnyHttpUrl | None = None
+    # Host-produced non-secret C2 declaration; never the RDP catalog itself.
+    registration_source_json: str | None = None
+    registration_enabled: bool = False
     proxmox_api_token: SecretStr | None = None
     # The controlled runtime injects the PVE CA bundle as a read-only file.
     # Keep this unset by default so an unconfigured Proxmox provider remains a

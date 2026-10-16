@@ -85,6 +85,7 @@ RENEWABLE_LEASE_STATUSES = {
     WorkspaceLeaseStatus.DISCONNECTED,
 }
 ACQUISITION_ERROR_MESSAGES = {
+    "CATALOG_OPTION_SOURCE_UNAVAILABLE": "Approved resource source is unavailable",
     "REMOTE_ENVIRONMENT_NOT_FOUND": "Remote environment is not available",
     "WORKSPACE_POOL_INVALID": "Workspace pool is unavailable",
     "WORKSPACE_COMPATIBILITY_UNAVAILABLE": "Workspace pool compatibility is not configured",

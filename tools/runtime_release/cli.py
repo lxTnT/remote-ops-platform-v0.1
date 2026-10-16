@@ -50,6 +50,15 @@ def _parser() -> argparse.ArgumentParser:
     importer = config.add_parser("import")
     importer.add_argument("--snapshot", required=True)
     importer.add_argument("--revision", required=True)
+    importer.add_argument('--registration-source')
+    registration = commands.add_parser('registration-source').add_subparsers(
+        dest='action',required=True,parser_class=_Parser)
+    producer=registration.add_parser('prepare')
+    producer.add_argument('--declarations',required=True)
+    producer.add_argument('--state',choices=['STAGED','ACTIVE'],required=True)
+    producer.add_argument('--output',required=True)
+    withdrawal=registration.add_parser('revoke')
+    withdrawal.add_argument('--output',required=True)
     legacy = commands.add_parser('legacy').add_subparsers(
         dest='action', required=True, parser_class=_Parser)
     register = legacy.add_parser('register')
@@ -85,6 +94,7 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--plan", required=True)
     resume = deploy.add_parser("resume")
     resume.add_argument("--operation-id", required=True)
+    resume.add_argument('--restore-source',action='store_true')
     resume.add_argument('--maintenance-approval', type=Path)
     supersede = deploy.add_parser("supersede")
     supersede.add_argument("--operation-id", required=True)

@@ -67,8 +67,14 @@ _RUNTIME_RELEASE_FILES = tuple(
         "application",
         "legacy",
         "cli",
+        "c2_shared",
+        "c2_config",
+        "c2_producer",
+        "schema_native",
+        "schema_transition",
+        "source_material",
     )
-)
+) + ("backend/app/registration_source.py", "backend/app/catalog_inventory.py")
 _DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
     "deploy/p2-003/scripts/runtime-layout.py",
@@ -798,6 +804,7 @@ def _derive_db_schema_contract(source_root: Path) -> list[dict[str, Any]]:
         if not directory.is_dir() or directory.is_symlink():
             _fail("DB_SCHEMA_CONTRACT_MISSING")
         revisions: set[str] = set()
+        graph: dict[str, str | None] = {}
         predecessors: set[str] = set()
         for path in sorted(directory.glob("*.py")):
             text = _ordinary(path).decode("utf-8")
@@ -807,17 +814,21 @@ def _derive_db_schema_contract(source_root: Path) -> list[dict[str, Any]]:
             if revision_match is None:
                 continue
             revision = revision_match.group(1)
+            if revision in revisions:
+                _fail('DB_SCHEMA_CONTRACT_INVALID')
             revisions.add(revision)
             down_match = re.search(
                 r"(?m)^down_revision(?:\s*:\s*[^=]+)?\s*=\s*(['\"])([^'\"]+)\1", text
             )
             if down_match is not None:
                 predecessors.add(down_match.group(2))
+            graph[revision] = down_match.group(2) if down_match is not None else None
         heads = sorted(revisions - predecessors)
         if not heads:
             _fail("DB_SCHEMA_CONTRACT_INVALID")
         contract.append(
-            {"service": service, "migration_path": relative, "heads": heads}
+            {"service": service, "migration_path": relative, "heads": heads,
+             "revisions": dict(sorted(graph.items()))}
         )
     return contract
 
@@ -1423,6 +1434,27 @@ def verify_release(
         )
     ):
         _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+    for contract in schema_contract:
+        graph = contract.get("revisions")
+        if graph is None:
+            if contract["heads"] == ["20261016_0025"]:
+                _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+            continue
+        if not isinstance(graph, dict) or not graph or any(
+            not isinstance(k, str) or (v is not None and not isinstance(v, str))
+            for k, v in graph.items()
+        ):
+            _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+        if sorted(set(graph) - {v for v in graph.values() if v is not None}) != contract["heads"]:
+            _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+        for revision in graph:
+            seen = set()
+            cursor = revision
+            while cursor is not None:
+                if cursor in seen or cursor not in graph:
+                    _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+                seen.add(cursor)
+                cursor = graph[cursor]
     expected_materials = sorted(_FIXED_STATIC_MATERIALS)
     roles = record.get("static_material_roles")
     materials = record.get("static_materials")

@@ -161,6 +161,10 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 # the old .env.example.  They are intentionally explicit instead of being
 # silently generated from a shell scan at runtime.
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
+    "APP_REGISTRATION_SOURCE_JSON",
+    "APP_REGISTRATION_ENABLED",
+    "REGISTRATION_SOURCE_PROOF_FILE",
+    "REGISTRATION_SOURCE_PROOF_SHA256",
     "APP_ENVIRONMENT",
     "APP_LOCAL_PASSWORD_ENABLED",
     "APP_LOG_LEVEL",
@@ -281,6 +285,16 @@ class FieldSpec:
     source: str = "template"
 
     def normalize(self, value: Any) -> str:
+        if self.name == "APP_REGISTRATION_SOURCE_JSON" and value:
+            from .c2_shared import source
+            try:
+                return source.canonical(source.parse_source(value).mapping()).decode('utf-8')
+            except (ValueError, TypeError):
+                raise _error('REGISTRATION_SOURCE_INVALID') from None
+        if self.name == "APP_REGISTRATION_ENABLED":
+            if str(value).lower() not in {'true','false'}:
+                raise _error('REGISTRATION_SOURCE_INVALID')
+            return str(value).lower()
         if isinstance(value, bool):
             text = "true" if value else "false"
         elif value is None:
@@ -370,6 +384,9 @@ class ConfigSchema:
     def example_values(self) -> dict[str, str]:
         result: dict[str, str] = {}
         for name, spec in self.fields.items():
+            if name in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
+                        'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256'}:
+                continue  # Optional extension is absent in historical examples/revisions.
             if spec.value_type == "bool":
                 value: Any = False
             elif spec.value_type == "int":
@@ -821,6 +838,7 @@ SERVICE_PREFLIGHT_ROLES = frozenset(
 )
 for _service_role in SERVICE_PREFLIGHT_ROLES:
     ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
+ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
 
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
@@ -1933,6 +1951,9 @@ def render_role_expectations(
             if f"role.{role}.secret_refs" not in approved:
                 raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
         expectations[role] = override
+    from .c2_config import role_environment
+    expectations = {role: replace(snapshot, environment=role_environment(role, snapshot.environment, target))
+                    for role,snapshot in expectations.items()}
     return expectations
 
 
@@ -2423,6 +2444,8 @@ class ConfigRevision:
         if CONTROLLED_CAPABILITY_KEY in values:
             raise _error("CONTROL_FIELD_STATIC_VALUE_FORBIDDEN")
         normalized = schema.normalize(values)
+        from .c2_config import validate_values
+        validate_values(normalized)
         mapping = normalize_pve_host_mapping(pve_host_mapping,normalized)
         if not role_values:
             raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
@@ -2434,6 +2457,9 @@ class ConfigRevision:
             else snapshot
             for role, snapshot in role_values.items()
         }
+        from .c2_config import role_environment
+        snapshots = {role:replace(snapshot,environment=role_environment(role,snapshot.environment,normalized))
+                     for role,snapshot in snapshots.items()}
         validate_role_database_snapshot(normalized, snapshots, schema=schema)
         rules = dict(capability_rules or {})
         if set(rules) != {CONTROLLED_CAPABILITY_KEY} or rules.get(
@@ -2801,10 +2827,18 @@ def create_plan(
         raise _error("CONFIG_UNKNOWN_KEY")
     if base.environment != target.environment or base.source != target.source:
         raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    def stable_roles(roles):
+        result={}
+        for role,snapshot in roles.items():
+            value=snapshot.to_mapping()
+            value['environment']={k:v for k,v in value['environment'].items()
+                if not (role in {'api','p2-003e-readiness','p2-003e-readiness-gate'}
+                        and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})}
+            result[role]=value
+        return result
     if (
         base.role_values.keys() != target.role_values.keys()
-        or {key: value.to_mapping() for key, value in base.role_values.items()}
-        != {key: value.to_mapping() for key, value in target.role_values.items()}
+        or stable_roles(base.role_values) != stable_roles(target.role_values)
         or base.capability_rules != target.capability_rules
     ):
         raise _error("CONFIG_ROLE_IDENTITY_MISMATCH")
@@ -3106,6 +3140,8 @@ def build_compose_render(
     mapping_values = values.values if isinstance(values,(ConfigRevision,ConfigDraft)) else values
     mapping = normalize_pve_host_mapping(getattr(values,"pve_host_mapping",None),mapping_values)
     compose_text = _pve_mapping_compose(compose_text,mapping)
+    from .c2_config import project_compose, role_environment, validate_render
+    compose_text = project_compose(compose_text, mapping_values)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
@@ -3130,6 +3166,9 @@ def build_compose_render(
         project_directory=render_source.version_root if render_source is not None else None,
     )
     validate_pve_host_projection(rendered,mapping)
+    validate_render(rendered, mapping_values)
+    render_role_values = {role: replace(snapshot,environment=role_environment(role,snapshot.environment,mapping_values))
+                         for role,snapshot in (render_role_values or {}).items()}
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,

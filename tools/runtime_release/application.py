@@ -72,6 +72,8 @@ from .owner import (
 
 
 _COMMANDS = {
+    'registration-source prepare',
+    'registration-source revoke',
     "status",
     "logs",
     "config import",
@@ -438,7 +440,7 @@ class RuntimeApplication:
         assert_registration_ready(self.registry_root)
         self.store = CurrentConfigStore(self.registry_root, environment=environment)
         self.snapshot_loader = snapshot_loader
-        self.material_verifier = material_verifier or verify_release
+        self.material_verifier = material_verifier or self._verify_material_for_scope
         self._complete_material_required = material_verifier is None
         self._selected_legacy_layout = None
         self._control_legacy_layout = None
@@ -538,6 +540,7 @@ class RuntimeApplication:
             owner_controller=self.owner_controller,
             migration_resolver=self._resolve_migration_config,
             migration_validator=self._validate_migration_target,
+            source_adapter_factory=self._schema_source_adapter,
         )
         self._runtime_ready = True
 
@@ -1130,6 +1133,17 @@ class RuntimeApplication:
             and opens <= datetime.now(timezone.utc) < expires
         )
 
+    def _verify_material_for_scope(self, root):
+        try:
+            return verify_release(root)
+        except ReleaseError:
+            current=self.store.current()
+            if current is None:raise
+            source=self.store.read_revision(current.revision).source
+            if Path(source.version_root)!=Path(root):raise
+            from .source_material import verify_bound_source
+            return verify_bound_source(Path(root),source)
+
     def _target_adapter(self, plan: OperationPlan) -> ActionAdapter:
         self._validate_target_layout(self.store.read_revision(plan.target_revision), Path(plan.version_root))
         if self._injected_adapter is not None:
@@ -1141,8 +1155,29 @@ class RuntimeApplication:
         self.adapter = adapter
         if plan.kind == 'config':
             adapter.config_operation_plan = plan
+        elif plan.metadata.get('schema_transition'):
+            # During the transition current still points at the source while
+            # native facts must already be observed through the target adapter.
+            adapter.config_operation_plan = replace(plan,kind='config')
         if self.owner_controller is not None:
             self.owner_controller.adapter = adapter
+        return adapter
+
+    def _schema_source_adapter(self, source: Mapping[str, Any]) -> ActionAdapter:
+        if self._injected_adapter is not None:
+            return self._injected_adapter
+        adapter,_project=self._build_adapter(Path(source['root']))
+        current=self.store.current()
+        if current is None:_fail('SCHEMA_SOURCE_IDENTITY_MISSING')
+        identity=self.store.read_revision(current.revision).source
+        if identity.version_root!=source['root'] or identity.source_commit!=source['source_commit']:
+            _fail('SCHEMA_SOURCE_IDENTITY_MISMATCH')
+        def verify(root,expected_source=None):
+            if expected_source!=identity.source_commit or Path(root)!=Path(identity.version_root):
+                _fail('SCHEMA_SOURCE_IDENTITY_MISMATCH')
+            from .source_material import verify_bound_source
+            return verify_bound_source(Path(root),identity)
+        adapter.bound_source_material_verifier=verify
         return adapter
 
     def status(self) -> Mapping[str, Any]:
@@ -1237,7 +1272,29 @@ class RuntimeApplication:
             return _redact_projection(result.__dict__)
         return _redact_projection(result.as_dict())
 
-    def config_import(self, *, snapshot: Path, revision: str) -> Mapping[str, Any]:
+    def registration_source_prepare(self, *, declarations: Path, state: str, output: Path) -> Mapping[str, Any]:
+        from .c2_producer import DockerSourceReader, produce
+        current=self.store.current()
+        if current is None: _fail('CONFIG_CURRENT_MISSING')
+        active=self.store.read_revision(current.revision)
+        runtime_root=Path(active.source.version_root)
+        material=self.material_verifier(self.version_root)
+        schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
+        if schema.get('backend')!=['20261016_0025']:
+            _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
+        if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
+            _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')
+        catalog_path=Path(active.values['GUACAMOLE_CONNECTION_CATALOG_HOST_PATH'])
+        if not catalog_path.is_absolute(): catalog_path=runtime_root/catalog_path
+        _trusted_file(declarations)
+        _trusted_directory(output.parent)
+        reader=DockerSourceReader(runtime_root,active.values['COMPOSE_PROJECT_NAME'])
+        return produce(reader=reader,catalog_path=catalog_path,declarations_path=declarations,
+            output=output,environment=self.environment,version_root=self.version_root,
+            source_commit=material.layout.source_commit,state=state,
+            provider_values=active.values,pve_host_mapping=active.pve_host_mapping)
+
+    def config_import(self, *, snapshot: Path, revision: str, registration_source: Path | None = None) -> Mapping[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", revision):
             _fail("CONFIG_REVISION_INVALID")
         snapshot = _trusted_file(snapshot, code="CONFIG_SNAPSHOT_INVALID")
@@ -1257,6 +1314,16 @@ class RuntimeApplication:
             source_commit=str(source_payload.get("source_commit", "")),
             material_digest=source_payload.get("material_digest"),
         )
+        from .c2_config import KEYS, validate_proof
+        values=dict(values)
+        if self.store.current() is not None:
+            inherited=self.store.read_revision(self.store.current().revision).values
+            for key in KEYS:
+                if key in inherited: values.setdefault(key,inherited[key])
+        if registration_source is not None:
+            supplied=read_private_json(_trusted_file(registration_source))
+            if set(supplied)!=set(KEYS): _fail('REGISTRATION_SOURCE_INVALID')
+            values.update(supplied)
         actual = ActualConfigSnapshot(
             environment=self.environment,
             source=source,
@@ -1337,6 +1404,8 @@ class RuntimeApplication:
             )
         result = ConfigRevision.from_draft(revision, draft)
         self._validate_target_layout(result, self.version_root)
+        validate_proof(result.values,environment=self.environment,version_root=self.version_root,
+                       source_commit=result.source.source_commit,pve_host_mapping=result.pve_host_mapping)
         if self.store.revisions.exists() and self.store.revisions.is_symlink():
             _fail("CONFIG_REVISION_PATH_INVALID")
         self.store.revisions.mkdir(mode=0o700, exist_ok=True)
@@ -1395,6 +1464,10 @@ class RuntimeApplication:
         return result
 
     def config_prepare(self, *, target_revision: str, operation_id: str | None = None) -> Mapping[str, Any]:
+        from .c2_config import validate_proof
+        c2_revision=self.store.read_revision(target_revision)
+        validate_proof(c2_revision.values,environment=self.environment,version_root=self.version_root,
+                       source_commit=c2_revision.source.source_commit,live=True,pve_host_mapping=c2_revision.pve_host_mapping)
         """Configure a new material target without changing the committed pointer."""
         revision = self.store.read_revision(target_revision)
         self._validate_target_layout(revision, self.version_root)
@@ -1549,6 +1622,9 @@ class RuntimeApplication:
                 "target_compose_sha256": sha256(compose_raw),
             },
         )
+        if profile=='ordinary' and current is not None and self._complete_material_required:
+            from .schema_transition import optional_plan
+            plan=optional_plan(plan,self.store.read_revision(current.revision))
         result = {"operation_plan": plan.as_dict()}
         if output is not None:
             _write_private_json(output, result)
@@ -2431,8 +2507,12 @@ class RuntimeApplication:
             runner.run(context, high)
         return _redact_projection(self._supersession_result(context))
 
-    def resume(self, operation_id: str, maintenance_approval: Path | None = None) -> Mapping[str, Any]:
+    def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if restore_source:
+            value=read_private_json(self.engine._journal_path(operation_id))
+            if not value.get('plan',{}).get('metadata',{}).get('schema_transition'):
+                _fail('SCHEMA_SOURCE_RESTORE_NOT_APPLICABLE')
         # D-122 continuations use a separate immutable journal.  An old
         # operation id may locate that journal, but the old UNKNOWN journal is
         # never rewritten and its external effects are never replayed.
@@ -2452,13 +2532,20 @@ class RuntimeApplication:
             _fail('SUPERSESSION_JOURNAL_INVALID')
         if maintenance_approval is not None:
             _fail('SUPERSESSION_MAINTENANCE_INVALID')
-        result = self.engine.resume(operation_id)
+        result = self.engine.resume(operation_id,restore_source=restore_source)
         return _redact_projection(result.__dict__ if isinstance(result, OwnerResult) else result.as_dict())
 
     def execute(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         command = request.get("command")
         if command not in _COMMANDS:
             _fail("COMMAND_INVALID")
+        if command == 'registration-source revoke':
+            from .c2_producer import revoke
+            output=Path(str(request['output']));_trusted_directory(output.parent)
+            return revoke(output)
+        if command == 'registration-source prepare':
+            return self.registration_source_prepare(declarations=Path(str(request['declarations'])),
+                state=str(request['state']),output=Path(str(request['output'])))
         if command == 'config continue':
             self._ensure_runtime()
             from .config_continuation import ConfigContinuation
@@ -2474,6 +2561,7 @@ class RuntimeApplication:
             return self.config_import(
                 snapshot=Path(str(request["snapshot"])),
                 revision=str(request["revision"]),
+                registration_source=Path(str(request['registration_source'])) if request.get('registration_source') else None,
             )
         if command == 'config prepare':
             return self.config_prepare(target_revision=str(request['target_revision']),
@@ -2516,7 +2604,8 @@ class RuntimeApplication:
             return self.apply({"plan": str(request["plan"])})
         if command == "deploy resume":
             return self.resume(str(request["operation_id"]),
-                Path(request['maintenance_approval']) if request.get('maintenance_approval') else None)
+                Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,
+                restore_source=bool(request.get('restore_source')))
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
@@ -2698,6 +2787,8 @@ class RuntimeApplication:
                 and services_after.get(role, {}).get("restart") != "no"
             )
         )
+        if base.values.get('APP_REGISTRATION_ENABLED')=='true' and 'guacamole' in services:
+            _fail('REGISTRATION_SOURCE_STAGE_REQUIRED')
         need_drain = (
             ("pve",)
             if (
@@ -2784,6 +2875,9 @@ class RuntimeApplication:
         stage_dir = self.registry_root / "journal" / plan.operation_id / "files"
         metadata_path = stage_dir / "metadata.json"
         if phase == "stage":
+            from .c2_config import validate_proof
+            validate_proof(revision.values,environment=self.environment,version_root=self.version_root,
+                           source_commit=revision.source.source_commit,live=True,pve_host_mapping=revision.pve_host_mapping)
             self._ensure_renderer()
             compose_text = read_ordinary(
                 self.version_root / "templates" / "docker-compose.yml",
@@ -3015,6 +3109,12 @@ class RuntimeApplication:
         if plan.kind == 'deploy' and sha256(compose_raw) != plan.metadata.get('target_compose_sha256'):
             return ActionOutcome('UNKNOWN', 'EFFECT_FILES_READBACK_MISMATCH')
         control_observation = None
+        from .c2_config import validate_proof
+        validate_proof(revision.values,environment=self.environment,version_root=root,
+            source_commit=plan.source_commit,pve_host_mapping=revision.pve_host_mapping,
+            live=True,runtime_root=root)
+        from .c2_producer import verify_api_projection
+        verify_api_projection(root,plan.project,revision.values,plan.source_commit)
         if plan.kind == 'deploy' or 'pve' in plan.need_drain:
             observed = self.engine.effect_adapter(plan).observe()
             if (observed.env_enabled is not (capability == 'true') or observed.inflight is not False
@@ -3176,6 +3276,9 @@ class RuntimeApplication:
 
     def _verify_completion(self, plan: OperationPlan) -> ActionOutcome:
         try:
+            from .c2_producer import verify_api_projection
+            verify_api_projection(Path(plan.version_root),plan.project,
+                                  self.store.read_revision(plan.target_revision).values,plan.source_commit)
             receipt = read_private_json(self.registry_root / 'journal' / plan.operation_id / 'effects.json')
             root = Path(plan.version_root)
             if (receipt.get('operation_id') != plan.operation_id or receipt.get('target_revision') != plan.target_revision

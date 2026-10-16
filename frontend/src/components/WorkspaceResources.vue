@@ -7,6 +7,7 @@ import {
   onMounted,
   reactive,
   ref,
+  watch,
 } from 'vue'
 
 import {
@@ -25,6 +26,8 @@ import {
   type WorkspaceInstanceStatus,
   type WorkspacePool,
   type WorkspaceReuseStatus,
+  type RegistrationVm,
+  type RegistrationRdpOption,
   safeErrorMessage,
   isAppliedSummaryQuery,
 } from '@/api/platform'
@@ -166,8 +169,140 @@ const instanceForm = reactive({
   guacamole_connection_id: '',
   status: 'PROVISIONING' as WorkspaceInstanceStatus,
 })
+const registrationVms = ref<RegistrationVm[]>([])
+const registrationVmTotal = ref(0)
+const registrationVmMarker = ref('')
+const registrationSourceMarker = ref('')
+const registrationRdpOptions = ref<RegistrationRdpOption[]>([])
+const registrationLoading = ref(false)
+const registrationError = ref('')
+let registrationRdpGeneration = 0
+
+function clearRegistrationSources(): void {
+  registrationRdpGeneration += 1
+  registrationVms.value = []
+  registrationRdpOptions.value = []
+  registrationVmMarker.value = ''
+  registrationSourceMarker.value = ''
+  registrationVmTotal.value = 0
+  registrationLoading.value = false
+  registrationError.value = ''
+  if (instanceMode.value === 'create') {
+    instanceForm.proxmox_node = ''
+    instanceForm.proxmox_vm_id = ''
+    instanceForm.vm_name = ''
+    instanceForm.guacamole_connection_id = ''
+  }
+}
+
+async function loadRegistrationVms(offset = 0): Promise<void> {
+  const generation = activeInstanceDialogGeneration
+  if (!isAdmin.value || instanceMode.value !== 'create') return
+  if (offset === 0) {
+    registrationRdpGeneration += 1
+    registrationVmMarker.value = ''
+    registrationSourceMarker.value = ''
+    registrationRdpOptions.value = []
+    instanceForm.guacamole_connection_id = ''
+    instanceForm.proxmox_node = ''
+    instanceForm.proxmox_vm_id = ''
+    instanceForm.vm_name = ''
+  }
+  registrationLoading.value = true
+  registrationError.value = ''
+  try {
+    if (!props.api.listRegistrationVms) throw new Error('来源接口不可用')
+    const page = await props.api.listRegistrationVms(offset)
+    if (
+      generation !== activeInstanceDialogGeneration ||
+      instanceMode.value !== 'create' ||
+      !isAdmin.value ||
+      optionAccessBlocked.value
+    )
+      return
+    if (page.availability !== 'AVAILABLE') throw new Error('来源查询失败')
+    registrationVms.value =
+      offset === 0
+        ? page.items
+        : [
+            ...registrationVms.value,
+            ...page.items.filter(
+              (item) =>
+                !registrationVms.value.some(
+                  (old) => old.node === item.node && old.vm_id === item.vm_id,
+                ),
+            ),
+          ]
+    registrationVmTotal.value = page.total
+  } catch (error) {
+    if (
+      generation !== activeInstanceDialogGeneration ||
+      instanceMode.value !== 'create' ||
+      !isAdmin.value
+    )
+      return
+    recordEnvironmentOptionError(error)
+    registrationError.value =
+      '无法读取虚拟机来源，请重试；未观察到不代表资源已删除。'
+  } finally {
+    if (generation === activeInstanceDialogGeneration)
+      registrationLoading.value = false
+  }
+}
+
+async function selectRegistrationVm(): Promise<void> {
+  const generation = ++registrationRdpGeneration
+  const dialog = activeInstanceDialogGeneration
+  instanceForm.guacamole_connection_id = ''
+  registrationSourceMarker.value = ''
+  registrationRdpOptions.value = []
+  registrationError.value = ''
+  const vm = registrationVms.value.find(
+    (item) => item.selection_marker === registrationVmMarker.value,
+  )
+  if (!vm || !isAdmin.value || optionAccessBlocked.value) return
+  instanceForm.proxmox_node = vm.node
+  instanceForm.proxmox_vm_id = String(vm.vm_id)
+  instanceForm.vm_name = vm.name
+  try {
+    if (!props.api.listRegistrationRdpOptions) throw new Error('来源接口不可用')
+    const options = await props.api.listRegistrationRdpOptions(
+      vm.node,
+      vm.vm_id,
+    )
+    if (
+      generation !== registrationRdpGeneration ||
+      dialog !== activeInstanceDialogGeneration ||
+      instanceMode.value !== 'create' ||
+      !isAdmin.value ||
+      optionAccessBlocked.value
+    )
+      return
+    if (options.availability !== 'AVAILABLE')
+      throw new Error('受控连接来源不可用')
+    registrationRdpOptions.value = options.items
+    registrationSourceMarker.value = options.source_version_marker || ''
+    if (!options.items.length)
+      registrationError.value = '此虚拟机没有已批准且未绑定的 RDP 目标。'
+  } catch (error) {
+    if (
+      generation !== registrationRdpGeneration ||
+      dialog !== activeInstanceDialogGeneration ||
+      !isAdmin.value
+    )
+      return
+    recordEnvironmentOptionError(error)
+    registrationError.value = '受控连接来源不可用，暂时不能登记。'
+  }
+}
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
+watch(
+  () => props.user.role,
+  (role) => {
+    if (role !== 'ADMIN') clearRegistrationSources()
+  },
+)
 const instanceFormLocked = computed(
   () =>
     instanceSubmitting.value ||
@@ -194,6 +329,11 @@ const instanceSubmitLocked = computed(
   () =>
     instanceFormLocked.value ||
     !instanceEnvironmentResolved.value ||
+    (instanceMode.value === 'create' &&
+      (!registrationVmMarker.value ||
+        !registrationSourceMarker.value ||
+        !instanceForm.guacamole_connection_id ||
+        registrationLoading.value)) ||
     !instanceDetailReady.value,
 )
 const poolLabel = (id: string | null): string =>
@@ -274,6 +414,7 @@ const availabilitySummaryPollStates = new Set([
   'CHECK_FAILED',
 ])
 const resourceReasonLabels: Record<string, string> = {
+  CATALOG_OPTION_SOURCE_UNAVAILABLE: '受控资源来源未启用或已失效',
   HOSPITAL_NOT_AVAILABLE: '医院主数据不可用',
   ENVIRONMENT_NOT_ENABLED: '环境尚未启用',
   WORKSPACE_ASSIGNMENT_INVALID: '工作空间归属配置异常',
@@ -751,6 +892,7 @@ function optionLookupIsCurrent(
 }
 
 function clearEnvironmentOptionAccess(): void {
+  clearRegistrationSources()
   optionAccessBlocked.value = true
   environmentOptionListRevision += 1
   environmentOptionLookupRevision += 1
@@ -1240,6 +1382,7 @@ function retryInstanceDetail(): void {
 }
 
 function closeModal(force = false): void {
+  if (!instanceSubmitting.value || force) clearRegistrationSources()
   if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
   const restoreGeneration = ++modalLifecycleGeneration
   activeEnvironmentOptionDialogGeneration = 0
@@ -1305,6 +1448,9 @@ function openInstanceDialog(
   instanceDetailReadyFor.value = null
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
+  if (!instance) instanceForm.status = 'MAINTENANCE'
+  clearRegistrationSources()
+  if (!instance) void loadRegistrationVms()
   void loadEnvironmentOptions(0, optionGeneration)
   if (instance) {
     applySelectedInstance(instance)
@@ -1396,6 +1542,9 @@ function instancePayload(): Record<string, unknown> {
     payload.status = instanceForm.status
   }
   if (instanceMode.value === 'create') {
+    payload.pve_selection_marker = registrationVmMarker.value
+    payload.rdp_source_version_marker = registrationSourceMarker.value
+    payload.status = 'MAINTENANCE'
     payload.proxmox_node = instanceForm.proxmox_node.trim()
     payload.proxmox_vm_id = Number(instanceForm.proxmox_vm_id)
     payload.vm_ip = instanceForm.vm_ip.trim() || null
@@ -1453,6 +1602,7 @@ function hasSensitiveChanges(): boolean {
 }
 
 function changeAssignment(event: Event): void {
+  if (instanceMode.value === 'edit') return
   const value = (event.target as HTMLSelectElement).value
   if (value === 'POOL') {
     instanceForm.pool_id = pools.value[0]?.id ?? ''
@@ -1466,6 +1616,15 @@ function changeAssignment(event: Event): void {
 }
 
 async function submitInstance(): Promise<void> {
+  if (
+    instanceMode.value === 'create' &&
+    (!registrationVmMarker.value ||
+      !registrationSourceMarker.value ||
+      !instanceForm.guacamole_connection_id)
+  ) {
+    modalError.value = '请选择来源虚拟机和已批准的 RDP 目标。'
+    return
+  }
   if (instanceSubmitting.value) return
   clearModalErrors()
   if (instanceSubmitLocked.value) {
@@ -2358,6 +2517,80 @@ onBeforeUnmount(() => {
           </div>
         </form>
         <form v-else-if="instanceMode" @submit.prevent="submitInstance">
+          <section v-if="instanceMode === 'create'" aria-label="受控资源选择">
+            <div class="resource-form-grid">
+              <label for="registration-vm"
+                >来源虚拟机
+                <select
+                  id="registration-vm"
+                  v-model="registrationVmMarker"
+                  data-testid="registration-vm"
+                  :disabled="instanceFormLocked || registrationLoading"
+                  @change="selectRegistrationVm"
+                >
+                  <option value="">请选择发现的虚拟机</option>
+                  <option
+                    v-for="vm in registrationVms"
+                    :key="vm.selection_marker"
+                    :value="vm.selection_marker"
+                  >
+                    {{ vm.name }} · {{ vm.node }} / {{ vm.vm_id }} ·
+                    {{ vm.status }}
+                  </option>
+                </select>
+              </label>
+              <label for="registration-rdp"
+                >已批准的 RDP 目标
+                <select
+                  id="registration-rdp"
+                  v-model="instanceForm.guacamole_connection_id"
+                  data-testid="registration-rdp"
+                  :disabled="
+                    instanceFormLocked || !registrationRdpOptions.length
+                  "
+                >
+                  <option value="">请选择受控连接</option>
+                  <option
+                    v-for="option in registrationRdpOptions"
+                    :key="option.connection_id"
+                    :value="option.connection_id"
+                  >
+                    {{ option.display_label }} ·
+                    {{ option.compatibility_marker }}
+                  </option>
+                </select>
+              </label>
+            </div>
+            <button
+              type="button"
+              class="secondary-button"
+              :disabled="registrationLoading || instanceFormLocked"
+              @click="loadRegistrationVms(0)"
+            >
+              刷新来源
+            </button>
+            <button
+              v-if="registrationVms.length < registrationVmTotal"
+              type="button"
+              class="secondary-button"
+              :disabled="registrationLoading || instanceFormLocked"
+              @click="loadRegistrationVms(registrationVms.length)"
+            >
+              加载更多虚拟机
+            </button>
+            <p v-if="registrationLoading" role="status">正在读取来源…</p>
+            <p
+              v-else-if="!registrationVms.length && !registrationError"
+              class="muted"
+            >
+              当前 Token 未观察到可登记虚拟机，不代表资源已删除。
+            </p>
+            <p v-if="registrationError" role="alert">{{ registrationError }}</p>
+            <p class="muted">
+              新登记保存为维护状态；保存不代表真实 RDP 连接已验证。
+            </p>
+          </section>
+          <p v-else class="muted">资源身份和归属只读；换绑需后续专用流程。</p>
           <p
             v-if="instanceDetailLoading"
             class="muted"
@@ -2370,6 +2603,7 @@ onBeforeUnmount(() => {
             >工作空间名称<input
               id="instance-vm-name"
               v-model="instanceForm.vm_name"
+              :readonly="instanceMode === 'create'"
               required
               maxlength="255"
               :disabled="instanceFormLocked"
@@ -2394,6 +2628,7 @@ onBeforeUnmount(() => {
               data-testid="instance-status"
               :disabled="
                 instanceFormLocked ||
+                instanceMode === 'create' ||
                 (instanceMode === 'edit' && !statusCanBeEdited())
               "
               :aria-describedby="fieldDescribedBy('instance.status')"
@@ -2427,7 +2662,7 @@ onBeforeUnmount(() => {
             >归属类型<select
               id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
-              :disabled="instanceFormLocked"
+              :disabled="instanceFormLocked || instanceMode === 'edit'"
               :aria-describedby="fieldDescribedBy('instance.assignment_type')"
               :aria-invalid="
                 fieldHasError('instance.assignment_type') ? 'true' : undefined
@@ -2452,7 +2687,7 @@ onBeforeUnmount(() => {
               id="instance-pool"
               v-model="instanceForm.pool_id"
               required
-              :disabled="instanceFormLocked"
+              :disabled="instanceFormLocked || instanceMode === 'edit'"
               :aria-describedby="fieldDescribedBy('instance.pool_id')"
               :aria-invalid="
                 fieldHasError('instance.pool_id') ? 'true' : undefined
@@ -2481,6 +2716,7 @@ onBeforeUnmount(() => {
               data-testid="instance-environment"
               :disabled="
                 instanceFormLocked ||
+                instanceMode === 'edit' ||
                 environmentOptionLoading ||
                 environmentOptionLookupLoading
               "
@@ -2689,13 +2925,13 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.compatibility_key'] }}
             </p></label
           >
-          <div class="resource-form-grid">
+          <div v-if="instanceMode === 'edit'" class="resource-form-grid">
             <label for="instance-proxmox-node"
               >Proxmox 节点<input
                 id="instance-proxmox-node"
                 v-model="instanceForm.proxmox_node"
                 data-testid="instance-proxmox-node"
-                :required="instanceMode === 'create'"
+                readonly
                 :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&
@@ -2726,7 +2962,7 @@ onBeforeUnmount(() => {
                 id="instance-proxmox-vm-id"
                 v-model="instanceForm.proxmox_vm_id"
                 data-testid="instance-proxmox-vm-id"
-                :required="instanceMode === 'create'"
+                readonly
                 :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&
@@ -2752,7 +2988,7 @@ onBeforeUnmount(() => {
               </p></label
             >
           </div>
-          <div class="resource-form-grid">
+          <div v-if="instanceMode === 'edit'" class="resource-form-grid">
             <label for="instance-vm-ip"
               >VM 地址（可选）<input
                 id="instance-vm-ip"
@@ -2781,6 +3017,7 @@ onBeforeUnmount(() => {
             ><label for="instance-guacamole-id"
               >Guacamole 连接标识（可选）<input
                 id="instance-guacamole-id"
+                readonly
                 v-model="instanceForm.guacamole_connection_id"
                 :disabled="instanceFormLocked"
                 :placeholder="

@@ -1,0 +1,253 @@
+import json
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.core.config import get_settings
+from app.db.models import WorkspaceInstance, ProxmoxStatus, AuditLog
+from app.proxmox.provider import FakeProxmoxProvider, ProxmoxVmSnapshot
+from app.registration_source import parse_source, SourceError, selection_marker
+from app.workspaces.registration import admission_reason
+from test_workspace_leases import workspace_db, _seed, _client
+
+
+@pytest.fixture
+def c2(monkeypatch, workspace_db):
+    operator, admin, environment, legacy, _ = _seed(workspace_db)
+    marker = str(uuid4())
+    projection = {
+        "version": 1,
+        "state": "ACTIVE",
+        "source_version_marker": marker,
+        "declarations": [
+            {
+                "provider": "primary",
+                "proxmox_node": "synthetic-node",
+                "proxmox_vm_id": 901,
+                "connection_id": "synthetic-new-cid",
+                "certificate_policy": "STRICT",
+            }
+        ],
+    }
+    monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", json.dumps(projection))
+    monkeypatch.setenv("APP_REGISTRATION_ENABLED", "true")
+    get_settings.cache_clear()
+    vm = ProxmoxVmSnapshot(
+        "synthetic-node",
+        901,
+        "Source name",
+        ProxmoxStatus.RUNNING,
+        None,
+        None,
+        None,
+        None,
+        datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    provider = FakeProxmoxProvider({(vm.node, vm.vm_id): vm})
+    yield workspace_db, operator, admin, environment, legacy, marker, provider
+    get_settings.cache_clear()
+
+
+def selected_payload(environment, marker, provider):
+    vm = next(iter(provider.snapshots.values()))
+    return {
+        "dedicated_environment_id": str(environment.id),
+        "proxmox_node": vm.node,
+        "proxmox_vm_id": vm.vm_id,
+        "guacamole_connection_id": "synthetic-new-cid",
+        "pve_selection_marker": selection_marker(vm.node, vm.vm_id, vm.name, vm.status.value),
+        "rdp_source_version_marker": marker,
+        "vm_name": "Browser cannot choose name",
+        "vm_ip": "192.0.2.250",
+    }
+
+
+def test_sources_post_readback_and_consumed_declaration(c2):
+    factory, user, admin, env, legacy, marker, provider = c2
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        sources = client.get("/api/v1/admin/workspace-registration/pve-instances").json()
+        assert sources["total"] == 1 and set(sources["items"][0]) == {
+            "node",
+            "vm_id",
+            "name",
+            "status",
+            "selection_marker",
+        }
+        path = "/api/v1/admin/workspace-registration/rdp-options"
+        params = {"proxmox_node": "synthetic-node", "proxmox_vm_id": 901}
+        options = client.get(path, params=params).json()
+        assert options["items"][0]["connection_id"] == "synthetic-new-cid"
+        response = client.post(
+            "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
+        )
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert (
+            body["vm_name"] == "Source name"
+            and body["vm_ip"] is None
+            and body["status"] == "MAINTENANCE"
+        )
+        assert client.get(path, params=params).json()["reason"] == "NO_APPROVED_UNBOUND_TARGETS"
+        duplicate = client.post(
+            "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
+        )
+        assert duplicate.status_code == 409
+        assert (
+            client.patch(
+                "/api/v1/workspace-instances/" + body["id"], json={"proxmox_vm_id": 902}
+            ).status_code
+            == 409
+        )
+        assert (
+            client.patch(
+                "/api/v1/workspace-instances/" + body["id"],
+                json={"proxmox_vm_id": 901, "guacamole_connection_id": ""},
+            ).status_code
+            == 200
+        )
+        ordinary = client.get("/api/v1/workspace-instances/" + body["id"]).json()
+        assert "registration_source_marker" not in ordinary and "proxmox_node" not in ordinary
+    with factory() as session:
+        row = session.scalar(
+            select(WorkspaceInstance).where(WorkspaceInstance.proxmox_vm_id == 901)
+        )
+        assert row.registration_source_marker == marker
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.object_id == row.id, AuditLog.action == "WORKSPACE_INSTANCE_CREATED"
+            )
+        )
+        assert audit.change_summary["registration_sources"]["rdp_source_version_marker"] == marker
+        assert admission_reason(session.get(WorkspaceInstance, legacy.id)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "AVAILABLE"},
+        {"guacamole_connection_id": None},
+        {"rdp_source_version_marker": str(uuid4())},
+        {"proxmox_vm_id": 902},
+        {"pve_selection_marker": "0" * 64},
+    ],
+)
+def test_registration_rejects_raw_or_changed_sources_without_partial_write(c2, change):
+    factory, user, admin, env, legacy, marker, provider = c2
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        payload = {**selected_payload(env, marker, provider), **change}
+        result = client.post("/api/v1/workspace-instances", json=payload)
+        assert result.status_code in (409, 422)
+    with factory() as session:
+        assert (
+            session.scalar(
+                select(WorkspaceInstance).where(WorkspaceInstance.proxmox_node == "synthetic-node")
+            )
+            is None
+        )
+
+
+def test_auth_before_discovery_and_no_pve_for_options(c2):
+    factory, user, admin, env, legacy, marker, provider = c2
+    with _client(factory, user=user, proxmox_provider=provider) as client:
+        assert client.get("/api/v1/admin/workspace-registration/pve-instances").status_code == 403
+    assert provider.discovery_calls == 0
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        assert (
+            client.get(
+                "/api/v1/admin/workspace-registration/rdp-options",
+                params={"proxmox_node": "synthetic-node", "proxmox_vm_id": 901},
+            ).status_code
+            == 200
+        )
+    assert provider.discovery_calls == 0
+
+
+def test_unrelated_vm_changes_do_not_stale_selection_and_legacy_survives_revocation(
+    c2, monkeypatch
+):
+    factory, user, admin, env, legacy, marker, provider = c2
+    payload = selected_payload(env, marker, provider)
+    provider.snapshots[("other", 999)] = ProxmoxVmSnapshot(
+        "other",
+        999,
+        "Other",
+        ProxmoxStatus.STOPPED,
+        None,
+        None,
+        None,
+        None,
+        datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        assert client.post("/api/v1/workspace-instances", json=payload).status_code == 201
+    monkeypatch.setenv("APP_REGISTRATION_ENABLED", "false")
+    get_settings.cache_clear()
+    with factory() as session:
+        new = session.scalar(
+            select(WorkspaceInstance).where(WorkspaceInstance.proxmox_node == "synthetic-node")
+        )
+        assert admission_reason(new) == "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+        assert admission_reason(session.get(WorkspaceInstance, legacy.id)) is None
+
+
+def test_projection_is_strict_and_never_accepts_credential_fields():
+    with pytest.raises(SourceError):
+        parse_source('{"version":1,"version":1}')
+    with pytest.raises(SourceError):
+        parse_source(
+            {
+                "version": 1,
+                "state": "ACTIVE",
+                "source_version_marker": str(uuid4()),
+                "declarations": [],
+                "password": "not-allowed",
+            }
+        )
+
+
+def test_source_revocation_blocks_new_admission_but_keeps_existing_lease_replay_renew_and_release(
+    c2, monkeypatch
+):
+    factory, user, admin, env, legacy, marker, provider = c2
+    from app.db.models import WorkspaceInstanceStatus
+
+    with factory() as session:
+        session.get(WorkspaceInstance, legacy.id).status = WorkspaceInstanceStatus.MAINTENANCE
+        session.commit()
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        created = client.post(
+            "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
+        )
+        assert created.status_code == 201, created.text
+        iid = created.json()["id"]
+        refreshed = client.post("/api/v1/workspace-instances/" + iid + "/proxmox-refresh")
+        assert refreshed.status_code == 200, refreshed.text
+        opened = client.patch("/api/v1/workspace-instances/" + iid, json={"status": "AVAILABLE"})
+        assert opened.status_code == 200, opened.text
+        request = {
+            "duration_minutes": 30,
+            "reason": "synthetic C2 lease",
+            "idempotency_key": "synthetic-c2-acquire",
+        }
+        leased = client.post("/api/v1/remote-environments/" + str(env.id) + "/leases", json=request)
+        assert leased.status_code == 201, leased.text
+        lid = leased.json()["id"]
+        assert leased.json()["workspace_instance_id"] == iid
+        monkeypatch.setenv("APP_REGISTRATION_ENABLED", "false")
+        get_settings.cache_clear()
+        replay = client.post("/api/v1/remote-environments/" + str(env.id) + "/leases", json=request)
+        assert replay.status_code == 201 and replay.json()["id"] == lid
+        renewed = client.post(
+            "/api/v1/leases/" + lid + "/renew",
+            json={"duration_minutes": 5, "idempotency_key": "synthetic-c2-renew"},
+        )
+        assert renewed.status_code == 200, renewed.text
+        released = client.post("/api/v1/leases/" + lid + "/release")
+        assert released.status_code == 200, released.text
+        blocked = client.post(
+            "/api/v1/remote-environments/" + str(env.id) + "/leases",
+            json={**request, "idempotency_key": "synthetic-c2-new-after-revoke"},
+        )
+        assert blocked.status_code == 409

@@ -1270,18 +1270,20 @@ def test_instance_maintenance_is_admin_only_and_returns_admin_readback(workspace
     payload = {
         "status": "OFFLINE",
         "vm_ip": "198.51.100.23",
-        "guacamole_connection_id": "synthetic-secret-mapping",
+        "guacamole_connection_id": instance.guacamole_connection_id,
     }
     with _client(workspace_db, user=operator) as client:
         forbidden = client.patch(f"/api/v1/workspace-instances/{instance.id}", json=payload)
         assert forbidden.status_code == 403
     with _client(workspace_db, user=operator, admin=admin) as client:
+        rejected=client.patch(f"/api/v1/workspace-instances/{instance.id}",json={"guacamole_connection_id":"synthetic-new-binding"})
+        assert rejected.status_code==409
         response = client.patch(f"/api/v1/workspace-instances/{instance.id}", json=payload)
         assert response.status_code == 200
         body = response.json()
         assert body["status"] == "OFFLINE"
         assert body["vm_ip"] == "198.51.100.23"
-        assert body["guacamole_connection_id"] == "synthetic-secret-mapping"
+        assert body["guacamole_connection_id"] == instance.guacamole_connection_id
         assert body["compatibility_marker"] == "UNCONFIGURED"
         assert body["proxmox_node"] == "redacted-node"
         assert body["proxmox_vm_id"] == instance.proxmox_vm_id
@@ -1490,7 +1492,7 @@ def test_admin_workspace_instance_compatibility_marker_is_derived_from_current_v
     assert unconfigured.json()["compatibility_marker"] == "UNCONFIGURED"
 
 
-def test_admin_workspace_instance_create_returns_admin_readback(workspace_db) -> None:
+def test_legacy_free_text_create_requires_c2_source_markers(workspace_db) -> None:
     operator, admin, environment, _instance, _ = _seed(workspace_db)
     payload = {
         "dedicated_environment_id": str(environment.id),
@@ -1504,14 +1506,9 @@ def test_admin_workspace_instance_create_returns_admin_readback(workspace_db) ->
     with _client(workspace_db, user=operator, admin=admin) as client:
         response = client.post("/api/v1/workspace-instances", json=payload)
 
-    assert response.status_code == 201
-    body = response.json()
-    assert body["proxmox_node"] == payload["proxmox_node"]
-    assert body["proxmox_vm_id"] == payload["proxmox_vm_id"]
-    assert body["vm_ip"] == payload["vm_ip"]
-    assert body["guacamole_connection_id"] == payload["guacamole_connection_id"]
-    assert body["compatibility_key"] is None
-    assert body["compatibility_marker"] == "UNCONFIGURED"
+    assert response.status_code == 422
+    with workspace_db() as session:
+        assert session.scalar(select(WorkspaceInstance).where(WorkspaceInstance.proxmox_vm_id==payload['proxmox_vm_id'])) is None
 
 
 def test_admin_cannot_create_or_update_runtime_lease_states(workspace_db) -> None:

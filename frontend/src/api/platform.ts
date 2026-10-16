@@ -381,6 +381,8 @@ export interface WorkspacePoolPatchInput {
 }
 
 export interface WorkspaceInstanceCreateInput {
+  pve_selection_marker: string
+  rdp_source_version_marker: string
   pool_id?: string | null
   dedicated_environment_id?: string | null
   proxmox_node: string
@@ -388,12 +390,18 @@ export interface WorkspaceInstanceCreateInput {
   vm_name: string
   compatibility_key?: string | null
   vm_ip?: string | null
-  guacamole_connection_id?: string | null
+  guacamole_connection_id: string
   status?: WorkspaceInstanceStatus
 }
 
 export type WorkspaceInstancePatchInput = Partial<
-  Omit<WorkspaceInstanceCreateInput, 'pool_id' | 'dedicated_environment_id'>
+  Omit<
+    WorkspaceInstanceCreateInput,
+    | 'pool_id'
+    | 'dedicated_environment_id'
+    | 'pve_selection_marker'
+    | 'rdp_source_version_marker'
+  >
 > & {
   pool_id?: string | null
   dedicated_environment_id?: string | null
@@ -402,6 +410,36 @@ export type WorkspaceInstancePatchInput = Partial<
 export interface WorkspaceReuseVerificationInput {
   idempotency_key: string
   confirmed: true
+}
+
+export interface RegistrationVm {
+  node: string
+  vm_id: number
+  name: string
+  status: string
+  selection_marker: string
+}
+export interface RegistrationVmPage {
+  availability: string
+  reason: string | null
+  snapshot_at: string
+  total: number
+  offset: number
+  limit: number
+  items: RegistrationVm[]
+}
+export interface RegistrationRdpOption {
+  connection_id: string
+  display_label: string
+  protocol: 'rdp'
+  compatibility_marker: string
+  source_version_marker: string
+}
+export interface RegistrationRdpOptions {
+  availability: string
+  reason: string | null
+  source_version_marker: string | null
+  items: RegistrationRdpOption[]
 }
 
 export interface WorkspaceLease {
@@ -888,6 +926,11 @@ export interface PlatformApi {
     limit?: number
   }): Promise<ApiCollection<WorkspaceInstanceAdmin>>
   getAdminWorkspaceInstance?(id: string): Promise<WorkspaceInstanceAdmin>
+  listRegistrationVms?(offset?: number): Promise<RegistrationVmPage>
+  listRegistrationRdpOptions?(
+    node: string,
+    vmId: number,
+  ): Promise<RegistrationRdpOptions>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
   ): Promise<WorkspaceInstanceAdmin>
@@ -1136,6 +1179,20 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}`,
     ),
 
+  listRegistrationVms: (offset = 0) =>
+    request<RegistrationVmPage>(
+      pathWithQuery('/api/v1/admin/workspace-registration/pve-instances', {
+        offset,
+        limit: 100,
+      }),
+    ),
+  listRegistrationRdpOptions: (node, vmId) =>
+    request<RegistrationRdpOptions>(
+      pathWithQuery('/api/v1/admin/workspace-registration/rdp-options', {
+        proxmox_node: node,
+        proxmox_vm_id: vmId,
+      }),
+    ),
   createWorkspaceInstance: (input) =>
     request<WorkspaceInstanceAdmin>('/api/v1/workspace-instances', {
       method: 'POST',

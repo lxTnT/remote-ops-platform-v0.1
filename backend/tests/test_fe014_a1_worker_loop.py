@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -91,7 +92,9 @@ def test_worker_writes_only_after_cancel_and_outside_old_session(
 
         def failed_tick(_session, _provider, **kwargs):
             if mode != "clock_failure":
-                kwargs["observation"].freeze(worker.utcnow())
+                # SQLite's database clock has millisecond precision. Keep the
+                # synthetic sample behind that clock instead of racing truncation.
+                kwargs["observation"].freeze(worker.utcnow() - timedelta(milliseconds=10))
                 kwargs["observation"].outcome_known = mode == "known_failure"
             raise RuntimeError("SYNTHETIC_BUSINESS_SECRET")
 

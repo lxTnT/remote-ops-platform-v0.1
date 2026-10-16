@@ -11,7 +11,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.p2_003e_readiness import CatalogError
+
+class CatalogError(ValueError):
+    """A fixed reason only; never render catalog values."""
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
 _REQUIRED = {
@@ -31,6 +33,7 @@ class CatalogRecord:
     protocol: str
     keys: frozenset[str]
     ignore_certificate: bool
+    nla: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,15 +107,17 @@ def load_catalog_inventory(path: Path) -> CatalogInventory:
             protocol="rdp",
             keys=frozenset(values),
             ignore_certificate=values.get("parameter.ignore-cert") == "true",
+            nla=values.get("parameter.security") == "nla",
         )
     return CatalogInventory(records=records)
 
 
 def validate_catalog_bindings(
-    inventory: CatalogInventory, *, expected_connection_ids: set[str]
+    inventory: CatalogInventory, *, expected_connection_ids: set[str],
+    declared_connection_ids: set[str] | None = None,
 ) -> None:
     actual = set(inventory.connection_ids)
-    if actual != expected_connection_ids:
+    if actual != expected_connection_ids | (declared_connection_ids or set()):
         raise CatalogError("CATALOG_ORPHAN_CONNECTION")
 
 

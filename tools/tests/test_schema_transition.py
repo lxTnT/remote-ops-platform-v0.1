@@ -1,0 +1,480 @@
+"""Finite journal/control protocol tests. Real H/MySQL lives in the isolated suite."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from runtime_release.core import atomic_write, canonical_bytes, sha256, ReleaseError
+from runtime_release.config import parse_env
+from runtime_release.operations import (
+    OperationEngine,
+    OperationPlan,
+    SubprocessActionAdapter,
+)
+from runtime_release.owner import ActionOutcome
+from runtime_release.schema_transition import SchemaTransition
+from runtime_release.schema_native import SOURCE_HEAD, TARGET_HEAD
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix", reason="Native fd joining and durable journals require Linux"
+)
+
+
+CONTROL = """import json,sys
+from pathlib import Path
+state_path,root,action=sys.argv[1:4]
+p=Path(state_path);s=json.loads(p.read_text());env=Path(root)/'.env'
+if action in ('enable','disable'):
+ s['control_calls'].append(action);s['enabled']=action=='enable';s['worker']='RUNNING' if s['enabled'] else 'STOPPED'
+ lines=env.read_text().splitlines();env.write_text('\\n'.join(x for x in lines if not x.startswith('APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='))+'\\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED='+str(s['enabled']).lower()+'\\n')
+ p.write_text(json.dumps(s))
+ print('RESULT: PASS');print('CODE: '+('ENABLE_CONFIRMED' if s['enabled'] else 'DISABLE_DRAIN_CONFIRMED'))
+ print('FENCE_STATE: '+('CONFIRMED_TRUE' if s['enabled'] else 'CONFIRMED_FALSE'))
+elif action=='observation':
+ enabled=any(x=='APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true' for x in env.read_text().splitlines())
+ print('RESULT: PASS');print('CODE: OBSERVATION_OK')
+ print('OBSERVATION: '+json.dumps({'env_enabled':enabled,'db_enabled':s['enabled'],'admission':s['enabled'],'inflight':False,'worker_state':s['worker']}))
+else:raise SystemExit(2)
+"""
+
+
+class NativeHarness:
+    def __init__(self, plan, directory):
+        self.plan = plan
+        self.spec = plan.metadata["schema_transition"]
+        self.directory = directory
+        directory.mkdir(parents=True, exist_ok=True)
+        self.state = directory.parents[2] / "state.json"
+
+    def data(self):
+        return json.loads(self.state.read_text())
+
+    def write(self, data):
+        self.state.write_text(json.dumps(data))
+
+    def service(self, role):
+        return {"role": role}
+
+    def identity(self, row):
+        return {"id": "database"}
+
+    def schema(self):
+        return {"head": self.data()["head"]}
+
+    def snapshot(self):
+        return {
+            "writers": {"api": "source-api"},
+            "data_objects": {"app-mysql": "database"},
+            "data": "original-eight",
+        }
+
+    def stop_writers(self, baseline):
+        d = self.data()
+        d["stops"] += 1
+        d["stopped"] = True
+        self.write(d)
+        return self.confirm_stopped(baseline)
+
+    def confirm_stopped(self, baseline):
+        assert self.data()["stopped"]
+        return {"writers_stopped": True}
+
+    def backup(self):
+        if self.data().get("fail_backup"):
+            raise ReleaseError("SCHEMA_BACKUP_INCOMPLETE")
+        d = self.data()
+        d["backups"] += 1
+        self.write(d)
+        atomic_write(
+            self.directory / "backup-result.json",
+            canonical_bytes({"sha256": "c" * 64}),
+            replace=False,
+        )
+        return self.read_backup()
+
+    def read_backup(self):
+        return json.loads((self.directory / "backup-result.json").read_text())
+
+    def issue_migration(self):
+        d = self.data()
+        d["ddl"] += 1
+        d["head"] = TARGET_HEAD
+        self.write(d)
+        atomic_write(
+            self.directory / "native-proof.json",
+            canonical_bytes({"exit": 0, "head": TARGET_HEAD}),
+            replace=False,
+        )
+        if d.get("interrupt_after_ddl"):
+            raise OSError("synthetic interruption")
+        return self.confirm_migration()
+
+    def confirm_migration(self):
+        if (
+            not (self.directory / "native-proof.json").exists()
+            or self.data()["head"] != TARGET_HEAD
+        ):
+            raise ReleaseError("SCHEMA_MIGRATION_PROOF_UNAVAILABLE")
+        return {"exit": 0, "head": TARGET_HEAD}
+
+    def migration_object(self):
+        return {"exists": True} if self.data()["ddl"] else None
+
+    def restore_source_writers(self, baseline):
+        d = self.data()
+        d["up"] = True
+        d["stopped"] = False
+        self.write(d)
+        return {"source_restored": True}
+
+    def confirm_source_writers(self, baseline):
+        assert self.data()["stopped"] is False
+        return {"source_restored": True}
+
+    def assert_data(self, baseline):
+        assert baseline["data"] == "original-eight"
+
+    def assert_objects(self, baseline):
+        assert baseline["data_objects"]["app-mysql"] == "database"
+
+    def stage_off_worker(self):
+        return {"running": False}
+
+    def confirm_off_worker(self):
+        return {"running": False}
+
+
+class ControlProcessAdapter(SubprocessActionAdapter):
+    def __init__(self, root, state, script, head):
+        super().__init__(root=root, project="synthetic", control_script=script)
+        self.state = state
+        self.script = script
+        self.head = head
+        self.validations = []
+
+    def _control_argv(self, action, reason):
+        return [
+            sys.executable,
+            str(self.script),
+            str(self.state),
+            str(self.root),
+            action,
+        ]
+
+    def validate_deployment(self, plan, phase):
+        d = json.loads(self.state.read_text())
+        self.validations.append((phase, d["head"]))
+        if d["head"] != self.head:
+            return ActionOutcome("FAIL", "HEAD_MISMATCH")
+        if phase == "after" and not d["up"]:
+            return ActionOutcome("FAIL", "NOT_UP")
+        return ActionOutcome(
+            "PASS",
+            "VERIFIED",
+            fields={
+                k: True
+                for k in [
+                    "source_verified",
+                    "images_verified",
+                    "schema_verified",
+                    "dependencies_verified",
+                    "healthy",
+                ]
+            },
+        )
+
+    def up(self, services, *, root, project):
+        d = json.loads(self.state.read_text())
+        d["ups"] += 1
+        d["up"] = True
+        if d["enabled"] is False and "proxmox-refresh-worker" in services:
+            d["worker"] = "RUNNING"
+        self.state.write_text(json.dumps(d))
+        return ActionOutcome("PASS", "SERVICES_APPLIED")
+
+
+@pytest.fixture
+def transition_case(tmp_path, monkeypatch):
+    source = tmp_path / "old"
+    target = tmp_path / "new"
+    source.mkdir()
+    target.mkdir()
+    for root in (source, target):
+        (root / "scripts").mkdir()
+        (root / "scripts/fe012-21-contract-preflight.sh").write_text(
+            "fixed fixture entrypoint\n"
+        )
+        (root / ".env").write_text(
+            "COMPOSE_PROJECT_NAME=synthetic\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n"
+        )
+        (root / "docker-compose.yml").write_text("services: {}\n")
+        (root / ".env").chmod(0o600)
+        (root / "docker-compose.yml").chmod(0o600)
+    journal = tmp_path / "journal"
+    journal.mkdir()
+    state = tmp_path / "state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "head": SOURCE_HEAD,
+                "enabled": True,
+                "worker": "RUNNING",
+                "stopped": False,
+                "up": False,
+                "ddl": 0,
+                "backups": 0,
+                "stops": 0,
+                "ups": 0,
+                "control_calls": [],
+            }
+        )
+    )
+    script = tmp_path / "control.py"
+    script.write_text(CONTROL)
+    old = ControlProcessAdapter(source, state, script, SOURCE_HEAD)
+    new = ControlProcessAdapter(target, state, script, TARGET_HEAD)
+    engine = OperationEngine(
+        root=target,
+        environment="synthetic",
+        project="synthetic",
+        adapter=old,
+        journal_dir=journal,
+        high_lock_path=tmp_path / "high.lock",
+        control_lock_path=tmp_path / "control.lock",
+        source_adapter_factory=lambda _: old,
+        target_adapter_factory=lambda _: new,
+    )
+    source_spec = {
+        "root": str(source),
+        "source_commit": "a" * 40,
+        "head": SOURCE_HEAD,
+        "image_id": "sha256:" + "a" * 64,
+    }
+    target_spec = {
+        "root": str(target),
+        "source_commit": "b" * 40,
+        "head": TARGET_HEAD,
+        "image_id": "sha256:" + "b" * 64,
+    }
+    for data, root in [(source_spec, source), (target_spec, target)]:
+        for key, name in [
+            ("h_sha256", "scripts/fe012-21-contract-preflight.sh"),
+            ("env_sha256", ".env"),
+            ("compose_sha256", "docker-compose.yml"),
+        ]:
+            data[key] = sha256((root / name).read_bytes())
+        values = parse_env((root / ".env").read_text())
+        values.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED")
+        data["semantic_env_sha256"] = sha256(canonical_bytes(values))
+    op = str(uuid4())
+    spec = {
+        "version": 1,
+        "source": source_spec,
+        "target": target_spec,
+        "database": {"id": "database"},
+        "migration_container": "remoteops-c2-migrate-" + op,
+    }
+    plan = OperationPlan(
+        op,
+        "deploy",
+        "synthetic",
+        "synthetic",
+        "target",
+        version_root=str(target),
+        source_commit="b" * 40,
+        services=("api", "sync-worker", "revoke-worker", "proxmox-refresh-worker"),
+        need_drain=("pve",),
+        metadata={
+            "profile": "ordinary",
+            "previous_version_root": str(source),
+            "previous_source_commit": "a" * 40,
+            "schema_transition": spec,
+        },
+    )
+    context = engine._initial_context(plan)
+    monkeypatch.setattr(
+        "runtime_release.schema_transition.material_schema",
+        lambda root: (
+            SimpleNamespace(layout=SimpleNamespace(source_commit="b" * 40)),
+            {"backend": {"heads": [TARGET_HEAD]}},
+        ),
+    )
+
+    def execute(restore_source=False):
+        with engine._operation_lock() as high:
+            return SchemaTransition(engine, NativeHarness).run(
+                context, high, restore_source=restore_source
+            )
+
+    return SimpleNamespace(
+        engine=engine,
+        context=context,
+        state=state,
+        execute=execute,
+        native_path=journal / op / "schema-transition",
+        old=old,
+        new=new,
+    )
+
+
+def test_transition_source_before_target_after_native_proof_and_no_effect_replay(
+    transition_case,
+):
+    c = transition_case
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    state = json.loads(c.state.read_text())
+    assert (
+        state["head"] == TARGET_HEAD
+        and state["ddl"] == state["stops"] == state["backups"] == state["ups"] == 1
+    )
+    assert state["control_calls"] == ["disable", "enable"]
+    assert c.old.validations == [("before", SOURCE_HEAD)]
+    assert all(head == TARGET_HEAD for _, head in c.new.validations)
+    c.execute()
+    assert json.loads(c.state.read_text()) == state
+
+
+def test_ddl_success_caller_interruption_is_confirmed_without_reissue(transition_case):
+    c = transition_case
+    state = json.loads(c.state.read_text())
+    state["interrupt_after_ddl"] = True
+    c.state.write_text(json.dumps(state))
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    assert json.loads(c.state.read_text())["ddl"] == 1
+    c.execute()
+    assert c.context["schema_phase"] == "COMMITTED"
+    assert json.loads(c.state.read_text())["ddl"] == 1
+
+
+def test_head25_without_original_native_proof_stays_unknown(transition_case):
+    c = transition_case
+    state = json.loads(c.state.read_text())
+    state["interrupt_after_ddl"] = True
+    c.state.write_text(json.dumps(state))
+    c.execute()
+    (c.native_path / "native-proof.json").unlink()
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    assert json.loads(c.state.read_text())["ddl"] == 1
+
+
+def test_pre_ddl_backup_failure_can_restore_source_without_publishing_target(
+    transition_case,
+):
+    from runtime_release.schema_transition import validated_source_abort
+
+    c = transition_case
+    d = json.loads(c.state.read_text())
+    d["fail_backup"] = True
+    c.state.write_text(json.dumps(d))
+    c.execute()
+    assert (
+        c.context["status"] == "UNKNOWN" and json.loads(c.state.read_text())["ddl"] == 0
+    )
+    c.execute(restore_source=True)
+    assert c.context["status"] == "ABORTED_SOURCE_RESTORED"
+    assert validated_source_abort(c.engine.journal_dir, c.context)
+    d = json.loads(c.state.read_text())
+    assert d["head"] == SOURCE_HEAD and d["ddl"] == 0 and d["enabled"] is True
+    assert (
+        c.context.get("active_published") is not True
+        and c.context.get("effect_completed") is not True
+    )
+
+
+def test_source_restore_refuses_an_issued_ddl_even_if_caller_lost_result(
+    transition_case,
+):
+    c = transition_case
+    d = json.loads(c.state.read_text())
+    d["interrupt_after_ddl"] = True
+    c.state.write_text(json.dumps(d))
+    c.execute()
+    assert json.loads(c.state.read_text())["ddl"] == 1
+    c.execute(restore_source=True)
+    assert (
+        c.context["status"] == "UNKNOWN" and json.loads(c.state.read_text())["ddl"] == 1
+    )
+
+
+def test_native_identity_uses_stable_mount_projection():
+    from runtime_release.schema_native import NativeSchemaTransition
+
+    row = {
+        "Id": "synthetic",
+        "Image": "synthetic-image",
+        "Mounts": [
+            {"Type": "bind", "Source": "/one", "Destination": "/b", "RW": False},
+            {"Type": "tmpfs", "Source": "", "Destination": "/a", "RW": True},
+        ],
+        "NetworkSettings": {"Networks": {}},
+    }
+    first = NativeSchemaTransition.identity(row)
+    row["Mounts"].reverse()
+    assert NativeSchemaTransition.identity(row) == first
+
+
+def test_original_off_is_preserved_without_enable(transition_case):
+    c = transition_case
+    d = json.loads(c.state.read_text())
+    d.update(enabled=False, worker="STOPPED")
+    c.state.write_text(json.dumps(d))
+    for adapter in (c.old, c.new):
+        env = adapter.root / ".env"
+        env.write_text(env.read_text().replace("=true", "=false"))
+        c.context["plan"]["metadata"]["schema_transition"][
+            "source" if adapter is c.old else "target"
+        ]["env_sha256"] = sha256(env.read_bytes())
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    d = json.loads(c.state.read_text())
+    assert d["enabled"] is False and d["worker"] == "STOPPED"
+    assert d["control_calls"] == ["disable"]
+
+
+def test_enable_result_lost_after_native_receipt_is_not_reissued(
+    transition_case, monkeypatch
+):
+    c = transition_case
+    original = c.engine._control_call
+
+    def interrupted(action, *args, **kwargs):
+        result = original(action, *args, **kwargs)
+        if action == "enable":
+            raise OSError("synthetic lost caller")
+        return result
+
+    monkeypatch.setattr(c.engine, "_control_call", interrupted)
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    monkeypatch.setattr(c.engine, "_control_call", original)
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    assert json.loads(c.state.read_text())["control_calls"] == ["disable", "enable"]
+
+
+def test_metadata_publication_interruption_resumes_without_external_replay(
+    transition_case, monkeypatch
+):
+    c = transition_case
+    original = c.engine._publish_revision
+    monkeypatch.setattr(
+        c.engine,
+        "_publish_revision",
+        lambda context, **_: c.engine._unknown(context, "SYNTHETIC_CAS_INTERRUPTION"),
+    )
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    state = json.loads(c.state.read_text())
+    monkeypatch.setattr(c.engine, "_publish_revision", original)
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    assert json.loads(c.state.read_text()) == state

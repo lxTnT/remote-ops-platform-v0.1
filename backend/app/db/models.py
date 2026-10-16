@@ -525,6 +525,7 @@ class WorkspaceInstance(TimestampMixin, Base):
     compatibility_key: Mapped[str | None] = mapped_column(String(255))
     vm_ip: Mapped[str | None] = mapped_column(String(45))
     guacamole_connection_id: Mapped[str | None] = mapped_column(String(255))
+    registration_source_marker: Mapped[str | None] = mapped_column(String(36), nullable=True)
     status: Mapped[WorkspaceInstanceStatus] = mapped_column(
         SAEnum(
             WorkspaceInstanceStatus,

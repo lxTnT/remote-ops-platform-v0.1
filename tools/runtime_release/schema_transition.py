@@ -1,0 +1,689 @@
+"""Optional, finite normal-deploy transition. Only Backend 0024 -> 0025.
+
+Issued effects are confirmed from their exact native identities on resume;
+an absent receipt never authorizes replay. Historical plans omit this module.
+"""
+
+from __future__ import annotations
+import json
+from dataclasses import replace
+from pathlib import Path
+
+from .core import (
+    ReleaseError,
+    read_ordinary,
+    read_private_json,
+    atomic_write,
+    canonical_bytes,
+    sha256,
+)
+from .config import parse_env
+from .material import verify_release
+from .schema_native import (
+    NativeSchemaTransition,
+    SOURCE_HEAD,
+    TARGET_HEAD,
+    WRITERS,
+    DATA,
+)
+
+
+def fail(code):
+    raise ReleaseError(code)
+
+
+def validated_source_abort(journal_dir, context):
+    """Only this operation's durable pre-DDL restoration can close its pending gate."""
+    try:
+        plan = context["plan"]
+        spec = plan["metadata"]["schema_transition"]
+        if (
+            context.get("kind") != "deploy"
+            or context.get("schema_phase") != "SOURCE_RESTORED"
+            or context.get("schema_effects", {}).get("migration") is not None
+            or spec["source"]["head"] != SOURCE_HEAD
+        ):
+            return False
+        path = (
+            Path(journal_dir)
+            / context["operation_id"]
+            / "schema-transition/source-restored.json"
+        )
+        raw = read_ordinary(path, private=True)
+        if sha256(raw) != context.get("schema_restore_receipt_sha256"):
+            return False
+        value = json.loads(raw)
+        return (
+            value.get("operation_id") == context["operation_id"]
+            and value.get("plan_sha256") == sha256(canonical_bytes(plan))
+            and value.get("source_head") == SOURCE_HEAD
+            and value.get("source_restored") is True
+            and value.get("ddl_never_issued") is True
+            and value.get("target_published") is False
+        )
+    except (OSError, ReleaseError, ValueError, KeyError, TypeError):
+        return False
+
+
+def material_schema(root):
+    release = verify_release(root)
+    rows = release.version_record["required_db_schemas"]
+    result = {x["service"]: x for x in rows}
+    if set(result) != {"backend", "gateway"} or any(
+        len(x["heads"]) != 1 for x in result.values()
+    ):
+        fail("SCHEMA_MATERIAL_CONTRACT_INVALID")
+    return release, result
+
+
+def optional_plan(plan, source_revision, *, docker="docker"):
+    source_root = Path(source_revision.source.version_root)
+    target_root = Path(plan.version_root)
+    from .source_material import verify_bound_source
+
+    old = verify_bound_source(source_root, source_revision.source)
+    source = {x["service"]: x for x in old.version_record["required_db_schemas"]}
+    new, target = material_schema(target_root)
+    if (
+        source["backend"]["heads"] == target["backend"]["heads"]
+        and source["gateway"]["heads"] == target["gateway"]["heads"]
+    ):
+        return plan
+    if (
+        source["backend"]["heads"] != [SOURCE_HEAD]
+        or target["backend"]["heads"] != [TARGET_HEAD]
+        or source["gateway"]["heads"] != target["gateway"]["heads"]
+        or plan.metadata.get("profile") != "ordinary"
+    ):
+        fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    graph = target["backend"].get("revisions")
+    if not isinstance(graph, dict) or graph.get(TARGET_HEAD) != SOURCE_HEAD:
+        fail("SCHEMA_MIGRATION_GRAPH_INVALID")
+    seen = set()
+    cursor = TARGET_HEAD
+    while cursor is not None:
+        if cursor in seen or cursor not in graph:
+            fail("SCHEMA_MIGRATION_GRAPH_INVALID")
+        seen.add(cursor)
+        cursor = graph[cursor]
+    spec = {
+        "version": 1,
+        "source": {
+            "root": str(source_root),
+            "source_commit": source_revision.source.source_commit,
+            "head": SOURCE_HEAD,
+        },
+        "target": {
+            "root": str(target_root),
+            "source_commit": plan.source_commit,
+            "head": TARGET_HEAD,
+            "graph_sha256": sha256(canonical_bytes(graph)),
+        },
+        "gateway_head": source["gateway"]["heads"][0],
+        "migration_container": "remoteops-c2-migrate-" + plan.operation_id,
+        "database": {},
+    }
+    temporary = replace(plan, metadata={**plan.metadata, "schema_transition": spec})
+    native = NativeSchemaTransition(
+        temporary,
+        target_root / "private" / "schema-plan" / plan.operation_id,
+        docker=docker,
+    )
+    spec["database"] = native.identity(native.service("app-mysql"))
+    if native.schema()["head"] != SOURCE_HEAD:
+        fail("SCHEMA_SOURCE_HEAD_MISMATCH")
+    source_api = native.service("api")
+    source_labels = source_api["Config"].get("Labels") or {}
+    if (
+        source_labels.get("org.opencontainers.image.revision")
+        != source_revision.source.source_commit
+    ):
+        fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
+    target_env = parse_env(read_ordinary(target_root / ".env", private=True).decode())
+    if (
+        target_env["COMPOSE_PROJECT_NAME"] != plan.project
+        or native.values["COMPOSE_PROJECT_NAME"] != plan.project
+    ):
+        fail("SCHEMA_PROJECT_MISMATCH")
+    if target_env.get("APP_REGISTRATION_ENABLED", "false") != "false":
+        fail("SCHEMA_C2_MUST_BE_STAGED")
+    target_image = json.loads(native.run(["image", "inspect", target_env["API_IMAGE"]]))
+    manifest = json.loads(
+        read_ordinary(target_root / "offline-images" / "MANIFEST.json")
+    )
+    expected = {x["image"]: x["image_id"] for x in manifest}
+    for tag, image_id in expected.items():
+        actual = json.loads(native.run(["image", "inspect", tag]))
+        if len(actual) != 1 or actual[0]["Id"] != image_id:
+            fail("SCHEMA_TARGET_IMAGE_MISMATCH")
+    if not target_image or target_image[0].get("Id") != expected.get(
+        target_env["API_IMAGE"]
+    ):
+        fail("SCHEMA_TARGET_IMAGE_MISMATCH")
+    if (
+        len(target_image) != 1
+        or (target_image[0]["Config"].get("Labels") or {}).get(
+            "org.opencontainers.image.revision"
+        )
+        != plan.source_commit
+    ):
+        fail("SCHEMA_TARGET_IMAGE_MISMATCH")
+    spec["source"]["image_id"] = source_api["Image"]
+    spec["target"]["image_id"] = target_image[0]["Id"]
+    for axis, root in [("source", source_root), ("target", target_root)]:
+        for key, path in [
+            ("h_sha256", "scripts/fe012-21-contract-preflight.sh"),
+            ("env_sha256", ".env"),
+            ("compose_sha256", "docker-compose.yml"),
+        ]:
+            spec[axis][key] = sha256(
+                read_ordinary(
+                    root / path,
+                    private=path.startswith(".") or path == "docker-compose.yml",
+                )
+            )
+        values = parse_env(read_ordinary(root / ".env", private=True).decode())
+        values.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", None)
+        spec[axis]["semantic_env_sha256"] = sha256(canonical_bytes(values))
+    if not (
+        set(WRITERS) | {"frontend", "gateway", "gateway-worker", "guacamole"}
+    ) <= set(plan.services):
+        fail("SCHEMA_WRITER_TARGET_INCOMPLETE")
+    if any(x in plan.services for x in DATA):
+        fail("SCHEMA_DATA_RECREATE_FORBIDDEN")
+    return replace(plan, metadata={**plan.metadata, "schema_transition": spec})
+
+
+class SchemaTransition:
+    def __init__(self, engine, native_factory=NativeSchemaTransition):
+        self.engine = engine
+        self.native_factory = native_factory
+
+    def save(self, context, phase=None):
+        if phase:
+            context["schema_phase"] = phase
+            context["phase"] = phase
+        self.engine._write_journal(context)
+
+    def install_control_sink(self, context, native, plan, action):
+        path = native.directory / ("control-native-" + action + ".json")
+        expected = (
+            "ENABLE_CONFIRMED" if action == "enable" else "DISABLE_DRAIN_CONFIRMED"
+        )
+
+        def sink(actual, journal_path, outcome, stdout_sha256):
+            if (
+                actual != action
+                or Path(journal_path) != self.engine._journal_path(plan.operation_id)
+                or outcome.status != "PASS"
+                or outcome.code != expected
+                or outcome.fields.get("RESULT") != "PASS"
+            ):
+                fail("SCHEMA_CONTROL_NATIVE_RECEIPT_INVALID")
+            value = {
+                "operation_id": plan.operation_id,
+                "action": action,
+                "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+                "status": outcome.status,
+                "code": outcome.code,
+                "fields": dict(outcome.fields),
+                "stdout_sha256": stdout_sha256,
+            }
+            atomic_write(path, canonical_bytes(value), mode=0o600, replace=False)
+
+        self.engine.adapter.control_receipt_sink = sink
+
+        def read():
+            value = read_private_json(path)
+            if (
+                value.get("operation_id") != plan.operation_id
+                or value.get("action") != action
+                or value.get("plan_sha256") != sha256(canonical_bytes(plan.as_dict()))
+                or value.get("status") != "PASS"
+                or value.get("code") != expected
+                or value.get("fields", {}).get("RESULT") != "PASS"
+            ):
+                fail("SCHEMA_CONTROL_NATIVE_RECEIPT_INVALID")
+            return value
+
+        return read
+
+    def effect(self, context, high, name, intent, issue, confirm):
+        high.assert_valid()
+        effects = context.setdefault("schema_effects", {})
+        effect = effects.get(name)
+        if effect is not None:
+            if effect.get("intent") != intent:
+                fail("SCHEMA_EFFECT_INTENT_CHANGED")
+            if effect.get("state") == "CONFIRMED":
+                return effect["receipt"]
+            # Already issued: never run issue again, including absence of a container.
+            receipt = confirm()
+        else:
+            effects[name] = {"state": "ISSUED", "intent": intent}
+            self.save(context)
+            receipt = issue()
+        if receipt is None:
+            fail("SCHEMA_EFFECT_UNCONFIRMED")
+        effects[name].update(state="CONFIRMED", receipt=receipt)
+        self.save(context)
+        return receipt
+
+    def restore_source(self, context, high, native, plan):
+        from .operations import _observe, _outcome
+
+        engine = self.engine
+        spec = plan.metadata["schema_transition"]
+        if (
+            context.get("schema_effects", {}).get("migration") is not None
+            or native.migration_object() is not None
+        ):
+            fail("SCHEMA_SOURCE_RESTORE_DDL_NOT_PROVEN_UNISSUED")
+        if native.schema()["head"] != SOURCE_HEAD:
+            fail("SCHEMA_SOURCE_RESTORE_SCHEMA_CHANGED")
+        if engine.revision_store is not None:
+            current = engine.revision_store.current()
+            if current is None or current.revision != plan.base_revision:
+                fail("SCHEMA_SOURCE_RESTORE_POINTER_CHANGED")
+        engine.adapter = engine.source_adapter_factory(spec["source"])
+        source_plan = replace(
+            plan,
+            version_root=spec["source"]["root"],
+            source_commit=spec["source"]["source_commit"],
+        )
+        baseline = context.get("schema_source_baseline")
+        if baseline is None:
+            if context.get("schema_effects"):
+                fail("SCHEMA_SOURCE_RESTORE_BASELINE_MISSING")
+        else:
+            self.effect(
+                context,
+                high,
+                "source-restore-writers",
+                baseline["writers"],
+                lambda: native.restore_source_writers(baseline),
+                lambda: native.confirm_source_writers(baseline),
+            )
+        # Read-only health retries; never restart or recreate an already-issued writer.
+        import time
+
+        deadline = time.monotonic() + 40
+        while True:
+            checked = _outcome(engine.adapter.validate_deployment(source_plan, "after"))
+            if checked.status == "PASS":
+                break
+            if time.monotonic() >= deadline:
+                fail("SCHEMA_SOURCE_RESTORE_HEALTH_UNCONFIRMED")
+            time.sleep(0.25)
+        observed = engine._with_admission(_observe(engine.adapter.observe()))
+        before = context.get("admission_before", observed.admission)
+        if observed.inflight is not False or type(before) is not bool:
+            fail("SCHEMA_SOURCE_RESTORE_CONTROL_UNKNOWN")
+        restore_enable = context.get("schema_effects", {}).get("source-restore-enable")
+        if (
+            before
+            and baseline is not None
+            and restore_enable is None
+            and observed.admission is True
+        ):
+            fail("SCHEMA_SOURCE_RESTORE_UNRELATED_ON")
+        if before and (observed.admission is not True or restore_enable is not None):
+            proof = self.install_control_sink(context, native, plan, "enable")
+
+            def confirmed():
+                receipt = proof()
+                o = engine._with_admission(_observe(engine.adapter.observe()))
+                if (
+                    o.admission is not True
+                    or o.db_enabled is not True
+                    or o.inflight is not False
+                ):
+                    fail("SCHEMA_SOURCE_RESTORE_CONTROL_UNKNOWN")
+                return receipt
+
+            def issue():
+                result = _outcome(
+                    engine._control_call(
+                        "enable", high, engine._journal_path(plan.operation_id)
+                    )
+                )
+                if result.status != "PASS":
+                    fail("SCHEMA_SOURCE_RESTORE_CONTROL_UNKNOWN")
+                return confirmed()
+
+            self.effect(
+                context,
+                high,
+                "source-restore-enable",
+                {"source": spec["source"], "operation_id": plan.operation_id},
+                issue,
+                confirmed,
+            )
+        elif not before and (
+            observed.admission is not False or observed.db_enabled is not False
+        ):
+            fail("SCHEMA_SOURCE_RESTORE_ORIGINAL_OFF_CHANGED")
+        receipt = {
+            "operation_id": plan.operation_id,
+            "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+            "source_head": SOURCE_HEAD,
+            "source_restored": True,
+            "ddl_never_issued": True,
+            "original_admission": before,
+            "target_published": False,
+        }
+        path = native.directory / "source-restored.json"
+        atomic_write(path, canonical_bytes(receipt), mode=0o600)
+        context["schema_restore_receipt_sha256"] = sha256(
+            read_ordinary(path, private=True)
+        )
+        context["schema_phase"] = "SOURCE_RESTORED"
+        context["phase"] = "SOURCE_RESTORED"
+        context["status"] = "ABORTED_SOURCE_RESTORED"
+        context["detail"] = "TARGET_NOT_DEPLOYED_SOURCE_RESTORED"
+        self.save(context)
+        return engine._result(context)
+
+    def run(self, context, high, *, restore_source=False):
+        from .operations import OperationPlan, _outcome, _observe
+
+        engine = self.engine
+        plan = OperationPlan.from_value(context["plan"])
+        spec = plan.metadata["schema_transition"]
+        if context.get("status") == "ABORTED_SOURCE_RESTORED":
+            return engine._result(context)
+        if (
+            context.get("status") == "COMPLETE"
+            and context.get("schema_phase") == "COMMITTED"
+        ):
+            return engine._result(context)
+        if (
+            plan.kind != "deploy"
+            or spec.get("version") != 1
+            or spec["source"]["head"] != SOURCE_HEAD
+            or spec["target"]["head"] != TARGET_HEAD
+        ):
+            fail("SCHEMA_TRANSITION_INVALID")
+        if (
+            spec["target"]["root"] != plan.version_root
+            or spec["target"]["source_commit"] != plan.source_commit
+            or spec["source"]["root"] != plan.metadata.get("previous_version_root")
+            or spec["source"]["source_commit"]
+            != plan.metadata.get("previous_source_commit")
+            or spec["migration_container"]
+            != "remoteops-c2-migrate-" + plan.operation_id
+        ):
+            fail("SCHEMA_TRANSITION_IDENTITY_INVALID")
+        native = self.native_factory(
+            plan, engine.journal_dir / plan.operation_id / "schema-transition"
+        )
+        phase = context.get("schema_phase", "PREPARED")
+        try:
+            high.assert_valid()
+            engine._assert_operation_lock()
+            if native.identity(native.service("app-mysql")) != spec["database"]:
+                fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
+            # Immutable input files remain fenced at every continuation.
+            for axis in ("source", "target"):
+                root = Path(spec[axis]["root"])
+                for key, name in [
+                    ("h_sha256", "scripts/fe012-21-contract-preflight.sh"),
+                    ("env_sha256", ".env"),
+                    ("compose_sha256", "docker-compose.yml"),
+                ]:
+                    raw = read_ordinary(
+                        root / name,
+                        private=name.startswith(".") or name == "docker-compose.yml",
+                    )
+                    if sha256(raw) != spec[axis][key]:
+                        values = parse_env(raw.decode()) if name == ".env" else {}
+                        values.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", None)
+                        issued = context.get("schema_effects", {}).get(
+                            "disable" if axis == "source" else "enable"
+                        )
+                        if (
+                            name != ".env"
+                            or not issued
+                            or sha256(canonical_bytes(values))
+                            != spec[axis]["semantic_env_sha256"]
+                        ):
+                            fail("SCHEMA_TRANSITION_SOURCE_DRIFT")
+            context["status"] = "IN_PROGRESS"
+            if restore_source:
+                return self.restore_source(context, high, native, plan)
+            if phase == "PREPARED":
+                if engine.source_adapter_factory is None:
+                    fail("SCHEMA_SOURCE_ADAPTER_MISSING")
+                engine.adapter = engine.source_adapter_factory(spec["source"])
+                source_plan = replace(
+                    plan,
+                    version_root=spec["source"]["root"],
+                    source_commit=spec["source"]["source_commit"],
+                )
+                result = _outcome(
+                    engine.adapter.validate_deployment(source_plan, "before")
+                )
+                if result.status != "PASS" or native.schema()["head"] != SOURCE_HEAD:
+                    fail("SCHEMA_SOURCE_VALIDATION_FAILED")
+                # Target validation before DDL is material-only, never target SERVICE.
+                target, contracts = material_schema(Path(plan.version_root))
+                if target.layout.source_commit != plan.source_commit or contracts[
+                    "backend"
+                ]["heads"] != [TARGET_HEAD]:
+                    fail("SCHEMA_TARGET_MATERIAL_CHANGED")
+                observed = engine._with_admission(_observe(engine.adapter.observe()))
+                if observed.admission is None or observed.inflight is not False:
+                    fail("SCHEMA_SOURCE_CONTROL_UNKNOWN")
+                context["admission_before"] = observed.admission
+                self.save(context, "SOURCE_VALIDATED")
+                phase = "SOURCE_VALIDATED"
+            if phase == "SOURCE_VALIDATED":
+                engine.adapter = engine.source_adapter_factory(spec["source"])
+                disable_proof = self.install_control_sink(
+                    context, native, plan, "disable"
+                )
+
+                def disabled():
+                    o = engine._with_admission(_observe(engine.adapter.observe()))
+                    if (
+                        o.db_enabled is not False
+                        or o.admission is not False
+                        or o.inflight is not False
+                        or o.worker_state not in {"STOPPED", "NONE"}
+                    ):
+                        fail("SCHEMA_SOURCE_DRAIN_UNCONFIRMED")
+                    return {"disabled": True, "native_receipt": disable_proof()}
+
+                def disable():
+                    result = _outcome(
+                        engine._control_call(
+                            "disable", high, engine._journal_path(plan.operation_id)
+                        )
+                    )
+                    if result.status != "PASS":
+                        fail("SCHEMA_SOURCE_DRAIN_UNCONFIRMED")
+                    receipt = disabled()
+                    receipt["native_code"] = result.code
+                    return receipt
+
+                self.effect(
+                    context,
+                    high,
+                    "disable",
+                    {"source": spec["source"]},
+                    disable,
+                    disabled,
+                )
+                baseline = context.get("schema_source_baseline")
+                if baseline is None:
+                    baseline = native.snapshot()
+                    context["schema_source_baseline"] = baseline
+                    self.save(context)
+                self.effect(
+                    context,
+                    high,
+                    "stop-writers",
+                    baseline["writers"],
+                    lambda: native.stop_writers(baseline),
+                    lambda: native.confirm_stopped(baseline),
+                )
+                native.confirm_stopped(baseline)
+                context["schema_data_baseline"] = native.snapshot()
+                self.save(context, "WRITERS_DRAINED")
+                phase = "WRITERS_DRAINED"
+            if phase == "WRITERS_DRAINED":
+                native.confirm_stopped(context["schema_source_baseline"])
+                context["schema_backup"] = self.effect(
+                    context,
+                    high,
+                    "backup",
+                    {"database": spec["database"], "head": SOURCE_HEAD},
+                    native.backup,
+                    native.read_backup,
+                )
+                self.save(context, "BACKUP_CONFIRMED")
+                phase = "BACKUP_CONFIRMED"
+            if phase == "BACKUP_CONFIRMED":
+                native.confirm_stopped(context["schema_source_baseline"])
+                native.read_backup()
+                intent = {
+                    "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+                    "backup_sha256": context["schema_backup"]["sha256"],
+                    "database": spec["database"],
+                    "image_id": spec["target"]["image_id"],
+                    "container_name": spec["migration_container"],
+                    "source_head": SOURCE_HEAD,
+                    "target_head": TARGET_HEAD,
+                }
+                context["schema_migration_receipt"] = self.effect(
+                    context,
+                    high,
+                    "migration",
+                    intent,
+                    native.issue_migration,
+                    native.confirm_migration,
+                )
+                native.assert_data(context["schema_data_baseline"])
+                self.save(context, "MIGRATION_CONFIRMED")
+                phase = "MIGRATION_CONFIRMED"
+            if phase == "MIGRATION_CONFIRMED":
+                native.confirm_migration()
+                native.assert_data(context["schema_data_baseline"])
+                engine._bind_target(context)
+                result = _outcome(engine.adapter.validate_deployment(plan, "before"))
+                if result.status != "PASS":
+                    fail("SCHEMA_TARGET_VALIDATION_FAILED")
+
+                def confirmed_up():
+                    result = _outcome(engine.adapter.validate_deployment(plan, "after"))
+                    if result.status != "PASS":
+                        fail("SCHEMA_TARGET_UP_UNCONFIRMED")
+                    return dict(result.fields)
+
+                def up():
+                    services = engine._services_for_state(
+                        tuple(x for x in plan.services if x != "app-migrate"),
+                        context["admission_before"],
+                    )
+                    with high.control(engine.control_lock_path):
+                        result = _outcome(
+                            engine.adapter.up(
+                                services,
+                                root=Path(plan.version_root),
+                                project=plan.project,
+                            )
+                        )
+                    if result.status != "PASS":
+                        fail("SCHEMA_TARGET_UP_UNCONFIRMED")
+                    return confirmed_up()
+
+                context["activation_receipt"] = self.effect(
+                    context,
+                    high,
+                    "target-up",
+                    {"target": spec["target"], "services": list(plan.services)},
+                    up,
+                    confirmed_up,
+                )
+                if not context["admission_before"]:
+                    self.effect(
+                        context,
+                        high,
+                        "off-worker",
+                        {"target": spec["target"]},
+                        native.stage_off_worker,
+                        native.confirm_off_worker,
+                    )
+                self.save(context, "TARGET_VALIDATED")
+                phase = "TARGET_VALIDATED"
+            if phase == "TARGET_VALIDATED":
+                engine._bind_target(context)
+                if context["admission_before"]:
+                    enable_proof = self.install_control_sink(
+                        context, native, plan, "enable"
+                    )
+
+                    def confirm_enabled():
+                        # The adapter receipt sink binds the actual native success.
+                        o = engine._with_admission(_observe(engine.adapter.observe()))
+                        if (
+                            o.admission is not True
+                            or o.db_enabled is not True
+                            or o.env_enabled is not True
+                            or o.inflight is not False
+                            or o.worker_state not in {"RUNNING", "ENABLED"}
+                        ):
+                            fail("SCHEMA_TARGET_ENABLE_UNCONFIRMED")
+                        return enable_proof()
+
+                    def enable():
+                        result = _outcome(
+                            engine._control_call(
+                                "enable", high, engine._journal_path(plan.operation_id)
+                            )
+                        )
+                        if result.status != "PASS":
+                            fail("SCHEMA_TARGET_ENABLE_UNCONFIRMED")
+                        return confirm_enabled()
+
+                    self.effect(
+                        context,
+                        high,
+                        "enable",
+                        {"operation_id": plan.operation_id, "target": spec["target"]},
+                        enable,
+                        confirm_enabled,
+                    )
+                else:
+                    o = engine._with_admission(_observe(engine.adapter.observe()))
+                    if (
+                        o.admission is not False
+                        or o.db_enabled is not False
+                        or o.inflight is not False
+                    ):
+                        fail("SCHEMA_ORIGINAL_OFF_CHANGED")
+                self.save(context, "CONTROL_RESTORED")
+                phase = "CONTROL_RESTORED"
+            if phase == "CONTROL_RESTORED":
+                engine._bind_target(context)
+                native.assert_objects(context["schema_data_baseline"])
+                context["external_effects_confirmed"] = True
+                self.save(context)
+                if not engine._complete_effects(context, plan):
+                    return engine._result(context)
+                engine._publish_active(context, allow_retry=True)
+                if context.get("status") == "UNKNOWN":
+                    return engine._result(context)
+                engine._publish_revision(context, allow_retry=True)
+                if context.get("status") == "COMPLETE":
+                    context["schema_phase"] = "COMMITTED"
+                    engine._write_journal(context)
+            return engine._result(context)
+        except (ReleaseError, OSError, ValueError, KeyError, TypeError) as exc:
+            engine._unknown(
+                context,
+                exc.code
+                if isinstance(exc, ReleaseError)
+                else "SCHEMA_TRANSITION_UNVERIFIED",
+            )
+            return engine._result(context)

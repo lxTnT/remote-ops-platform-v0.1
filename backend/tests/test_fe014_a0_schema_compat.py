@@ -1,4 +1,4 @@
-"""A1 strict runtime schema; A0 evidence remains frozen in its own tree."""
+"""Current strict schema regression; frozen A0/A1 evidence remains unchanged."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from sqlalchemy import types
 from sqlalchemy.dialects import mysql
 
 from app.db.base import Base
-from app.db.models import AuditLog, ProxmoxRefreshControl
+from app.db.models import AuditLog, ProxmoxRefreshControl, WorkspaceInstance
 from app.proxmox import control
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +26,7 @@ spec.loader.exec_module(fixtures)
 REAL_TYPES = types
 HEAD23 = "20260913_0023"
 HEAD24 = "20261003_0024"
+HEAD25 = "20261016_0025"
 RUNTIME_TYPES = {
     "runtime_reported_at": mysql.DATETIME(fsp=6),
     "runtime_capability_enabled": mysql.TINYINT(display_width=1),
@@ -37,7 +38,7 @@ RUNTIME_TYPES = {
 class Inspector(fixtures._FakeSchemaInspector):
     def __init__(self, *, runtime: bool = True) -> None:
         super().__init__("backend")
-        for model in [ProxmoxRefreshControl, AuditLog]:
+        for model in [ProxmoxRefreshControl, AuditLog, WorkspaceInstance]:
             self.columns[model.__tablename__] = [
                 {"name": c.name, "type": c.type, "nullable": c.nullable, "default": None}
                 for c in model.__table__.columns
@@ -118,12 +119,12 @@ def check(scope, inspector, heads, monkeypatch, capsys, tmp_path, *, singleton=T
 
 
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
-@pytest.mark.parametrize("head", [HEAD23, HEAD24])
-def test_a1_new_runtime_accepts_only_24(scope, head, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("head", [HEAD23, HEAD24, HEAD25])
+def test_c2_current_runtime_accepts_only_25(scope, head, monkeypatch, capsys, tmp_path):
     outcome, output = check(
-        scope, Inspector(runtime=head == HEAD24), [head], monkeypatch, capsys, tmp_path
+        scope, Inspector(runtime=head in {HEAD24,HEAD25}), [head], monkeypatch, capsys, tmp_path
     )
-    assert (outcome == 0) is (head == HEAD24), output
+    assert (outcome == 0) is (head == HEAD25), output
 
 
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
@@ -151,7 +152,7 @@ def test_a0_each_runtime_column_contract(scope, column, fault, monkeypatch, caps
         target.pop("default")
     else:
         target["default"] = "0"
-    outcome, _ = check(scope, inspector, [HEAD24], monkeypatch, capsys, tmp_path)
+    outcome, _ = check(scope, inspector, [HEAD25], monkeypatch, capsys, tmp_path)
     assert outcome != 0
 
 
@@ -162,7 +163,7 @@ def test_a0_reflected_null_default_is_read_only(scope, default, monkeypatch, cap
     for column in inspector.columns["proxmox_refresh_control"]:
         if column["name"] in RUNTIME_TYPES:
             column["default"] = default
-    outcome, output = check(scope, inspector, [HEAD24], monkeypatch, capsys, tmp_path)
+    outcome, output = check(scope, inspector, [HEAD25], monkeypatch, capsys, tmp_path)
     assert outcome == 0, output
 
 
@@ -183,12 +184,12 @@ def test_a0_exact_reflected_types(scope, column, type_, monkeypatch, capsys, tmp
     inspector = Inspector()
     next(c for c in inspector.columns["proxmox_refresh_control"]
          if c["name"] == column)["type"] = type_
-    outcome, _ = check(scope, inspector, [HEAD24], monkeypatch, capsys, tmp_path)
+    outcome, _ = check(scope, inspector, [HEAD25], monkeypatch, capsys, tmp_path)
     assert outcome != 0
 
 
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
-@pytest.mark.parametrize("head", [HEAD23, HEAD24])
+@pytest.mark.parametrize("head", [HEAD23, HEAD24, HEAD25])
 def test_a0_requires_existing_singleton(scope, head, monkeypatch, capsys, tmp_path):
     outcome, _ = check(scope, Inspector(), [head], monkeypatch, capsys, tmp_path, singleton=False)
     assert outcome != 0
@@ -197,7 +198,7 @@ def test_a0_requires_existing_singleton(scope, head, monkeypatch, capsys, tmp_pa
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
 @pytest.mark.parametrize("table,column", [("audit_logs", "change_summary"),
                                         ("proxmox_refresh_control", "pending_deadline")])
-@pytest.mark.parametrize("head", [HEAD23, HEAD24])
+@pytest.mark.parametrize("head", [HEAD23, HEAD24, HEAD25])
 def test_a0_preserves_original_control_columns(scope, table, column, head,
                                              monkeypatch, capsys, tmp_path):
     inspector = Inspector()
@@ -218,7 +219,7 @@ def test_a0_rejects_literal_or_writing_defaults(scope, default, monkeypatch, cap
     for column in inspector.columns["proxmox_refresh_control"]:
         if column["name"] in RUNTIME_TYPES:
             column["default"] = default
-    outcome, _ = check(scope, inspector, [HEAD24], monkeypatch, capsys, tmp_path)
+    outcome, _ = check(scope, inspector, [HEAD25], monkeypatch, capsys, tmp_path)
     assert outcome != 0
 
 
@@ -232,7 +233,7 @@ def test_a0_canonical_boolean_integer_json_types(scope, monkeypatch, capsys, tmp
             c["type"] = types.Integer()
         elif c["name"] == "runtime_report":
             c["type"] = types.JSON()
-    outcome, output = check(scope, inspector, [HEAD24], monkeypatch, capsys, tmp_path)
+    outcome, output = check(scope, inspector, [HEAD25], monkeypatch, capsys, tmp_path)
     assert outcome == 0, output
 
 

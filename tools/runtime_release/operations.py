@@ -765,7 +765,7 @@ class SubprocessActionAdapter:
             fields,
         )
         sink = getattr(self, 'control_receipt_sink', None)
-        if sink is not None and action == 'enable':
+        if sink is not None and action in {'enable','disable'}:
             sink(action, journal_path, outcome, sha256((completed.stdout or '').encode('utf-8')))
         return outcome
 
@@ -924,7 +924,8 @@ class SubprocessActionAdapter:
         from .config import parse_env, SubprocessComposeRenderer, RUNTIME_ROLE_NAMES
         root = Path(plan.version_root)
         try:
-            verify_release(root, expected_source=plan.source_commit)
+            source_verifier=getattr(self,'bound_source_material_verifier',verify_release)
+            source_verifier(root,expected_source=plan.source_commit)
             values = parse_env(read_ordinary(root / '.env', private=True).decode('utf-8'))
             rendered = SubprocessComposeRenderer(self.docker, command_path=self.host_path).render_json(
                 read_ordinary(root / 'docker-compose.yml', private=True).decode('utf-8'),
@@ -1326,6 +1327,7 @@ class OperationEngine:
         owner_controller: OwnerController | None = None,
         migration_resolver: Callable[..., Any] | None = None,
         migration_validator: Callable[..., Any] | None = None,
+        source_adapter_factory: Callable[..., Any] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -1358,6 +1360,7 @@ class OperationEngine:
         self.owner_controller = owner_controller
         self.migration_resolver = migration_resolver
         self.migration_validator = migration_validator
+        self.source_adapter_factory = source_adapter_factory
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 
@@ -1544,18 +1547,22 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         return self.apply(candidate)
 
-    def resume(self, operation_id: str) -> OperationResult:
+    def resume(self, operation_id: str, *, restore_source: bool = False) -> OperationResult:
         with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending(exclude=operation_id)
-            return self._resume_locked(operation_id, high)
+            return self._resume_locked(operation_id, high,restore_source=restore_source)
 
-    def _resume_locked(self, operation_id: str, high: HeldLock) -> OperationResult:
+    def _resume_locked(self, operation_id: str, high: HeldLock, *, restore_source: bool = False) -> OperationResult:
         path = self._journal_path(operation_id)
         context = self._read_journal(path)
         if context.get("operation_id") != operation_id:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
+        if context.get('plan',{}).get('metadata',{}).get('schema_transition'):
+            from .schema_transition import SchemaTransition
+            return SchemaTransition(self).run(context,high,restore_source=restore_source)
+        if restore_source:_raise('SCHEMA_SOURCE_RESTORE_NOT_APPLICABLE')
         if context.get('plan', {}).get('metadata', {}).get('profile') == 'legacy-migrate':
             from .legacy import FirstMigration
             FirstMigration(self).run(context, high)
@@ -1959,6 +1966,10 @@ class OperationEngine:
             self._publish_revision(context)
 
     def _apply_deployment(self, context: dict[str, Any], high: HeldLock) -> None:
+        if context['plan'].get('metadata',{}).get('schema_transition'):
+            from .schema_transition import SchemaTransition
+            SchemaTransition(self).run(context,high)
+            return
         plan = OperationPlan.from_value(context["plan"])
         context["phase"] = "MAINTENANCE"
         self._write_journal(context)
@@ -2373,6 +2384,9 @@ class OperationEngine:
                     linked = False
                 if linked:
                     continue
+            if payload.get('status')=='ABORTED_SOURCE_RESTORED':
+                from .schema_transition import validated_source_abort
+                if validated_source_abort(self.journal_dir,payload):continue
             if payload.get("status") not in {"COMMITTED", "COMPLETE", "PASS"}:
                 _raise("OPERATION_IN_PROGRESS")
 

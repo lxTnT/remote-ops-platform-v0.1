@@ -277,11 +277,13 @@ class WorkspaceInstanceCreate(ApiModel):
     dedicated_environment_id: UUID | None = None
     proxmox_node: str = Field(min_length=1, max_length=128)
     proxmox_vm_id: int = Field(ge=0)
-    vm_name: str = Field(min_length=1, max_length=255)
+    vm_name: str | None = Field(default=None, min_length=1, max_length=255)
     compatibility_key: str | None = Field(default=None, max_length=255)
     vm_ip: str | None = Field(default=None, max_length=45)
-    guacamole_connection_id: str | None = Field(default=None, max_length=255)
-    status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.PROVISIONING
+    guacamole_connection_id: str = Field(min_length=1, max_length=255)
+    pve_selection_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rdp_source_version_marker: UUID
+    status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.MAINTENANCE
 
     @model_validator(mode="after")
     def validate_assignment(self) -> WorkspaceInstanceCreate:
@@ -289,7 +291,42 @@ class WorkspaceInstanceCreate(ApiModel):
             raise ValueError("exactly one of pool_id or dedicated_environment_id is required")
         if self.status not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
             raise ValueError("runtime lease states are not administrator-maintainable")
+        if self.status != WorkspaceInstanceStatus.MAINTENANCE:
+            raise ValueError("new registrations must remain in maintenance")
         return self
+
+
+class RegistrationVmResponse(ApiModel):
+    node: str
+    vm_id: int
+    name: str
+    status: str
+    selection_marker: str
+
+
+class RegistrationVmListResponse(ApiModel):
+    availability: str
+    reason: str | None
+    snapshot_at: datetime
+    total: int
+    offset: int
+    limit: int
+    items: list[RegistrationVmResponse]
+
+
+class RegistrationRdpOptionResponse(ApiModel):
+    connection_id: str
+    display_label: str
+    protocol: Literal["rdp"]
+    compatibility_marker: str
+    source_version_marker: str
+
+
+class RegistrationRdpOptionsResponse(ApiModel):
+    availability: str
+    reason: str | None
+    source_version_marker: str | None
+    items: list[RegistrationRdpOptionResponse]
 
 
 class WorkspaceInstancePatch(ApiModel):
@@ -1017,6 +1054,7 @@ def _audit_instance(
     instance_id: UUID,
     fields: list[str],
     source_ip: str | None = None,
+    registration_markers: dict[str, str] | None = None,
 ) -> None:
     session.add(
         AuditLog(
@@ -1026,7 +1064,10 @@ def _audit_instance(
             object_id=instance_id,
             result="SUCCESS",
             source_ip=source_ip,
-            change_summary={"fields": sorted(fields)},
+            change_summary={
+                "fields": sorted(fields),
+                **({"registration_sources": registration_markers} if registration_markers else {}),
+            },
         )
     )
 
@@ -1196,16 +1237,18 @@ def update_workspace_pool(
             status_code=409,
         )
     if updates.get("enabled") is True:
-        ready_count = int(
-            session.scalar(
-                select(func.count(WorkspaceInstance.id)).where(
-                    WorkspaceInstance.pool_id == pool.id,
-                    WorkspaceInstance.reuse_status == WorkspaceReuseStatus.READY,
-                    WorkspaceInstance.status == WorkspaceInstanceStatus.AVAILABLE,
-                )
+        from app.workspaces.registration import admission_reason
+
+        members = session.scalars(
+            select(WorkspaceInstance)
+            .where(
+                WorkspaceInstance.pool_id == pool.id,
+                WorkspaceInstance.reuse_status == WorkspaceReuseStatus.READY,
+                WorkspaceInstance.status == WorkspaceInstanceStatus.AVAILABLE,
             )
-            or 0
-        )
+            .with_for_update()
+        ).all()
+        ready_count = sum(admission_reason(member) is None for member in members)
         if ready_count == 0:
             raise AppError(
                 "WORKSPACE_POOL_NOT_READY",
@@ -1225,6 +1268,92 @@ def update_workspace_pool(
         )
     session.commit()
     return _pool_response(session, pool)
+
+
+@router.get(
+    "/admin/workspace-registration/pve-instances", response_model=RegistrationVmListResponse
+)
+def registration_pve_instances(
+    _admin: AdminUser,
+    provider: ProxmoxProviderDependency,
+    response: Response,
+    offset: int = Query(default=0, ge=0, le=1000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> RegistrationVmListResponse:
+    from app.registration_source import selection_marker
+    from app.workspaces.registration import discover
+
+    response.headers["Cache-Control"] = "no-store"
+    at = datetime.now(timezone.utc)
+    try:
+        values = discover(provider)
+    except AppError:
+        return RegistrationVmListResponse(
+            availability="QUERY_FAILED",
+            reason="PVE_QUERY_FAILED",
+            snapshot_at=at,
+            total=0,
+            offset=offset,
+            limit=limit,
+            items=[],
+        )
+    return RegistrationVmListResponse(
+        availability="AVAILABLE",
+        reason=None,
+        snapshot_at=at,
+        total=len(values),
+        offset=offset,
+        limit=limit,
+        items=[
+            RegistrationVmResponse(
+                node=x.node,
+                vm_id=x.vm_id,
+                name=x.name,
+                status=x.status.value,
+                selection_marker=selection_marker(x.node, x.vm_id, x.name, x.status.value),
+            )
+            for x in values[offset : offset + limit]
+        ],
+    )
+
+
+@router.get(
+    "/admin/workspace-registration/rdp-options", response_model=RegistrationRdpOptionsResponse
+)
+def registration_rdp_options(
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    proxmox_node: str = Query(min_length=1, max_length=128),
+    proxmox_vm_id: int = Query(ge=0, le=2**31 - 1),
+) -> RegistrationRdpOptionsResponse:
+    from app.workspaces.registration import bound_connection_ids, current_source
+
+    response.headers["Cache-Control"] = "no-store"
+
+    try:
+        source = current_source()
+    except AppError:
+        return RegistrationRdpOptionsResponse(
+            availability="UNAVAILABLE",
+            reason="CATALOG_OPTION_SOURCE_UNAVAILABLE",
+            source_version_marker=None,
+            items=[],
+        )
+    bound = bound_connection_ids(session)
+    items = [
+        source.option(x)
+        for x in source.declared
+        if x["proxmox_node"] == proxmox_node
+        and x["proxmox_vm_id"] == proxmox_vm_id
+        and x["connection_id"] not in bound
+    ]
+    return RegistrationRdpOptionsResponse(
+        availability="AVAILABLE",
+        reason=None if items else "NO_APPROVED_UNBOUND_TARGETS",
+        source_version_marker=source.marker,
+        items=[RegistrationRdpOptionResponse(**x) for x in items],
+    )
 
 
 @router.get(
@@ -1317,8 +1446,17 @@ def get_workspace_instance(
 
 @router.post("/workspace-instances", response_model=WorkspaceInstanceAdminResponse, status_code=201)
 def create_workspace_instance(
-    payload: WorkspaceInstanceCreate, request: Request, session: DBSession, admin: AdminUser
+    payload: WorkspaceInstanceCreate,
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+    provider: ProxmoxProviderDependency,
 ) -> WorkspaceInstanceAdminResponse:
+    from app.workspaces.registration import validate_new_selection
+
+    # Authentication has completed before any provider call. Both old/raw and
+    # browser POSTs pass this same service policy.
+    vm, source = validate_new_selection(session, payload, provider)
     _validate_assignment(
         session,
         pool_id=payload.pool_id,
@@ -1326,7 +1464,15 @@ def create_workspace_instance(
         compatibility_key=payload.compatibility_key,
         allow_disabled_pool=True,
     )
-    instance_values = payload.model_dump()
+    instance_values = payload.model_dump(
+        exclude={"pve_selection_marker", "rdp_source_version_marker"}
+    )
+    instance_values.update(
+        vm_name=vm.name,
+        vm_ip=None,
+        registration_source_marker=source.marker,
+        status=WorkspaceInstanceStatus.MAINTENANCE,
+    )
     if payload.pool_id is not None:
         instance_values["reuse_status"] = WorkspaceReuseStatus.CLEANUP_REQUIRED
         instance_values["status"] = WorkspaceInstanceStatus.MAINTENANCE
@@ -1341,6 +1487,10 @@ def create_workspace_instance(
             instance_id=instance.id,
             fields=list(payload.model_fields_set),
             source_ip=_source_ip(request),
+            registration_markers={
+                "rdp_source_version_marker": source.marker,
+                "pve_selection_marker": payload.pve_selection_marker,
+            },
         )
         session.commit()
     except IntegrityError as exc:
@@ -1373,6 +1523,37 @@ def update_workspace_instance(
         for key, value in submitted_updates.items()
         if not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
     }
+    identity_fields = {
+        "proxmox_node",
+        "proxmox_vm_id",
+        "guacamole_connection_id",
+        "pool_id",
+        "dedicated_environment_id",
+    }
+    if any(
+        key in identity_fields and getattr(instance, key) != value for key, value in updates.items()
+    ):
+        raise AppError(
+            "RESOURCE_REBIND_REQUIRES_C3",
+            "Resource identity changes require an explicit rebind workflow",
+            409,
+        )
+    if updates.get("status") == WorkspaceInstanceStatus.AVAILABLE:
+        from app.workspaces.registration import require_admission
+
+        require_admission(instance)
+        if instance.registration_source_marker is not None:
+            from app.core.config import get_settings
+            from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
+
+            if instance.reuse_status != WorkspaceReuseStatus.READY or not proxmox_snapshot_is_safe(
+                instance,
+                now=datetime.now(timezone.utc).replace(tzinfo=None),
+                max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+            ):
+                raise AppError(
+                    "VM_EXTERNAL_STATUS_UNSAFE", "Resource is not ready to become available", 409
+                )
     if (
         "status" in submitted_updates
         and submitted_updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES

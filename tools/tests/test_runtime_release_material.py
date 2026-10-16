@@ -170,8 +170,8 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(
             result.version_record["required_db_schemas"],
             [
-                {"service": "backend", "migration_path": "backend/alembic/versions", "heads": ["backend-head"]},
-                {"service": "gateway", "migration_path": "gateway/alembic/versions", "heads": ["gateway-head"]},
+                {"service": "backend", "migration_path": "backend/alembic/versions", "heads": ["backend-head"],"revisions":{"backend-head":None}},
+                {"service": "gateway", "migration_path": "gateway/alembic/versions", "heads": ["gateway-head"],"revisions":{"gateway-head":None}},
             ],
         )
         self.assertTrue((output / "offline-images" / "image-0.tar").is_file())
@@ -279,6 +279,13 @@ class MaterialTests(unittest.TestCase):
         for relative in (
             "tools/runtime_release/cli.py",
             "tools/runtime_release/config_continuation.py",
+            "tools/runtime_release/c2_config.py",
+            "tools/runtime_release/c2_producer.py",
+            "tools/runtime_release/schema_transition.py",
+            "tools/runtime_release/schema_native.py",
+            "tools/runtime_release/source_material.py",
+            "backend/app/registration_source.py",
+            "backend/app/catalog_inventory.py",
             "deploy/p2-003/scripts/layout_common.sh",
             "deploy/p2-003/scripts/guacamole-entrypoint.sh",
         ):

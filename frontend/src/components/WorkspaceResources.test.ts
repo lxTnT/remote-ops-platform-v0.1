@@ -12,6 +12,7 @@ import type {
   RemoteEnvironmentOption,
   WorkspaceInstanceAdmin,
   WorkspacePool,
+  RegistrationRdpOptions,
 } from '@/api/platform'
 import { ApiError } from '@/api/platform'
 
@@ -71,6 +72,37 @@ const secondInstance: WorkspaceInstanceAdmin = {
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   const api = {
+    listRegistrationVms: vi.fn().mockResolvedValue({
+      availability: 'AVAILABLE',
+      reason: null,
+      snapshot_at: '2026-10-16T00:00:00Z',
+      total: 1,
+      offset: 0,
+      limit: 100,
+      items: [
+        {
+          node: 'synthetic-node',
+          vm_id: 901,
+          name: '合成来源虚拟机',
+          status: 'RUNNING',
+          selection_marker: 'a'.repeat(64),
+        },
+      ],
+    }),
+    listRegistrationRdpOptions: vi.fn().mockResolvedValue({
+      availability: 'AVAILABLE',
+      reason: null,
+      source_version_marker: '11111111-1111-4111-8111-111111111111',
+      items: [
+        {
+          connection_id: 'synthetic-new-cid',
+          display_label: 'synthetic-new-cid',
+          protocol: 'rdp',
+          compatibility_marker: 'STRICT',
+          source_version_marker: '11111111-1111-4111-8111-111111111111',
+        },
+      ],
+    }),
     getProxmoxRefreshStatus: vi.fn(),
     listWorkspacePools: vi.fn().mockResolvedValue([pool]),
     listAdminWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
@@ -913,9 +945,10 @@ describe('WorkspaceResources', () => {
 
     expect(wrapper.text()).not.toContain('管理员详情读取能力尚未加载')
     await wrapper.get('#instance-assignment-type').setValue('POOL')
-    await wrapper.get('#instance-vm-name').setValue('新建工作空间')
-    await wrapper.get('#instance-proxmox-node').setValue('redacted-node-new')
-    await wrapper.get('#instance-proxmox-vm-id').setValue('4242')
+    await flushPromises()
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    await wrapper.get('#registration-rdp').setValue('synthetic-new-cid')
     expect(
       wrapper.get('form button[type="submit"]').attributes('disabled'),
     ).toBeUndefined()
@@ -1631,7 +1664,13 @@ describe('WorkspaceResources', () => {
         .get('select')
         .attributes('id'),
     ).toBe('instance-status')
-    expect(wrapper.findAll('.resource-form-grid')).toHaveLength(2)
+    expect(wrapper.findAll('.resource-form-grid')).toHaveLength(1)
+    expect(
+      wrapper.get('label[for="registration-vm"] select').attributes('id'),
+    ).toBe('registration-vm')
+    expect(
+      wrapper.get('label[for="registration-rdp"] select').attributes('id'),
+    ).toBe('registration-rdp')
     expect(wrapper.text()).toContain('池内实例保存后会进入“待复核”')
     wrapper.unmount()
   })
@@ -1850,9 +1889,9 @@ describe('WorkspaceResources', () => {
       'environment-page-20',
     )
     expect(wrapper.text()).toContain('第二页目标环境')
-    await wrapper.get('#instance-vm-name').setValue('新建目标工作空间')
-    await wrapper.get('#instance-proxmox-node').setValue('node-redacted')
-    await wrapper.get('#instance-proxmox-vm-id').setValue('3201')
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    await wrapper.get('#registration-rdp').setValue('synthetic-new-cid')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(createWorkspaceInstance).toHaveBeenCalledWith(
@@ -2008,6 +2047,148 @@ describe('WorkspaceResources', () => {
     expect(calls).toHaveLength(2)
     expect(calls.every((query) => query.limit === 50)).toBe(true)
     expect(calls.map((query) => query.ids?.length)).toEqual([50, 1])
+    wrapper.unmount()
+  })
+
+  it('submits only an explicit source selection and starts in maintenance', async () => {
+    const createWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({ createWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+    await wrapper.get('#instance-assignment-type').setValue('POOL')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(wrapper.find('#instance-proxmox-node').exists()).toBe(false)
+    expect(wrapper.find('#instance-guacamole-id').exists()).toBe(false)
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    await wrapper.get('#registration-rdp').setValue('synthetic-new-cid')
+    await wrapper
+      .get('#instance-compatibility')
+      .setValue('synthetic-compatible')
+    expect(wrapper.get('#instance-status').attributes('disabled')).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(createWorkspaceInstance).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proxmox_node: 'synthetic-node',
+        proxmox_vm_id: 901,
+        guacamole_connection_id: 'synthetic-new-cid',
+        pve_selection_marker: 'a'.repeat(64),
+        rdp_source_version_marker: '11111111-1111-4111-8111-111111111111',
+        status: 'MAINTENANCE',
+        vm_ip: null,
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('has no free-text fallback when the selected VM has no approved unbound target', async () => {
+    const api = apiWith({
+      listRegistrationRdpOptions: vi
+        .fn()
+        .mockResolvedValue({
+          availability: 'AVAILABLE',
+          reason: 'NO_APPROVED_UNBOUND_TARGETS',
+          source_version_marker: '11111111-1111-4111-8111-111111111111',
+          items: [],
+        }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有已批准且未绑定的 RDP 目标')
+    expect(
+      wrapper.get('#registration-rdp').attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(wrapper.find('#instance-guacamole-id').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('discards late RDP options after another VM is selected and clears private selection on role loss', async () => {
+    let resolveFirst!: (value: RegistrationRdpOptions) => void
+    const first = new Promise<RegistrationRdpOptions>((resolve) => {
+      resolveFirst = resolve
+    })
+    const option = (cid: string): RegistrationRdpOptions => ({
+      availability: 'AVAILABLE',
+      reason: null,
+      source_version_marker: '11111111-1111-4111-8111-111111111111',
+      items: [
+        {
+          connection_id: cid,
+          display_label: cid,
+          protocol: 'rdp',
+          compatibility_marker: 'STRICT',
+          source_version_marker: '11111111-1111-4111-8111-111111111111',
+        },
+      ],
+    })
+    const api = apiWith({
+      listRegistrationVms: vi.fn().mockResolvedValue({
+        availability: 'AVAILABLE',
+        reason: null,
+        snapshot_at: '2026-10-16T00:00:00Z',
+        total: 2,
+        offset: 0,
+        limit: 100,
+        items: [
+          {
+            node: 'node-one',
+            vm_id: 901,
+            name: '第一个私有来源',
+            status: 'RUNNING',
+            selection_marker: 'a'.repeat(64),
+          },
+          {
+            node: 'node-two',
+            vm_id: 902,
+            name: '第二个私有来源',
+            status: 'RUNNING',
+            selection_marker: 'b'.repeat(64),
+          },
+        ],
+      }),
+      listRegistrationRdpOptions: vi
+        .fn()
+        .mockImplementation((node: string) =>
+          node === 'node-one' ? first : Promise.resolve(option('second-cid')),
+        ),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await wrapper.get('#registration-vm').setValue('b'.repeat(64))
+    await flushPromises()
+    resolveFirst(option('first-cid'))
+    await flushPromises()
+    expect(wrapper.get('#registration-rdp').text()).toContain('second-cid')
+    expect(wrapper.get('#registration-rdp').text()).not.toContain('first-cid')
+    await wrapper.setProps({ user: { ...admin, role: 'OPERATOR' } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('第一个私有来源')
+    expect(wrapper.text()).not.toContain('第二个私有来源')
+    expect(wrapper.text()).not.toContain('second-cid')
     wrapper.unmount()
   })
 })

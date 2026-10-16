@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Verify that the catalog currently loaded by the running Guacamole container
-# is byte-for-byte identical to the company-host catalog used by readiness.
+# Verify the file referenced by the unique actual Java process, rather than
+# docker exec's original Compose ENV. This is not a Java-memory attestation.
 # Digests and paths are deliberately never printed.
 set -euo pipefail
 
@@ -79,11 +79,62 @@ COMPOSE=(docker compose --project-name "$project_name" --project-directory "$ROO
 
 host_digest="$(sha256sum "$catalog_path" | awk '{print $1}')"
 container_digest=''
-if ! container_digest="$("${COMPOSE[@]}" exec -T guacamole sh -eu -c \
-  'test -n "${REMOTE_OPS_CONNECTION_CATALOG_FILE:-}"; test -r "$REMOTE_OPS_CONNECTION_CATALOG_FILE"; sha256sum "$REMOTE_OPS_CONNECTION_CATALOG_FILE"' \
-  2>/dev/null | awk 'NR == 1 { print $1 }')"; then
-  fail 'running Guacamole catalog cannot be verified'
+guacamole_id="$("${COMPOSE[@]}" ps --status running -q --no-trunc guacamole)"
+[[ "$guacamole_id" =~ ^[0-9a-f]{64}$ ]] || fail 'Guacamole identity is not unique'
+identity_before="$(docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$guacamole_id")"
+loaded_catalog_reader="$(cat <<'REMOTEOPS_LOADED_CATALOG_READER'
+set -eu
+count=0
+selected=''
+selected_start=''
+selected_executable=''
+value=''
+for process in /proc/[0-9]*; do
+  executable=$(readlink "$process/exe" 2>/dev/null || true)
+  case "$executable" in */java) ;; *) continue ;; esac
+  started=$(awk '{print $22}' "$process/stat")
+  current=$(grep -az '^REMOTE_OPS_CONNECTION_CATALOG_FILE=' "$process/environ" | tr '\000' '\n')
+  case "$current" in *'
+'*) exit 78 ;; esac
+  current=${current#REMOTE_OPS_CONNECTION_CATALOG_FILE=}
+  test -n "$current" || continue
+  count=$((count + 1)); value=$current; selected=$process
+  selected_start=$started; selected_executable=$executable
+done
+test "$count" = 1
+start=$selected_start
+test -n "$start"
+case "$value" in /tmp/remote-ops-guacamole-secrets.*/connection_catalog) ;; *) exit 78 ;; esac
+printf '%s\n' "$value" | LC_ALL=C grep -Eq '^/tmp/remote-ops-guacamole-secrets\.[A-Za-z0-9]{10}/connection_catalog$'
+test ! -L "$value"; test -f "$value"
+test ! -L "$(dirname "$value")"
+test "$(stat -c '%u:%a' "$value")" = '1001:400'
+test "$(stat -c '%u:%a' "$(dirname "$value")")" = '1001:700'
+file_identity=$(stat -c '%d:%i:%s:%u:%a:%Y:%Z' "$value")
+digest=$(sha256sum "$value")
+test ! -L "$value"; test ! -L "$(dirname "$value")"
+test "$(stat -c '%d:%i:%s:%u:%a:%Y:%Z' "$value")" = "$file_identity"
+test "$(awk '{print $22}' "$selected/stat")" = "$start"
+again=$(grep -az '^REMOTE_OPS_CONNECTION_CATALOG_FILE=' "$selected/environ" | tr '\000' '\n')
+case "$again" in *'
+'*) exit 78 ;; esac
+again=${again#REMOTE_OPS_CONNECTION_CATALOG_FILE=}
+test "$again" = "$value"
+test "$(readlink "$selected/exe")" = "$selected_executable"
+again_count=0
+for process in /proc/[0-9]*; do
+  executable=$(readlink "$process/exe" 2>/dev/null || true)
+  case "$executable" in */java) again_count=$((again_count + 1)); test "$process" = "$selected" ;; esac
+done
+test "$again_count" = 1
+printf '%s\n' "$digest"
+REMOTEOPS_LOADED_CATALOG_READER
+)"
+if ! container_digest="$(docker exec --user 1001:1001 "$guacamole_id" sh -eu -c "$loaded_catalog_reader" 2>/dev/null | awk 'NR == 1 { print $1 }')"; then
+  fail 'running Guacamole Java catalog file cannot be verified'
 fi
+identity_after="$(docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$guacamole_id")"
+[[ "$identity_before" == "$identity_after" && "$identity_after" == *" $project_name guacamole" ]] || fail 'Guacamole identity changed during validation'
 
 [[ "$host_digest" =~ ^[0-9a-f]{64}$ ]] || fail 'host catalog digest cannot be calculated'
 [[ "$container_digest" =~ ^[0-9a-f]{64}$ ]] || fail 'running Guacamole catalog digest is invalid'
