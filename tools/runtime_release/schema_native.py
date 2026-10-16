@@ -1011,9 +1011,8 @@ class NativeSchemaTransition:
                 or next(e for e in events if e["action"] == "die").get("exit_code") != "0"):
             fail("SCHEMA_MIGRATION_FOREIGN_OR_REPLAYED_EVENT")
 
-    def _verify_migration_execution(self, row):
+    def _target_rendered(self):
         from .config import SubprocessComposeRenderer
-        from .source_material import validate_projected_container
 
         root = Path(self.plan.version_root)
         raw = read_ordinary(root / "docker-compose.yml", private=True)
@@ -1027,6 +1026,33 @@ class NativeSchemaTransition:
         rendered = SubprocessComposeRenderer(self.docker).render_json(
             raw.decode(), values,
             project_directory=str(root))
+        return root, rendered
+
+    def confirm_target_roles(self, admission_before):
+        """Read the exact desired execution configuration; never recreate it."""
+        from .source_material import validate_projected_container
+
+        root, rendered = self._target_rendered()
+        manifest = json.loads(read_ordinary(root / "offline-images/MANIFEST.json"))
+        images = {item["image"]: item["image_id"] for item in manifest}
+        for role in self.plan.services:
+            if role == "app-migrate" or role == "proxmox-refresh-worker" and not admission_before:
+                continue
+            row = self.service(role)
+            if (row["State"].get("Running") is not True
+                    or row["State"].get("OOMKilled") is not False
+                    or row["Image"] != images.get(rendered["services"][role]["image"])):
+                fail("SCHEMA_TARGET_ROLE_UNCONFIRMED")
+            validate_projected_container(
+                row, role=role, project=self.plan.project, root=root,
+                config_files=str(root / "docker-compose.yml"), rendered=rendered,
+                image=self.inspect(row["Image"]))
+        return {"target_roles_verified": True}
+
+    def _verify_migration_execution(self, row):
+        from .source_material import validate_projected_container
+
+        root, rendered = self._target_rendered()
         rendered["services"]["app-migrate"]["image"] = self.spec["target"]["image_id"]
         validate_projected_container(
             row, role="app-migrate", project=self.plan.project, root=root,

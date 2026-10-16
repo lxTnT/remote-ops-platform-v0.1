@@ -82,8 +82,12 @@ class NativeHarness:
 
     def snapshot(self):
         return {
+            "schema": {"head": SOURCE_HEAD},
             "writers": {"api": "source-api"},
-            "data_objects": {"app-mysql": "database"},
+            "data_objects": {
+                "app-mysql": {"id": "database"}, "gateway-db": "gateway-data",
+                "guac-db": "guac-data", "guacd": "guacd-data",
+            },
             "data": "original-eight",
         }
 
@@ -154,7 +158,14 @@ class NativeHarness:
         assert baseline["data"] == "original-eight"
 
     def assert_objects(self, baseline):
-        assert baseline["data_objects"]["app-mysql"] == "database"
+        assert baseline["data_objects"]["app-mysql"] == {"id": "database"}
+        if self.data().get("data_identity_drift"):
+            raise ReleaseError("SCHEMA_DATA_IDENTITY_CHANGED")
+
+    def confirm_target_roles(self, admission_before):
+        if self.data().get("target_scope_wrong") or not self.data()["up"]:
+            raise ReleaseError("SCHEMA_TARGET_ROLE_UNCONFIRMED")
+        return {"target_roles_verified": True}
 
     def stage_off_worker(self):
         return self.confirm_off_worker()
@@ -499,6 +510,111 @@ def test_ddl_success_caller_interruption_is_confirmed_without_reissue(transition
     c.execute()
     assert c.context["schema_phase"] == "COMMITTED"
     assert json.loads(c.state.read_text())["ddl"] == 1
+
+
+def _interrupt_after_actual_up(c, monkeypatch, *, confirmed=False):
+    if confirmed:
+        original = SchemaTransition.save
+        def save(self, context, phase=None):
+            if phase == "TARGET_VALIDATED":
+                raise OSError("lost phase write after confirmed up")
+            return original(self, context, phase)
+        monkeypatch.setattr(SchemaTransition, "save", save)
+    else:
+        original = c.new.validate_deployment
+        def validate(plan, phase):
+            if phase == "after":
+                return ActionOutcome("UNKNOWN", "SYNTHETIC_INITIAL_AFTER_UNKNOWN")
+            return original(plan, phase)
+        monkeypatch.setattr(c.new, "validate_deployment", validate)
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    assert c.context["schema_phase"] == "MIGRATION_CONFIRMED"
+    assert c.context["schema_effects"]["target-up"]["state"] == ("CONFIRMED" if confirmed else "ISSUED")
+    return original
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_issued_up_confirms_target_without_old_stop_digest_or_effect_replay(
+    transition_case, monkeypatch, confirmed,
+):
+    c = transition_case
+    with monkeypatch.context() as patch:
+        _interrupt_after_actual_up(c, patch, confirmed=confirmed)
+    before = json.loads(c.state.read_text())
+    # Real target startup may replace source CIDs and legitimately write data.
+    before["stopped"] = False
+    before["legitimate_target_write"] = True
+    c.state.write_text(json.dumps(before))
+    monkeypatch.setattr(NativeHarness, "confirm_stopped", lambda *a: pytest.fail("old source scope must not be rechecked"))
+    monkeypatch.setattr(NativeHarness, "assert_data", lambda *a: pytest.fail("pre-up whole-data digest must not be rerun"))
+    calls = []
+    original = c.new.validate_deployment
+    def validate(plan, phase):
+        calls.append(phase)
+        return original(plan, phase)
+    monkeypatch.setattr(c.new, "validate_deployment", validate)
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    after = json.loads(c.state.read_text())
+    assert {k: after[k] for k in ("ups", "stops", "ddl")} == {k: before[k] for k in ("ups", "stops", "ddl")}
+    assert calls and all(x == "after" for x in calls)
+    assert after["enabled"] is True and after["legitimate_target_write"] is True
+
+
+@pytest.mark.parametrize("failure", ["missing_migration", "up_intent", "migration_intent", "missing_baseline", "data_identity", "old_target", "wrong_target_config"])
+def test_issued_up_prior_proof_or_partial_target_rejects_without_replay(
+    transition_case, monkeypatch, failure,
+):
+    c = transition_case
+    with monkeypatch.context() as patch:
+        _interrupt_after_actual_up(c, patch)
+    before = json.loads(c.state.read_text())
+    if failure == "missing_migration":
+        (c.native_path / "native-proof.json").unlink()
+    if failure == "up_intent":
+        c.context["schema_effects"]["target-up"]["intent"]["services"] = ["foreign"]
+    if failure == "migration_intent":
+        c.context["schema_effects"]["migration"]["intent"]["container_name"] = "foreign"
+    if failure == "missing_baseline":
+        c.context.pop("schema_data_baseline")
+    if failure == "data_identity":
+        before["data_identity_drift"] = True
+    if failure == "old_target":
+        before["up"] = False
+    if failure == "wrong_target_config":
+        before["target_scope_wrong"] = True
+    c.state.write_text(json.dumps(before))
+    monkeypatch.setattr(NativeHarness, "confirm_stopped", lambda *a: pytest.fail("must not restop/recheck old writers"))
+    monkeypatch.setattr(NativeHarness, "assert_data", lambda *a: pytest.fail("must not resample pre-up data"))
+    c.execute()
+    assert c.context["status"] == "UNKNOWN"
+    after = json.loads(c.state.read_text())
+    assert {k: after[k] for k in ("ups", "stops", "ddl")} == {k: before[k] for k in ("ups", "stops", "ddl")}
+    assert after["enabled"] is False and after["control_calls"] == ["disable"]
+
+
+def test_unissued_up_retains_full_original_stop_and_data_gates(transition_case, monkeypatch):
+    c = transition_case
+    with monkeypatch.context() as patch:
+        _interrupt_after_actual_up(c, patch)
+    c.context["schema_effects"].pop("target-up")
+    state = json.loads(c.state.read_text())
+    state["up"] = False
+    c.state.write_text(json.dumps(state))
+    seen = []
+    original_stop = NativeHarness.confirm_stopped
+    def stopped(self, baseline):
+        seen.append("stop")
+        return original_stop(self, baseline)
+    def data(self, baseline):
+        seen.append("data")
+        raise ReleaseError("SYNTHETIC_PRE_UP_DATA_CHANGED")
+    monkeypatch.setattr(NativeHarness, "confirm_stopped", stopped)
+    monkeypatch.setattr(NativeHarness, "assert_data", data)
+    c.execute()
+    assert c.context["status"] == "UNKNOWN" and seen == ["stop", "data"]
+    assert json.loads(c.state.read_text())["ups"] == state["ups"]
 
 
 def test_head25_without_original_native_proof_stays_unknown(transition_case):

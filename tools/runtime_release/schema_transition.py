@@ -333,6 +333,69 @@ class SchemaTransition:
         self.save(context)
         return receipt
 
+    def issued_target_basis(self, context, native, plan):
+        """The original pre-up preservation gates precede the durable up intent.
+
+        Once that intent exists, old writers may have been replaced and normal
+        target startup may have written data. Confirm the issued effect from
+        its original migration/backup/phase evidence and retained physical data.
+        """
+        spec = plan.metadata["schema_transition"]
+        effects = context.get("schema_effects", {})
+        if not isinstance(effects, dict):
+            fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
+        up = effects.get("target-up", {})
+        backup = context.get("schema_backup")
+        migration = context.get("schema_migration_receipt")
+        data = context.get("schema_data_baseline", {})
+        source = context.get("schema_source_baseline", {})
+        if not all(isinstance(value, dict) for value in (
+            up, data, source, effects.get("backup", {}), effects.get("migration", {}),
+            effects.get("stop-writers", {}),
+        )):
+            fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
+        expected_migration = {
+            "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+            "backup_sha256": backup.get("sha256") if isinstance(backup, dict) else None,
+            "database": spec["database"], "image_id": spec["target"]["image_id"],
+            "container_name": spec["migration_container"],
+            "source_head": SOURCE_HEAD, "target_head": TARGET_HEAD,
+        }
+        if (
+            context.get("schema_phase") != "MIGRATION_CONFIRMED"
+            or up.get("state") not in {"ISSUED", "CONFIRMED"}
+            or up.get("intent") != {"target": spec["target"], "services": list(plan.services)}
+            or not isinstance(backup, dict) or not backup.get("sha256")
+            or effects.get("backup", {}).get("state") != "CONFIRMED"
+            or effects["backup"].get("receipt") != backup
+            or effects.get("migration", {}).get("state") != "CONFIRMED"
+            or effects["migration"].get("intent") != expected_migration
+            or not isinstance(migration, dict)
+            or effects["migration"].get("receipt") != migration
+            or effects.get("stop-writers", {}).get("state") != "CONFIRMED"
+            or effects["stop-writers"].get("intent") != source.get("writers")
+            or effects["stop-writers"].get("receipt", {}).get("writers_stopped") is not True
+            or not data.get("data")
+            or data.get("schema", {}).get("head") != SOURCE_HEAD
+            or source.get("schema", {}).get("head") != SOURCE_HEAD
+            or set(data.get("data_objects", {})) != set(DATA)
+            or data["data_objects"] != source.get("data_objects")
+            or data["data_objects"].get("app-mysql") != spec["database"]
+            or up.get("state") == "CONFIRMED" and not all(
+                up.get("receipt", {}).get(key) is True for key in
+                ("source_verified", "images_verified", "schema_verified", "dependencies_verified", "healthy")
+            )
+        ):
+            fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
+        if native.read_backup() != backup:
+            fail("SCHEMA_TARGET_UP_BACKUP_CHANGED")
+        fresh = native.confirm_migration()
+        def stable(value):
+            return {k: v for k, v in value.items() if k != "confirmed_at_ns"}
+        if stable(fresh) != stable(migration):
+            fail("SCHEMA_TARGET_UP_MIGRATION_CHANGED")
+        native.assert_objects(data)
+
     def restore_source(self, context, high, native, plan):
         from .operations import _observe, _outcome
 
@@ -635,18 +698,24 @@ class SchemaTransition:
                 self.save(context, "MIGRATION_CONFIRMED")
                 phase = "MIGRATION_CONFIRMED"
             if phase == "MIGRATION_CONFIRMED":
-                native.confirm_migration()
-                native.confirm_stopped(context["schema_source_baseline"])
-                native.assert_data(context["schema_data_baseline"])
-                engine._bind_target(context)
-                result = _outcome(engine.adapter.validate_deployment(plan, "before"))
-                if result.status != "PASS":
-                    fail("SCHEMA_TARGET_VALIDATION_FAILED")
+                previous_up = context.get("schema_effects", {}).get("target-up")
+                if previous_up is None:
+                    native.confirm_migration()
+                    native.confirm_stopped(context["schema_source_baseline"])
+                    native.assert_data(context["schema_data_baseline"])
+                    engine._bind_target(context)
+                    result = _outcome(engine.adapter.validate_deployment(plan, "before"))
+                    if result.status != "PASS":
+                        fail("SCHEMA_TARGET_VALIDATION_FAILED")
+                else:
+                    self.issued_target_basis(context, native, plan)
+                    engine._bind_target(context)
 
                 def confirmed_up():
                     result = _outcome(engine.adapter.validate_deployment(plan, "after"))
                     if result.status != "PASS":
                         fail("SCHEMA_TARGET_UP_UNCONFIRMED")
+                    native.confirm_target_roles(context["admission_before"])
                     return dict(result.fields)
 
                 def up():
@@ -666,6 +735,10 @@ class SchemaTransition:
                         fail("SCHEMA_TARGET_UP_UNCONFIRMED")
                     return confirmed_up()
 
+                if previous_up is not None and previous_up.get("state") == "CONFIRMED":
+                    # effect() deliberately reuses a confirmed receipt; this
+                    # recovery boundary also needs a fresh actual target view.
+                    confirmed_up()
                 context["activation_receipt"] = self.effect(
                     context,
                     high,
@@ -674,6 +747,7 @@ class SchemaTransition:
                     up,
                     confirmed_up,
                 )
+                context["detail"] = ""
                 if not context["admission_before"]:
                     self.effect(
                         context,
