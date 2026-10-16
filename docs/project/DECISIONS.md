@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-16 C2旧源停止适配与恢复接收
+
+原a60两个Python PID1 worker无TERM退出handler，真实daemon等待60秒后137/nonOOM；不视为graceful。5078受审外置controller修复有效健康/Compose探针单次解码，同b289 DDL前恢复原源/ON已独立接收8b3d57f0，原8自然新成功，旧源码/材料/失败不改。
+
+PM接受窄a60受控终止后静止合同，非连续空闲：精确私有批准source/image/project/Cmd/执行scope、原native意图/TERM-timeout强杀证据、同CID/事件覆盖、全部写者和durable/事务静止，才进入停后baseline/备份/唯一DDL。0a4修正SQ1唯一本op migration CID/phase及SQ2可信PUBLISHED角色/实际scope，累计独立双轴PASS。未来worker Event停止新领取、durable工作按原协议收尾。正常新源仍exit0，未知/OOM/外来writer/代码覆盖或observergap拒绝，不能泛豁免137/角色。精确执行与rc.3候选见[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)。
+
 ## 2026-10-16 FE-013C2冻结与正常升级
 
 以4019为基线，实现f5及修正29fe累计独立双轴通过。单provider只读发现、明确批准D、catalog=B∪D、D空旧exact、STAGED/ACTIVE失效与nullable新登记标记按[冻结v2](../design/FE-013-C2-当前主线实施方案-20261016.md)执行；不扫描自动授权、不提供自由CID绕过、不以ENV承诺实时感知外部Secret变更。旧合法租约保持，实际换绑PATCH拒绝留C3。

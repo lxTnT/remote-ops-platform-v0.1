@@ -4,6 +4,8 @@
 
 ## 2026-10-16 FE-013C2源码接受与候选接续
 
+当前[rc.3](../releases/v0.12.0-rc.3.md)准备：0a4停止兼容/未来worker正常停机累计Spec/Standards PASS，SQ1/SQ2关闭，实际company source发布链输入核对后一次新native/升级。原rc.2 b289在DDL前停止，5078外置controller已恢复原a60/rc5及ON且独立接收8b3d57f0：12running/三loopback200/原8自然新SUCCESS、源24/current/四data保持。新候选/升级/登记连接PENDING，OPERATOR输入仍待人类；原材料/首失败保持，下方rc.2及更早准备段是历史时点。
+
 当前推进[rc.2](../releases/v0.12.0-rc.2.md)：rc.1/0bbb/c630完整native/八load/目录已通过，正式Bash入口模块登记漏项在配置前拒绝，旧服务/DB/current未改。9e7仅wrapper及真实入口tests修复已独立双轴接受；新冻结复用Node24/全锁cache后一次native与同任务升级/目标验收，不重业务设计或已通过组件。下段rc.1初次接续说明保历史，当前版本/路径以任务顶部rc.2绑定为准。
 
 PVE只读发现与管理员显式登记已实现；f5源码审查的I1–I4经29fe9371定点复核全部关闭，累计Spec/Standards PASS，设计v2及未变证据继承。[v0.12.0-rc.1](../releases/v0.12.0-rc.1.md)已分配，按[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)连续主线同步、一次完整native、正常源24→25升级和真实目标验收。私有Windows输入READY/INACTIVE；合法普通OPERATOR登录路径仍需绑定。新候选构建、部署、启用和登记连接的实际状态按[矩阵](../reports/FE-013-C2-验收矩阵-20261016.md)分列PENDING。
