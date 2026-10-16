@@ -572,6 +572,147 @@ class SchemaTransition:
         self.save(context)
         return engine._result(context)
 
+    def forward_enable(self, context, high, native, plan, approval_path):
+        """Explicit linked new attempt; the lost original return stays unknown."""
+        from .source_material import verify_native_controller_binding
+        engine = self.engine
+        original_path = engine._journal_path(plan.operation_id)
+        approval_raw = read_ordinary(Path(approval_path), private=True)
+        approval = json.loads(approval_raw)
+        expected_intent = {"operation_id": plan.operation_id, "target": native.spec["target"]}
+        enable = context.get("schema_effects", {}).get("enable", {})
+        up = context.get("schema_effects", {}).get("target-up", {})
+        if (approval.get("version") != 1 or approval.get("approved_by") != "PM"
+                or approval.get("contract") != "C2_ISSUED_ENABLE_FORWARD_ONCE_V1"
+                or approval.get("operation_id") != plan.operation_id
+                or context.get("schema_phase") != "TARGET_VALIDATED"
+                or enable.get("state") not in {"ISSUED", "CONFIRMED"}
+                or enable.get("intent") != expected_intent
+                or up.get("state") != "CONFIRMED"
+                or up.get("intent") != {"target": native.spec["target"], "services": list(plan.services)}
+                or context.get("admission_before") is not True
+                or approval.get("plan_sha256") != sha256(canonical_bytes(plan.as_dict()))
+                or approval.get("enable_intent_sha256") != sha256(canonical_bytes(expected_intent))
+                or approval.get("up_intent_sha256") != sha256(canonical_bytes(up["intent"]))
+                or approval.get("original_capture_missing") is not True
+                or approval.get("data_baseline") != context.get("schema_data_baseline")
+                or context.get("schema_effects", {}).get("migration", {}).get("state") != "CONFIRMED"
+                or context["schema_effects"]["migration"].get("receipt") != context.get("schema_migration_receipt")
+                or context.get("schema_effects", {}).get("backup", {}).get("state") != "CONFIRMED"
+                or context["schema_effects"]["backup"].get("receipt") != context.get("schema_backup")
+                or context.get("schema_effects", {}).get("stop-writers", {}).get("state") != "CONFIRMED"
+                or not valid_data_lifetimes(approval.get("data_baseline", {}))):
+            fail("ENABLE_FORWARD_APPROVAL_INVALID")
+        import uuid
+        attempt_id = approval["attempt_id"]
+        if str(uuid.UUID(attempt_id)) != attempt_id:
+            fail("ENABLE_FORWARD_APPROVAL_INVALID")
+        binding_path = Path(approval["native_controller_binding"])
+        if sha256(read_ordinary(binding_path, private=True)) != approval["native_controller_binding_sha256"]:
+            fail("ENABLE_FORWARD_BINDING_CHANGED")
+        bound = verify_native_controller_binding(binding_path, parent_journal=original_path)
+        if (bound["native_invocation_id"] != attempt_id or bound.get("action") != "enable"
+                or bound["controller_source"] != approval["controller_source"]):
+            fail("ENABLE_FORWARD_BINDING_CHANGED")
+        directory = native.directory / "enable-forward" / attempt_id
+        intent_path = directory / "intent.json"
+        link_path = directory / "linked-success.json"
+        claim_path = native.directory / "enable-forward" / "single-attempt.json"
+        intent = {"approval_sha256": sha256(approval_raw), "operation_id": plan.operation_id,
+                  "attempt_id": attempt_id, "plan_sha256": approval["plan_sha256"],
+                  "original_enable_intent": expected_intent,
+                  "original_unknown_sha256": approval["original_unknown_journal_sha256"],
+                  "original_capture_missing": True, "native_binding_sha256": approval["native_controller_binding_sha256"]}
+        capture = original_path.parent / original_path.stem / "native-control-captures" / attempt_id
+
+        def confirm():
+            consumed = read_private_json(directory / "approval-consumed.json")
+            captured_intent = read_private_json(capture / "intent.json")
+            outcome = read_private_json(capture / "outcome.json")
+            result = read_private_json(Path("/var/lib/remote-ops/native-control-captures") / attempt_id / "native-return.json")
+            if (consumed.get("attempt_id") != attempt_id or consumed.get("approval_sha256") != sha256(approval_raw)
+                    or captured_intent.get("action") != "enable"
+                    or captured_intent.get("parent_journal") != str(original_path)
+                    or captured_intent.get("parent_sha256") != approval["original_unknown_journal_sha256"]
+                    or captured_intent.get("actual_script") != str(Path(bound["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh")
+                    or captured_intent.get("actual_script_sha256") != bound["native_script_sha256"]
+                    or captured_intent.get("native_controller_binding") != str(binding_path)
+                    or outcome.get("parent_journal") != str(original_path)
+                    or result.get("parent_journal") != str(original_path)
+                    or result.get("binding_path") != str(binding_path)
+                    or result.get("material_root") != plan.version_root
+                    or result.get("source_commit") != plan.source_commit
+                    or outcome.get("status") != "PASS" or outcome.get("code") != "ENABLE_CONFIRMED"
+                    or outcome.get("exit") != 0 or outcome.get("timeout") is not False
+                    or result.get("native_invocation_id") != attempt_id
+                    or result.get("action") != "enable" or result.get("result") != "PASS"
+                    or result.get("code") != "ENABLE_CONFIRMED"
+                    or outcome.get("stdout_sha256") != sha256(read_ordinary(capture / "stdout.private", private=True))
+                    or outcome.get("stderr_sha256") != sha256(read_ordinary(capture / "stderr.private", private=True))):
+                fail("ENABLE_FORWARD_NATIVE_UNCONFIRMED")
+            observed = engine.adapter.observe()
+            if not all(getattr(observed, k, None) is True for k in ("admission", "db_enabled", "env_enabled")) or observed.inflight is not False:
+                fail("ENABLE_FORWARD_ON_UNCONFIRMED")
+            native.assert_objects(context["schema_data_baseline"])
+            native.confirm_target_roles(True)
+            link = {**intent, "native_outcome_sha256": sha256(canonical_bytes(outcome)),
+                    "native_return_sha256": sha256(canonical_bytes(result)), "original_return_reconstructed": False,
+                    "status": "PASS", "code": "ENABLE_CONFIRMED"}
+            if link_path.exists():
+                if read_private_json(link_path) != link:
+                    fail("ENABLE_FORWARD_LINK_CHANGED")
+            else:
+                atomic_write(link_path, canonical_bytes(link), replace=False)
+            return link
+
+        if claim_path.exists():
+            if read_private_json(claim_path) != intent:
+                fail("ENABLE_FORWARD_ANOTHER_ATTEMPT_FORBIDDEN")
+            if read_private_json(intent_path) != intent:
+                fail("ENABLE_FORWARD_INTENT_CHANGED")
+            # A durable attempt is confirm-only even when its native call returned nothing.
+            linked = confirm()
+        else:
+            snapshot = read_ordinary(Path(approval["original_unknown_journal"]), private=True)
+            old = json.loads(snapshot)
+            if (sha256(snapshot) != approval["original_unknown_journal_sha256"]
+                    or old.get("status") != "UNKNOWN" or old.get("schema_phase") != "TARGET_VALIDATED"
+                    or old.get("detail") != "SCHEMA_CONTROL_NATIVE_RECEIPT_INVALID"
+                    or old["plan"] != plan.as_dict()
+                    or old.get("schema_effects", {}).get("enable", {}).get("state") != "ISSUED"
+                    or read_ordinary(original_path, private=True) != snapshot):
+                fail("ENABLE_FORWARD_ORIGINAL_UNKNOWN_CHANGED")
+            # Fresh original backup/native H25, prior preservation and target proof.
+            if native.read_backup() != context["schema_backup"]:
+                fail("ENABLE_FORWARD_BACKUP_CHANGED")
+            fresh = native.confirm_migration()
+            if {k:v for k,v in fresh.items() if k != "confirmed_at_ns"} != {k:v for k,v in context["schema_migration_receipt"].items() if k != "confirmed_at_ns"}:
+                fail("ENABLE_FORWARD_MIGRATION_CHANGED")
+            with high.control(engine.control_lock_path):
+                facts = native.forward_enable_no_commit(approval)
+                high.assert_valid()
+                claim_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write(claim_path, canonical_bytes(intent), replace=False)
+                directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+                atomic_write(directory / "original-unknown.json", snapshot, replace=False)
+                atomic_write(directory / "approval-consumed.json", canonical_bytes({"approval_sha256": sha256(approval_raw), "attempt_id": attempt_id, "facts": facts}), replace=False)
+                atomic_write(intent_path, canonical_bytes(intent), replace=False)
+            adapter = engine.adapter
+            adapter.native_controller_binding = binding_path
+            adapter.native_capture_id = attempt_id
+            # The schema success sink is deliberately bypassed only here: durable
+            # raw outcome + native return are consumed by this explicit linked proof.
+            adapter.control_receipt_sink = None
+            result = engine._control_call("enable", high, original_path)
+            if getattr(result, "status", None) != "PASS":
+                fail("ENABLE_FORWARD_NATIVE_UNCONFIRMED")
+            linked = confirm()
+        context["schema_enable_forward_link"] = linked
+        enable.update(state="CONFIRMED", receipt={"linked_forward_proof": str(link_path),
+                      "linked_forward_sha256": sha256(canonical_bytes(linked)), "original_capture_missing": True})
+        self.save(context)
+        return linked
+
     def run(self, context, high, *, restore_source=False):
         from .operations import OperationPlan, _outcome, _observe
 
@@ -848,14 +989,18 @@ class SchemaTransition:
                             fail("SCHEMA_TARGET_ENABLE_UNCONFIRMED")
                         return confirm_enabled()
 
-                    self.effect(
-                        context,
-                        high,
-                        "enable",
-                        {"operation_id": plan.operation_id, "target": spec["target"]},
-                        enable,
-                        confirm_enabled,
-                    )
+                    forward_approval = getattr(engine, "enable_forward_approval", None)
+                    if forward_approval is not None:
+                        self.forward_enable(context, high, native, plan, forward_approval)
+                    else:
+                        self.effect(
+                            context,
+                            high,
+                            "enable",
+                            {"operation_id": plan.operation_id, "target": spec["target"]},
+                            enable,
+                            confirm_enabled,
+                        )
                 else:
                     o = engine._with_admission(_observe(engine.adapter.observe()))
                     if (

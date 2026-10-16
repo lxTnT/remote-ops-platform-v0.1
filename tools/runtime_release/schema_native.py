@@ -1049,6 +1049,60 @@ class NativeSchemaTransition:
                 image=self.inspect(row["Image"]))
         return {"target_roles_verified": True}
 
+    def forward_enable_no_commit(self, approval):
+        """Fresh, bounded facts for this explicitly approved one-shot, never enable."""
+        original = Path(approval["original_invocation_path"])
+        raw = read_ordinary(original, private=True)
+        invocation = json.loads(raw)
+        if (sha256(raw) != approval["original_invocation_sha256"]
+                or original.stat().st_mtime_ns != approval["original_invocation_mtime_ns"]
+                or invocation.get("operation_id") != self.plan.operation_id):
+            fail("ENABLE_FORWARD_ORIGINAL_INVOCATION_INVALID")
+        proc = Path("/proc") / str(invocation["pid"]) / "stat"
+        if proc.exists() and proc.read_text().rsplit(")", 1)[1].split()[0] != "Z":
+            fail("ENABLE_FORWARD_ORIGINAL_STILL_RUNNING")
+        terminal = read_ordinary(Path(approval["original_controller_output"]), private=True)
+        if (sha256(terminal) != approval["original_controller_output_sha256"]
+                or json.loads(terminal).get("status") != "UNKNOWN"
+                or json.loads(terminal).get("operation_id") != self.plan.operation_id):
+            fail("ENABLE_FORWARD_ORIGINAL_RETURN_INVALID")
+        if (self.directory / "control-native-enable.json").exists() or Path(
+            "/var/lib/remote-ops/proxmox-refresh-control/inflight.json"
+        ).exists():
+            fail("ENABLE_FORWARD_PRIOR_NATIVE_OR_GATE_PRESENT")
+        worker = self.service("proxmox-refresh-worker")
+        if self._stop_state(worker) != approval["expected_worker"]:
+            fail("ENABLE_FORWARD_WORKER_CHANGED")
+        root = Path(self.plan.version_root)
+        if sha256(read_ordinary(root / ".env", private=True)) != approval["environment_sha256"]:
+            fail("ENABLE_FORWARD_ENV_CHANGED")
+        from datetime import datetime, timezone
+        stamp = datetime.fromtimestamp(original.stat().st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if self.sql(
+            "SELECT enabled,(pending_instance_id IS NULL AND pending_generation IS NULL AND pending_owner_hash IS NULL AND pending_binding_revision IS NULL AND pending_binding_hash IS NULL AND pending_deadline IS NULL) FROM proxmox_refresh_control WHERE id=1;"
+            "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID();"
+            "SELECT COUNT(*) FROM audit_logs WHERE action='PROXMOX_REFRESH_CONTROL_CHANGED' AND occurred_at>='" + stamp + "';"
+        ).decode().splitlines() != ["0\t1", "0", "0"]:
+            fail("ENABLE_FORWARD_COMMIT_OR_TRANSACTION_PRESENT")
+        migration = self.migration_object()
+        if migration is None or migration["Id"] != approval["migration_container_id"]:
+            fail("ENABLE_FORWARD_MIGRATION_IDENTITY_CHANGED")
+        ids = self.run(["ps", "-aq", "--no-trunc", "--filter",
+                        "label=com.docker.compose.project=" + self.plan.project]).decode().split()
+        _root, rendered = self._target_rendered()
+        for cid in ids:
+            row = self.inspect(cid)
+            labels = row["Config"].get("Labels") or {}
+            role = labels.get("com.docker.compose.service")
+            if (role == "app-migrate" and cid != migration["Id"]
+                    or role != "app-migrate" and role not in rendered["services"]
+                    or role == "admin-cli" and row["State"]["Running"]
+                    or labels.get("org.opencontainers.image.created_by") == "remote-ops-proxmox-refresh-control" and row["State"]["Running"]):
+                fail("ENABLE_FORWARD_FOREIGN_OR_RUNNING_NATIVE")
+        self.assert_objects(approval["data_baseline"])
+        self.confirm_target_roles(True)
+        return {"current_no_committed_enable": True, "original_return_reconstructed": False}
+
     def _verify_migration_execution(self, row):
         from .source_material import validate_projected_container
 

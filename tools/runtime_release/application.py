@@ -1154,6 +1154,9 @@ class RuntimeApplication:
             if project != plan.project:
                 _fail("COMPOSE_PROJECT_INVALID")
         self.adapter = adapter
+        binding = getattr(self, '_native_controller_binding', None)
+        if binding is not None:
+            adapter.native_controller_binding = binding
         if plan.kind == 'config':
             adapter.config_operation_plan = plan
         elif plan.metadata.get('schema_transition'):
@@ -2509,8 +2512,19 @@ class RuntimeApplication:
             runner.run(context, high)
         return _redact_projection(self._supersession_result(context))
 
-    def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False) -> Mapping[str, Any]:
+    def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
+               native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if enable_forward_approval is not None and native_controller_binding is None:
+            _fail('ENABLE_FORWARD_BINDING_REQUIRED')
+        if native_controller_binding is not None:
+            from .source_material import verify_native_controller_binding
+            bound = verify_native_controller_binding(native_controller_binding,
+                parent_journal=self.engine._journal_path(operation_id))
+            if bound['operation_id'] != operation_id:
+                _fail('NATIVE_CONTROLLER_PARENT_INVALID')
+            self._native_controller_binding = Path(native_controller_binding)
+        self.engine.enable_forward_approval = enable_forward_approval
         if restore_source:
             value=read_private_json(self.engine._journal_path(operation_id))
             if not value.get('plan',{}).get('metadata',{}).get('schema_transition'):
@@ -2607,7 +2621,9 @@ class RuntimeApplication:
         if command == "deploy resume":
             return self.resume(str(request["operation_id"]),
                 Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,
-                restore_source=bool(request.get('restore_source')))
+                restore_source=bool(request.get('restore_source')),
+                native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
+                enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),

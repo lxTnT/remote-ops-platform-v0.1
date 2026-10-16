@@ -17,6 +17,85 @@ from .core import ReleaseError, canonical_bytes, read_ordinary, sha256
 from .layout import resolve_layout
 
 
+def verify_native_controller_binding(path, *, script=None, parent_journal=None):
+    """Explicit immutable controller code and read-only business material binding."""
+    from .core import read_private_json
+    from .application import _trusted_directory
+    from .locks import DEFAULT_HIGH_LOCK_PATH, DEFAULT_CONTROL_LOCK_PATH
+
+    _trusted_directory(Path(path).parent)
+    value = read_private_json(Path(path))
+    if (value.get("version") != 1 or value.get("approved_by") != "PM"
+            or value.get("contract") != "C2_NATIVE_CONTROLLER_MATERIAL_V1"):
+        raise ReleaseError("NATIVE_CONTROLLER_BINDING_INVALID")
+    root = _trusted_directory(Path(value["controller_root"]))
+    manifest_raw = read_ordinary(Path(value["controller_manifest"]))
+    manifest = json.loads(manifest_raw)
+    if (sha256(manifest_raw) != value["controller_manifest_sha256"]
+            or manifest.get("source") != value["controller_source"]
+            or not re.fullmatch(r"[0-9a-f]{40}", value["controller_source"])):
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    expected = {}
+    for row in manifest["files"]:
+        relative = Path(row["path"])
+        if (relative.is_absolute() or any(p in {".", ".."} for p in relative.parts)
+                or row["path"] in expected or row["mode"] not in {"100644", "100755"}):
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        target = root / relative
+        raw = read_ordinary(target)
+        import stat
+        info = target.lstat()
+        if (len(raw) != row["bytes"] or sha256(raw) != row["sha256"]
+                or __import__("hashlib").sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() != row["git_blob"]
+                or stat.S_IMODE(info.st_mode) != (0o755 if row["mode"] == "100755" else 0o644)):
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        expected[row["path"]] = row
+    actual = set()
+    for item in root.rglob("*"):
+        if item.is_symlink():
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        if item.is_file():
+            actual.add(item.relative_to(root).as_posix())
+        elif item.is_dir():
+            _trusted_directory(item)
+    if actual != set(expected):
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    required = {"tools/remoteops.py", "tools/runtime_release/core.py",
+                "tools/runtime_release/operations.py", "tools/runtime_release/schema_transition.py",
+                "tools/runtime_release/schema_native.py", "tools/runtime_release/source_material.py",
+                "deploy/p2-003/scripts/proxmox-refresh-control.sh"}
+    if not required <= actual:
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    native = root / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+    if (script is not None and Path(script) != native
+            or sha256(read_ordinary(native)) != value["native_script_sha256"]):
+        raise ReleaseError("NATIVE_CONTROLLER_SCRIPT_INVALID")
+    material = _trusted_directory(Path(value["material_root"]))
+    version = json.loads(read_ordinary(material / "VERSION.json"))
+    material_manifest = read_ordinary(material / "MANIFEST-SHA256.txt")
+    original = read_ordinary(material / "scripts/proxmox-refresh-control.sh")
+    if (version.get("source_commit") != value["material_source"]
+            or sha256(material_manifest) != value["material_manifest_sha256"]
+            or sha256(original) != value["material_native_script_sha256"]
+            or (sha256(original) + "  scripts/proxmox-refresh-control.sh") not in material_manifest.decode().splitlines()
+            or value["high_lock_path"] != str(DEFAULT_HIGH_LOCK_PATH)
+            or value["control_lock_path"] != str(DEFAULT_CONTROL_LOCK_PATH)):
+        raise ReleaseError("NATIVE_CONTROLLER_MATERIAL_INVALID")
+    parent = Path(value["parent_journal"])
+    journal = read_private_json(parent)
+    plan = journal["plan"]
+    if (parent_journal is not None and Path(parent_journal) != parent
+            or journal["operation_id"] != value["operation_id"]
+            or sha256(canonical_bytes(plan)) != value["plan_sha256"]
+            or plan["version_root"] != str(material)
+            or plan["source_commit"] != value["material_source"]
+            or journal["high_lock_path"] != value["high_lock_path"]):
+        raise ReleaseError("NATIVE_CONTROLLER_PARENT_INVALID")
+    if str(uuid.UUID(value["native_invocation_id"])) != value["native_invocation_id"]:
+        raise ReleaseError("NATIVE_CONTROLLER_BINDING_INVALID")
+    return value
+
+
 def verify_bound_source(root: Path, identity):
     root = Path(root)
     if str(root) != identity.version_root or identity.material_digest is None:

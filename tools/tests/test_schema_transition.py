@@ -51,7 +51,7 @@ if action in ('enable','disable'):
  print('FENCE_STATE: '+('CONFIRMED_TRUE' if s['enabled'] else 'CONFIRMED_FALSE'))
 elif action=='observation':
  enabled=any(x=='APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true' for x in env.read_text().splitlines())
- print('RESULT: PASS');print('CODE: OBSERVATION_OK')
+ print('RESULT: PASS');print('CODE: STATUS_OK')
  print('OBSERVATION: '+json.dumps({'env_enabled':enabled,'db_enabled':s['enabled'],'admission':s['enabled'],'inflight':False,'worker_state':s['worker']}))
 else:raise SystemExit(2)
 """
