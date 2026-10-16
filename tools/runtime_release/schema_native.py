@@ -502,13 +502,38 @@ class NativeSchemaTransition:
     def confirm_off_worker(self):
         row = self.service("proxmox-refresh-worker")
         env = dict(x.split("=", 1) for x in row["Config"]["Env"] if "=" in x)
+        target = parse_env(
+            read_ordinary(Path(self.plan.version_root) / ".env", private=True).decode()
+        )
+        capability = target.get("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED")
+        labels = row["Config"].get("Labels") or {}
+        state = row["State"]
         if (
             row["Image"] != self.spec["target"]["image_id"]
-            or row["State"]["Running"]
-            or env.get("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", "false").lower()
-            != "false"
+            or capability not in {"true", "false"}
+            or env.get("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED") != capability
+            or labels.get("org.opencontainers.image.revision")
+            != self.plan.source_commit
+            or labels.get("com.docker.compose.project.working_dir")
+            != self.plan.version_root
+            or state.get("Running") is not False
+            or state.get("Status") != "created"
+            or state.get("Pid") != 0
+            or state.get("OOMKilled") is not False
+            or state.get("StartedAt") != "0001-01-01T00:00:00Z"
+            or row.get("RestartCount") != 0
         ):
             fail("SCHEMA_OFF_WORKER_UNCONFIRMED")
+        off = self.sql(
+            "SELECT enabled, ((owner_hash IS NULL AND claim_until IS NULL) OR "
+            "(owner_hash IS NOT NULL AND claim_until<=UTC_TIMESTAMP(6))), "
+            "(pending_instance_id IS NULL AND pending_generation IS NULL AND "
+            "pending_owner_hash IS NULL AND pending_binding_revision IS NULL AND "
+            "pending_binding_hash IS NULL AND pending_deadline IS NULL) "
+            "FROM proxmox_refresh_control WHERE id=1;"
+        )
+        if off.strip() != b"0\t1\t1":
+            fail("SCHEMA_OFF_CONTROL_UNCONFIRMED")
         return {"id": row["Id"], "image_id": row["Image"], "running": False}
 
     def restore_source_writers(self, baseline):

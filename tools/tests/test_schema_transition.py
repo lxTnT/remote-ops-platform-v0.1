@@ -26,13 +26,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-CONTROL = """import json,sys
+CONTROL = """import json,sys,os,re,ast,copy,hashlib
 from pathlib import Path
 state_path,root,action=sys.argv[1:4]
 p=Path(state_path);s=json.loads(p.read_text());env=Path(root)/'.env'
 if action in ('enable','disable'):
+ from runtime_release.locks import verify_parent_join
+ fd=int(sys.argv[sys.argv.index('--parent-fd')+1]);journal=Path(sys.argv[sys.argv.index('--parent-journal')+1])
+ payload=json.loads(journal.read_text())
+ verify_parent_join(fd,lock_path=payload['high_lock_path'],journal_path=journal,operation_id=payload['operation_id'])
+ raw=(p.parent/'a60-control.sh').read_bytes()
+ assert hashlib.sha256(raw).hexdigest()=='4942aab5a4bbb66fda6666929ad37563732c6a65012ab7e1f80cd5b5aeb7ed82'
+ bodies=re.findall(r"<<'PY'\\n(.*?)\\nPY",raw.decode(),re.S)
+ tree=ast.parse(next(x for x in bodies if 'parent_journal_path.name' in x))
+ guard=next(x for x in ast.walk(tree) if isinstance(x,ast.If) and ast.unparse(x.test)=="kind in {'config', 'deploy'}")
+ scope={'kind':payload['kind'],'action':action,'payload':payload,'root':Path(root),'re':re,'os':os}
+ exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(guard)],type_ignores=[])),'a60-original-parent-guard','exec'),scope)
+ assert (Path(root)/'SOURCE-COMMIT.txt').read_text().strip()==scope['source']
  s['control_calls'].append(action);s['enabled']=action=='enable';s['worker']='RUNNING' if s['enabled'] else 'STOPPED'
- lines=env.read_text().splitlines();env.write_text('\\n'.join(x for x in lines if not x.startswith('APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='))+'\\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED='+str(s['enabled']).lower()+'\\n')
+ if action=='enable':
+  lines=env.read_text().splitlines();env.write_text('\\n'.join(x for x in lines if not x.startswith('APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='))+'\\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\\n')
  p.write_text(json.dumps(s))
  print('RESULT: PASS');print('CODE: '+('ENABLE_CONFIRMED' if s['enabled'] else 'DISABLE_DRAIN_CONFIRMED'))
  print('FENCE_STATE: '+('CONFIRMED_TRUE' if s['enabled'] else 'CONFIRMED_FALSE'))
@@ -144,10 +157,39 @@ class NativeHarness:
         assert baseline["data_objects"]["app-mysql"] == "database"
 
     def stage_off_worker(self):
-        return {"running": False}
+        return self.confirm_off_worker()
 
     def confirm_off_worker(self):
-        return {"running": False}
+        from runtime_release.schema_native import NativeSchemaTransition
+
+        real = NativeSchemaTransition.__new__(NativeSchemaTransition)
+        real.plan, real.spec = self.plan, self.spec
+        capability = parse_env((Path(self.plan.version_root) / ".env").read_text())[
+            "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED"
+        ]
+        real.service = lambda role: {
+            "Id": "c" * 64,
+            "Image": self.spec["target"]["image_id"],
+            "Config": {
+                "Env": ["APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=" + capability],
+                "Labels": {
+                    "org.opencontainers.image.revision": self.plan.source_commit,
+                    "com.docker.compose.project.working_dir": self.plan.version_root,
+                },
+            },
+            "State": {
+                "Running": False,
+                "Status": "created",
+                "Pid": 0,
+                "OOMKilled": False,
+                "StartedAt": "0001-01-01T00:00:00Z",
+            },
+            "RestartCount": 0,
+        }
+        real.sql = lambda query: (
+            b"0\t1\t1" if not self.data()["enabled"] else b"1\t1\t1"
+        )
+        return real.confirm_off_worker()
 
 
 class ControlProcessAdapter(SubprocessActionAdapter):
@@ -216,6 +258,9 @@ def transition_case(tmp_path, monkeypatch):
         (root / "docker-compose.yml").write_text("services: {}\n")
         (root / ".env").chmod(0o600)
         (root / "docker-compose.yml").chmod(0o600)
+        (root / "SOURCE-COMMIT.txt").write_text(
+            ("a" if root == source else "b") * 40 + "\n"
+        )
     journal = tmp_path / "journal"
     journal.mkdir()
     state = tmp_path / "state.json"
@@ -236,7 +281,32 @@ def transition_case(tmp_path, monkeypatch):
         )
     )
     script = tmp_path / "control.py"
-    script.write_text(CONTROL)
+    script.write_text(
+        "import sys\nsys.path.insert(0,"
+        + repr(str(Path(__file__).parents[1]))
+        + ")\n"
+        + CONTROL
+    )
+    import subprocess
+
+    original = os.environ.get("C2_A60_CONTROL_SCRIPT_PATH")
+    raw = (
+        Path(original).read_bytes()
+        if original
+        else subprocess.check_output(
+            [
+                "git",
+                "show",
+                "a60e446f5d46bad32cf2c326b1da2c3d42fab8c6:deploy/p2-003/scripts/proxmox-refresh-control.sh",
+            ],
+            cwd=Path(__file__).parents[2],
+        )
+    )
+    assert (
+        sha256(raw)
+        == "4942aab5a4bbb66fda6666929ad37563732c6a65012ab7e1f80cd5b5aeb7ed82"
+    )
+    (tmp_path / "a60-control.sh").write_bytes(raw)
     old = ControlProcessAdapter(source, state, script, SOURCE_HEAD)
     new = ControlProcessAdapter(target, state, script, TARGET_HEAD)
     engine = OperationEngine(
@@ -286,6 +356,7 @@ def transition_case(tmp_path, monkeypatch):
         "synthetic",
         "synthetic",
         "target",
+        base_revision="base",
         version_root=str(target),
         source_commit="b" * 40,
         services=("api", "sync-worker", "revoke-worker", "proxmox-refresh-worker"),
@@ -388,6 +459,42 @@ def test_pre_ddl_backup_failure_can_restore_source_without_publishing_target(
         c.context.get("active_published") is not True
         and c.context.get("effect_completed") is not True
     )
+    parent = json.loads(
+        Path(c.context["schema_source_control_parent"]["path"]).read_text()
+    )
+    assert parent["plan"]["version_root"] == str(c.old.root)
+    assert parent["plan"]["source_commit"] == "a" * 40
+    assert (
+        parent["source_restore_authority"]["deployment_operation_id"]
+        == c.context["operation_id"]
+    )
+    assert c.context["plan"]["version_root"] == str(c.new.root)
+    assert "schema_transition" in c.context["plan"]["metadata"]
+
+
+def test_source_restore_lost_enable_result_confirms_same_source_native_parent(
+    transition_case, monkeypatch
+):
+    c = transition_case
+    d = json.loads(c.state.read_text())
+    d["fail_backup"] = True
+    c.state.write_text(json.dumps(d))
+    c.execute()
+    original = c.engine._control_call
+
+    def interrupted(action, *args, **kwargs):
+        result = original(action, *args, **kwargs)
+        if action == "enable":
+            raise OSError("synthetic lost restore result")
+        return result
+
+    monkeypatch.setattr(c.engine, "_control_call", interrupted)
+    c.execute(restore_source=True)
+    assert c.context["status"] == "UNKNOWN"
+    monkeypatch.setattr(c.engine, "_control_call", original)
+    c.execute(restore_source=True)
+    assert c.context["status"] == "ABORTED_SOURCE_RESTORED", c.context.get("detail")
+    assert json.loads(c.state.read_text())["control_calls"] == ["disable", "enable"]
 
 
 def test_source_restore_refuses_an_issued_ddl_even_if_caller_lost_result(
@@ -427,17 +534,15 @@ def test_original_off_is_preserved_without_enable(transition_case):
     d = json.loads(c.state.read_text())
     d.update(enabled=False, worker="STOPPED")
     c.state.write_text(json.dumps(d))
-    for adapter in (c.old, c.new):
-        env = adapter.root / ".env"
-        env.write_text(env.read_text().replace("=true", "=false"))
-        c.context["plan"]["metadata"]["schema_transition"][
-            "source" if adapter is c.old else "target"
-        ]["env_sha256"] = sha256(env.read_bytes())
     c.execute()
     assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
     d = json.loads(c.state.read_text())
     assert d["enabled"] is False and d["worker"] == "STOPPED"
     assert d["control_calls"] == ["disable"]
+    assert (
+        "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true"
+        in (c.new.root / ".env").read_text()
+    )
 
 
 def test_enable_result_lost_after_native_receipt_is_not_reissued(

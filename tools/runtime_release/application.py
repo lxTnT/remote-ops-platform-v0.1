@@ -1133,14 +1133,15 @@ class RuntimeApplication:
             and opens <= datetime.now(timezone.utc) < expires
         )
 
-    def _verify_material_for_scope(self, root):
+    def _verify_material_for_scope(self, root, *, expected_source=None):
         try:
-            return verify_release(root)
+            return verify_release(root, expected_source=expected_source)
         except ReleaseError:
             current=self.store.current()
             if current is None:raise
             source=self.store.read_revision(current.revision).source
-            if Path(source.version_root)!=Path(root):raise
+            if (Path(source.version_root)!=Path(root)
+                    or expected_source is not None and source.source_commit!=expected_source):raise
             from .source_material import verify_bound_source
             return verify_bound_source(Path(root),source)
 
@@ -1604,6 +1605,7 @@ class RuntimeApplication:
                         'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
             if parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) == 'true':
                 services = (*services, 'proxmox-refresh-worker')
+        self._require_registration_staged_for_guacamole(services)
         plan = self.engine.plan_deployment(
             target_revision=revision.revision,
             version_root=str(root),
@@ -2787,8 +2789,7 @@ class RuntimeApplication:
                 and services_after.get(role, {}).get("restart") != "no"
             )
         )
-        if base.values.get('APP_REGISTRATION_ENABLED')=='true' and 'guacamole' in services:
-            _fail('REGISTRATION_SOURCE_STAGE_REQUIRED')
+        self._require_registration_staged_for_guacamole(services)
         need_drain = (
             ("pve",)
             if (
@@ -3427,6 +3428,25 @@ class RuntimeApplication:
             accepted = roles
         return accepted if accepted is not None else revision.role_values
 
+    def _require_registration_staged_for_guacamole(self, services) -> None:
+        if 'guacamole' not in services:
+            return
+        current = self.store.current()
+        if current is None:
+            return
+        base = self.store.read_revision(current.revision)
+        from .c2_config import JSON_KEY, ENABLED_KEY, validate_values
+        if JSON_KEY not in base.values and ENABLED_KEY not in base.values:
+            return  # Historical source without C2 fields.
+        if JSON_KEY not in base.values or base.values.get(ENABLED_KEY, 'false') != 'false':
+            _fail('REGISTRATION_SOURCE_STAGE_REQUIRED')
+        parsed = validate_values(base.values)
+        if parsed is not None and parsed.state != 'STAGED':
+            _fail('REGISTRATION_SOURCE_STAGE_REQUIRED')
+        from .c2_producer import verify_api_projection
+        verify_api_projection(Path(base.source.version_root), self._project_for_revision(base),
+                              base.values, base.source.source_commit)
+
     def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
         try:
             revision = self.store.read_revision(plan.target_revision)
@@ -3435,6 +3455,7 @@ class RuntimeApplication:
             current = self.store.current()
             if (current.revision if current else '') != plan.base_revision:
                 return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
+            self._require_registration_staged_for_guacamole(plan.services)
             if plan.kind == 'config':
                 self._config_plan_from_mapping(plan.metadata['config_plan'])
             else:
@@ -3445,7 +3466,11 @@ class RuntimeApplication:
                         or sha256(read_ordinary(root / 'docker-compose.yml', private=True)) != plan.metadata.get('target_compose_sha256')):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
-        except (ReleaseError, KeyError, ValueError, TypeError, OSError):
+        except ReleaseError as exc:
+            if exc.code.startswith('REGISTRATION_'):
+                return ActionOutcome('UNKNOWN', exc.code)
+            return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
+        except (KeyError, ValueError, TypeError, OSError):
             return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
 
     def _publish_control_completion(self, context: Mapping[str, Any], *, parent_lock) -> ActionOutcome:

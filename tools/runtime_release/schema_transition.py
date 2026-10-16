@@ -205,8 +205,14 @@ class SchemaTransition:
             context["phase"] = phase
         self.engine._write_journal(context)
 
-    def install_control_sink(self, context, native, plan, action):
+    def install_control_sink(
+        self, context, native, plan, action, *, parent_journal=None
+    ):
         path = native.directory / ("control-native-" + action + ".json")
+        parent = parent_journal or self.engine._journal_path(plan.operation_id)
+        parent_digest = (
+            sha256(read_ordinary(parent, private=True)) if parent_journal else None
+        )
         expected = (
             "ENABLE_CONFIRMED" if action == "enable" else "DISABLE_DRAIN_CONFIRMED"
         )
@@ -214,7 +220,9 @@ class SchemaTransition:
         def sink(actual, journal_path, outcome, stdout_sha256):
             if (
                 actual != action
-                or Path(journal_path) != self.engine._journal_path(plan.operation_id)
+                or Path(journal_path) != parent
+                or parent_digest is not None
+                and sha256(read_ordinary(parent, private=True)) != parent_digest
                 or outcome.status != "PASS"
                 or outcome.code != expected
                 or outcome.fields.get("RESULT") != "PASS"
@@ -228,6 +236,7 @@ class SchemaTransition:
                 "code": outcome.code,
                 "fields": dict(outcome.fields),
                 "stdout_sha256": stdout_sha256,
+                "source_parent_sha256": parent_digest,
             }
             atomic_write(path, canonical_bytes(value), mode=0o600, replace=False)
 
@@ -242,11 +251,66 @@ class SchemaTransition:
                 or value.get("status") != "PASS"
                 or value.get("code") != expected
                 or value.get("fields", {}).get("RESULT") != "PASS"
+                or value.get("source_parent_sha256") != parent_digest
+                or parent_digest is not None
+                and sha256(read_ordinary(parent, private=True)) != parent_digest
             ):
                 fail("SCHEMA_CONTROL_NATIVE_RECEIPT_INVALID")
             return value
 
         return read
+
+    def source_restore_parent(self, context, high, native, plan):
+        """A separate source-bound native parent, linked to the immutable deploy."""
+        from uuid import UUID, uuid5
+
+        engine = self.engine
+        high.assert_valid()
+        source = plan.metadata["schema_transition"]["source"]
+        if not plan.base_revision:
+            fail("SCHEMA_SOURCE_RESTORE_REVISION_MISSING")
+        disable = context.get("schema_effects", {}).get("disable", {})
+        if disable.get("state") != "CONFIRMED":
+            fail("SCHEMA_SOURCE_RESTORE_DRAIN_PROOF_MISSING")
+        proof = self.install_control_sink(context, native, plan, "disable")()
+        child_id = str(uuid5(UUID(plan.operation_id), "schema-pre-ddl-source-restore"))
+        child_plan = replace(
+            plan,
+            operation_id=child_id,
+            version_root=source["root"],
+            source_commit=source["source_commit"],
+            target_revision=plan.base_revision,
+            metadata={
+                "previous_version_root": source["root"],
+                "previous_source_commit": source["source_commit"],
+                "source_restore_of": plan.operation_id,
+                "source_image_id": source["image_id"],
+            },
+        )
+        payload = engine._initial_context(child_plan)
+        payload["source_restore_authority"] = {
+            "deployment_operation_id": plan.operation_id,
+            "deployment_plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+            "source": source,
+            "original_admission": context["admission_before"],
+            "disable_receipt_sha256": sha256(canonical_bytes(proof)),
+            "ddl_never_issued": True,
+        }
+        directory = native.directory / "source-control-parent"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / (child_id + ".json")
+        raw = canonical_bytes(payload)
+        if path.exists():
+            if read_ordinary(path, private=True) != raw:
+                fail("SCHEMA_SOURCE_RESTORE_PARENT_CHANGED")
+        else:
+            atomic_write(path, raw, mode=0o600, replace=False)
+        context["schema_source_control_parent"] = {
+            "path": str(path),
+            "sha256": sha256(raw),
+        }
+        self.save(context)
+        return path
 
     def effect(self, context, high, name, intent, issue, confirm):
         high.assert_valid()
@@ -328,7 +392,10 @@ class SchemaTransition:
         ):
             fail("SCHEMA_SOURCE_RESTORE_UNRELATED_ON")
         if before and (observed.admission is not True or restore_enable is not None):
-            proof = self.install_control_sink(context, native, plan, "enable")
+            parent = self.source_restore_parent(context, high, native, plan)
+            proof = self.install_control_sink(
+                context, native, plan, "enable", parent_journal=parent
+            )
 
             def confirmed():
                 receipt = proof()
@@ -342,11 +409,7 @@ class SchemaTransition:
                 return receipt
 
             def issue():
-                result = _outcome(
-                    engine._control_call(
-                        "enable", high, engine._journal_path(plan.operation_id)
-                    )
-                )
+                result = _outcome(engine._control_call("enable", high, parent))
                 if result.status != "PASS":
                     fail("SCHEMA_SOURCE_RESTORE_CONTROL_UNKNOWN")
                 return confirmed()
