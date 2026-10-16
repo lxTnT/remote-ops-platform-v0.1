@@ -39,6 +39,7 @@ from .config import (
     project_generated_material_role_expectations,
     validate_pve_host_projection,
     validate_plan,
+    service_effective_config,
 )
 from .material import verify_release
 from .locks import HighMutex
@@ -285,8 +286,9 @@ class _PlanningAdapter:
         del reason, kwargs
         self._fail()
 
-    def up(self, services: Sequence[str], *, root: Path, project: str):
-        del services, root, project
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False):
+        del services, root, project, force_recreate
         self._fail()
 
     def logs(self, services: Sequence[str], *, root: Path, project: str):
@@ -2803,14 +2805,29 @@ class RuntimeApplication:
         )
         services_before = before.compose_json.get("services", {})
         services_after = after.compose_json.get("services", {})
+        effective_before = {
+            role: service_effective_config(before.compose_json, role)
+            for role in set(services_before) | set(services_after)
+        }
+        effective_after = {
+            role: service_effective_config(after.compose_json, role)
+            for role in effective_before
+        }
         services = tuple(
             sorted(
                 role
                 for role in set(services_before) | set(services_after)
-                if services_before.get(role) != services_after.get(role)
+                if effective_before[role] != effective_after[role]
                 and services_after.get(role, {}).get("restart") != "no"
             )
         )
+        # Compose's service hash omits top-level secret definitions. Bind the
+        # exact consumers that require recreation into the rederived plan.
+        secret_recreate_services = [
+            role for role in services
+            if (effective_before[role] or {}).get("referenced_secrets", {})
+            != (effective_after[role] or {}).get("referenced_secrets", {})
+        ]
         self._require_registration_staged_for_guacamole(services)
         need_drain = (
             ("pve",)
@@ -2834,6 +2851,7 @@ class RuntimeApplication:
             metadata={
                 "requires_file_publish": True,
                 "config_plan": config_plan.to_mapping(),
+                "secret_recreate_services": secret_recreate_services,
                 "before_env_sha256": sha256(
                     read_ordinary(
                         self.version_root / ".env", expected_uid=0, private=True

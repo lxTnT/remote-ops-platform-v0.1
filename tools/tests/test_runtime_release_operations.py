@@ -586,6 +586,64 @@ class OperationTests(unittest.TestCase):
             self.assertIn("never", argv)
             self.assertNotIn("--remove-orphans", argv)
 
+    def test_secret_recreation_is_exact_and_unknown_is_not_replayed(self):
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+                calls = []
+                real_up = adapter.up
+
+                def up(services, **kwargs):
+                    calls.append((tuple(services), kwargs.get("force_recreate", False)))
+                    adapter.fail_unknown_on_service = uncertain and kwargs.get("force_recreate", False)
+                    return real_up(services, **kwargs)
+
+                adapter.up = up
+                engine = self._engine(root, adapter)
+                plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"),
+                    source_commit="a" * 40, services=("api", "guacamole"),
+                    metadata={"secret_recreate_services": ["guacamole"]})
+                result = engine.apply(plan)
+                self.assertEqual(calls, [(("api",), False), (("guacamole",), True)])
+                self.assertEqual(result.status, "UNKNOWN" if uncertain else "COMMITTED")
+                self.assertNotIn("disable", adapter.calls)
+                self.assertNotIn("enable", adapter.calls)
+                if uncertain:
+                    engine.resume(plan.operation_id)
+                    self.assertEqual(len(calls), 2)
+
+    def test_secret_recreation_invalid_scope_rejected_before_actions(self):
+        for invalid in (["unrelated"], ["api", "api"], "api", [7], None):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                adapter = FakeActionAdapter()
+                engine = self._engine(root, adapter)
+                plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"),
+                    source_commit="a" * 40, services=("api",),
+                    metadata={"secret_recreate_services": invalid})
+                with self.assertRaisesRegex(OperationError, "SERVICE_TARGET_INVALID"):
+                    engine.apply(plan)
+                self.assertEqual(adapter.calls, [])
+
+    def test_secret_recreation_production_argv_and_default_are_distinct(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = SubprocessActionAdapter(root=root, project="synthetic", control_script=root / "unused")
+            for force in (False, True):
+                with self.subTest(force=force), patch("runtime_release.operations.subprocess.run",
+                        return_value=SimpleNamespace(returncode=0)) as run:
+                    self.assertEqual(adapter.up(("guacamole",), root=root, project="synthetic",
+                                                force_recreate=force).status, "PASS")
+                    expected = ["docker", "compose", "--project-name", "synthetic",
+                        "--project-directory", str(root), "--env-file", str(root / ".env"),
+                        "-f", str(root / "docker-compose.yml"), "up", "-d", "--wait",
+                        "--wait-timeout", "30", "--pull", "never", "--no-build", "--no-deps"]
+                    if force:
+                        expected.append("--force-recreate")
+                    self.assertEqual(run.call_args.args[0], expected + ["guacamole"])
+
     def test_deployment_switches_control_to_target_adapter_after_active_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

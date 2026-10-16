@@ -582,7 +582,8 @@ class ActionAdapter(Protocol):
     ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def up(
-        self, services: Sequence[str], *, root: Path, project: str
+        self, services: Sequence[str], *, root: Path, project: str,
+        force_recreate: bool = False,
     ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
@@ -698,7 +699,8 @@ class FakeActionAdapter(FakeControlAdapter):
         self.calls.append("admission")
         return self.admission
 
-    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False) -> ActionOutcome:
         self.calls.append("up")
         self.service_argv = [
             "docker",
@@ -716,6 +718,7 @@ class FakeActionAdapter(FakeControlAdapter):
             "never",
             "--no-build",
             "--no-deps",
+            *(["--force-recreate"] if force_recreate else []),
             *services,
         ]
         if self.fail_unknown_on_service:
@@ -1040,7 +1043,8 @@ class SubprocessActionAdapter:
         from .legacy import MigrationRuntime
         return MigrationRuntime(self, plan, self.root).stage_config_worker(intent, low)
 
-    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False) -> ActionOutcome:
         if not services or any(
             not service or service.startswith("-") for service in services
         ):
@@ -1065,6 +1069,7 @@ class SubprocessActionAdapter:
             "never",
             "--no-build",
             "--no-deps",
+            *(["--force-recreate"] if force_recreate else []),
             *services,
         ]
         self.last_argv = argv
@@ -2114,13 +2119,21 @@ class OperationEngine:
         context["phase"] = "FILES_PUBLISHED"
         self._write_journal(context)
         services = self._services_for_state(plan.services, admission_before)
-        if services:
+        recreate = tuple(
+            service for service in services
+            if service in plan.metadata.get("secret_recreate_services", ())
+        )
+        ordinary = tuple(service for service in services if service not in recreate)
+        for targets, force in ((ordinary, False), (recreate, True)):
+            if not targets:
+                continue
             with high.control(self.control_lock_path):
                 result = _outcome(
                     self.adapter.up(
-                        services,
+                        targets,
                         root=Path(plan.version_root),
                         project=plan.project,
+                        **({"force_recreate": True} if force else {}),
                     )
                 )
             if result.status not in {"PASS", "SUCCESS", "OK"}:
@@ -2504,6 +2517,15 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         self._normalize_drain(plan.need_drain)
         self._normalize_services(plan.services)
+        recreate = plan.metadata.get("secret_recreate_services", [])
+        if (
+            not isinstance(recreate, list)
+            or any(not isinstance(role, str) for role in recreate)
+            or len(set(recreate)) != len(recreate)
+            or not set(recreate) <= set(plan.services)
+            or (recreate and plan.kind != "config")
+        ):
+            _raise("SERVICE_TARGET_INVALID")
         self._validate_runtime_identity(plan.version_root, plan.source_commit)
         if plan.final_state not in {"preserve", "off"}:
             _raise("CONTROL_FINAL_STATE_INVALID")

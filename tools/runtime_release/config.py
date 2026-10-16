@@ -1798,6 +1798,36 @@ def _iter_secret_specs(value: Any) -> Iterable[tuple[str, str | None]]:
                 yield str(name), None
 
 
+def service_effective_config(
+    compose_json: Mapping[str, Any], role: str
+) -> dict[str, Any] | None:
+    """Include the definitions of exactly the secrets this service consumes."""
+    services = compose_json.get("services", {})
+    definitions = compose_json.get("secrets", {})
+    if not isinstance(services, Mapping) or not isinstance(definitions, Mapping):
+        raise _error("COMPOSE_READBACK_INVALID")
+    if role not in services:
+        return None
+    service = services[role]
+    if not isinstance(service, Mapping):
+        raise _error("COMPOSE_READBACK_INVALID")
+    raw = service.get("secrets", [])
+    if not isinstance(raw, (list, Mapping)):
+        raise _error("SECRET_REFERENCE_INVALID")
+    specs = tuple(_iter_secret_specs(raw))
+    if len(specs) != len(raw) or len({name for name, _ in specs}) != len(specs):
+        raise _error("SECRET_REFERENCE_INVALID")
+    selected = {}
+    for name, _target in specs:
+        if (
+            not name or name not in definitions
+            or not isinstance(definitions[name], Mapping)
+        ):
+            raise _error("RUNTIME_SECRET_REFERENCE_INVALID")
+        selected[name] = dict(definitions[name])
+    return {"service": dict(service), "referenced_secrets": selected}
+
+
 def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
     services = compose_json.get("services")
     if not isinstance(services, Mapping):
