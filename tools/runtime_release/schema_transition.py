@@ -574,7 +574,8 @@ class SchemaTransition:
 
     def forward_enable(self, context, high, native, plan, approval_path):
         """Explicit linked new attempt; the lost original return stays unknown."""
-        from .source_material import verify_native_controller_binding
+        from .source_material import verify_native_controller_binding, verify_native_enable_capture
+        from .operations import _outcome
         engine = self.engine
         original_path = engine._journal_path(plan.operation_id)
         approval_raw = read_ordinary(Path(approval_path), private=True)
@@ -625,11 +626,20 @@ class SchemaTransition:
                   "original_capture_missing": True, "native_binding_sha256": approval["native_controller_binding_sha256"]}
         capture = original_path.parent / original_path.stem / "native-control-captures" / attempt_id
 
+        def healthy_target():
+            validation = _outcome(engine.adapter.validate_deployment(plan, "after"))
+            if validation.status != "PASS" or not all(validation.fields.get(key) is True for key in
+                    ("source_verified", "images_verified", "schema_verified", "dependencies_verified", "healthy")):
+                fail(validation.code or "ENABLE_FORWARD_TARGET_UNVERIFIED")
+
         def confirm():
+            healthy_target()
             consumed = read_private_json(directory / "approval-consumed.json")
             captured_intent = read_private_json(capture / "intent.json")
             outcome = read_private_json(capture / "outcome.json")
             result = read_private_json(Path("/var/lib/remote-ops/native-control-captures") / attempt_id / "native-return.json")
+            native_chain = verify_native_enable_capture(bound, binding_path, original_path,
+                approval["original_unknown_journal_sha256"])
             if (consumed.get("attempt_id") != attempt_id or consumed.get("approval_sha256") != sha256(approval_raw)
                     or captured_intent.get("action") != "enable"
                     or captured_intent.get("parent_journal") != str(original_path)
@@ -655,7 +665,7 @@ class SchemaTransition:
                 fail("ENABLE_FORWARD_ON_UNCONFIRMED")
             native.assert_objects(context["schema_data_baseline"])
             native.confirm_target_roles(True)
-            link = {**intent, "native_outcome_sha256": sha256(canonical_bytes(outcome)),
+            link = {**intent, **native_chain, "native_outcome_sha256": sha256(canonical_bytes(outcome)),
                     "native_return_sha256": sha256(canonical_bytes(result)), "original_return_reconstructed": False,
                     "status": "PASS", "code": "ENABLE_CONFIRMED"}
             if link_path.exists():
@@ -689,6 +699,7 @@ class SchemaTransition:
             if {k:v for k,v in fresh.items() if k != "confirmed_at_ns"} != {k:v for k,v in context["schema_migration_receipt"].items() if k != "confirmed_at_ns"}:
                 fail("ENABLE_FORWARD_MIGRATION_CHANGED")
             with high.control(engine.control_lock_path):
+                healthy_target()
                 facts = native.forward_enable_no_commit(approval)
                 high.assert_valid()
                 claim_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

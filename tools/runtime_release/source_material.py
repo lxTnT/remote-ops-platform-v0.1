@@ -5,6 +5,7 @@ Only a registry SourceIdentity with its immutable material digest can use this.
 """
 
 from __future__ import annotations
+import ast
 import json
 import re
 import subprocess
@@ -15,6 +16,96 @@ from pathlib import Path
 from types import SimpleNamespace
 from .core import ReleaseError, canonical_bytes, read_ordinary, sha256
 from .layout import resolve_layout
+
+
+def verify_native_enable_capture(bound, binding_path, parent_path, parent_sha256):
+    """Consume the exact native child evidence, never infer a missing effect."""
+    from .application import _trusted_directory
+    from .core import read_private_json
+    from .locks import DEFAULT_HIGH_LOCK_PATH, DEFAULT_CONTROL_LOCK_PATH
+
+    def reject():
+        raise ReleaseError("ENABLE_FORWARD_NATIVE_UNCONFIRMED")
+
+    try:
+        directory = Path("/var/lib/remote-ops/native-control-captures") / bound["native_invocation_id"]
+        _trusted_directory(directory)
+        if directory.stat().st_mode & 0o777 != 0o700:
+            reject()
+        result = read_private_json(directory / "native-return.json")
+        script = Path(bound["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+        expected = {"contract": "C2_NATIVE_CAPTURE_CHAIN_V1", "actual_script_path": str(script),
+                    "actual_script_sha256": bound["native_script_sha256"],
+                    "binding_path": str(binding_path), "binding_sha256": sha256(read_ordinary(Path(binding_path), private=True)),
+                    "controller_source": bound["controller_source"], "operation_id": bound["operation_id"],
+                    "plan_sha256": bound["plan_sha256"], "parent_journal": str(parent_path),
+                    "parent_sha256": parent_sha256, "material_root": bound["material_root"],
+                    "source_commit": bound["material_source"], "native_invocation_id": bound["native_invocation_id"],
+                    "action": "enable", "result": "PASS", "code": "ENABLE_CONFIRMED", "fence_state": "CONFIRMED_TRUE"}
+        if any(result.get(key) != value for key, value in expected.items()) or result.get("control_code") not in {"CONTROL_CHANGED", "CONTROL_NOOP"}:
+            reject()
+        source = read_ordinary(script)
+        if sha256(source) != bound["native_script_sha256"]:
+            reject()
+        # Execute only the approved pure parser's source, never import shell code.
+        embedded = source.decode().split("<<'PY'\n")[-1].rsplit("\nPY", 1)[0]
+        parser = next(n for n in ast.parse(embedded).body if isinstance(n, ast.FunctionDef) and n.name == "parse_cli")
+        namespace = {"Path": Path, "re": re}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[parser], type_ignores=[])), str(script), "exec"), namespace)
+        children = result["children"]
+        if not isinstance(children, list) or not children:
+            reject()
+        names, authorized = set(), []
+        for sequence, child in enumerate(children, 1):
+            if child.get("sequence") != sequence or set(child["files"]) != {"intent", "result", "stdout", "stderr"}:
+                reject()
+            raw = {}
+            for kind, suffix in {"intent": ".intent.json", "result": ".result.json", "stdout": "", "stderr": ".stderr"}.items():
+                ref = child["files"][kind]
+                name = f"out.{sequence}" + suffix
+                if ref.get("name") != name:
+                    reject()
+                payload = read_ordinary(directory / name, private=True)
+                if len(payload) != ref.get("bytes") or sha256(payload) != ref.get("sha256"):
+                    reject()
+                raw[kind] = payload
+                names.add(name)
+            intent, execution = json.loads(raw["intent"]), json.loads(raw["result"])
+            if (any(intent.get(key) != value for key, value in {
+                    "action": "enable", "native_invocation_id": bound["native_invocation_id"],
+                    "source_commit": bound["material_source"], "material_root": bound["material_root"],
+                    "parent_journal": str(parent_path), "plan_sha256": bound["plan_sha256"],
+                    "high_lock_path": str(DEFAULT_HIGH_LOCK_PATH), "control_lock_path": str(DEFAULT_CONTROL_LOCK_PATH),
+                    "control_fd": 9}.items())
+                    or type(intent.get("parent_fd")) is not int or intent["parent_fd"] < 0
+                    or not isinstance(intent.get("argv"), list) or not intent["argv"]
+                    or not isinstance(intent.get("phase"), str) or not intent["phase"]
+                    or type(execution.get("exit")) is not int or type(execution.get("timeout")) is not bool
+                    or execution.get("stdout") != str(directory / f"out.{sequence}")
+                    or execution.get("stderr") != str(directory / f"out.{sequence}.stderr")
+                    or execution.get("stdout_sha256") != sha256(raw["stdout"])
+                    or execution.get("stderr_sha256") != sha256(raw["stderr"])):
+                reject()
+            kind, mode = intent.get("protocol_kind"), intent.get("protocol_mode")
+            if kind in {"inspect", "apply", "status"}:
+                values = namespace["parse_cli"](directory / f"out.{sequence}", kind=kind, mode=mode, action="enable")
+                if execution["exit"] != 0 or execution["timeout"] is not False or values["RESULT"] != "PASS":
+                    reject()
+                if (kind, mode, intent["phase"]) in {("inspect", "preflight", "PREFLIGHT"), ("apply", "", "APPLY")}:
+                    argv = intent["argv"]
+                    for item in ("REMOTE_OPS_CONTROL_PHASE=" + intent["phase"],
+                                 "REMOTE_OPS_CONTROL_INVOCATION_ID=" + bound["native_invocation_id"],
+                                 "REMOTE_OPS_CONTROL_SOURCE_COMMIT=" + bound["material_source"]):
+                        if argv.count(item) != 1:
+                            reject()
+                    authorized.append(intent["phase"])
+            elif kind not in {"", "scheduler"}:
+                reject()
+        if authorized != ["PREFLIGHT", "APPLY"] or {p.name for p in directory.glob("out.*")} != names:
+            reject()
+        return {"native_children_sha256": sha256(canonical_bytes(children)), "native_child_count": len(children)}
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, SyntaxError) as exc:
+        raise ReleaseError("ENABLE_FORWARD_NATIVE_UNCONFIRMED") from exc
 
 
 def verify_native_controller_binding(path, *, script=None, parent_journal=None):

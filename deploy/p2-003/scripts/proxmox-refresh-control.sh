@@ -87,6 +87,8 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import os
 import re
@@ -406,7 +408,7 @@ def capture_record(path: Path, value: dict[str, object]) -> None:
 
 
 def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | None = None,
-                 phase: str = "") -> tuple[int, Path]:
+                 phase: str = "", protocol_kind: str = "", protocol_mode: str = "") -> tuple[int, Path]:
     assert_lock()
     output = new_capture()
     error = output.with_name(output.name + ".stderr")
@@ -416,6 +418,7 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
     intent = {"argv": argv, "native_invocation_id": operation_id, "action": action,
               "material_root": str(root), "source_commit": source_commit,
               "phase": phase or action, "parent_phase": parent.get("schema_phase", parent.get("phase")),
+              "protocol_kind": protocol_kind, "protocol_mode": protocol_mode,
               "plan_sha256": hashlib.sha256((json.dumps(parent.get("plan", {}), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()).hexdigest(),
               "parent_journal": str(parent_journal_path) if parent_journal_path else None,
               "parent_fd": parent_lock_fd, "high_lock_path": str(high_lock_path),
@@ -1452,7 +1455,7 @@ def admin_command(kind: str, *, phase: str = "", previous: str = "NONE",
                  action, "--reason", reason]
     else:
         raise RuntimeError("CONTROL_REQUEST_INVALID")
-    rc, output = run_external(15, argv, phase=phase or kind)
+    rc, output = run_external(15, argv, phase=phase or kind, protocol_kind=kind, protocol_mode=mode)
     parsed: dict[str, str] = {}
     if proof is not None:
         try:
@@ -1872,43 +1875,128 @@ def cleanup() -> None:
         return
     # Native stdout, stderr, intent and exits are durable evidence, including failures.
     target = run_dir / "native-return.json"
-    capture_record(target, {"native_invocation_id": operation_id, "action": action, "result": result,
+    children = []
+    for sequence, output in enumerate(captures, 1):
+        files = {}
+        for kind, path in {"intent": output.with_name(output.name + ".intent.json"),
+                           "result": output.with_name(output.name + ".result.json"),
+                           "stdout": output, "stderr": output.with_name(output.name + ".stderr")}.items():
+            raw, _ = read_trusted_path(path, exact_mode=0o600)
+            files[kind] = {"name": path.name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        children.append({"sequence": sequence, "files": files})
+    parent_raw = read_trusted_path(parent_journal_path, exact_mode=0o600)[0] if parent_journal_path else b""
+    parent = json.loads(parent_raw) if parent_raw else {}
+    capture_record(target, {"contract": "C2_NATIVE_CAPTURE_CHAIN_V1", "children": children,
+                   "native_invocation_id": operation_id, "operation_id": parent.get("operation_id"),
+                   "action": action, "result": result,
                    "code": code, "control_code": control_code, "fence_state": fence_state,
                    "material_root": str(root), "source_commit": source_commit,
-                   "actual_script_path": str(script_path), "binding_path": str(binding_path) if binding_path else None,
+                   "actual_script_path": str(script_path),
+                   "actual_script_sha256": hashlib.sha256(read_trusted_path(script_path)[0]).hexdigest(),
+                   "binding_path": str(binding_path) if binding_path else None, "binding_sha256": binding_sha256,
+                   "controller_source": binding["controller_source"] if binding else None,
+                   "plan_sha256": hashlib.sha256((json.dumps(parent.get("plan", {}), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()).hexdigest(),
+                   "parent_sha256": hashlib.sha256(parent_raw).hexdigest(),
                    "parent_journal": str(parent_journal_path) if parent_journal_path else None})
+
+
+def load_controller_binding():
+    """Gate the entire source tree before source-only loading a fixed closure."""
+    def ordinary(path, private=False):
+        return read_trusted_path(path, exact_mode=0o600 if private else None)[0]
+
+    descriptor = json.loads(ordinary(binding_path, True))
+    controller = script_path.resolve(strict=True).parents[3]
+    fd = open_trusted_directory(controller)
+    os.close(fd)
+    if (descriptor.get("version") != 1 or descriptor.get("approved_by") != "PM"
+            or descriptor.get("contract") != "C2_NATIVE_CONTROLLER_MATERIAL_V1"
+            or descriptor.get("controller_root") != str(controller)
+            or not re.fullmatch(r"[0-9a-f]{40}", str(descriptor.get("controller_source")))):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    manifest_raw = ordinary(Path(descriptor["controller_manifest"]))
+    manifest = json.loads(manifest_raw)
+    if (hashlib.sha256(manifest_raw).hexdigest() != descriptor["controller_manifest_sha256"]
+            or manifest.get("source") != descriptor["controller_source"]):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    verified = {}
+    directories = {controller}
+    for item in manifest["files"]:
+        name = item["path"]
+        relative = Path(name)
+        if (relative.is_absolute() or name != relative.as_posix() or not relative.parts
+                or any(x in {".", "..", "__pycache__"} for x in relative.parts)
+                or name in verified or item["mode"] not in {"100644", "100755"}):
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        path = controller / relative
+        data = ordinary(path)
+        if (len(data) != item["bytes"] or hashlib.sha256(data).hexdigest() != item["sha256"]
+                or hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != item["git_blob"]
+                or stat.S_IMODE(path.lstat().st_mode) != (0o755 if item["mode"] == "100755" else 0o644)):
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        verified[name] = data
+        directories.update(x for x in path.parents if x == controller or controller in x.parents)
+    actual = set()
+    for path in controller.rglob("*"):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if path not in directories:
+                raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+            fd = open_trusted_directory(path)
+            os.close(fd)
+        elif stat.S_ISREG(info.st_mode):
+            actual.add(path.relative_to(controller).as_posix())
+        else:
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    if actual != set(verified):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    native_name = "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+    if (script_path != controller / native_name
+            or hashlib.sha256(verified[native_name]).hexdigest() != descriptor["native_script_sha256"]):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    # Same closed, source-only strategy as the installed official entrypoint.
+    modules = ("__init__", "core", "layout", "material", "config", "config_continuation",
+               "locks", "owner", "operations", "application", "legacy", "cli", "c2_shared",
+               "c2_config", "c2_producer", "schema_native", "schema_transition", "source_material")
+    sources = {}
+    for name in modules:
+        relative = "tools/runtime_release/" + name + ".py"
+        sources["runtime_release" if name == "__init__" else "runtime_release." + name] = (
+            controller / relative, verified[relative])
+    for name in ("registration_source", "catalog_inventory"):
+        relative = "backend/app/" + name + ".py"
+        sources["runtime_release." + name] = (controller / relative, verified[relative])
+    if any(name == "runtime_release" or name.startswith("runtime_release.") for name in sys.modules):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+
+    class VerifiedLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            path, payload = sources[module.__name__]
+            module.__file__ = str(path)
+            if module.__name__ == "runtime_release":
+                module.__path__ = []
+            exec(compile(payload, str(path), "exec", dont_inherit=True), module.__dict__)
+
+    class VerifiedFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "runtime_release" or fullname.startswith("runtime_release."):
+                if fullname not in sources:
+                    raise ImportError("unregistered runtime dependency")
+                return importlib.util.spec_from_loader(fullname, VerifiedLoader(), is_package=fullname == "runtime_release")
+
+    sys.meta_path.insert(0, VerifiedFinder())
+    from runtime_release.source_material import verify_native_controller_binding
+    return verify_native_controller_binding(binding_path, script=script_path)
 
 
 try:
     if os.geteuid() != 0:
         raise RuntimeError("CONTROL_NOT_ROOT")
     if binding_path is not None:
-        # Bootstrap only the fixed helper from the descriptor-pinned full source.
-        # No arbitrary module or ROOT_DIR environment override is accepted.
-        def ordinary(path, private=False):
-            info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                    or info.st_mode & 0o022 or private and stat.S_IMODE(info.st_mode) != 0o600):
-                raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-            return path.read_bytes()
-        descriptor = json.loads(ordinary(binding_path, True))
-        controller = script_path.resolve(strict=True).parents[3]
-        if descriptor['controller_root'] != str(controller):
-            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-        manifest_raw = ordinary(Path(descriptor['controller_manifest']))
-        if hashlib.sha256(manifest_raw).hexdigest() != descriptor['controller_manifest_sha256']:
-            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-        manifest = json.loads(manifest_raw)
-        for item in manifest['files']:
-            relative = Path(item['path'])
-            if relative.is_absolute() or '..' in relative.parts:
-                raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-            data = ordinary(controller / relative)
-            if hashlib.sha256(data).hexdigest() != item['sha256']:
-                raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-        sys.path.insert(0, str(controller / 'tools'))
-        from runtime_release.source_material import verify_native_controller_binding
-        binding = verify_native_controller_binding(binding_path, script=script_path)
+        binding = load_controller_binding()
         binding_sha256 = hashlib.sha256(binding_path.read_bytes()).hexdigest()
         root = Path(binding['material_root'])
         operation_id = binding['native_invocation_id']
