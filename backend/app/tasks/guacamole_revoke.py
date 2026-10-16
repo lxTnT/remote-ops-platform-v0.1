@@ -8,7 +8,10 @@ endpoint.  It is intentionally injectable for deterministic tests.
 from __future__ import annotations
 
 import logging
+import signal
+import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -37,6 +40,10 @@ RETRYABLE = "RETRYABLE"
 DEAD_LETTER = "DEAD_LETTER"
 
 logger = logging.getLogger(__name__)
+
+
+class _ClaimStopped(Exception):
+    """Abort only this worker's not-yet-durable claim transaction."""
 
 
 def _finalize_releasing_leases(
@@ -135,6 +142,7 @@ def run_revoke_once(
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
     proxmox_refresh_deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> GuacamoleRevokeOutbox | None:
     """Claim, deliver and persist one revoke command.
 
@@ -143,47 +151,60 @@ def run_revoke_once(
     cannot permanently strand a revoke.
     """
 
+    if stop_requested is not None and stop_requested():
+        return None
     current = now or utcnow()
     refresh_deadline = proxmox_refresh_deadline
     if proxmox_provider is not None and refresh_deadline is None:
         refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
     worker_owner = owner or str(uuid4())
-    with session.begin():
-        session.execute(
-            update(GuacamoleRevokeOutbox)
-            .where(
-                GuacamoleRevokeOutbox.status == IN_FLIGHT,
-                GuacamoleRevokeOutbox.lease_expires_at <= current,
+    try:
+        with session.begin():
+            session.execute(
+                update(GuacamoleRevokeOutbox)
+                .where(
+                    GuacamoleRevokeOutbox.status == IN_FLIGHT,
+                    GuacamoleRevokeOutbox.lease_expires_at <= current,
+                )
+                .values(status=RETRYABLE, lease_owner=None, lease_expires_at=None)
             )
-            .values(status=RETRYABLE, lease_owner=None, lease_expires_at=None)
-        )
-        row = session.scalar(
-            select(GuacamoleRevokeOutbox)
-            .where(
-                GuacamoleRevokeOutbox.status.in_((READY, RETRYABLE)),
-                GuacamoleRevokeOutbox.next_attempt_at <= current,
+            row = session.scalar(
+                select(GuacamoleRevokeOutbox)
+                .where(
+                    GuacamoleRevokeOutbox.status.in_((READY, RETRYABLE)),
+                    GuacamoleRevokeOutbox.next_attempt_at <= current,
+                )
+                .order_by(GuacamoleRevokeOutbox.created_at)
+                .with_for_update(skip_locked=True)
             )
-            .order_by(GuacamoleRevokeOutbox.created_at)
-            .with_for_update(skip_locked=True)
-        )
-        if row is not None:
-            row.status = IN_FLIGHT
-            row.lease_owner = worker_owner
-            row.lease_expires_at = current + timedelta(
-                seconds=settings.guacamole_revoke_lease_seconds
-            )
-            row.attempts += 1
-            command_id = row.id
-            # Copy the wire values before the claim transaction commits.  This is
-            # deliberately independent of SQLAlchemy's expire-on-commit setting:
-            # a future session factory change must not trigger an implicit read
-            # transaction between claim and delivery.
-            lease_id = row.lease_id
-            launch_reference = row.launch_reference
-            reason = row.reason
-            attempt_number = row.attempts
+            if row is not None:
+                if stop_requested is not None and stop_requested():
+                    raise _ClaimStopped()
+                row.status = IN_FLIGHT
+                row.lease_owner = worker_owner
+                row.lease_expires_at = current + timedelta(
+                    seconds=settings.guacamole_revoke_lease_seconds
+                )
+                row.attempts += 1
+                command_id = row.id
+                # Copy the wire values before the claim transaction commits.  This is
+                # deliberately independent of SQLAlchemy's expire-on-commit setting:
+                # a future session factory change must not trigger an implicit read
+                # transaction between claim and delivery.
+                lease_id = row.lease_id
+                launch_reference = row.launch_reference
+                reason = row.reason
+                attempt_number = row.attempts
+            if stop_requested is not None:
+                session.flush()
+                if stop_requested():
+                    raise _ClaimStopped()
+    except _ClaimStopped:
+        return None
 
     if row is None:
+        if stop_requested is not None and stop_requested():
+            return None
         _finalize_releasing_leases(
             session,
             now=current,
@@ -395,53 +416,70 @@ def run_scheduled_revoke_worker() -> None:
         # category even when settings are incomplete.
         logging.basicConfig(level=logging.INFO)
     logger.info("GUACAMOLE_REVOKE_WORKER_STARTED")
-    last_expiry_scan: datetime | None = None
-    while True:
-        try:
-            settings = get_settings()
-            provider = HttpGuacamoleGatewayProvider(settings)
-            proxmox_provider = HttpProxmoxProvider(settings)
-            current = utcnow()
-            refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
-            with SessionLocal() as session:
-                should_scan = (
-                    last_expiry_scan is None
-                    or (current - last_expiry_scan).total_seconds()
-                    >= settings.workspace_expiry_scan_interval_seconds
-                )
-                if should_scan:
-                    expire_due_leases(
+    stopping = threading.Event()
+    previous = {
+        sig: signal.signal(sig, lambda *_: stopping.set())
+        for sig in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        last_expiry_scan: datetime | None = None
+        while not stopping.is_set():
+            try:
+                settings = get_settings()
+                provider = HttpGuacamoleGatewayProvider(settings)
+                proxmox_provider = HttpProxmoxProvider(settings)
+                current = utcnow()
+                refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
+                if stopping.is_set():
+                    break
+                with SessionLocal() as session:
+                    should_scan = (
+                        last_expiry_scan is None
+                        or (current - last_expiry_scan).total_seconds()
+                        >= settings.workspace_expiry_scan_interval_seconds
+                    )
+                    if should_scan:
+                        expire_due_leases(
+                            session,
+                            now=current,
+                            proxmox_provider=proxmox_provider,
+                            settings=settings,
+                            proxmox_refresh_deadline=refresh_deadline,
+                        )
+                        last_expiry_scan = current
+                    if stopping.is_set():
+                        break
+                    run_revoke_once(
                         session,
+                        provider,
+                        settings=settings,
                         now=current,
                         proxmox_provider=proxmox_provider,
-                        settings=settings,
                         proxmox_refresh_deadline=refresh_deadline,
+                        stop_requested=stopping.is_set,
                     )
-                    last_expiry_scan = current
-                run_revoke_once(
-                    session,
-                    provider,
-                    settings=settings,
-                    now=current,
-                    proxmox_provider=proxmox_provider,
-                    proxmox_refresh_deadline=refresh_deadline,
-                )
-                if settings.file_transfer_enabled:
-                    from app.tasks.file_transfer import drain_file_transfer_outbox
+                    if settings.file_transfer_enabled and not stopping.is_set():
+                        from app.tasks.file_transfer import drain_file_transfer_outbox
 
-                    drain_file_transfer_outbox(
-                        session,
-                        settings=settings,
-                        limit=settings.workspace_release_finalize_batch_size,
-                        now=current,
-                    )
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as exc:
-            # A transient DB/config/provider construction failure must not
-            # terminate the supervisor process.  Keep details out of logs.
-            logger.error("Guacamole revoke worker iteration failed type=%s", type(exc).__name__)
-        time.sleep(1)
+                        drain_file_transfer_outbox(
+                            session,
+                            settings=settings,
+                            limit=settings.workspace_release_finalize_batch_size,
+                            now=current,
+                            stop_requested=stopping.is_set,
+                        )
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:
+                # A transient DB/config/provider construction failure must not
+                # terminate the supervisor process.  Keep details out of logs.
+                logger.error("Guacamole revoke worker iteration failed type=%s", type(exc).__name__)
+                if stopping.is_set():
+                    raise
+            stopping.wait(1)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main() -> None:

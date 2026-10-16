@@ -71,6 +71,57 @@ def test_worker_delivers_all_contract_revoke_reasons(revoke_db, reason: str) -> 
         assert row.status == SUCCEEDED
 
 
+@pytest.mark.parametrize("stop_check", [1, 2, 3])
+def test_stop_before_durable_claim_leaves_revoke_ready(revoke_db, stop_check) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)
+    checks = 0
+
+    def stopping():
+        nonlocal checks
+        checks += 1
+        return checks >= stop_check
+
+    with revoke_db() as session:
+        assert run_revoke_once(
+            session, FakeGuacamoleProvider(), settings=_settings(), stop_requested=stopping
+        ) is None
+        assert not session.in_transaction()
+    with revoke_db() as session:
+        row = session.scalar(select(GuacamoleRevokeOutbox))
+        assert row.status == "READY" and row.attempts == 0 and row.lease_owner is None
+
+
+@pytest.mark.parametrize("during_commit", [False, True])
+def test_stop_after_claim_finishes_revoke_and_leaves_next_ready(revoke_db, during_commit) -> None:
+    import threading
+
+    from sqlalchemy import event
+
+    stopping = threading.Event()
+    for _ in range(2):
+        _enqueue(revoke_db, reason="LEASE_RELEASED", reference=f"remote-launch:{uuid4()}")
+
+    class Provider(FakeGuacamoleProvider):
+        def revoke(self, **kwargs):
+            stopping.set()
+            return super().revoke(**kwargs)
+
+    with revoke_db() as session:
+        if during_commit:
+            event.listen(session, "before_commit", lambda _session: stopping.set(), once=True)
+        assert run_revoke_once(
+            session, Provider(), settings=_settings(), stop_requested=stopping.is_set
+        ) is not None
+        assert run_revoke_once(
+            session, Provider(), settings=_settings(), stop_requested=stopping.is_set
+        ) is None
+    with revoke_db() as session:
+        rows = list(session.scalars(select(GuacamoleRevokeOutbox)))
+        assert sorted(row.status for row in rows) == ["READY", "SUCCEEDED"]
+        assert all(row.lease_owner is None for row in rows)
+
+
 def test_worker_uses_claim_snapshot_when_session_expires_on_commit(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{(tmp_path / 'revoke-expiring.db').as_posix()}")
     Base.metadata.create_all(engine)
@@ -228,11 +279,11 @@ def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> No
     def fail_settings():
         raise RuntimeError("secret configuration detail")
 
-    def stop_after_retry(_seconds: float) -> None:
+    def stop_after_retry(_self, _seconds: float) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(revoke_worker, "get_settings", fail_settings)
-    monkeypatch.setattr(revoke_worker.time, "sleep", stop_after_retry)
+    monkeypatch.setattr(revoke_worker.threading.Event, "wait", stop_after_retry)
     with pytest.raises(KeyboardInterrupt):
         revoke_worker.run_scheduled_revoke_worker()
     assert "secret configuration detail" not in caplog.text
@@ -282,6 +333,7 @@ def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) 
         proxmox_provider,
         directory_cleaner=None,
         proxmox_refresh_deadline,
+        stop_requested,
     ):
         seen.append(("revoke", proxmox_provider, settings, proxmox_refresh_deadline))
 
@@ -291,10 +343,10 @@ def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) 
         record_revoke,
     )
 
-    def stop_after_iteration(_seconds: float) -> None:
+    def stop_after_iteration(_self, _seconds: float) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(revoke_worker.time, "sleep", stop_after_iteration)
+    monkeypatch.setattr(revoke_worker.threading.Event, "wait", stop_after_iteration)
     with pytest.raises(KeyboardInterrupt):
         revoke_worker.run_scheduled_revoke_worker()
 

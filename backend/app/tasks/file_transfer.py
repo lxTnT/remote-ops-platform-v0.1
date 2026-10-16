@@ -22,6 +22,12 @@ from app.db.models import FileTransferOutbox, utcnow
 
 READY = "READY"
 IN_FLIGHT = "IN_FLIGHT"
+
+
+class _ClaimStopped(Exception):
+    """Abort only this worker's not-yet-durable claim transaction."""
+
+
 DELIVERED = "DELIVERED"
 RETRYABLE = "RETRYABLE"
 DEAD_LETTER = "DEAD_LETTER"
@@ -38,6 +44,7 @@ def run_file_transfer_outbox_once(
     consumer: TransferOutboxConsumer | None = None,
     now: datetime | None = None,
     owner: str | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> FileTransferOutbox | None:
     """Claim and deliver one transfer outbox row.
 
@@ -48,38 +55,49 @@ def run_file_transfer_outbox_once(
     are the durable idempotency boundary.
     """
 
+    if stop_requested is not None and stop_requested():
+        return None
     effective = settings or get_settings()
     current = now or utcnow()
     worker_owner = owner or str(uuid4())
     row: FileTransferOutbox | None = None
-    with session.begin():
-        session.execute(
-            update(FileTransferOutbox)
-            .where(
-                FileTransferOutbox.status == IN_FLIGHT,
-                FileTransferOutbox.lease_expires_at <= current,
+    try:
+        with session.begin():
+            session.execute(
+                update(FileTransferOutbox)
+                .where(
+                    FileTransferOutbox.status == IN_FLIGHT,
+                    FileTransferOutbox.lease_expires_at <= current,
+                )
+                .values(status=RETRYABLE, lease_owner=None, lease_expires_at=None)
             )
-            .values(status=RETRYABLE, lease_owner=None, lease_expires_at=None)
-        )
-        row = session.scalar(
-            select(FileTransferOutbox)
-            .where(
-                FileTransferOutbox.status.in_((READY, RETRYABLE)),
-                FileTransferOutbox.next_attempt_at <= current,
+            row = session.scalar(
+                select(FileTransferOutbox)
+                .where(
+                    FileTransferOutbox.status.in_((READY, RETRYABLE)),
+                    FileTransferOutbox.next_attempt_at <= current,
+                )
+                .order_by(FileTransferOutbox.next_attempt_at, FileTransferOutbox.id)
+                .with_for_update(skip_locked=True)
             )
-            .order_by(FileTransferOutbox.next_attempt_at, FileTransferOutbox.id)
-            .with_for_update(skip_locked=True)
-        )
-        if row is not None:
-            row.status = IN_FLIGHT
-            row.lease_owner = worker_owner
-            row.lease_expires_at = current + timedelta(
-                seconds=effective.file_transfer_outbox_lease_seconds
-            )
-            row.attempts += 1
-            event_id = row.id
-            payload = dict(row.payload)
-            attempt = row.attempts
+            if row is not None:
+                if stop_requested is not None and stop_requested():
+                    raise _ClaimStopped()
+                row.status = IN_FLIGHT
+                row.lease_owner = worker_owner
+                row.lease_expires_at = current + timedelta(
+                    seconds=effective.file_transfer_outbox_lease_seconds
+                )
+                row.attempts += 1
+                event_id = row.id
+                payload = dict(row.payload)
+                attempt = row.attempts
+            if stop_requested is not None:
+                session.flush()
+                if stop_requested():
+                    raise _ClaimStopped()
+    except _ClaimStopped:
+        return None
 
     if row is None:
         return None
@@ -145,6 +163,7 @@ def drain_file_transfer_outbox(
     consumer: TransferOutboxConsumer | None = None,
     limit: int = 100,
     now: datetime | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> int:
     """Deliver at most `limit` rows in one bounded worker pass."""
 
@@ -152,12 +171,17 @@ def drain_file_transfer_outbox(
         raise ValueError("outbox drain limit must be positive")
     delivered = 0
     for _ in range(limit):
-        row = run_file_transfer_outbox_once(
-            session,
-            settings=settings,
-            consumer=consumer,
-            now=now,
-        )
+        if stop_requested is not None and stop_requested():
+            break
+        if stop_requested is None:
+            row = run_file_transfer_outbox_once(
+                session, settings=settings, consumer=consumer, now=now,
+            )
+        else:
+            row = run_file_transfer_outbox_once(
+                session, settings=settings, consumer=consumer, now=now,
+                stop_requested=stop_requested,
+            )
         if row is None:
             break
         # A failed delivery is left retryable/dead-letter. Do not spin on the

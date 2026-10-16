@@ -454,6 +454,56 @@ def test_outbox_delivery_is_bounded_and_idempotent(session: Session, tmp_path: P
     assert drain_file_transfer_outbox(session, settings=settings) == 0
 
 
+@pytest.mark.parametrize("stop_check", [1, 2, 3])
+def test_transfer_stop_before_claim_commit_rolls_back(session, tmp_path, stop_check) -> None:
+    _record, event_id = _started_transfer(session, tmp_path)
+    checks = 0
+
+    def stopping():
+        nonlocal checks
+        checks += 1
+        return checks >= stop_check
+
+    assert run_file_transfer_outbox_once(
+        session, settings=Settings(database_url="sqlite:///ignored"), stop_requested=stopping
+    ) is None
+    row = session.get(FileTransferOutbox, event_id)
+    assert row.status == "READY" and row.attempts == 0 and row.lease_owner is None
+
+
+@pytest.mark.parametrize("during_commit", [False, True])
+def test_transfer_stop_finishes_durable_claim_and_ends_drain(session, tmp_path, during_commit):
+    import threading
+
+    from sqlalchemy import event
+
+    record, first = _started_transfer(session, tmp_path)
+    other = FileTransferOutbox(
+        transfer_id=record.id, event_kind="COMPLETED", payload={"event_kind": "COMPLETED"}
+    )
+    session.add(other)
+    session.flush()
+    second = other.id
+    session.commit()
+    stopping = threading.Event()
+    seen = []
+
+    def consumer(payload):
+        seen.append(payload)
+        stopping.set()
+
+    if during_commit:
+        event.listen(session, "before_commit", lambda _session: stopping.set(), once=True)
+    assert drain_file_transfer_outbox(
+        session, settings=Settings(database_url="sqlite:///ignored"), consumer=consumer,
+        limit=20, stop_requested=stopping.is_set,
+    ) == 1
+    session.rollback()
+    rows = [session.get(FileTransferOutbox, key) for key in (first, second)]
+    assert sorted(row.status for row in rows) == ["DELIVERED", "READY"]
+    assert len(seen) == 1 and all(row.lease_owner is None for row in rows)
+
+
 def test_outbox_delivery_retries_then_dead_letters(session: Session, tmp_path: Path) -> None:
     _record, event_id = _started_transfer(session, tmp_path)
     settings = Settings(

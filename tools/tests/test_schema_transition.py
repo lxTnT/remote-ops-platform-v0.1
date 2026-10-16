@@ -87,7 +87,7 @@ class NativeHarness:
             "data": "original-eight",
         }
 
-    def stop_writers(self, baseline):
+    def stop_writers(self, baseline, *, parent_lock=None):
         d = self.data()
         d["stops"] += 1
         d["stopped"] = True
@@ -408,6 +408,82 @@ def test_transition_source_before_target_after_native_proof_and_no_effect_replay
     assert state["control_calls"] == ["disable", "enable"]
     assert c.old.validations == [("before", SOURCE_HEAD)]
     assert all(head == TARGET_HEAD for _, head in c.new.validations)
+    c.execute()
+    assert json.loads(c.state.read_text()) == state
+
+
+def test_actual_legacy_receipt_consumes_through_target_on_and_cas(
+    transition_case, monkeypatch,
+):
+    """Real isolated producer receipts enter the functional control/CAS seam.
+
+    The control adapter is explicitly synthetic. This checks consumer
+    compatibility with the actual 137 receipt, not company enable acceptance.
+    """
+    import hashlib
+
+    from runtime_release.core import read_private_json
+    from runtime_release.schema_native import NativeSchemaTransition
+
+    fixture = os.environ.get("C2_ACTUAL_STOP_CHAIN_PATH")
+    if not fixture:
+        pytest.skip("requires separately executed actual a60 stop/backup/DDL evidence")
+    binding = read_private_json(Path(fixture))
+    actual_plan = OperationPlan.from_value(binding["plan"])
+    directory = Path(binding["directory"])
+    actual = NativeSchemaTransition(actual_plan, directory)
+    intent = read_private_json(directory / "writer-stop-intent.json")
+    stopped = read_private_json(directory / "writer-quiescence-result.json")
+    assert stopped["operation_id"] == intent["operation_id"] == actual_plan.operation_id
+    assert intent["plan_sha256"] == sha256(canonical_bytes(actual_plan.as_dict()))
+    assert stopped["intent_sha256"] == sha256(canonical_bytes(intent))
+    assert stopped["legacy_non_graceful_roles"] == ["sync-worker", "revoke-worker"]
+    for role in stopped["legacy_non_graceful_roles"]:
+        proof = read_private_json(directory / ("stop-" + role + "-result.json"))
+        assert proof["exit_code"] == 137 and proof["oom"] is False
+        assert proof["native_exit"] == 0 and proof["force_proof"]
+    backup = actual.read_backup()
+    assert hashlib.sha256(Path(backup["path"]).read_bytes()).hexdigest() == backup["sha256"]
+    migration = actual.confirm_migration()
+    assert migration["native_exit"] == 0 and migration["schema"]["head"] == TARGET_HEAD
+    actual.assert_data(binding["baseline"])
+    original_stop = NativeHarness.stop_writers
+    original_migrate = NativeHarness.issue_migration
+
+    def stop(self, baseline, *, parent_lock=None):
+        original_stop(self, baseline, parent_lock=parent_lock)
+        return stopped
+
+    def migrated(self):
+        original_migrate(self)
+        return migration
+
+    def backed_up(self):
+        atomic_write(self.directory / "backup-result.json", canonical_bytes(backup))
+        return backup
+
+    monkeypatch.setattr(NativeHarness, "stop_writers", stop)
+    monkeypatch.setattr(NativeHarness, "backup", backed_up)
+    monkeypatch.setattr(NativeHarness, "issue_migration", migrated)
+    c = transition_case
+    from runtime_release.config import CurrentConfigStore
+    from test_runtime_release_config import revision
+
+    store = CurrentConfigStore(c.state.parent / "consumer-config", environment="synthetic")
+    store.bootstrap(revision("base"))
+    store._write_immutable_revision(revision("target", APP_LOG_LEVEL="DEBUG"))
+    c.engine.active_store = c.engine.revision_store = store
+    c.execute()
+    assert c.context.get("schema_phase") == "COMMITTED", c.context.get("detail")
+    effects = c.context["schema_effects"]
+    assert effects["stop-writers"]["receipt"] == stopped
+    assert effects["backup"]["receipt"] == backup
+    assert effects["migration"]["receipt"] == migration
+    state = json.loads(c.state.read_text())
+    assert state["control_calls"] == ["disable", "enable"] and state["enabled"] is True
+    assert state["ups"] == 1 and c.context["active_published"] is True
+    assert store.read_current().revision == "target"
+    assert store.read_active_selection()["operation_id"] == c.context["operation_id"]
     c.execute()
     assert json.loads(c.state.read_text()) == state
 

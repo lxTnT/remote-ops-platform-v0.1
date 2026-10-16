@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, overload
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, text
@@ -125,12 +126,38 @@ class FeishuHospitalSyncService:
         self.settings = settings or get_settings()
         self.mapping = FeishuHospitalFieldMapping.from_settings(self.settings)
 
-    def sync(self, *, trigger: str = "manual", actor_user_id: Any = None) -> SyncResult:
+    @overload
+    def sync(
+        self, *, trigger: str = "manual", actor_user_id: Any = None,
+        stop_requested: None = None,
+    ) -> SyncResult: ...
+
+    @overload
+    def sync(
+        self, *, trigger: str = "manual", actor_user_id: Any = None,
+        stop_requested: Callable[[], bool],
+    ) -> SyncResult | None: ...
+
+    def sync(
+        self,
+        *,
+        trigger: str = "manual",
+        actor_user_id: Any = None,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> SyncResult | None:
+        if stop_requested is not None:
+            if stop_requested():
+                return None
+            if self.session.in_transaction():
+                raise RuntimeError("STOP_AWARE_SYNC_REQUIRES_NEW_SESSION")
         lock = _SyncExecutionLock(self.session)
         if not lock.acquire():
             raise SyncAlreadyRunning()
         run: SyncRun | None = None
         try:
+            if stop_requested is not None and stop_requested():
+                self.session.rollback()  # Only this stop-aware call's new transaction.
+                return None
             active_run = self.session.scalar(
                 select(SyncRun.id).where(SyncRun.status == SyncRunStatus.RUNNING).limit(1)
             )
@@ -140,6 +167,11 @@ class FeishuHospitalSyncService:
                 provider=self.provider_name, trigger=trigger, status=SyncRunStatus.RUNNING
             )
             self.session.add(run)
+            if stop_requested is not None:
+                self.session.flush()
+                if stop_requested():
+                    self.session.rollback()
+                    return None
             self.session.commit()
             try:
                 records = self._read_all_pages(run)

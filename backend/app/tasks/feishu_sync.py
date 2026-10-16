@@ -7,33 +7,58 @@ timer/container.  Scheduling itself stays outside the application process.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from typing import overload
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.sync.provider import HttpFeishuBaseProvider
-from app.sync.service import FeishuHospitalSyncService, SyncAlreadyRunning, SyncSourceUnavailable
+from app.sync.service import (
+    FeishuHospitalSyncService,
+    SyncAlreadyRunning,
+    SyncResult,
+    SyncSourceUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _run_feishu_sync(*, trigger: str) -> str:
+@overload
+def _run_feishu_sync(*, trigger: str, stop_requested: None = None) -> str: ...
+
+
+@overload
+def _run_feishu_sync(*, trigger: str, stop_requested: Callable[[], bool]) -> str | None: ...
+
+
+def _run_feishu_sync(
+    *, trigger: str, stop_requested: Callable[[], bool] | None = None
+) -> str | None:
     """Run one non-overlapping sync and return its persisted run ID."""
 
     with SessionLocal() as session:
         service = FeishuHospitalSyncService(
             session, HttpFeishuBaseProvider(get_settings()), settings=get_settings()
         )
-        result = service.sync(trigger=trigger)
+        result: SyncResult | None
+        if stop_requested is None:
+            result = service.sync(trigger=trigger)
+        else:
+            result = service.sync(trigger=trigger, stop_requested=stop_requested)
+        if result is None:
+            return None
         logger.info(
             "feishu hospital sync completed trigger=%s status=%s", trigger, result.status.value
         )
         return result.run_id
 
 
-def run_scheduled_feishu_sync() -> str:
+def run_scheduled_feishu_sync(*, stop_requested: Callable[[], bool] | None = None) -> str | None:
     """Run one scheduled sync without changing the persistent trigger contract."""
 
-    return _run_feishu_sync(trigger="scheduled")
+    if stop_requested is None:
+        return _run_feishu_sync(trigger="scheduled")
+    return _run_feishu_sync(trigger="scheduled", stop_requested=stop_requested)
 
 
 def run_controlled_manual_feishu_sync() -> str:

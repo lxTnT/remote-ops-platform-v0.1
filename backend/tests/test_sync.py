@@ -96,6 +96,61 @@ def test_pagination_and_4000_synthetic_records(sync_context) -> None:
     assert all("real" not in str(page).lower() for page in provider.pages)
 
 
+@pytest.mark.parametrize("stop_check", [1, 2, 3])
+def test_stop_before_running_commit_does_not_create_sync_run(sync_context, stop_check) -> None:
+    factory, settings = sync_context
+    checks = 0
+
+    def stopping():
+        nonlocal checks
+        checks += 1
+        return checks >= stop_check
+
+    provider = _provider([_record(1)])
+    with factory() as session:
+        assert FeishuHospitalSyncService(session, provider, settings=settings).sync(
+            stop_requested=stopping
+        ) is None
+        assert not session.in_transaction()
+        assert session.scalar(select(func.count(SyncRun.id))) == 0
+    assert provider.calls == []
+
+
+def test_stop_aware_sync_preserves_callers_transaction(sync_context) -> None:
+    factory, settings = sync_context
+    with factory() as session:
+        session.begin()
+        with pytest.raises(RuntimeError, match="STOP_AWARE_SYNC_REQUIRES_NEW_SESSION"):
+            FeishuHospitalSyncService(session, _provider([]), settings=settings).sync(
+                stop_requested=lambda: False
+            )
+        assert session.in_transaction()
+
+
+def test_stop_during_running_commit_finishes_sync_and_audit(sync_context) -> None:
+    import threading
+
+    from sqlalchemy import event
+
+    from app.db.models import AuditLog
+
+    factory, settings = sync_context
+    stopping = threading.Event()
+    provider = _provider([_record(1), _record(2)], page_size=1)
+    with factory() as session:
+        event.listen(session, "before_commit", lambda _session: stopping.set(), once=True)
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync(
+            stop_requested=stopping.is_set
+        )
+        assert result.status == SyncRunStatus.SUCCEEDED and result.records_created == 2
+        assert len(provider.calls) == 2
+        assert session.scalar(select(func.count(AuditLog.id))) == 1
+        session.rollback()
+        assert FeishuHospitalSyncService(session, provider, settings=settings).sync(
+            stop_requested=stopping.is_set
+        ) is None
+
+
 def test_repeated_sync_is_idempotent_and_rename_does_not_duplicate(sync_context) -> None:
     session_factory, settings = sync_context
     first_provider = _provider([_record(1, name="脱敏医院旧名")])

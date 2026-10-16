@@ -487,6 +487,8 @@ class SchemaTransition:
         try:
             high.assert_valid()
             engine._assert_operation_lock()
+            if hasattr(native, 'bind_stop_lock'):
+                native.bind_stop_lock(high)
             if native.identity(native.service("app-mysql")) != spec["database"]:
                 fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
             # Immutable input files remain fenced at every continuation.
@@ -590,7 +592,7 @@ class SchemaTransition:
                     high,
                     "stop-writers",
                     baseline["writers"],
-                    lambda: native.stop_writers(baseline),
+                    lambda: native.stop_writers(baseline, parent_lock=high),
                     lambda: native.confirm_stopped(baseline),
                 )
                 native.confirm_stopped(baseline)
@@ -634,6 +636,7 @@ class SchemaTransition:
                 phase = "MIGRATION_CONFIRMED"
             if phase == "MIGRATION_CONFIRMED":
                 native.confirm_migration()
+                native.confirm_stopped(context["schema_source_baseline"])
                 native.assert_data(context["schema_data_baseline"])
                 engine._bind_target(context)
                 result = _outcome(engine.adapter.validate_deployment(plan, "before"))
@@ -753,3 +756,6 @@ class SchemaTransition:
                 else "SCHEMA_TRANSITION_UNVERIFIED",
             )
             return engine._result(context)
+        finally:
+            if hasattr(native, 'close_stop_recorder'):
+                native.close_stop_recorder()

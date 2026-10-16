@@ -5,13 +5,20 @@ only authority. Secret expansion is confined to the exact database container.
 """
 
 from __future__ import annotations
+
 import hashlib
+import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
 from .core import (
     ReleaseError,
@@ -27,10 +34,152 @@ SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
 WRITERS = ("api", "sync-worker", "revoke-worker", "proxmox-refresh-worker")
 DATA = ("app-mysql", "gateway-db", "guac-db", "guacd")
+LEGACY_SOURCE = "a60e446f5d46bad32cf2c326b1da2c3d42fab8c6"
+LEGACY_API_IMAGE = "sha256:54492cd6d30583925d3170004602d73ab2e727255ee82edd4a1e358acc9a8257"
+LEGACY_COMMANDS = {
+    "sync-worker": ["python", "-m", "app.tasks.feishu_sync_scheduler"],
+    "revoke-worker": ["remote-ops-guacamole-revoke-worker"],
+}
 
 
 def fail(code):
     raise ReleaseError(code)
+
+
+def _stop_stdout_matches(raw, cid):
+    # Docker 29 writes this fixed CLI deprecation message to stdout. Retain
+    # the original bytes and admit only its exact form plus the full CID.
+    return raw in (
+        (cid + "\n").encode(),
+        ("Flag --time has been deprecated, use --timeout instead\n" + cid + "\n").encode(),
+    )
+
+
+class _DockerUnixConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect("/var/run/docker.sock")
+
+
+class _StopEventRecorder:
+    """Persist live, project-filtered native events before issuing a stop."""
+
+    ACTIONS = (
+        "kill",
+        "die",
+        "stop",
+        "start",
+        "restart",
+        "oom",
+        "pause",
+        "unpause",
+        "destroy",
+    )
+
+    def __init__(self, directory, project, operation_id):
+        self.connection = _DockerUnixConnection("docker", timeout=5)
+        filters = json.dumps(
+            {
+                "label": ["com.docker.compose.project=" + project],
+                "event": list(self.ACTIONS),
+            },
+            separators=(",", ":"),
+        )
+        self.connection.request(
+            "GET", "/v1.52/events?" + urlencode({"filters": filters})
+        )
+        self.response = self.connection.getresponse()
+        if self.response.status != 200:
+            self.connection.close()
+            fail("SCHEMA_STOP_EVENT_SUBSCRIPTION_UNCONFIRMED")
+        self.connection.sock.settimeout(None)
+        self.directory = directory
+        self.path = directory / ("stop-events-" + str(uuid.uuid4()) + ".jsonl")
+        fd = os.open(
+            self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        self.stream = os.fdopen(fd, "wb", buffering=0)
+        self.items = []
+        self.error = None
+        self.closing = False
+        self.lock = threading.Lock()
+        self.ready = {
+            "operation_id": operation_id,
+            "project": project,
+            "http_status": 200,
+            "ready_at_ns": time.time_ns(),
+            "event_path": str(self.path),
+        }
+        atomic_write(
+            self.path.with_suffix(".ready.json"),
+            canonical_bytes(self.ready),
+            replace=False,
+        )
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        try:
+            while True:
+                raw = self.response.readline(65537)
+                if not raw:
+                    break
+                if len(raw) > 65536:
+                    raise ValueError()
+                value = json.loads(raw)
+                actor = value.get("Actor") or {}
+                attrs = actor.get("Attributes") or {}
+                item = {
+                    "id": actor.get("ID"),
+                    "action": value.get("Action"),
+                    "time_ns": value.get("timeNano"),
+                    "role": attrs.get("com.docker.compose.service"),
+                    "signal": attrs.get("signal"),
+                    "exit_code": attrs.get("exitCode"),
+                }
+                if (
+                    not re.fullmatch("[0-9a-f]{64}", item["id"] or "")
+                    or item["action"] not in self.ACTIONS
+                    or type(item["time_ns"]) is not int
+                ):
+                    raise ValueError()
+                with self.lock:
+                    if len(self.items) >= 4096:
+                        raise ValueError()
+                    self.stream.write(canonical_bytes(item))
+                    os.fsync(self.stream.fileno())
+                    self.items.append(item)
+            if not self.closing:
+                self.error = "STREAM_ENDED"
+        except Exception:
+            if not self.closing:
+                self.error = "STREAM_FAILED"
+
+    def snapshot(self):
+        if self.error:
+            fail("SCHEMA_STOP_EVENT_COVERAGE_UNKNOWN")
+        with self.lock:
+            return list(self.items)
+
+    def wait_stopped(self, cid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            events = self.snapshot()
+            if {x["action"] for x in events if x["id"] == cid} >= {"stop", "die"}:
+                return events
+            time.sleep(0.05)
+        fail("SCHEMA_STOP_NATIVE_EVENTS_INCOMPLETE")
+
+    def close(self):
+        self.closing = True
+        try:
+            self.connection.sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+        self.connection.close()
+        self.thread.join(3)
+        self.stream.close()
 
 
 class NativeSchemaTransition:
@@ -40,6 +189,7 @@ class NativeSchemaTransition:
         self.directory = Path(directory)
         self.docker = docker
         self.runner = runner or subprocess.run
+        self.stop_events = None
         self.directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.directory.chmod(0o700)
         self.values = parse_env(
@@ -165,12 +315,14 @@ class NativeSchemaTransition:
     def assert_no_activity(self):
         queries = [
             "SELECT COUNT(*) FROM workspace_lease_slots",
+            "SELECT COUNT(*) FROM workspace_leases WHERE status IS NULL OR BINARY status NOT IN ('RELEASED','EXPIRED','FORCE_RELEASED')",
             "SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL",
-            "SELECT COUNT(*) FROM guacamole_launch_intents WHERE BINARY status IN ('PENDING','CONNECTED')",
-            "SELECT COUNT(*) FROM guacamole_launch_claims WHERE BINARY state IN ('COMMITTED','CONSUMED')",
-            "SELECT COUNT(*) FROM sync_runs WHERE BINARY status='RUNNING'",
-            "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE BINARY status IN ('READY','IN_FLIGHT','RETRYABLE')",
-            "SELECT COUNT(*) FROM file_transfer_outbox WHERE BINARY status IN ('READY','IN_FLIGHT','RETRYABLE')",
+            "SELECT COUNT(*) FROM guacamole_launch_intents WHERE status IS NULL OR BINARY status NOT IN ('FAILED','EXPIRED')",
+            "SELECT COUNT(*) FROM guacamole_launch_claims WHERE state IS NULL OR BINARY state IN ('COMMITTED','CONSUMED') OR (BINARY state='AUTHORIZED' AND (claim_expires_at IS NULL OR claim_expires_at>UTC_TIMESTAMP(6))) OR BINARY state NOT IN ('AUTHORIZED','COMMITTED','CONSUMED','CANCELLED')",
+            "SELECT COUNT(*) FROM sync_runs WHERE status IS NULL OR BINARY status NOT IN ('SUCCEEDED','PARTIAL','SOURCE_UNAVAILABLE','FAILED')",
+            "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status IS NULL OR BINARY status<>'SUCCEEDED'",
+            "SELECT COUNT(*) FROM file_transfer_records WHERE status IS NULL OR BINARY status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+            "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         # Schema-specific queue names/columns are fixed in this source, never supplied by a caller.
@@ -238,6 +390,9 @@ class NativeSchemaTransition:
             "schema": self.schema(),
             "data": self.data_digest(),
             "data_objects": {role: self.identity(self.service(role)) for role in DATA},
+            "data_lifetimes": {
+                role: self._stop_state(self.service(role)) for role in DATA
+            },
             "writers": {role: self.identity(self.service(role)) for role in WRITERS},
         }
 
@@ -270,29 +425,447 @@ class NativeSchemaTransition:
                 ):
                     fail("SCHEMA_UNPLANNED_DATABASE_WRITER")
 
-    def stop_writers(self, baseline):
-        for role in WRITERS:
-            row = self.service(role)
+    @staticmethod
+    def _stop_state(row):
+        return {
+            "identity": NativeSchemaTransition.identity(row),
+            "started_at": row["State"].get("StartedAt"),
+            "restart_count": row.get("RestartCount"),
+            "pid": row["State"].get("Pid"),
+            "running": row["State"].get("Running"),
+            "entrypoint": row["Config"].get("Entrypoint"),
+            "cmd": row["Config"].get("Cmd"),
+            "stop_signal": row["Config"].get("StopSignal"),
+            "stop_timeout": row["Config"].get("StopTimeout"),
+        }
+
+    def _legacy_stop_policy(self):
+        if self.spec["source"]["source_commit"] != LEGACY_SOURCE:
+            return None
+        path = self.directory.parents[2] / "legacy-worker-stop-approval.json"
+        if not path.exists():
+            return None
+        raw = read_ordinary(path, private=True)
+        policy = json.loads(raw)
+        if (
+            policy.get("version") != 1
+            or policy.get("approved_by") != "PM"
+            or policy.get("contract") != "A60_CONTROLLED_NON_GRACEFUL_QUIESCENCE_V1"
+            or policy.get("source_commit") != LEGACY_SOURCE
+            or policy.get("source_root") != self.spec["source"]["root"]
+            or policy.get("environment") != self.plan.environment
+            or policy.get("project") != self.plan.project
+            or policy.get("api_image_id") != self.spec["source"]["image_id"]
+            or policy.get("api_image_id") != LEGACY_API_IMAGE
+            or set(policy.get("roles", {})) != set(LEGACY_COMMANDS)
+        ):
+            fail("SCHEMA_LEGACY_STOP_APPROVAL_INVALID")
+        for role, cmd in LEGACY_COMMANDS.items():
+            item = policy["roles"][role]
+            if (
+                item.get("cmd") != cmd
+                or item.get("stop_signal") not in (None, "")
+                or item.get("entrypoint") != ["/usr/local/bin/remote-ops-app-entrypoint"]
+                or item.get("python_executable") != "/usr/local/bin/python3.12"
+            ):
+                fail("SCHEMA_LEGACY_STOP_APPROVAL_INVALID")
+        return {"path": str(path), "sha256": sha256(raw), "scope": policy}
+
+    def _assert_disable_proof(self):
+        value = read_private_json(self.directory / "control-native-disable.json")
+        if (
+            value.get("operation_id") != self.plan.operation_id
+            or value.get("action") != "disable"
+            or value.get("plan_sha256") != sha256(canonical_bytes(self.plan.as_dict()))
+            or value.get("status") != "PASS"
+            or value.get("code") != "DISABLE_DRAIN_CONFIRMED"
+            or value.get("fields", {}).get("RESULT") != "PASS"
+        ):
+            fail("SCHEMA_STOP_DISABLE_PROOF_INVALID")
+        worker = self.service("proxmox-refresh-worker")
+        if worker["State"]["Running"] or worker["State"].get("ExitCode") != 0:
+            fail("SCHEMA_STOP_DISABLE_PROOF_INVALID")
+        if (
+            self.sql(
+                "SELECT enabled,(pending_instance_id IS NULL AND pending_generation IS NULL AND pending_owner_hash IS NULL AND pending_binding_revision IS NULL AND pending_binding_hash IS NULL AND pending_deadline IS NULL) FROM proxmox_refresh_control WHERE id=1;"
+            ).strip()
+            != b"0\t1"
+        ):
+            fail("SCHEMA_STOP_ADMISSION_OR_INFLIGHT_UNKNOWN")
+        return sha256(canonical_bytes(value))
+
+    def _start_stop_recorder(self):
+        if self.stop_events is None:
+            self.stop_events = _StopEventRecorder(
+                self.directory, self.plan.project, self.plan.operation_id
+            )
+        return self.stop_events
+
+    def close_stop_recorder(self):
+        if self.stop_events is not None:
+            self.stop_events.close()
+            self.stop_events = None
+
+    def bind_stop_lock(self, lock):
+        lock.assert_valid()
+        self.stop_parent_lock = lock
+
+    def _daemon_force_proof(self, cid, start_ns, end_ns):
+        result = self.runner(
+            [
+                "journalctl",
+                "-u",
+                "docker.service",
+                "--since",
+                "@" + str(start_ns // 10**9 - 1),
+                "--until",
+                "@" + str(end_ns // 10**9 + 1),
+                "-o",
+                "json",
+                "--no-pager",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+        if result.returncode or len(result.stdout) > 8 * 1024 * 1024:
+            fail("SCHEMA_STOP_DAEMON_PROOF_MISSING")
+        records = []
+        for line in result.stdout.decode().splitlines():
+            item = json.loads(line)
+            message = item.get("MESSAGE", "")
+            stamp = int(item.get("__REALTIME_TIMESTAMP", "0")) * 1000
+            if (
+                cid in message
+                and "failed to exit within 1m0s of signal 15" in message
+                and "force" in message
+                and start_ns <= stamp <= end_ns
+            ):
+                records.append(
+                    {"time_ns": stamp, "message_sha256": sha256(message.encode())}
+                )
+        if len(records) != 1:
+            fail("SCHEMA_STOP_DAEMON_PROOF_MISSING")
+        return records[0]
+
+    def stop_writers(self, baseline, *, parent_lock=None):
+        if parent_lock is None:
+            fail("SCHEMA_STOP_PARENT_LOCK_REQUIRED")
+        parent_lock.assert_valid()
+        self.bind_stop_lock(parent_lock)
+        if (self.directory / "writer-stop-intent.json").exists():
+            return self.confirm_stopped(baseline)
+        self.assert_writer_inventory()
+        self.assert_objects(baseline)
+        disable = self._assert_disable_proof()
+        policy = self._legacy_stop_policy()
+        rows = {role: self.service(role) for role in WRITERS}
+        for role, row in rows.items():
             if self.identity(row) != baseline["writers"][role]:
                 fail("SCHEMA_WRITER_IDENTITY_CHANGED")
-            if row["State"]["Running"]:
-                self.run(["stop", "--time", "60", row["Id"]], timeout=75)
+            if role != "proxmox-refresh-worker" and (
+                not row["State"]["Running"] or row["State"].get("OOMKilled")
+            ):
+                fail("SCHEMA_WRITER_STOP_PRESTATE_INVALID")
+            if policy and role in LEGACY_COMMANDS:
+                item = policy["scope"]["roles"][role]
+                image = self.inspect(row["Image"])
+                exe = (
+                    self.run(["exec", row["Id"], "readlink", "/proc/1/exe"])
+                    .decode()
+                    .strip()
+                )
+                if (
+                    row["Image"] != policy["scope"]["api_image_id"]
+                    or row["Config"].get("Cmd") != item["cmd"]
+                    or row["Config"].get("Entrypoint") != item["entrypoint"]
+                    or row["Config"].get("StopSignal") not in (None, "")
+                    or exe != item["python_executable"]
+                    or image["Config"].get("Entrypoint") != item["entrypoint"]
+                    or image["Config"]
+                    .get("Labels", {})
+                    .get("org.opencontainers.image.revision")
+                    != LEGACY_SOURCE
+                ):
+                    fail("SCHEMA_LEGACY_STOP_SOURCE_MISMATCH")
+        recorder = self._start_stop_recorder()
+        intent = {
+            "version": 1,
+            "operation_id": self.plan.operation_id,
+            "plan_sha256": sha256(canonical_bytes(self.plan.as_dict())),
+            "database": self.spec["database"],
+            "source": self.spec["source"],
+            "legacy_policy": policy,
+            "disable_proof_sha256": disable,
+            "high_lock_path": str(parent_lock.path),
+            "writer_states": {
+                role: self._stop_state(row) for role, row in rows.items()
+            },
+            "stop_parameters": {"seconds": 60, "default_signal": 15},
+            "event_ready": recorder.ready,
+        }
+        atomic_write(
+            self.directory / "writer-stop-intent.json",
+            canonical_bytes(intent),
+            replace=False,
+        )
+        for role, row in rows.items():
+            parent_lock.assert_valid()
+            if not row["State"]["Running"]:
+                continue
+            if self._stop_state(self.service(role)) != intent["writer_states"][role]:
+                fail("SCHEMA_WRITER_IDENTITY_CHANGED")
+            invocation = {
+                "operation_id": self.plan.operation_id,
+                "role": role,
+                "intent_sha256": sha256(canonical_bytes(intent)),
+                "argv": [self.docker, "stop", "--time", "60", row["Id"]],
+                "issued_at_ns": time.time_ns(),
+            }
+            atomic_write(
+                self.directory / ("stop-" + role + "-issued.json"),
+                canonical_bytes(invocation),
+                replace=False,
+            )
+            before = time.monotonic_ns()
+            try:
+                result = self.runner(
+                    invocation["argv"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=75,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                fail("SCHEMA_WRITER_STOP_NATIVE_UNKNOWN")
+            atomic_write(
+                self.directory / ("stop-" + role + "-stdout.private"),
+                result.stdout,
+                replace=False,
+            )
+            atomic_write(
+                self.directory / ("stop-" + role + "-stderr.private"),
+                result.stderr,
+                replace=False,
+            )
+            end = time.time_ns()
+            events = recorder.wait_stopped(row["Id"])
+            post = self.service(role)
+            record = {
+                "invocation": invocation,
+                "native_exit": result.returncode,
+                "stdout_sha256": sha256(result.stdout),
+                "stdout_matches_cid": _stop_stdout_matches(result.stdout, row["Id"]),
+                "elapsed_ns": time.monotonic_ns() - before,
+                "ended_at_ns": end,
+                "post_state": self._stop_state(post),
+                "exit_code": post["State"].get("ExitCode"),
+                "oom": post["State"].get("OOMKilled"),
+                "events": [e for e in events if e["id"] == row["Id"]],
+                "event_path": str(recorder.path),
+                "kind": "NATIVE_EXIT_ZERO",
+            }
+            if record["exit_code"] == 137:
+                if not policy or role not in LEGACY_COMMANDS:
+                    fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
+                record["force_proof"] = self._daemon_force_proof(
+                    row["Id"], invocation["issued_at_ns"], end
+                )
+                record["kind"] = "A60_CONTROLLED_NON_GRACEFUL_TERMINATED"
+            atomic_write(
+                self.directory / ("stop-" + role + "-result.json"),
+                canonical_bytes(record),
+                replace=False,
+            )
         return self.confirm_stopped(baseline)
 
     def confirm_stopped(self, baseline):
+        lock = getattr(self, "stop_parent_lock", None)
+        if lock is None:
+            fail("SCHEMA_STOP_PARENT_LOCK_REQUIRED")
+        lock.assert_valid()
+        self._start_stop_recorder()
+        intent = read_private_json(self.directory / "writer-stop-intent.json")
+        if (
+            intent.get("operation_id") != self.plan.operation_id
+            or intent.get("plan_sha256") != sha256(canonical_bytes(self.plan.as_dict()))
+            or intent.get("database") != self.spec["database"]
+            or intent.get("disable_proof_sha256") != self._assert_disable_proof()
+            or intent.get("high_lock_path") != str(lock.path)
+        ):
+            fail("SCHEMA_STOP_INTENT_CHANGED")
+        policy = self._legacy_stop_policy()
+        if policy != intent.get("legacy_policy"):
+            fail("SCHEMA_LEGACY_STOP_APPROVAL_CHANGED")
+        if policy and self.stop_events.ready != intent.get("event_ready"):
+            # A new observer cannot establish what happened while the original
+            # process was absent. Confirmation remains read-only; never restop.
+            fail("SCHEMA_STOP_EVENT_COVERAGE_GAP")
+        ready = intent.get("event_ready", {})
+        event_path = Path(ready.get("event_path", ""))
+        if (
+            event_path.parent != self.directory
+            or not re.fullmatch(r"stop-events-[0-9a-f-]{36}\.jsonl", event_path.name)
+            or ready.get("operation_id") != self.plan.operation_id
+            or ready.get("project") != self.plan.project
+            or ready.get("http_status") != 200
+            or read_private_json(event_path.with_suffix(".ready.json")) != ready
+        ):
+            fail("SCHEMA_STOP_EVENT_ORIGIN_INVALID")
+        persisted_events = [
+            json.loads(line)
+            for line in read_ordinary(event_path, private=True).splitlines() if line
+        ]
+        self.assert_writer_inventory()
+        self.assert_objects(baseline)
         for role in WRITERS:
             row = self.service(role)
+            initial = intent["writer_states"][role]
             if (
                 self.identity(row) != baseline["writers"][role]
                 or row["State"]["Running"]
-                or row["State"].get("ExitCode") != 0
+                or row["State"].get("Pid") != 0
+                or row["State"].get("Status") != "exited"
+                or row["State"].get("OOMKilled") is not False
+                or row["State"].get("StartedAt") != initial["started_at"]
+                or row.get("RestartCount") != initial["restart_count"]
             ):
                 fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
+            if not initial["running"]:
+                if role != "proxmox-refresh-worker" or row["State"]["ExitCode"] != 0:
+                    fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
+                continue
+            result = read_private_json(
+                self.directory / ("stop-" + role + "-result.json")
+            )
+            invocation = read_private_json(
+                self.directory / ("stop-" + role + "-issued.json")
+            )
+            if (
+                result.get("invocation") != invocation
+                or invocation.get("intent_sha256") != sha256(canonical_bytes(intent))
+                or invocation.get("operation_id") != self.plan.operation_id
+                or invocation.get("role") != role
+                or invocation.get("argv")
+                != [self.docker, "stop", "--time", "60", row["Id"]]
+                or result.get("native_exit") != 0
+                or not _stop_stdout_matches(
+                    read_ordinary(
+                        self.directory / ("stop-" + role + "-stdout.private"),
+                        private=True,
+                    ), row["Id"]
+                )
+                or result.get("stdout_sha256")
+                != sha256(
+                    read_ordinary(
+                        self.directory / ("stop-" + role + "-stdout.private"),
+                        private=True,
+                    )
+                )
+                or result.get("post_state") != self._stop_state(row)
+                or result.get("exit_code") != row["State"]["ExitCode"]
+            ):
+                fail("SCHEMA_WRITER_STOP_NATIVE_PROOF_INVALID")
+            events = result.get("events", [])
+            if (
+                result.get("event_path") != str(event_path)
+                or events != [x for x in persisted_events if x.get("id") == row["Id"]]
+                or not ready["ready_at_ns"] <= invocation["issued_at_ns"]
+            ):
+                fail("SCHEMA_STOP_EVENT_ORIGIN_INVALID")
+            actions = [x["action"] for x in events]
+            kills = [
+                (int(x["signal"]), x["time_ns"])
+                for x in events
+                if x["action"] == "kill"
+            ]
+            dies = [x for x in events if x["action"] == "die"]
+            expected_kills = [15, 9] if row["State"]["ExitCode"] == 137 else [15]
+            if (
+                any(
+                    x.get("id") != row["Id"]
+                    or not invocation["issued_at_ns"]
+                    <= x.get("time_ns", 0)
+                    <= result["ended_at_ns"] + 10**9
+                    for x in events
+                )
+                or [x[0] for x in kills] != expected_kills
+                or len(dies) != 1
+                or int(dies[0]["exit_code"]) != row["State"]["ExitCode"]
+                or actions.count("stop") != 1
+                or any(
+                    x in actions
+                    for x in ["start", "restart", "oom", "pause", "unpause", "destroy"]
+                )
+            ):
+                fail("SCHEMA_WRITER_STOP_NATIVE_EVENTS_INVALID")
+            if row["State"]["ExitCode"] == 137:
+                if (
+                    not policy
+                    or role not in LEGACY_COMMANDS
+                    or result.get("kind") != "A60_CONTROLLED_NON_GRACEFUL_TERMINATED"
+                    or not result.get("force_proof")
+                    or result["force_proof"] != self._daemon_force_proof(
+                        row["Id"], invocation["issued_at_ns"], result["ended_at_ns"]
+                    )
+                    or result["elapsed_ns"] < 59 * 10**9
+                    or kills[1][1] - kills[0][1] < 59 * 10**9
+                ):
+                    fail("SCHEMA_LEGACY_STOP_PROOF_INVALID")
+            elif row["State"]["ExitCode"] != 0:
+                fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
+        if self.stop_events is not None:
+            for event in persisted_events + self.stop_events.snapshot():
+                if event["action"] in [
+                    "start",
+                    "restart",
+                    "unpause",
+                    "pause",
+                    "destroy",
+                ] and (
+                    event["role"] in (*WRITERS, *DATA)
+                    or event["role"]
+                    not in (
+                        *DATA,
+                        "frontend",
+                        "gateway",
+                        "gateway-worker",
+                        "guacamole",
+                        "app-migrate",
+                    )
+                ):
+                    fail("SCHEMA_WRITER_RESTART_OR_FOREIGN_EFFECT")
         self.assert_no_activity()
-        return {
+        user = self.values["APP_MYSQL_USER"].replace("'", "''")
+        if (
+            self.sql(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER='"
+                + user
+                + "' AND ID<>CONNECTION_ID();"
+            ).strip()
+            != b"0"
+        ):
+            fail("SCHEMA_WRITER_CONNECTION_REMAINS")
+        receipt = {
             "writers_stopped": True,
             "identities_sha256": sha256(canonical_bytes(baseline["writers"])),
+            "operation_id": self.plan.operation_id,
+            "intent_sha256": sha256(canonical_bytes(intent)),
+            "contract": "POST_TERMINATION_QUIESCENCE_NOT_CONTINUOUS_IDLE",
+            "legacy_non_graceful_roles": [
+                role
+                for role in LEGACY_COMMANDS
+                if self.service(role)["State"]["ExitCode"] == 137
+            ],
         }
+        path = self.directory / 'writer-quiescence-result.json'
+        if receipt['legacy_non_graceful_roles']:
+            receipt['post_termination_data'] = self.data_digest()
+        if path.exists():
+            if read_private_json(path) != receipt:
+                fail('SCHEMA_QUIESCENCE_EPOCH_CHANGED')
+        else:
+            atomic_write(path, canonical_bytes(receipt), replace=False)
+        return receipt
 
     def backup(self):
         path = self.directory / "backend.sql"
@@ -472,6 +1045,10 @@ class NativeSchemaTransition:
             row = self.service(role)
             if self.identity(row) != identity or row["State"]["Running"] is not True:
                 fail("SCHEMA_DATA_IDENTITY_CHANGED")
+            if role in baseline.get("data_lifetimes", {}) and (
+                self._stop_state(row) != baseline["data_lifetimes"][role]
+            ):
+                fail("SCHEMA_DATA_RESTARTED_OR_CHANGED")
 
     def stage_off_worker(self):
         root = Path(self.plan.version_root)
