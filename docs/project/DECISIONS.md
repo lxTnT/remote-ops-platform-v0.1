@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-17 FE-013C2租约闭环最小修复与新候选
+
+真实NO_FILE租约在全局传输开启时错误prepare(NULL)，默认reuse也错误要求目录；仅对实际持久冻结双方向false/目录NULL证明目录不需要，有目录/未知元数据/其它复用门禁保持。直接v1闭环测试另确认用户disconnect原子取消claim后真实既有session终态被拒；同批最小修复保持取消与新连接拒绝，仅在原认证/canonical event、持久断开请求/同reference revoke、锁定session及完整匹配v1 CONNECT成功receipt共同证明下接受该session终态。不恢复claim/intent、不为新session或任意CANCELLED开放，不改authorize/commit/CONNECT/TTL/key及RELEASING当前代次revoke围栏。
+
+固定50909f1已独立双轴PASS，原受审host修正与实际3ab/rc.3部署、Java9/ACTIVE/登记、安全收尾结果分列接受；运行业务修复必须进入v0.12.0-rc.4新clean主线SOURCE/完整同源八镜像JAR，不能外置host热改。Backend25不重DDL、原登记/catalog9复用、首503历史保留。RDP证书链及Windows最小权限事实未定，不随源码通过授例外。权威为[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)与[接收摘要](../reports/FE-013-C2-rc3接收与rc4修复源码接收-20261017.md)，不混入T2或C3。
+
 ## 2026-10-16 C2旧源停止适配与恢复接收
 
 原a60两个Python PID1 worker无TERM退出handler，真实daemon等待60秒后137/nonOOM；不视为graceful。5078受审外置controller修复有效健康/Compose探针单次解码，同b289 DDL前恢复原源/ON已独立接收8b3d57f0，原8自然新成功，旧源码/材料/失败不改。

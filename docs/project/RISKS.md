@@ -1,5 +1,9 @@
 # 项目风险登记册
 
+## 2026-10-17 C2真实连接剩余边界
+
+rc.3部署/原ON-CAS/原8自然SUCCESS、25df配置/Java9/ACTIVE/正常登记与安全收尾已独立接受，不再列为待执行。NO_FILE真实首租约503、lease/slot0，申请/reuse及限定v1终态修复50909f1已SOURCE双轴PASS，但须新[rc.4](../releases/v0.12.0-rc.4.md)物料正常部署后实际复验；不热改旧业务镜像、不反写first-outcome。唯一目标X.224严格TLS不受信任，Windows最小权限及合法CA来源未知，ADR-0046/D-054精确测试例外未激活；不得从共享账号或旧8批准推定。新环境已DISABLED/实例MAINTENANCE，旧8/四DATA/Backend25/DBON保持。真实RDP/页面/正常收尾、最终Git/VM/知识库同步仍待；RELEASING消费者测试不签完整force生产者链。详见[接收摘要](../reports/FE-013-C2-rc3接收与rc4修复源码接收-20261017.md)。以下旧日期风险保历史。
+
 ## 2026-10-16 FE-013C2当前边界
 
 源码29fe累计Spec/Standards通过，不代表候选或现场验收。实际新材料/24→25控制迁移/影子9与ACTIVE/精确登记和RDP仍PENDING；VM私有输入READY，普通OPERATOR合法登录仍需绑定。strict/NLA默认，目标测试证书例外必须证明精确权限与环境，不能从共享账号或旧8批准推定。外部失配/未知效果按[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)只停受影响步骤；当前旧业务及数据不反标，历史19D等边界保持。

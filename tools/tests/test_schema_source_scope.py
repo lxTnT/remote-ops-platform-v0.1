@@ -142,3 +142,34 @@ def test_exact_approved_projection_reaches_only_recorder_boundary(producer):
     with pytest.raises(ReleaseError, match="TEST_APPROVED_RECORDER_BOUNDARY"):
         n.stop_writers(baseline, parent_lock=SimpleNamespace(assert_valid=lambda: None))
     assert actions == {"recorder": 1, "stop": 0}
+
+
+@pytest.mark.parametrize("mutation", [None, "old_root", "wrong_env", "overlay", "old_image", "stopped"])
+def test_actual_target_role_reader_requires_exact_desired_scope(producer, mutation):
+    from dataclasses import replace
+
+    n, rows, actions = producer
+    root = Path(n.spec["source"]["root"])
+    n.spec["target"] = dict(n.spec["source"])
+    n.plan = replace(n.plan, version_root=str(root), services=tuple(LEGACY_COMMANDS))
+    (root / "offline-images").mkdir()
+    atomic_write(root / "offline-images/MANIFEST.json", canonical_bytes([
+        {"image": LEGACY_API_IMAGE, "image_id": LEGACY_API_IMAGE}
+    ]))
+    row = rows["sync-worker"]
+    if mutation == "old_root":
+        row["Config"]["Labels"]["com.docker.compose.project.working_dir"] = "/old"
+    if mutation == "wrong_env":
+        row["Config"]["Env"].append("APP_DATABASE_HOST=other-db")
+    if mutation == "overlay":
+        row["Mounts"] = [{"Type": "bind", "Source": "/foreign", "Destination": "/app/app", "RW": False}]
+    if mutation == "old_image":
+        row["Image"] = "sha256:" + "f" * 64
+    if mutation == "stopped":
+        row["State"]["Running"] = False
+    if mutation is None:
+        assert n.confirm_target_roles(True) == {"target_roles_verified": True}
+    else:
+        with pytest.raises(ReleaseError):
+            n.confirm_target_roles(True)
+    assert actions == {"recorder": 0, "stop": 0}

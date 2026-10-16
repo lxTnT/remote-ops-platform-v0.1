@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import uuid
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -581,7 +582,8 @@ class ActionAdapter(Protocol):
     ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def up(
-        self, services: Sequence[str], *, root: Path, project: str
+        self, services: Sequence[str], *, root: Path, project: str,
+        force_recreate: bool = False,
     ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
@@ -697,7 +699,8 @@ class FakeActionAdapter(FakeControlAdapter):
         self.calls.append("admission")
         return self.admission
 
-    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False) -> ActionOutcome:
         self.calls.append("up")
         self.service_argv = [
             "docker",
@@ -715,6 +718,7 @@ class FakeActionAdapter(FakeControlAdapter):
             "never",
             "--no-build",
             "--no-deps",
+            *(["--force-recreate"] if force_recreate else []),
             *services,
         ]
         if self.fail_unknown_on_service:
@@ -761,12 +765,14 @@ class SubprocessActionAdapter:
         docker: str = "docker",
         host_path: Sequence[str] | None = None,
         scoped_on_observer: Callable[[Any], ControlObservation | None] | None = None,
+        host_runtime_descriptor: Path | None = None,
     ):
         self.root = Path(root).resolve()
         self.project = project
         self.control_script = Path(control_script).resolve()
         self.docker = docker
         self.scoped_on_observer = scoped_on_observer
+        self.host_runtime_descriptor = host_runtime_descriptor
         self.host_path = tuple(
             host_path
             or (
@@ -788,8 +794,32 @@ class SubprocessActionAdapter:
         }
 
     def _control_argv(self, action: str, reason: str) -> list[str]:
+        binding = getattr(self, "native_controller_binding", None)
+        if binding is not None:
+            from .source_material import verify_native_controller_binding, trusted_system_bash
+            descriptor = verify_native_controller_binding(binding)
+            script = Path(descriptor["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+            return [trusted_system_bash()["path"], str(script), "--controller-binding", str(binding), action] + (
+                [] if action in {"status", "observation"} else ["--reason", reason]
+            )
         return ([str(self.control_script), action] if action in {'status', 'observation'}
                 else [str(self.control_script), action, '--reason', reason])
+
+    def native_execution_identity(self):
+        from .source_material import trusted_system_bash
+        interpreter = trusted_system_bash() if getattr(self, "native_controller_binding", None) else None
+        host_runtime = None
+        if self.host_runtime_descriptor is not None:
+            from .application import _trusted_directory
+            path = Path(self.host_runtime_descriptor)
+            _trusted_directory(path.parent)
+            for item in self.host_path:
+                _trusted_directory(Path(item))
+            host_raw = read_ordinary(path, private=True)
+            if json.loads(host_raw).get("path") != list(self.host_path):
+                _raise("HOST_RUNTIME_DESCRIPTOR_INVALID")
+            host_runtime = {"path": str(path), "sha256": sha256(host_raw), "identity": file_identity(path.lstat())}
+        return {"interpreter": interpreter, "host_runtime": host_runtime, "host_path": list(self.host_path)}
 
     def _control(
         self,
@@ -808,29 +838,118 @@ class SubprocessActionAdapter:
             argv.extend(["--parent-journal", str(journal_path)])
             pass_fds = (parent_lock.fd,)
         self.last_argv = argv
+        execution_identity = self.native_execution_identity()
+        interpreter, host_runtime = execution_identity["interpreter"], execution_identity["host_runtime"]
+        if getattr(self, "native_controller_binding", None) is not None:
+            from .source_material import verify_native_controller_binding
+            if argv[:2] != [interpreter["path"], str(Path(verify_native_controller_binding(self.native_controller_binding)["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh")]:
+                _raise("NATIVE_BASH_IDENTITY_INVALID")
+        actual_script = argv[1] if interpreter else argv[0]
+        if getattr(self, "exec_continuation_context", None) is not None and self.exec_continuation_context["execution_identity"] != execution_identity:
+            _raise("EXEC_CONTINUATION_EXECUTOR_CHANGED")
+        capture = None
+        if action in {"enable", "disable"} and journal_path is not None:
+            from .application import _trusted_directory
+            _trusted_directory(journal_path.parent)
+            token = getattr(self, "native_capture_id", None) or str(uuid.uuid4())
+            if str(uuid.UUID(token)) != token:
+                _raise("CONTROL_CAPTURE_ID_INVALID")
+            capture_parent = journal_path.parent / journal_path.stem
+            for directory in (capture_parent, capture_parent / "native-control-captures"):
+                directory.mkdir(mode=0o700, exist_ok=True)
+                _trusted_directory(directory)
+            capture = capture_parent / "native-control-captures" / token
+            execution = getattr(self, "exec_continuation_context", None)
+            if execution is not None:
+                if action != "enable" or not capture.is_dir():
+                    _raise("EXEC_CONTINUATION_CAPTURE_INVALID")
+                capture = capture / "exec-continuation" / "capture"
+            capture.mkdir(mode=0o700, exist_ok=False)
+            _trusted_directory(capture)
+            parent_raw = read_ordinary(journal_path, private=True)
+            parent = json.loads(parent_raw)
+            atomic_write(capture / "intent.json", canonical_bytes({
+                "argv": argv, "action": action, "root": str(self.root),
+                "actual_script": str(actual_script), "actual_script_sha256": sha256(read_ordinary(Path(actual_script).resolve())),
+                "interpreter": interpreter, "host_runtime": host_runtime,
+                "exec_continuation": execution,
+                "native_controller_binding": str(getattr(self, "native_controller_binding", "")),
+                "parent_journal": str(journal_path),
+                "parent_sha256": sha256(parent_raw),
+                "source_commit": parent.get("plan", {}).get("source_commit"),
+                "plan_sha256": sha256(canonical_bytes(parent.get("plan", {}))),
+                "phase": parent.get("schema_phase", parent.get("phase")),
+                "high_lock_path": str(parent_lock.path) if parent_lock else None,
+                "control_lock_path": str(DEFAULT_CONTROL_LOCK_PATH),
+                "parent_fd": parent_lock.fd if parent_lock else None,
+                "issued_at_ns": time.time_ns(),
+            }), replace=False)
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "env": self._env(),
             "check": False,
-            "text": True,
+            "text": False,
         }
         if os.name == "posix":
             kwargs["pass_fds"] = pass_fds
         try:
-            completed = subprocess.run(argv, **kwargs)
-        except OSError:
+            completed = subprocess.run(argv, timeout=240, **kwargs)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if capture is not None:
+                def raw(value):
+                    return value.encode() if isinstance(value, str) else value or b""
+                stdout, stderr = raw(getattr(exc, "stdout", None)), raw(getattr(exc, "stderr", None))
+                atomic_write(capture / "stdout.private", stdout, replace=False)
+                atomic_write(capture / "stderr.private", stderr, replace=False)
+                atomic_write(capture / "outcome.json", canonical_bytes({
+                    "status": "UNKNOWN", "code": "CONTROL_EXECUTION_UNKNOWN",
+                    "exit": None, "timeout": isinstance(exc, subprocess.TimeoutExpired),
+                    "exception": type(exc).__name__, "parent_journal": str(journal_path),
+                    "stdout_sha256": sha256(stdout), "stderr_sha256": sha256(stderr),
+                    "stdout_path": str(capture / "stdout.private"), "stderr_path": str(capture / "stderr.private"),
+                    "ended_at_ns": time.time_ns(), "interpreter": interpreter, "host_runtime": host_runtime,
+                    "exec_continuation": execution,
+                }), replace=False)
             return ActionOutcome("UNKNOWN", "CONTROL_EXECUTION_UNKNOWN")
+        def raw_bytes(value):
+            return value.encode() if isinstance(value, str) else value or b""
+        stdout, stderr = raw_bytes(completed.stdout), raw_bytes(completed.stderr)
         fields: dict[str, str] = {}
-        for line in (completed.stdout or "").splitlines():
+        malformed = False
+        try:
+            protocol = stdout.decode("utf-8", errors="strict")
+        except UnicodeError:
+            protocol, malformed = "", True
+        for line in protocol.splitlines():
+            if not line.strip():
+                continue
             key, separator, value = line.partition(":")
-            if separator:
-                fields[key.strip()] = value.strip()
+            key, value = key.strip(), value.strip()
+            if not separator or key in fields or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not value:
+                malformed = True
+            else:
+                fields[key] = value
         result = fields.get("RESULT", "FAIL")
+        allowed_fields = {"RESULT", "CODE", "CONTROL_CODE", "FENCE_STATE", "DRAIN_STATE", "RESIDUAL_PRESENT", "OBSERVATION"}
+        allowed_codes = {
+            "CONTROL_NOT_ROOT", "CONTROL_REQUEST_INVALID", "CONTROL_PRECONDITION_CHANGED",
+            "CONTROL_LOCK_BUSY", "CONTROL_LOCK_LOST", "CONTROL_INPUT_CHANGED",
+            "CONTROL_IMAGE_IDENTITY_INVALID", "CONTROL_WORKER_IDENTITY_UNKNOWN", "CONTROL_TIMEOUT",
+            "CONTROL_STATE_UNAVAILABLE", "CONTROL_SCHEMA_UNAVAILABLE", "CONTROL_ATTESTATION_REQUIRED",
+            "CONTROL_ATTESTATION_INVALID", "CONTROL_REQUEST_CONFLICT", "CONTROL_REJECTED",
+            "CONTROL_ALREADY_ENABLED", "CONTROL_CHANGED", "CONTROL_NOOP", "CONTROL_COMMIT_UNKNOWN",
+            "CONTROL_OPERATION_UNKNOWN", "MYSQL_REQUIRED", "RESIDUAL_GATE_BLOCKED", "STATUS_OK",
+            "ENABLE_CONFIRMED", "DISABLE_DRAIN_CONFIRMED", "DISABLE_DRAIN_BLOCKED",
+            "DISABLE_DRAIN_PENDING", "DISABLE_DRAIN_UNKNOWN", "DISABLE_DRAIN_TIMEOUT",
+            "CONTROL_ENV_RESTORE_FAILED", "CONTROL_HOST_RUNTIME_INVALID", "CONTROL_HOST_PREFLIGHT_FAILED",
+            "CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE", "PARENT_JOIN_UNTRUSTED",
+        }
+        malformed = malformed or not set(fields) <= allowed_fields or fields.get("CODE") not in allowed_codes
         status = (
             "PASS"
-            if completed.returncode == 0 and result == "PASS"
+            if completed.returncode == 0 and result == "PASS" and not malformed
             else (
                 "UNKNOWN"
                 if fields.get("CODE")
@@ -844,9 +963,21 @@ class SubprocessActionAdapter:
             "CONTROL_COMMAND_FAILED" if completed.returncode != 0 else "",
             fields,
         )
+        if capture is not None:
+            atomic_write(capture / "stdout.private", stdout, replace=False)
+            atomic_write(capture / "stderr.private", stderr, replace=False)
+            atomic_write(capture / "outcome.json", canonical_bytes({
+                "status": outcome.status, "code": outcome.code, "fields": fields,
+                "exit": completed.returncode, "timeout": False,
+                "stdout_sha256": sha256(stdout), "stderr_sha256": sha256(stderr),
+                "stdout_path": str(capture / "stdout.private"), "stderr_path": str(capture / "stderr.private"),
+                "parent_journal": str(journal_path), "ended_at_ns": time.time_ns(),
+                "interpreter": interpreter, "host_runtime": host_runtime,
+                "exec_continuation": execution,
+            }), replace=False)
         sink = getattr(self, 'control_receipt_sink', None)
-        if sink is not None and action in {'enable','disable'}:
-            sink(action, journal_path, outcome, sha256((completed.stdout or '').encode('utf-8')))
+        if sink is not None and outcome.status == 'PASS' and action in {'enable','disable'}:
+            sink(action, journal_path, outcome, sha256(stdout))
         return outcome
 
     def observe(self) -> ControlObservation:
@@ -912,7 +1043,8 @@ class SubprocessActionAdapter:
         from .legacy import MigrationRuntime
         return MigrationRuntime(self, plan, self.root).stage_config_worker(intent, low)
 
-    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False) -> ActionOutcome:
         if not services or any(
             not service or service.startswith("-") for service in services
         ):
@@ -937,6 +1069,7 @@ class SubprocessActionAdapter:
             "never",
             "--no-build",
             "--no-deps",
+            *(["--force-recreate"] if force_recreate else []),
             *services,
         ]
         self.last_argv = argv
@@ -1986,13 +2119,21 @@ class OperationEngine:
         context["phase"] = "FILES_PUBLISHED"
         self._write_journal(context)
         services = self._services_for_state(plan.services, admission_before)
-        if services:
+        recreate = tuple(
+            service for service in services
+            if service in plan.metadata.get("secret_recreate_services", ())
+        )
+        ordinary = tuple(service for service in services if service not in recreate)
+        for targets, force in ((ordinary, False), (recreate, True)):
+            if not targets:
+                continue
             with high.control(self.control_lock_path):
                 result = _outcome(
                     self.adapter.up(
-                        services,
+                        targets,
                         root=Path(plan.version_root),
                         project=plan.project,
+                        **({"force_recreate": True} if force else {}),
                     )
                 )
             if result.status not in {"PASS", "SUCCESS", "OK"}:
@@ -2376,6 +2517,15 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         self._normalize_drain(plan.need_drain)
         self._normalize_services(plan.services)
+        recreate = plan.metadata.get("secret_recreate_services", [])
+        if (
+            not isinstance(recreate, list)
+            or any(not isinstance(role, str) for role in recreate)
+            or len(set(recreate)) != len(recreate)
+            or not set(recreate) <= set(plan.services)
+            or (recreate and plan.kind != "config")
+        ):
+            _raise("SERVICE_TARGET_INVALID")
         self._validate_runtime_identity(plan.version_root, plan.source_commit)
         if plan.final_state not in {"preserve", "off"}:
             _raise("CONTROL_FINAL_STATE_INVALID")

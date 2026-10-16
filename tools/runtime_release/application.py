@@ -39,6 +39,7 @@ from .config import (
     project_generated_material_role_expectations,
     validate_pve_host_projection,
     validate_plan,
+    service_effective_config,
 )
 from .material import verify_release
 from .locks import HighMutex
@@ -285,8 +286,9 @@ class _PlanningAdapter:
         del reason, kwargs
         self._fail()
 
-    def up(self, services: Sequence[str], *, root: Path, project: str):
-        del services, root, project
+    def up(self, services: Sequence[str], *, root: Path, project: str,
+           force_recreate: bool = False):
+        del services, root, project, force_recreate
         self._fail()
 
     def logs(self, services: Sequence[str], *, root: Path, project: str):
@@ -743,6 +745,7 @@ class RuntimeApplication:
             control_script=script,
             host_path=host_path,
             scoped_on_observer=self._observe_rc5_on,
+            host_runtime_descriptor=descriptor_path,
         ), project
 
     def _observe_rc5_on(self, adapter):
@@ -1154,6 +1157,9 @@ class RuntimeApplication:
             if project != plan.project:
                 _fail("COMPOSE_PROJECT_INVALID")
         self.adapter = adapter
+        binding = getattr(self, '_native_controller_binding', None)
+        if binding is not None:
+            adapter.native_controller_binding = binding
         if plan.kind == 'config':
             adapter.config_operation_plan = plan
         elif plan.metadata.get('schema_transition'):
@@ -2509,8 +2515,23 @@ class RuntimeApplication:
             runner.run(context, high)
         return _redact_projection(self._supersession_result(context))
 
-    def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False) -> Mapping[str, Any]:
+    def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
+               native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
+               enable_exec_continuation: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if enable_forward_approval is not None and native_controller_binding is None:
+            _fail('ENABLE_FORWARD_BINDING_REQUIRED')
+        if enable_exec_continuation is not None and (native_controller_binding is None or enable_forward_approval is None):
+            _fail('EXEC_CONTINUATION_APPROVAL_REQUIRED')
+        if native_controller_binding is not None:
+            from .source_material import verify_native_controller_binding
+            bound = verify_native_controller_binding(native_controller_binding,
+                parent_journal=self.engine._journal_path(operation_id))
+            if bound['operation_id'] != operation_id:
+                _fail('NATIVE_CONTROLLER_PARENT_INVALID')
+            self._native_controller_binding = Path(native_controller_binding)
+        self.engine.enable_forward_approval = enable_forward_approval
+        self.engine.enable_exec_continuation = enable_exec_continuation
         if restore_source:
             value=read_private_json(self.engine._journal_path(operation_id))
             if not value.get('plan',{}).get('metadata',{}).get('schema_transition'):
@@ -2607,7 +2628,10 @@ class RuntimeApplication:
         if command == "deploy resume":
             return self.resume(str(request["operation_id"]),
                 Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,
-                restore_source=bool(request.get('restore_source')))
+                restore_source=bool(request.get('restore_source')),
+                native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
+                enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
+                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
@@ -2781,14 +2805,29 @@ class RuntimeApplication:
         )
         services_before = before.compose_json.get("services", {})
         services_after = after.compose_json.get("services", {})
+        effective_before = {
+            role: service_effective_config(before.compose_json, role)
+            for role in set(services_before) | set(services_after)
+        }
+        effective_after = {
+            role: service_effective_config(after.compose_json, role)
+            for role in effective_before
+        }
         services = tuple(
             sorted(
                 role
                 for role in set(services_before) | set(services_after)
-                if services_before.get(role) != services_after.get(role)
+                if effective_before[role] != effective_after[role]
                 and services_after.get(role, {}).get("restart") != "no"
             )
         )
+        # Compose's service hash omits top-level secret definitions. Bind the
+        # exact consumers that require recreation into the rederived plan.
+        secret_recreate_services = [
+            role for role in services
+            if (effective_before[role] or {}).get("referenced_secrets", {})
+            != (effective_after[role] or {}).get("referenced_secrets", {})
+        ]
         self._require_registration_staged_for_guacamole(services)
         need_drain = (
             ("pve",)
@@ -2812,6 +2851,7 @@ class RuntimeApplication:
             metadata={
                 "requires_file_publish": True,
                 "config_plan": config_plan.to_mapping(),
+                "secret_recreate_services": secret_recreate_services,
                 "before_env_sha256": sha256(
                     read_ordinary(
                         self.version_root / ".env", expected_uid=0, private=True

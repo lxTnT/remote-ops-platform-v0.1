@@ -1836,6 +1836,94 @@ def _record_event_receipt(
     return receipt
 
 
+def _cancelled_user_disconnect_witness(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    intent: GuacamoleLaunchIntent,
+    claims: list[GuacamoleLaunchClaim],
+    locked_sessions: list[RemoteSession],
+    connection_id: str,
+    launch_reference: str,
+    guacamole_session_id: str,
+    ticket_digest: str,
+    browser_session_digest: str,
+) -> bool:
+    """Accept only the terminal witness of a proven, already connected session.
+
+    User disconnect cancels claims atomically with its revoke. A successful
+    persisted v1 CONNECT receipt proves the old session without restoring any
+    authorization or allowing the no-session creation branch below.
+    """
+    if (
+        lease.disconnect_requested_at is None
+        or not lease.disconnect_request_key_hash
+        or intent.status != GuacamoleLaunchIntentStatus.EXPIRED
+        or not any(
+            claim.state == "CANCELLED"
+            and claim.operation in CLAIM_OPERATIONS
+            and claim.browser_session_digest == browser_session_digest
+            for claim in claims
+        )
+    ):
+        return False
+    existing = next(
+        (row for row in locked_sessions if row.guacamole_session_id == guacamole_session_id),
+        None,
+    )
+    identity = (lease.id, connection_id, launch_reference, guacamole_session_id,
+                ticket_digest, browser_session_digest)
+    if (
+        existing is None
+        or existing.connect_event_id is None
+        or existing.disconnected_at is not None
+        or (existing.lease_id, existing.connection_id, existing.launch_reference,
+            existing.guacamole_session_id, existing.ticket_digest,
+            existing.browser_session_digest) != identity
+    ):
+        return False
+    connected = session.scalar(
+        select(GuacamoleEventReceipt)
+        .where(GuacamoleEventReceipt.event_id == existing.connect_event_id)
+        .with_for_update()
+    )
+    if (
+        connected is None
+        or connected.event_type != "CONNECT"
+        or connected.canonicalization_version != "v1"
+        or connected.status != "COMMITTED"
+        or connected.result_http_status != 200
+        or connected.result_code != "GUACAMOLE_CONNECT_RECORDED"
+        or connected.committed_at is None
+        or connected.remote_session_id != existing.id
+        or (connected.lease_id, connected.connection_id, connected.launch_reference,
+            connected.guacamole_session_id, connected.ticket_digest,
+            connected.browser_session_digest) != identity
+    ):
+        return False
+    _body, connect_digest = _canonical_event_payload(
+        event_id=connected.event_id, event_type="CONNECT", lease_id=lease.id,
+        connection_id=connection_id, launch_reference=launch_reference,
+        guacamole_session_id=guacamole_session_id, ticket_digest=ticket_digest,
+        browser_session_digest=browser_session_digest,
+    )
+    if connected.payload_sha256 != connect_digest:
+        return False
+    revoke = session.scalar(
+        select(GuacamoleRevokeOutbox)
+        .where(GuacamoleRevokeOutbox.lease_id == lease.id,
+               GuacamoleRevokeOutbox.launch_reference == launch_reference)
+        .with_for_update()
+    )
+    if revoke is None or (revoke.reason != "USER_DISCONNECT" and not revoke.required_for_release):
+        return False
+    instance = session.scalar(
+        select(WorkspaceInstance).where(WorkspaceInstance.id == lease.workspace_instance_id)
+        .with_for_update()
+    )
+    return instance is not None and instance.guacamole_connection_id == connection_id
+
+
 def record_disconnect_event(
     session: Session,
     *,
@@ -1961,6 +2049,11 @@ def record_disconnect_event(
                 and claim.browser_session_digest is not None
                 and claim.browser_session_digest == browser_session_digest
                 for claim in claims
+            ) and not _cancelled_user_disconnect_witness(
+                session, lease=lease, intent=intent, claims=claims,
+                locked_sessions=locked_sessions, connection_id=connection_id,
+                launch_reference=launch_reference, guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest, browser_session_digest=browser_session_digest,
             ):
                 raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
         if not locked_sessions:

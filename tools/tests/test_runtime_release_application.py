@@ -5,6 +5,9 @@ import unittest
 import sys
 import hashlib
 import json
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,9 +21,13 @@ from runtime_release.application import (  # noqa: E402
     RuntimeApplication,
     _OwnedCapabilityResolver,
 )
-from runtime_release.config import CONTROLLED_CAPABILITY_KEY  # noqa: E402
+from runtime_release.config import (  # noqa: E402
+    CONTROLLED_CAPABILITY_KEY, ConfigPlan, SourceIdentity, service_effective_config,
+    validate_secret_role_isolation,
+)
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
 from runtime_release.operations import OperationPlan  # noqa: E402
+from runtime_release.operations import OperationEngine  # noqa: E402
 from runtime_release.core import ReleaseError  # noqa: E402
 from runtime_release.layout import resolve_layout  # noqa: E402
 from runtime_release.owner import OwnedCapabilitySnapshot  # noqa: E402
@@ -504,6 +511,138 @@ class RuntimeApplicationTests(unittest.TestCase):
             second.store = SimpleNamespace(read_revision=lambda _revision: revision)
             resumed = second._publish_config_files(plan, "publish")
             self.assertEqual(resumed.status, "PASS")
+
+
+class SecretConsumerPlanningTests(unittest.TestCase):
+    """Renderer/material/DB seams are explicit; planner and apply guard are real."""
+
+    @staticmethod
+    def documents():
+        before = {
+            "services": {
+                "api": {"environment": {"STAGED": "old"}},
+                "guacamole": {"secrets": ["guac_connection_catalog"]},
+                "unrelated": {},
+                "one-shot": {"restart": "no", "secrets": ["guac_connection_catalog"]},
+            },
+            "secrets": {"guac_connection_catalog": {"file": "/synthetic/catalog8"},
+                        "unused": {"file": "/synthetic/unused"}},
+        }
+        after = deepcopy(before)
+        after["services"]["api"]["environment"]["STAGED"] = "new"
+        after["secrets"]["guac_connection_catalog"]["file"] = "/synthetic/catalog9"
+        return before, after
+
+    @staticmethod
+    def planning_app(root, before, after, stack):
+        source = SourceIdentity(str(root), "a" * 40, "b" * 64)
+        plan = ConfigPlan("synthetic-plan", "synthetic", "r1", "r2", source,
+                          ("REMOTE_OPS_CONNECTION_CATALOG_PATH",), "c" * 64,
+                          "d" * 64, "e" * 64)
+        app = object.__new__(RuntimeApplication)
+        app.version_root = root
+        app.environment = "synthetic"
+        app.renderer = object()
+        app.resolver = None
+        revisions = {
+            name: SimpleNamespace(revision=name, environment="synthetic", source=source,
+                values={"REMOTE_OPS_CONNECTION_CATALOG_PATH": f"/synthetic/catalog{n}"},
+                capability_rules={}, pve_host_mapping=None)
+            for name, n in (("r1", 8), ("r2", 9))
+        }
+        app.store = SimpleNamespace(read_revision=revisions.__getitem__)
+        app.engine = OperationEngine(root=root, environment="synthetic", project="synthetic",
+                                    adapter=FakeActionAdapter())
+        for method, value in (("_ensure_renderer", None), ("_ensure_runtime", None),
+                              ("_roles_for_revision", {}),
+                              ("_actual_config_values", revisions["r1"].values),
+                              ("_project_for_revision", "synthetic"),
+                              ("_require_registration_staged_for_guacamole", None)):
+            stack.enter_context(patch.object(app, method, return_value=value))
+        stack.enter_context(patch("runtime_release.application.read_ordinary", return_value=b"synthetic"))
+        stack.enter_context(patch("runtime_release.application.render_role_expectations", return_value={}))
+        stack.enter_context(patch("runtime_release.application.ConfigRevision.from_values",
+                                 return_value=revisions["r1"]))
+        stack.enter_context(patch("runtime_release.application.build_compose_render",
+            side_effect=lambda _template, revision, **_kw: SimpleNamespace(
+                compose_json=before if revision.revision == "r1" else after,
+                compose_fingerprint="f" * 64)))
+        return app, plan
+
+    def test_secret_definition_change_selects_exact_consumers_and_recreate_plan(self):
+        for reference in ("guac_connection_catalog", {"source": "guac_connection_catalog", "target": "catalog"}):
+            with self.subTest(reference=reference), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                before, after = self.documents()
+                before["services"]["guacamole"]["secrets"] = [reference]
+                after["services"]["guacamole"]["secrets"] = [reference]
+                app, config_plan = self.planning_app(Path(directory), before, after, stack)
+                plan = app._operation_config_plan(config_plan)
+                self.assertEqual(plan.services, ("api", "guacamole"))
+                self.assertEqual(plan.need_drain, ())
+                self.assertEqual(plan.metadata["secret_recreate_services"], ["guacamole"])
+                app._require_registration_staged_for_guacamole.assert_called_once_with(plan.services)
+
+    def test_unused_unchanged_and_service_body_changes_preserve_selection(self):
+        before, _ = self.documents()
+        cases = []
+        unchanged = deepcopy(before)
+        cases.append((unchanged, (), []))
+        unused = deepcopy(before)
+        unused["secrets"]["unused"]["file"] = "/synthetic/unused-new"
+        cases.append((unused, (), []))
+        body = deepcopy(before)
+        body["services"]["api"]["environment"]["STAGED"] = "new"
+        cases.append((body, ("api",), []))
+        source = deepcopy(before)
+        source["secrets"]["new_catalog"] = source["secrets"]["guac_connection_catalog"]
+        source["services"]["guacamole"]["secrets"] = ["new_catalog"]
+        cases.append((source, ("guacamole",), ["guacamole"]))
+        pve = deepcopy(before)
+        pve["services"]["proxmox-refresh-worker"] = {"image": "synthetic:new"}
+        cases.append((pve, ("proxmox-refresh-worker",), []))
+        for after, services, recreate in cases:
+            with self.subTest(services=services), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                app, config_plan = self.planning_app(Path(directory), before, after, stack)
+                plan = app._operation_config_plan(config_plan)
+                self.assertEqual(plan.services, services)
+                self.assertEqual(plan.metadata["secret_recreate_services"], recreate)
+                self.assertEqual(plan.need_drain, ("pve",) if "proxmox-refresh-worker" in services else ())
+
+    def test_malformed_references_and_role_isolation_still_rejected(self):
+        before, _ = self.documents()
+        for invalid in (None, "guac_connection_catalog", [7], [{"target": "x"}],
+                        ["guac_connection_catalog"] * 2, ["missing"]):
+            with self.subTest(invalid=invalid):
+                document = deepcopy(before)
+                document["services"]["guacamole"]["secrets"] = invalid
+                with self.assertRaises(ReleaseError):
+                    service_effective_config(document, "guacamole")
+        document = deepcopy(before)
+        document["services"] = {"api": {"secrets": ["guac_connection_catalog"]}}
+        with self.assertRaisesRegex(ReleaseError, "SECRET_ROLE_VIOLATION"):
+            validate_secret_role_isolation(document)
+
+    def test_apply_rederives_and_rejects_omitted_or_tampered_consumers(self):
+        for mutation in ("omit-role", "omit-recreate", "broaden-recreate", "omit-metadata"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                before, after = self.documents()
+                app, config_plan = self.planning_app(Path(directory), before, after, stack)
+                plan = app._operation_config_plan(config_plan)
+                metadata = deepcopy(plan.metadata)
+                if mutation == "omit-role":
+                    plan = replace(plan, services=("api",))
+                elif mutation == "omit-recreate":
+                    metadata["secret_recreate_services"] = []
+                elif mutation == "broaden-recreate":
+                    metadata["secret_recreate_services"] = ["api", "guacamole"]
+                else:
+                    metadata.pop("secret_recreate_services")
+                plan = replace(plan, metadata=metadata)
+                engine_apply = stack.enter_context(patch.object(app.engine, "apply"))
+                stack.enter_context(patch.object(app, "_config_plan_from_mapping", return_value=config_plan))
+                with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_STALE"):
+                    app.apply(plan)
+                engine_apply.assert_not_called()
 
 
 if __name__ == "__main__":

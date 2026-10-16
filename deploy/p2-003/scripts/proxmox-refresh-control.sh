@@ -5,6 +5,12 @@ umask 077
 ROOT_DIR="$(cd "$(dirname "$BASH_SOURCE")/.." && pwd -P)"
 LOCK_PATH="/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock"
 HIGH_LOCK_PATH="/run/lock/remote-ops-v2-operations.lock"
+CONTROLLER_BINDING=""
+if [[ "${1:-}" == "--controller-binding" ]]; then
+  [[ $# -ge 3 ]] || { printf 'RESULT: FAIL\nCODE: CONTROL_REQUEST_INVALID\n'; exit 1; }
+  CONTROLLER_BINDING="$2"
+  shift 2
+fi
 
 fixed_failure() {
   printf 'RESULT: FAIL\nCODE: %s\nCONTROL_CODE: NOT_ATTEMPTED\nFENCE_STATE: UNKNOWN\nDRAIN_STATE: NOT_ATTEMPTED\nRESIDUAL_PRESENT: false\n' "$1"
@@ -76,11 +82,13 @@ create_rc=$?
 exec 9<>"$LOCK_PATH" || fixed_failure CONTROL_LOCK_LOST
 flock -n 9 || fixed_failure CONTROL_LOCK_BUSY
 
-python3 - "$ROOT_DIR" "$BASHPID" "$BASH_SOURCE" "$@" <<'PY'
+python3 - "$ROOT_DIR" "$BASHPID" "$BASH_SOURCE" "$CONTROLLER_BINDING" "$@" <<'PY'
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import os
 import re
@@ -92,11 +100,15 @@ import time
 import types
 import uuid
 from pathlib import Path
+sys.dont_write_bytecode = True
 
 root = Path(sys.argv[1]).resolve()
 bash_pid = int(sys.argv[2])
 script_path = Path(sys.argv[3])
-arguments = sys.argv[4:]
+binding_path = Path(sys.argv[4]) if sys.argv[4] else None
+arguments = sys.argv[5:]
+binding = None
+binding_sha256 = None
 lock_path = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
 high_lock_path = Path("/run/lock/remote-ops-v2-operations.lock")
 parent_lock_fd: int | None = None
@@ -141,7 +153,7 @@ drain_state = "NOT_ATTEMPTED"
 residual_present = False
 code_rank = 0
 operation_id = str(uuid.uuid4())
-run_dir = Path("/run") / ("remote-ops-p2-003-control." + operation_id)
+run_dir = Path("/var/lib/remote-ops/native-control-captures") / operation_id
 deadline = 0.0
 drain_deadline: float | None = None
 input_fingerprint = ""
@@ -384,16 +396,49 @@ def new_capture() -> Path:
     return path
 
 
-def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | None = None) -> tuple[int, Path]:
+def capture_record(path: Path, value: dict[str, object]) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream); stream.flush(); os.fsync(stream.fileno())
+    fd = open_trusted_directory(path.parent)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | None = None,
+                 phase: str = "", protocol_kind: str = "", protocol_mode: str = "") -> tuple[int, Path]:
     assert_lock()
     output = new_capture()
+    error = output.with_name(output.name + ".stderr")
+    error_fd = os.open(error, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(error_fd)
+    parent = json.loads(read_trusted_path(parent_journal_path)[0]) if parent_journal_path else {}
+    intent = {"argv": argv, "native_invocation_id": operation_id, "action": action,
+              "material_root": str(root), "source_commit": source_commit,
+              "phase": phase or action, "parent_phase": parent.get("schema_phase", parent.get("phase")),
+              "protocol_kind": protocol_kind, "protocol_mode": protocol_mode,
+              "plan_sha256": hashlib.sha256((json.dumps(parent.get("plan", {}), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()).hexdigest(),
+              "parent_journal": str(parent_journal_path) if parent_journal_path else None,
+              "parent_fd": parent_lock_fd, "high_lock_path": str(high_lock_path),
+              "control_lock_path": str(lock_path), "control_fd": 9, "issued_at_ns": time.time_ns()}
+    record = output.with_name(output.name + ".intent.json")
+    capture_record(record, intent)
     now = time.monotonic()
     remaining = deadline - now
     if drain_deadline is not None:
         remaining = min(remaining, drain_deadline - now)
     timeout = min(cap_seconds, remaining)
     if timeout <= 0:
-        return 124, output
+        rc = 124
+        result = output.with_name(output.name + ".result.json")
+        capture_record(result, {"exit": rc, "timeout": True, "started": False,
+                       "stdout": str(output), "stderr": str(error),
+                       "stdout_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                       "stderr_sha256": hashlib.sha256(error.read_bytes()).hexdigest(),
+                       "ended_at_ns": time.time_ns()})
+        return rc, output
     child_env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
@@ -402,9 +447,9 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
     if env:
         child_env.update(env)
     try:
-        with output.open("wb") as stream:
+        with output.open("wb") as stream, error.open("wb") as error_stream:
             child = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=error_stream,
                 start_new_session=True, close_fds=True, env=child_env,
             )
             try:
@@ -426,8 +471,15 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
                     except subprocess.TimeoutExpired:
                         pass
                 rc = 124
+            stream.flush(); os.fsync(stream.fileno())
+            error_stream.flush(); os.fsync(error_stream.fileno())
     except OSError:
         rc = 127
+    result = output.with_name(output.name + ".result.json")
+    capture_record(result, {"exit": rc, "timeout": rc == 124, "stdout": str(output), "stderr": str(error),
+                   "stdout_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                   "stderr_sha256": hashlib.sha256(error.read_bytes()).hexdigest(),
+                   "ended_at_ns": time.time_ns()})
     assert_lock()
     return rc, output
 
@@ -703,6 +755,8 @@ def assert_inputs() -> None:
     global input_fingerprint, input_metadata
     current_fp, current_meta = compute_inputs()
     if current_fp != input_fingerprint or current_meta != input_metadata:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    if binding_path is not None and hashlib.sha256(binding_path.read_bytes()).hexdigest() != binding_sha256:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
 
 
@@ -1401,7 +1455,7 @@ def admin_command(kind: str, *, phase: str = "", previous: str = "NONE",
                  action, "--reason", reason]
     else:
         raise RuntimeError("CONTROL_REQUEST_INVALID")
-    rc, output = run_external(15, argv)
+    rc, output = run_external(15, argv, phase=phase or kind, protocol_kind=kind, protocol_mode=mode)
     parsed: dict[str, str] = {}
     if proof is not None:
         try:
@@ -1819,17 +1873,138 @@ def cleanup() -> None:
         return
     if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
         return
-    for name in os.listdir(run_dir):
-        item = os.lstat(run_dir / name)
-        if stat.S_ISREG(item.st_mode) and not stat.S_ISLNK(item.st_mode) and item.st_uid == 0 and item.st_nlink == 1:
-            os.unlink(run_dir / name)
-    os.rmdir(run_dir)
+    # Native stdout, stderr, intent and exits are durable evidence, including failures.
+    target = run_dir / "native-return.json"
+    children = []
+    for sequence, output in enumerate(captures, 1):
+        files = {}
+        for kind, path in {"intent": output.with_name(output.name + ".intent.json"),
+                           "result": output.with_name(output.name + ".result.json"),
+                           "stdout": output, "stderr": output.with_name(output.name + ".stderr")}.items():
+            raw, _ = read_trusted_path(path, exact_mode=0o600)
+            files[kind] = {"name": path.name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        children.append({"sequence": sequence, "files": files})
+    parent_raw = read_trusted_path(parent_journal_path, exact_mode=0o600)[0] if parent_journal_path else b""
+    parent = json.loads(parent_raw) if parent_raw else {}
+    capture_record(target, {"contract": "C2_NATIVE_CAPTURE_CHAIN_V1", "children": children,
+                   "native_invocation_id": operation_id, "operation_id": parent.get("operation_id"),
+                   "action": action, "result": result,
+                   "code": code, "control_code": control_code, "fence_state": fence_state,
+                   "material_root": str(root), "source_commit": source_commit,
+                   "actual_script_path": str(script_path),
+                   "actual_script_sha256": hashlib.sha256(read_trusted_path(script_path)[0]).hexdigest(),
+                   "binding_path": str(binding_path) if binding_path else None, "binding_sha256": binding_sha256,
+                   "controller_source": binding["controller_source"] if binding else None,
+                   "plan_sha256": hashlib.sha256((json.dumps(parent.get("plan", {}), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()).hexdigest(),
+                   "parent_sha256": hashlib.sha256(parent_raw).hexdigest(),
+                   "parent_journal": str(parent_journal_path) if parent_journal_path else None})
+
+
+def load_controller_binding():
+    """Gate the entire source tree before source-only loading a fixed closure."""
+    def ordinary(path, private=False):
+        return read_trusted_path(path, exact_mode=0o600 if private else None)[0]
+
+    descriptor = json.loads(ordinary(binding_path, True))
+    controller = script_path.resolve(strict=True).parents[3]
+    fd = open_trusted_directory(controller)
+    os.close(fd)
+    if (descriptor.get("version") != 1 or descriptor.get("approved_by") != "PM"
+            or descriptor.get("contract") != "C2_NATIVE_CONTROLLER_MATERIAL_V1"
+            or descriptor.get("controller_root") != str(controller)
+            or not re.fullmatch(r"[0-9a-f]{40}", str(descriptor.get("controller_source")))):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    manifest_raw = ordinary(Path(descriptor["controller_manifest"]))
+    manifest = json.loads(manifest_raw)
+    if (hashlib.sha256(manifest_raw).hexdigest() != descriptor["controller_manifest_sha256"]
+            or manifest.get("source") != descriptor["controller_source"]):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    verified = {}
+    directories = {controller}
+    for item in manifest["files"]:
+        name = item["path"]
+        relative = Path(name)
+        if (relative.is_absolute() or name != relative.as_posix() or not relative.parts
+                or any(x in {".", "..", "__pycache__"} for x in relative.parts)
+                or name in verified or item["mode"] not in {"100644", "100755"}):
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        path = controller / relative
+        data = ordinary(path)
+        if (len(data) != item["bytes"] or hashlib.sha256(data).hexdigest() != item["sha256"]
+                or hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != item["git_blob"]
+                or stat.S_IMODE(path.lstat().st_mode) != (0o755 if item["mode"] == "100755" else 0o644)):
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        verified[name] = data
+        directories.update(x for x in path.parents if x == controller or controller in x.parents)
+    actual = set()
+    for path in controller.rglob("*"):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if path not in directories:
+                raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+            fd = open_trusted_directory(path)
+            os.close(fd)
+        elif stat.S_ISREG(info.st_mode):
+            actual.add(path.relative_to(controller).as_posix())
+        else:
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    if actual != set(verified):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    native_name = "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+    if (script_path != controller / native_name
+            or hashlib.sha256(verified[native_name]).hexdigest() != descriptor["native_script_sha256"]):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    # Same closed, source-only strategy as the installed official entrypoint.
+    modules = ("__init__", "core", "layout", "material", "config", "config_continuation",
+               "locks", "owner", "operations", "application", "legacy", "cli", "c2_shared",
+               "c2_config", "c2_producer", "schema_native", "schema_transition", "source_material")
+    sources = {}
+    for name in modules:
+        relative = "tools/runtime_release/" + name + ".py"
+        sources["runtime_release" if name == "__init__" else "runtime_release." + name] = (
+            controller / relative, verified[relative])
+    for name in ("registration_source", "catalog_inventory"):
+        relative = "backend/app/" + name + ".py"
+        sources["runtime_release." + name] = (controller / relative, verified[relative])
+    if any(name == "runtime_release" or name.startswith("runtime_release.") for name in sys.modules):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+
+    class VerifiedLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            path, payload = sources[module.__name__]
+            module.__file__ = str(path)
+            if module.__name__ == "runtime_release":
+                module.__path__ = []
+            exec(compile(payload, str(path), "exec", dont_inherit=True), module.__dict__)
+
+    class VerifiedFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "runtime_release" or fullname.startswith("runtime_release."):
+                if fullname not in sources:
+                    raise ImportError("unregistered runtime dependency")
+                return importlib.util.spec_from_loader(fullname, VerifiedLoader(), is_package=fullname == "runtime_release")
+
+    sys.meta_path.insert(0, VerifiedFinder())
+    from runtime_release.source_material import verify_native_controller_binding
+    return verify_native_controller_binding(binding_path, script=script_path)
 
 
 try:
     if os.geteuid() != 0:
         raise RuntimeError("CONTROL_NOT_ROOT")
-    if script_path.is_symlink() or script_path.resolve(strict=True) != root / "scripts/proxmox-refresh-control.sh":
+    if binding_path is not None:
+        binding = load_controller_binding()
+        binding_sha256 = hashlib.sha256(binding_path.read_bytes()).hexdigest()
+        root = Path(binding['material_root'])
+        operation_id = binding['native_invocation_id']
+        run_dir = Path('/var/lib/remote-ops/native-control-captures') / operation_id
+    if script_path.is_symlink() or script_path.resolve(strict=True) != (
+        Path(binding['controller_root']) / 'deploy/p2-003/scripts/proxmox-refresh-control.sh'
+        if binding else root / "scripts/proxmox-refresh-control.sh"
+    ):
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     read_trusted_input(".env")
     read_trusted_input("docker-compose.yml")
@@ -1876,11 +2051,21 @@ try:
                 raise RuntimeError("CONTROL_REQUEST_INVALID")
     else:
         raise RuntimeError("CONTROL_REQUEST_INVALID")
+    if binding and binding.get('action') != action and action not in {'status', 'observation'}:
+        raise RuntimeError("CONTROL_REQUEST_INVALID")
+    if binding and action in {'status', 'observation'}:
+        operation_id = str(uuid.uuid4())
+        run_dir = Path('/var/lib/remote-ops/native-control-captures') / operation_id
     assert_parent_join()
+    if binding and (action in {'enable', 'disable'} and parent_journal_path is None
+                    or parent_journal_path is not None and str(parent_journal_path) != binding['parent_journal']):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     fds = os.stat(lock_path), os.stat(f"/proc/{bash_pid}/fd/9")
     if (fds[0].st_dev, fds[0].st_ino) != (fds[1].st_dev, fds[1].st_ino):
         raise RuntimeError("CONTROL_LOCK_LOST")
     try:
+        # Create only the fixed root-owned evidence parent, never a caller path.
+        run_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         run_parent_fd = open_trusted_directory(run_dir.parent)
         try:
             os.mkdir(run_dir.name, 0o700, dir_fd=run_parent_fd)

@@ -1,6 +1,10 @@
 # 项目状态
 
-更新：2026-10-16。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
+更新：2026-10-17。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
+
+## 当前：rc.3登记结果已接受，rc.4修复源码已接受
+
+实际业务3ab/v0.12.0-rc.3已完成原部署、ON/effects/current-active CAS、原8自然新SUCCESS；后续25df正常配置/Java9/D1 ACTIVE/正常ADMIN登记及安全收尾已独立接受，Backend25/DBON/四DATA保持。首次NO_FILE租约确定503，lease/slot0、未launch/RDP；保新环境DISABLED/实例MAINTENANCE、catalog9及原失败。50909f1申请/reuse和限定v1终态修复已双轴PASS，统一纳入[rc.4](../releases/v0.12.0-rc.4.md)正常合并/冻结/完整native及无schema升级，复用已登记对象完成连接，不重DDL或登记。证书链未受信任、Windows账号最小权限事实待人类确认，仅阻实际RDP依赖。见[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)、[接收摘要](../reports/FE-013-C2-rc3接收与rc4修复源码接收-20261017.md)与[矩阵](../reports/FE-013-C2-验收矩阵-20261016.md)。C2/真实页面与RDP/最终知识库同步尚未关闭；以下为历史时点。
 
 ## 2026-10-16 FE-013C2源码接受与候选接续
 
