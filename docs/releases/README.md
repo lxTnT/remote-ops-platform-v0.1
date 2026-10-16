@@ -1,5 +1,9 @@
 # 版本与部署索引
 
+## 2026-10-16 FE-013C2候选
+
+[v0.12.0-rc.1](v0.12.0-rc.1.md)：PVE发现与管理员显式登记，29fe累计Spec/Standards PASS；最终SOURCE由本次主线文档集成冻结及实际材料绑定。native/升级/启用/新目标验收PENDING。旧业务仍a60/v0.11.0-rc.5、host a4；10月14日原8自然刷新恢复已接受，下方10月13日PVE OPEN及旧controller是历史。当前不创建正式tag/Release。
+
 ## 2026-10-13 实际开发部署结果（非执行凭证）
 
 产品v0.11.0-rc.5已按SOURCE a60e446f5d46bad32cf2c326b1da2c3d42fab8c6一次native/完整目录/八load并完成有限迁移。运行根/opt/remote-ops-platform/v0.11.0-rc.5/.env与完整Compose，child3fc COMPLETE、五effects确认、12running及主页/API健康/Guac200，current/active/owned一致；迁移与入口已独立接收。见[PM结果](../reports/GOV-V2-04K-rc5迁移与入口恢复接收-20261013.md)。
