@@ -42,7 +42,15 @@ try:
         if path.is_absolute() or '..' in path.parts or name in manifest:reject()
         manifest[name]=digest
     dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh']
-    dependencies += ['scripts/runtime_release/'+name+'.py' for name in ['__init__','core','layout','material','config','locks','owner','operations','application','legacy','cli']]
+    # Fixed closure, including lazy command consumers and the shared parsers.
+    # Keep aligned with material._RUNTIME_RELEASE_FILES and the receiver.
+    runtime_modules=(
+        '__init__','core','layout','material','config','config_continuation',
+        'locks','owner','operations','application','legacy','cli',
+        'c2_shared','c2_config','c2_producer','schema_native','schema_transition',
+        'source_material','registration_source','catalog_inventory',
+    )
+    dependencies += ['scripts/runtime_release/'+name+'.py' for name in runtime_modules]
     sources={}
     for name in dependencies:
         payload=ordinary(root/name)
