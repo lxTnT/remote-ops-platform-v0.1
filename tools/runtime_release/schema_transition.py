@@ -7,6 +7,8 @@ an absent receipt never authorizes replay. Historical plans omit this module.
 from __future__ import annotations
 import json
 import re
+import os
+import stat
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +20,7 @@ from .core import (
     atomic_write,
     canonical_bytes,
     sha256,
+    fsync_directory,
 )
 from .config import parse_env
 from .material import verify_release
@@ -28,6 +31,9 @@ from .schema_native import (
     WRITERS,
     DATA,
 )
+
+_EXEC_DENIED_OPERATION = "4a20507c-d9c5-4cfb-b585-84eeaa2dc7b2"
+_EXEC_DENIED_ATTEMPT = "9c64458b-c869-4149-accb-1cd50bb66a05"
 
 
 def fail(code):
@@ -262,6 +268,128 @@ class SchemaTransition:
             context["schema_phase"] = phase
             context["phase"] = phase
         self.engine._write_journal(context)
+
+    def exec_denied_continuation(self, context, high, native, plan, path, forward_path,
+                                bound, binding_path, directory, capture, healthy_target):
+        """One expressly approved first entry after the exact D6 OS denial."""
+        from .source_material import verify_controller_source
+        engine = self.engine
+        approval_raw = read_ordinary(Path(path), private=True)
+        a = json.loads(approval_raw)
+        attempt = _EXEC_DENIED_ATTEMPT
+        if (plan.operation_id != _EXEC_DENIED_OPERATION
+                or bound["native_invocation_id"] != attempt
+                or bound["controller_source"] != "d6cf7c9d88c377bcb43f08ac8124ccea8a365146"
+                or bound["controller_manifest_sha256"] != "f970c30933034ddbabeaf10aefa2b0078f71df312504cc94a425d970034c6f67"
+                or bound["native_script_sha256"] != "e036ad4b6af595343d021f66cdb32c7e0014cd62b8ad132a4db52156a85ce34e"
+                or a.get("contract") != "C2_PERMISSION_DENIED_EXEC_CONTINUATION_V1"
+                or a.get("version") != 1 or a.get("approved_by") != "PM"
+                or a.get("operation_id") != plan.operation_id or a.get("attempt_id") != attempt
+                or a.get("native_binding_sha256") != sha256(read_ordinary(binding_path, private=True))
+                or a.get("forward_approval_sha256") != sha256(read_ordinary(Path(forward_path), private=True))
+                or context["schema_effects"]["enable"]["state"] not in {"ISSUED", "CONFIRMED"}):
+            fail("EXEC_CONTINUATION_APPROVAL_INVALID")
+        executor = a["executor"]
+        root = verify_controller_source(executor)
+        if root != Path(__file__).resolve().parents[2] or stat.S_IMODE(root.stat().st_mode) != 0o700:
+            fail("EXEC_CONTINUATION_EXECUTOR_INVALID")
+        execution_identity = engine.adapter.native_execution_identity()
+        if (a.get("execution_identity") != execution_identity or execution_identity["host_runtime"] is None
+                or execution_identity["interpreter"] is None
+                or execution_identity["interpreter"]["path"] != "/usr/bin/bash"):
+            fail("EXEC_CONTINUATION_EXECUTOR_CHANGED")
+        original_paths = {"claim": directory.parent / "single-attempt.json", "attempt_intent": directory / "intent.json",
+                          "approval_consumed": directory / "approval-consumed.json", "original_unknown": directory / "original-unknown.json",
+                          "denied_intent": capture / "intent.json", "denied_outcome": capture / "outcome.json",
+                          "denied_stdout": capture / "stdout.private", "denied_stderr": capture / "stderr.private"}
+        if set(a["original_files"]) != set(original_paths):
+            fail("EXEC_CONTINUATION_ORIGINAL_CHANGED")
+        for key, original in original_paths.items():
+            if sha256(read_ordinary(original, private=True)) != a["original_files"][key]:
+                fail("EXEC_CONTINUATION_ORIGINAL_CHANGED")
+        old_intent = read_private_json(capture / "intent.json")
+        denied = read_private_json(capture / "outcome.json")
+        script = Path(bound["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+        if (stat.S_IMODE(script.lstat().st_mode) != 0o644 or os.access(script, os.X_OK)
+                or old_intent.get("actual_script") != str(script) or old_intent.get("actual_script_sha256") != bound["native_script_sha256"]
+                or old_intent.get("native_controller_binding") != str(binding_path)
+                or old_intent.get("action") != "enable" or old_intent.get("parent_journal") != str(engine._journal_path(plan.operation_id))
+                or old_intent.get("source_commit") != plan.source_commit or old_intent.get("plan_sha256") != bound["plan_sha256"]
+                or old_intent.get("parent_sha256") != read_private_json(Path(forward_path))["original_unknown_journal_sha256"]
+                or type(old_intent.get("parent_fd")) is not int
+                or old_intent.get("argv") != [str(script), "--controller-binding", str(binding_path), "enable", "--reason", "ACTIVATION_BEGIN",
+                    "--parent-fd", str(old_intent["parent_fd"]), "--parent-journal", str(engine._journal_path(plan.operation_id))]
+                or denied.get("status") != "UNKNOWN" or denied.get("code") != "CONTROL_EXECUTION_UNKNOWN"
+                or denied.get("exception") != "PermissionError" or denied.get("timeout") is not False or denied.get("exit") is not None
+                or denied.get("parent_journal") != str(engine._journal_path(plan.operation_id))
+                or denied.get("stdout_path") != str(capture / "stdout.private") or denied.get("stderr_path") != str(capture / "stderr.private")
+                or denied.get("stdout_sha256") != sha256(b"") or denied.get("stderr_sha256") != sha256(b"")
+                or read_ordinary(capture / "stdout.private", private=True) != b"" or read_ordinary(capture / "stderr.private", private=True) != b""):
+            fail("EXEC_CONTINUATION_NOT_EXACT_OS_DENIAL")
+        def approved_record(name):
+            ref = a[name]
+            raw = read_ordinary(Path(ref["path"]), private=True)
+            if sha256(raw) != ref["sha256"]:
+                fail("EXEC_CONTINUATION_ORIGINAL_CHANGED")
+            return json.loads(raw)
+        invocation = approved_record("denied_invocation")
+        output = approved_record("denied_output")
+        install = approved_record("native_installation")
+        if type(invocation.get("pid")) is not int or invocation["pid"] <= 0:
+            fail("EXEC_CONTINUATION_ORIGINAL_PROCESS_UNPROVEN")
+        proc = Path("/proc") / str(invocation["pid"]) / "stat"
+        if (invocation.get("operation_id") != plan.operation_id or invocation.get("attempt_id") != attempt
+                or invocation.get("controller_source") != bound["controller_source"]
+                or proc.exists() and proc.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+                or output.get("status") != "UNKNOWN" or output.get("operation_id") != plan.operation_id
+                or install.get("source") != bound["controller_source"] or install.get("files") != 1071
+                or install.get("full_hash_mode_owner_nlink_exact_files_dirs") is not True
+                or install.get("no_extra_cache") is not True):
+            fail("EXEC_CONTINUATION_ORIGINAL_PROCESS_UNPROVEN")
+        execution = {"approval_sha256": sha256(approval_raw), "executor": executor,
+                     "native_controller_source": bound["controller_source"], "material_source": plan.source_commit,
+                     "attempt_id": attempt, "original_files": a["original_files"], "execution_identity": execution_identity,
+                     "parent_sha256": a["failed_journal_sha256"]}
+        extra = capture / "exec-continuation"
+        execution_intent = extra / "intent.json"
+        if execution_intent.exists():
+            if read_private_json(execution_intent) != execution or sha256(read_ordinary(extra / "denied-journal.json", private=True)) != a["failed_journal_sha256"]:
+                fail("EXEC_CONTINUATION_INTENT_CHANGED")
+            if read_private_json(extra / "approval-consumed.json").get("approval_sha256") != sha256(approval_raw):
+                fail("EXEC_CONTINUATION_CONSUMPTION_INVALID")
+            return execution
+        if extra.exists() or os.path.lexists(Path("/var/lib/remote-ops/native-control-captures") / attempt):
+            fail("EXEC_CONTINUATION_ALREADY_ENTERED_OR_RESERVED")
+        parent = engine._journal_path(plan.operation_id)
+        parent_raw = read_ordinary(parent, private=True)
+        if (sha256(parent_raw) != a["failed_journal_sha256"]
+                or json.loads(parent_raw).get("detail") != "ENABLE_FORWARD_NATIVE_UNCONFIRMED"
+                or json.loads(parent_raw).get("status") != "UNKNOWN"
+                or context["schema_effects"]["enable"]["state"] != "ISSUED"):
+            fail("EXEC_CONTINUATION_JOURNAL_CHANGED")
+        if native.read_backup() != context["schema_backup"]:
+            fail("EXEC_CONTINUATION_BACKUP_CHANGED")
+        fresh = native.confirm_migration()
+        if {k:v for k,v in fresh.items() if k != "confirmed_at_ns"} != {k:v for k,v in context["schema_migration_receipt"].items() if k != "confirmed_at_ns"}:
+            fail("EXEC_CONTINUATION_MIGRATION_CHANGED")
+        with high.control(engine.control_lock_path):
+            healthy_target()
+            facts = native.forward_enable_no_commit(read_private_json(Path(forward_path)))
+            high.assert_valid()
+            extra.mkdir(mode=0o700)
+            fsync_directory(extra.parent)
+            atomic_write(extra / "denied-journal.json", parent_raw, replace=False)
+            atomic_write(extra / "approval-consumed.json", canonical_bytes({"approval_sha256": sha256(approval_raw), "facts": facts}), replace=False)
+            atomic_write(execution_intent, canonical_bytes(execution), replace=False)
+        adapter = engine.adapter
+        adapter.native_controller_binding = binding_path
+        adapter.native_capture_id = attempt
+        adapter.exec_continuation_context = execution
+        adapter.control_receipt_sink = None
+        result = engine._control_call("enable", high, parent)
+        if getattr(result, "status", None) != "PASS":
+            fail("EXEC_CONTINUATION_NATIVE_UNCONFIRMED")
+        return execution
 
     def install_control_sink(
         self, context, native, plan, action, *, parent_journal=None
@@ -625,6 +753,7 @@ class SchemaTransition:
                   "original_unknown_sha256": approval["original_unknown_journal_sha256"],
                   "original_capture_missing": True, "native_binding_sha256": approval["native_controller_binding_sha256"]}
         capture = original_path.parent / original_path.stem / "native-control-captures" / attempt_id
+        execution = None
 
         def healthy_target():
             validation = _outcome(engine.adapter.validate_deployment(plan, "after"))
@@ -635,15 +764,17 @@ class SchemaTransition:
         def confirm():
             healthy_target()
             consumed = read_private_json(directory / "approval-consumed.json")
-            captured_intent = read_private_json(capture / "intent.json")
-            outcome = read_private_json(capture / "outcome.json")
+            actual_capture = capture / "exec-continuation" / "capture" if execution is not None else capture
+            parent_sha256 = execution["parent_sha256"] if execution is not None else approval["original_unknown_journal_sha256"]
+            captured_intent = read_private_json(actual_capture / "intent.json")
+            outcome = read_private_json(actual_capture / "outcome.json")
             result = read_private_json(Path("/var/lib/remote-ops/native-control-captures") / attempt_id / "native-return.json")
             native_chain = verify_native_enable_capture(bound, binding_path, original_path,
-                approval["original_unknown_journal_sha256"])
+                parent_sha256)
             if (consumed.get("attempt_id") != attempt_id or consumed.get("approval_sha256") != sha256(approval_raw)
                     or captured_intent.get("action") != "enable"
                     or captured_intent.get("parent_journal") != str(original_path)
-                    or captured_intent.get("parent_sha256") != approval["original_unknown_journal_sha256"]
+                    or captured_intent.get("parent_sha256") != parent_sha256
                     or captured_intent.get("actual_script") != str(Path(bound["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh")
                     or captured_intent.get("actual_script_sha256") != bound["native_script_sha256"]
                     or captured_intent.get("native_controller_binding") != str(binding_path)
@@ -657,9 +788,21 @@ class SchemaTransition:
                     or result.get("native_invocation_id") != attempt_id
                     or result.get("action") != "enable" or result.get("result") != "PASS"
                     or result.get("code") != "ENABLE_CONFIRMED"
-                    or outcome.get("stdout_sha256") != sha256(read_ordinary(capture / "stdout.private", private=True))
-                    or outcome.get("stderr_sha256") != sha256(read_ordinary(capture / "stderr.private", private=True))):
+                    or outcome.get("stdout_sha256") != sha256(read_ordinary(actual_capture / "stdout.private", private=True))
+                    or outcome.get("stderr_sha256") != sha256(read_ordinary(actual_capture / "stderr.private", private=True))):
                 fail("ENABLE_FORWARD_NATIVE_UNCONFIRMED")
+            if execution is not None:
+                identity = execution["execution_identity"]
+                script = str(Path(bound["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh")
+                if (captured_intent.get("exec_continuation") != execution
+                        or captured_intent.get("interpreter") != identity["interpreter"]
+                        or captured_intent.get("host_runtime") != identity["host_runtime"]
+                        or outcome.get("interpreter") != identity["interpreter"]
+                        or outcome.get("host_runtime") != identity["host_runtime"]
+                        or captured_intent.get("argv") != [identity["interpreter"]["path"], script,
+                            "--controller-binding", str(binding_path), "enable", "--reason", "ACTIVATION_BEGIN",
+                            "--parent-fd", str(captured_intent.get("parent_fd")), "--parent-journal", str(original_path)]):
+                    fail("EXEC_CONTINUATION_SUCCESS_IDENTITY_INVALID")
             observed = engine.adapter.observe()
             if not all(getattr(observed, k, None) is True for k in ("admission", "db_enabled", "env_enabled")) or observed.inflight is not False:
                 fail("ENABLE_FORWARD_ON_UNCONFIRMED")
@@ -668,6 +811,19 @@ class SchemaTransition:
             link = {**intent, **native_chain, "native_outcome_sha256": sha256(canonical_bytes(outcome)),
                     "native_return_sha256": sha256(canonical_bytes(result)), "original_return_reconstructed": False,
                     "status": "PASS", "code": "ENABLE_CONFIRMED"}
+            if execution is not None:
+                completion = {**execution, "new_outcome_sha256": sha256(canonical_bytes(outcome)),
+                              "native_return_sha256": sha256(canonical_bytes(result)), **native_chain,
+                              "old_permission_error_preserved": True, "status": "PASS"}
+                completed_path = capture / "exec-continuation" / "completed-link.json"
+                if completed_path.exists():
+                    if read_private_json(completed_path) != completion:
+                        fail("EXEC_CONTINUATION_COMPLETION_CHANGED")
+                else:
+                    atomic_write(completed_path, canonical_bytes(completion), replace=False)
+                link["exec_continuation"] = {"path": str(completed_path), "sha256": sha256(canonical_bytes(completion)),
+                                              "executor_source": execution["executor"]["controller_source"],
+                                              "native_source": bound["controller_source"]}
             if link_path.exists():
                 if read_private_json(link_path) != link:
                     fail("ENABLE_FORWARD_LINK_CHANGED")
@@ -680,9 +836,15 @@ class SchemaTransition:
                 fail("ENABLE_FORWARD_ANOTHER_ATTEMPT_FORBIDDEN")
             if read_private_json(intent_path) != intent:
                 fail("ENABLE_FORWARD_INTENT_CHANGED")
+            extra_approval = getattr(engine, "enable_exec_continuation", None)
+            if extra_approval is not None:
+                execution = self.exec_denied_continuation(context, high, native, plan, extra_approval, approval_path,
+                    bound, binding_path, directory, capture, healthy_target)
             # A durable attempt is confirm-only even when its native call returned nothing.
             linked = confirm()
         else:
+            if getattr(engine, "enable_exec_continuation", None) is not None:
+                fail("EXEC_CONTINUATION_ORIGINAL_CLAIM_REQUIRED")
             snapshot = read_ordinary(Path(approval["original_unknown_journal"]), private=True)
             old = json.loads(snapshot)
             if (sha256(snapshot) != approval["original_unknown_journal_sha256"]

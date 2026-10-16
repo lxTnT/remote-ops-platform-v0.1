@@ -743,6 +743,7 @@ class RuntimeApplication:
             control_script=script,
             host_path=host_path,
             scoped_on_observer=self._observe_rc5_on,
+            host_runtime_descriptor=descriptor_path,
         ), project
 
     def _observe_rc5_on(self, adapter):
@@ -2513,10 +2514,13 @@ class RuntimeApplication:
         return _redact_projection(self._supersession_result(context))
 
     def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
-               native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None) -> Mapping[str, Any]:
+               native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
+               enable_exec_continuation: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
         if enable_forward_approval is not None and native_controller_binding is None:
             _fail('ENABLE_FORWARD_BINDING_REQUIRED')
+        if enable_exec_continuation is not None and (native_controller_binding is None or enable_forward_approval is None):
+            _fail('EXEC_CONTINUATION_APPROVAL_REQUIRED')
         if native_controller_binding is not None:
             from .source_material import verify_native_controller_binding
             bound = verify_native_controller_binding(native_controller_binding,
@@ -2525,6 +2529,7 @@ class RuntimeApplication:
                 _fail('NATIVE_CONTROLLER_PARENT_INVALID')
             self._native_controller_binding = Path(native_controller_binding)
         self.engine.enable_forward_approval = enable_forward_approval
+        self.engine.enable_exec_continuation = enable_exec_continuation
         if restore_source:
             value=read_private_json(self.engine._journal_path(operation_id))
             if not value.get('plan',{}).get('metadata',{}).get('schema_transition'):
@@ -2623,7 +2628,8 @@ class RuntimeApplication:
                 Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,
                 restore_source=bool(request.get('restore_source')),
                 native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
-                enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None)
+                enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
+                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),

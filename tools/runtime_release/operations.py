@@ -762,12 +762,14 @@ class SubprocessActionAdapter:
         docker: str = "docker",
         host_path: Sequence[str] | None = None,
         scoped_on_observer: Callable[[Any], ControlObservation | None] | None = None,
+        host_runtime_descriptor: Path | None = None,
     ):
         self.root = Path(root).resolve()
         self.project = project
         self.control_script = Path(control_script).resolve()
         self.docker = docker
         self.scoped_on_observer = scoped_on_observer
+        self.host_runtime_descriptor = host_runtime_descriptor
         self.host_path = tuple(
             host_path
             or (
@@ -791,14 +793,30 @@ class SubprocessActionAdapter:
     def _control_argv(self, action: str, reason: str) -> list[str]:
         binding = getattr(self, "native_controller_binding", None)
         if binding is not None:
-            from .source_material import verify_native_controller_binding
+            from .source_material import verify_native_controller_binding, trusted_system_bash
             descriptor = verify_native_controller_binding(binding)
             script = Path(descriptor["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
-            return [str(script), "--controller-binding", str(binding), action] + (
+            return [trusted_system_bash()["path"], str(script), "--controller-binding", str(binding), action] + (
                 [] if action in {"status", "observation"} else ["--reason", reason]
             )
         return ([str(self.control_script), action] if action in {'status', 'observation'}
                 else [str(self.control_script), action, '--reason', reason])
+
+    def native_execution_identity(self):
+        from .source_material import trusted_system_bash
+        interpreter = trusted_system_bash() if getattr(self, "native_controller_binding", None) else None
+        host_runtime = None
+        if self.host_runtime_descriptor is not None:
+            from .application import _trusted_directory
+            path = Path(self.host_runtime_descriptor)
+            _trusted_directory(path.parent)
+            for item in self.host_path:
+                _trusted_directory(Path(item))
+            host_raw = read_ordinary(path, private=True)
+            if json.loads(host_raw).get("path") != list(self.host_path):
+                _raise("HOST_RUNTIME_DESCRIPTOR_INVALID")
+            host_runtime = {"path": str(path), "sha256": sha256(host_raw), "identity": file_identity(path.lstat())}
+        return {"interpreter": interpreter, "host_runtime": host_runtime, "host_path": list(self.host_path)}
 
     def _control(
         self,
@@ -817,6 +835,15 @@ class SubprocessActionAdapter:
             argv.extend(["--parent-journal", str(journal_path)])
             pass_fds = (parent_lock.fd,)
         self.last_argv = argv
+        execution_identity = self.native_execution_identity()
+        interpreter, host_runtime = execution_identity["interpreter"], execution_identity["host_runtime"]
+        if getattr(self, "native_controller_binding", None) is not None:
+            from .source_material import verify_native_controller_binding
+            if argv[:2] != [interpreter["path"], str(Path(verify_native_controller_binding(self.native_controller_binding)["controller_root"]) / "deploy/p2-003/scripts/proxmox-refresh-control.sh")]:
+                _raise("NATIVE_BASH_IDENTITY_INVALID")
+        actual_script = argv[1] if interpreter else argv[0]
+        if getattr(self, "exec_continuation_context", None) is not None and self.exec_continuation_context["execution_identity"] != execution_identity:
+            _raise("EXEC_CONTINUATION_EXECUTOR_CHANGED")
         capture = None
         if action in {"enable", "disable"} and journal_path is not None:
             from .application import _trusted_directory
@@ -829,13 +856,20 @@ class SubprocessActionAdapter:
                 directory.mkdir(mode=0o700, exist_ok=True)
                 _trusted_directory(directory)
             capture = capture_parent / "native-control-captures" / token
+            execution = getattr(self, "exec_continuation_context", None)
+            if execution is not None:
+                if action != "enable" or not capture.is_dir():
+                    _raise("EXEC_CONTINUATION_CAPTURE_INVALID")
+                capture = capture / "exec-continuation" / "capture"
             capture.mkdir(mode=0o700, exist_ok=False)
             _trusted_directory(capture)
             parent_raw = read_ordinary(journal_path, private=True)
             parent = json.loads(parent_raw)
             atomic_write(capture / "intent.json", canonical_bytes({
                 "argv": argv, "action": action, "root": str(self.root),
-                "actual_script": str(argv[0]), "actual_script_sha256": sha256(read_ordinary(Path(argv[0]).resolve())),
+                "actual_script": str(actual_script), "actual_script_sha256": sha256(read_ordinary(Path(actual_script).resolve())),
+                "interpreter": interpreter, "host_runtime": host_runtime,
+                "exec_continuation": execution,
                 "native_controller_binding": str(getattr(self, "native_controller_binding", "")),
                 "parent_journal": str(journal_path),
                 "parent_sha256": sha256(parent_raw),
@@ -872,7 +906,8 @@ class SubprocessActionAdapter:
                     "exception": type(exc).__name__, "parent_journal": str(journal_path),
                     "stdout_sha256": sha256(stdout), "stderr_sha256": sha256(stderr),
                     "stdout_path": str(capture / "stdout.private"), "stderr_path": str(capture / "stderr.private"),
-                    "ended_at_ns": time.time_ns(),
+                    "ended_at_ns": time.time_ns(), "interpreter": interpreter, "host_runtime": host_runtime,
+                    "exec_continuation": execution,
                 }), replace=False)
             return ActionOutcome("UNKNOWN", "CONTROL_EXECUTION_UNKNOWN")
         def raw_bytes(value):
@@ -934,6 +969,8 @@ class SubprocessActionAdapter:
                 "stdout_sha256": sha256(stdout), "stderr_sha256": sha256(stderr),
                 "stdout_path": str(capture / "stdout.private"), "stderr_path": str(capture / "stderr.private"),
                 "parent_journal": str(journal_path), "ended_at_ns": time.time_ns(),
+                "interpreter": interpreter, "host_runtime": host_runtime,
+                "exec_continuation": execution,
             }), replace=False)
         sink = getattr(self, 'control_receipt_sink', None)
         if sink is not None and outcome.status == 'PASS' and action in {'enable','disable'}:

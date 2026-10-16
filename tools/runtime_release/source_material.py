@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from .core import ReleaseError, canonical_bytes, read_ordinary, sha256
@@ -164,6 +165,65 @@ def verify_native_enable_capture(bound, binding_path, parent_path, parent_sha256
         raise ReleaseError("ENABLE_FORWARD_NATIVE_UNCONFIRMED") from exc
 
 
+def verify_controller_source(value):
+    """Verify an approved complete controller tree, including real Git modes."""
+    from .application import _trusted_directory
+    root = _trusted_directory(Path(value["controller_root"]))
+    manifest_raw = read_ordinary(Path(value["controller_manifest"]))
+    manifest = json.loads(manifest_raw)
+    if (sha256(manifest_raw) != value["controller_manifest_sha256"]
+            or manifest.get("source") != value["controller_source"]
+            or not re.fullmatch(r"[0-9a-f]{40}", value["controller_source"])):
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    expected = {}
+    expected_directories = {root}
+    for row in manifest["files"]:
+        relative = Path(row["path"])
+        if (relative.is_absolute() or any(p in {".", ".."} for p in relative.parts)
+                or row["path"] in expected or row["mode"] not in {"100644", "100755"}):
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        target = root / relative
+        expected_directories.update(p for p in target.parents if p == root or root in p.parents)
+        raw = read_ordinary(target)
+        info = target.lstat()
+        if (len(raw) != row["bytes"] or sha256(raw) != row["sha256"]
+                or __import__("hashlib").sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() != row["git_blob"]
+                or stat.S_IMODE(info.st_mode) != (0o755 if row["mode"] == "100755" else 0o644)):
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        expected[row["path"]] = row
+    actual = set()
+    actual_directories = {root}
+    for item in root.rglob("*"):
+        if item.is_symlink():
+            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+        if item.is_file():
+            actual.add(item.relative_to(root).as_posix())
+        elif item.is_dir():
+            _trusted_directory(item)
+            actual_directories.add(item)
+    if actual != set(expected) or actual_directories != expected_directories:
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    required = {"tools/remoteops.py", "tools/runtime_release/core.py",
+                "tools/runtime_release/operations.py", "tools/runtime_release/schema_transition.py",
+                "tools/runtime_release/schema_native.py", "tools/runtime_release/source_material.py",
+                "deploy/p2-003/scripts/proxmox-refresh-control.sh"}
+    if not required <= actual:
+        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    return root
+
+
+def trusted_system_bash():
+    from .application import _trusted_directory
+    from .core import file_identity
+    path = Path("/usr/bin/bash")
+    _trusted_directory(path.parent)
+    raw = read_ordinary(path)
+    info = path.lstat()
+    if info.st_mode & 0o022 or not info.st_mode & 0o111:
+        raise ReleaseError("NATIVE_BASH_IDENTITY_INVALID")
+    return {"path": str(path), "sha256": sha256(raw), "identity": file_identity(info)}
+
+
 def verify_native_controller_binding(path, *, script=None, parent_journal=None):
     """Explicit immutable controller code and read-only business material binding."""
     from .core import read_private_json
@@ -175,44 +235,7 @@ def verify_native_controller_binding(path, *, script=None, parent_journal=None):
     if (value.get("version") != 1 or value.get("approved_by") != "PM"
             or value.get("contract") != "C2_NATIVE_CONTROLLER_MATERIAL_V1"):
         raise ReleaseError("NATIVE_CONTROLLER_BINDING_INVALID")
-    root = _trusted_directory(Path(value["controller_root"]))
-    manifest_raw = read_ordinary(Path(value["controller_manifest"]))
-    manifest = json.loads(manifest_raw)
-    if (sha256(manifest_raw) != value["controller_manifest_sha256"]
-            or manifest.get("source") != value["controller_source"]
-            or not re.fullmatch(r"[0-9a-f]{40}", value["controller_source"])):
-        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
-    expected = {}
-    for row in manifest["files"]:
-        relative = Path(row["path"])
-        if (relative.is_absolute() or any(p in {".", ".."} for p in relative.parts)
-                or row["path"] in expected or row["mode"] not in {"100644", "100755"}):
-            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
-        target = root / relative
-        raw = read_ordinary(target)
-        import stat
-        info = target.lstat()
-        if (len(raw) != row["bytes"] or sha256(raw) != row["sha256"]
-                or __import__("hashlib").sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() != row["git_blob"]
-                or stat.S_IMODE(info.st_mode) != (0o755 if row["mode"] == "100755" else 0o644)):
-            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
-        expected[row["path"]] = row
-    actual = set()
-    for item in root.rglob("*"):
-        if item.is_symlink():
-            raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
-        if item.is_file():
-            actual.add(item.relative_to(root).as_posix())
-        elif item.is_dir():
-            _trusted_directory(item)
-    if actual != set(expected):
-        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
-    required = {"tools/remoteops.py", "tools/runtime_release/core.py",
-                "tools/runtime_release/operations.py", "tools/runtime_release/schema_transition.py",
-                "tools/runtime_release/schema_native.py", "tools/runtime_release/source_material.py",
-                "deploy/p2-003/scripts/proxmox-refresh-control.sh"}
-    if not required <= actual:
-        raise ReleaseError("NATIVE_CONTROLLER_SOURCE_INVALID")
+    root = verify_controller_source(value)
     native = root / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
     if (script is not None and Path(script) != native
             or sha256(read_ordinary(native)) != value["native_script_sha256"]):
