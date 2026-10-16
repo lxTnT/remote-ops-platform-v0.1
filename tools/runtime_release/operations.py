@@ -28,7 +28,7 @@ from .core import (
     read_private_json,
     sha256,
 )
-from .config import ConfigPlan, CurrentConfigStore, RevisionStore
+from .config import ConfigPlan, CurrentConfigStore, RevisionStore, decode_compose_serialized_value
 from .locks import (
     DEFAULT_CONTROL_LOCK_PATH,
     DEFAULT_HIGH_LOCK_PATH,
@@ -105,6 +105,8 @@ def _effective_healthcheck(service, image_config):
         test = ['CMD-SHELL', test]
     if test is not None:
         _normalized_healthcheck({'Test':test})
+        # Only Compose config JSON is serialized; image/container Test is raw.
+        test = [decode_compose_serialized_value(item) for item in test]
     if declared.get('disable') is True:
         test = ['NONE']
     if test:

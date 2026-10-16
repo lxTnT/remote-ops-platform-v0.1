@@ -36,6 +36,7 @@ def default_validator(
     actual_check=IMAGE_CHECK,
     status="healthy",
     mutation=None,
+    escaped_mysql=False,
 ):
     root.mkdir(parents=True, exist_ok=True)
     if not (root / ".env").exists():
@@ -48,6 +49,11 @@ def default_validator(
     services = {role: {"image": "synthetic/" + role} for role in RUNTIME_ROLE_NAMES}
     if declared is not None:
         services["guacd"]["healthcheck"] = copy.deepcopy(declared)
+    if escaped_mysql:
+        for role in ("app-mysql", "gateway-db", "guac-db"):
+            services[role]["healthcheck"] = {
+                "test": ["CMD-SHELL", "probe $$(printf public) $$$$"]
+            }
     manifest = [
         {"image": service["image"], "image_id": "sha256:" + f"{i + 1:064x}"}
         for i, service in enumerate(services.values())
@@ -70,6 +76,9 @@ def default_validator(
             },
         }
         state = {"Status": "running", "Running": True}
+        if escaped_mysql and role in ("app-mysql", "gateway-db", "guac-db"):
+            actual["Healthcheck"] = {"Test": ["CMD-SHELL", "probe $(printf public) $$"]}
+            state["Health"] = {"Status": "healthy"}
         if role == "guacd":
             if actual_check is not None:
                 actual["Healthcheck"] = copy.deepcopy(actual_check)
@@ -253,6 +262,64 @@ CASES += [
 ]
 
 
+CASES += [
+    (
+        "serialized-array",
+        {"test": ["CMD-SHELL", "probe $$(printf public) $${VAR} $$$$"]},
+        IMAGE_CHECK,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $(printf public) ${VAR} $$"]},
+        "healthy",
+        None,
+        True,
+    ),
+    (
+        "serialized-string",
+        {"test": "ordinary-expanded $$(printf public)"},
+        IMAGE_CHECK,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "ordinary-expanded $(printf public)"]},
+        "healthy",
+        None,
+        True,
+    ),
+    (
+        "literal-double-dollar",
+        {"test": ["CMD-SHELL", "probe $$$$"]},
+        IMAGE_CHECK,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $$"]},
+        "healthy",
+        None,
+        True,
+    ),
+    (
+        "reject-double-decode",
+        {"test": ["CMD-SHELL", "probe $$$$"]},
+        IMAGE_CHECK,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $"]},
+        "healthy",
+        None,
+        False,
+    ),
+    (
+        "reject-both-sides-decode",
+        {"test": ["CMD-SHELL", "probe $$$$"]},
+        IMAGE_CHECK,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $$$$"]},
+        "healthy",
+        None,
+        False,
+    ),
+    (
+        "image-raw-dollar-inherited",
+        None,
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $$"]},
+        {**IMAGE_CHECK, "Test": ["CMD-SHELL", "probe $$"]},
+        "healthy",
+        None,
+        True,
+    ),
+]
+
+
 @pytest.mark.parametrize(
     "name,declared,image,actual,status,mutation,passed",
     CASES,
@@ -316,7 +383,7 @@ def test_source_restore_actual_after_then_original_native_enable_boundary(
         return original_confirm(self, baseline)
 
     monkeypatch.setattr(transitions.NativeHarness, "confirm_source_writers", confirm)
-    actual = default_validator(c.old.root, monkeypatch)
+    actual = default_validator(c.old.root, monkeypatch, escaped_mysql=True)
     monkeypatch.setattr(
         c.old, "validate_deployment", actual.adapter.validate_deployment
     )
