@@ -437,7 +437,29 @@ def evaluate_reuse(
 
     if directory_cleaner is None:
         settings = get_settings()
-        if settings.file_transfer_enabled and settings.file_transfer_directory_root:
+        persisted = session.get(WorkspaceLease, lease.id)
+        no_directory_required = (
+            persisted is not None
+            and persisted.file_upload_enabled is False
+            and persisted.file_download_enabled is False
+            and persisted.transfer_directory_name is None
+        )
+
+        def directory_metadata(lease_id: UUID) -> WorkspaceLease:
+            stored = session.get(WorkspaceLease, lease_id)
+            if (
+                stored is None
+                or type(stored.file_upload_enabled) is not bool
+                or type(stored.file_download_enabled) is not bool
+            ):
+                raise ValueError(DIRECTORY_CLEANUP_FAILED)
+            return stored
+
+        if (
+            settings.file_transfer_enabled
+            and settings.file_transfer_directory_root
+            and not no_directory_required
+        ):
             # Keep the default release path safe without making callers know
             # how the opaque lease directory is stored.  The import is lazy
             # to avoid a module cycle between the reuse protocol and the
@@ -446,28 +468,23 @@ def evaluate_reuse(
 
             cleaner = LeaseTransferDirectoryCleaner(
                 settings.file_transfer_directory_root,
-                lambda lease_id: (
-                    session.get(WorkspaceLease, lease_id).transfer_directory_name
-                    if session.get(WorkspaceLease, lease_id) is not None
-                    else None
-                ),
+                lambda lease_id: directory_metadata(lease_id).transfer_directory_name,
             )
         else:
             cleaner = NoopLeaseDirectoryCleaner(
-                file_transfer_enabled=settings.file_transfer_enabled,
-                directory_root=settings.file_transfer_directory_root,
-                directory_name_for_lease=lambda lease_id: (
-                    session.get(WorkspaceLease, lease_id).transfer_directory_name
-                    if session.get(WorkspaceLease, lease_id) is not None
-                    else None
+                # A persisted NO_FILE lease has no directory even while the
+                # global subsystem serves other leases. Keep Noop's enabled
+                # guard unchanged for every unproven or non-null path claim.
+                file_transfer_enabled=(
+                    settings.file_transfer_enabled and not no_directory_required
                 ),
+                directory_root=settings.file_transfer_directory_root,
+                directory_name_for_lease=lambda lease_id: directory_metadata(
+                    lease_id
+                ).transfer_directory_name,
                 lease_requires_directory=lambda lease_id: (
-                    bool(
-                        session.get(WorkspaceLease, lease_id).file_upload_enabled
-                        or session.get(WorkspaceLease, lease_id).file_download_enabled
-                    )
-                    if session.get(WorkspaceLease, lease_id) is not None
-                    else True
+                    directory_metadata(lease_id).file_upload_enabled
+                    or directory_metadata(lease_id).file_download_enabled
                 ),
             )
     else:

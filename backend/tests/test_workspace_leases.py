@@ -3128,6 +3128,8 @@ def test_release_default_directory_gate_is_fail_closed_when_transfer_enabled(
             release_reason="lease_expired",
             release_generation=1,
             release_binding_fingerprint=binding_fingerprint(environment, instance, None),
+            file_upload_enabled=True,
+            transfer_directory_name=None,
         )
         session.add(lease)
         session.flush()

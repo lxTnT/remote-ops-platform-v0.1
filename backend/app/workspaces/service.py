@@ -1089,7 +1089,11 @@ def acquire_lease(
             with session.begin_nested():
                 session.add(lease)
                 session.flush()
-                if settings.file_transfer_enabled and settings.file_transfer_directory_root:
+                if (
+                    lease.transfer_directory_name is not None
+                    or lease.file_upload_enabled
+                    or lease.file_download_enabled
+                ):
                     try:
                         prepared_transfer_directory = prepare_lease_directory(
                             settings.file_transfer_directory_root,
