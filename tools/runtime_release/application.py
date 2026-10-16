@@ -3394,39 +3394,8 @@ class RuntimeApplication:
 
     def _roles_for_revision(self, revision: ConfigRevision) -> Mapping[str, RoleSnapshot]:
         """Use a completed approved projection without rewriting its input revision."""
-        accepted = None
-        for path in (self.registry_root / 'journal').glob('*.json'):
-            try:
-                if str(uuid.UUID(path.stem)) != path.stem:
-                    continue
-            except ValueError:
-                continue
-            journal = read_private_json(path)
-            plan = journal.get('plan', {})
-            if (journal.get('status') != 'COMMITTED' or plan.get('kind') != 'config'
-                    or plan.get('target_revision') != revision.revision):
-                continue
-            if (journal.get('effect_completed') is not True
-                    or plan.get('source_commit') != revision.source.source_commit
-                    or plan.get('version_root') != revision.source.version_root):
-                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
-            stage = self.registry_root / 'journal' / path.stem / 'files'
-            metadata = read_private_json(stage / 'metadata.json')
-            raw = read_ordinary(stage / 'compose-render.json', private=True)
-            if (metadata.get('status') != 'PUBLISHED' or sha256(raw) != metadata.get('render_sha256')
-                    or metadata.get('target_revision') != revision.revision):
-                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
-            import json
-            rendered = json.loads(raw)
-            roles = {name: RoleSnapshot.from_mapping(name, item)
-                     for name, item in rendered['role_values'].items()}
-            clients = {client.client: client for client in map_database_clients(revision.values)}
-            roles = {name: role.with_database_client(clients[name]) if name in clients else role
-                     for name, role in roles.items()}
-            if accepted is not None and accepted != roles:
-                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
-            accepted = roles
-        return accepted if accepted is not None else revision.role_values
+        from .source_material import approved_role_values
+        return approved_role_values(self.registry_root, revision)
 
     def _require_registration_staged_for_guacamole(self, services) -> None:
         if 'guacamole' not in services:

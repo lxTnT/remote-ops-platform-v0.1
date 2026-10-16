@@ -560,6 +560,12 @@ class NativeSchemaTransition:
         disable = self._assert_disable_proof()
         policy = self._legacy_stop_policy()
         rows = {role: self.service(role) for role in WRITERS}
+        source_scope = None
+        if policy:
+            from .source_material import verify_source_workers
+            source_scope = verify_source_workers(
+                self, {role: rows[role] for role in LEGACY_COMMANDS}
+            )
         for role, row in rows.items():
             if self.identity(row) != baseline["writers"][role]:
                 fail("SCHEMA_WRITER_IDENTITY_CHANGED")
@@ -595,6 +601,7 @@ class NativeSchemaTransition:
             "plan_sha256": sha256(canonical_bytes(self.plan.as_dict())),
             "database": self.spec["database"],
             "source": self.spec["source"],
+            "source_scope": source_scope,
             "legacy_policy": policy,
             "disable_proof_sha256": disable,
             "high_lock_path": str(parent_lock.path),
@@ -683,7 +690,6 @@ class NativeSchemaTransition:
         if lock is None:
             fail("SCHEMA_STOP_PARENT_LOCK_REQUIRED")
         lock.assert_valid()
-        self._start_stop_recorder()
         intent = read_private_json(self.directory / "writer-stop-intent.json")
         if (
             intent.get("operation_id") != self.plan.operation_id
@@ -696,6 +702,14 @@ class NativeSchemaTransition:
         policy = self._legacy_stop_policy()
         if policy != intent.get("legacy_policy"):
             fail("SCHEMA_LEGACY_STOP_APPROVAL_CHANGED")
+        if policy:
+            from .source_material import verify_source_workers
+            scope = verify_source_workers(
+                self, {role: self.service(role) for role in LEGACY_COMMANDS}
+            )
+            if not intent.get("source_scope") or scope != intent["source_scope"]:
+                fail("SCHEMA_SOURCE_SCOPE_PROOF_CHANGED")
+        self._start_stop_recorder()
         if policy and self.stop_events.ready != intent.get("event_ready"):
             # A new observer cannot establish what happened while the original
             # process was absent. Confirmation remains read-only; never restop.
@@ -814,7 +828,12 @@ class NativeSchemaTransition:
             elif row["State"]["ExitCode"] != 0:
                 fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
         if self.stop_events is not None:
-            for event in persisted_events + self.stop_events.snapshot():
+            captured = persisted_events + self.stop_events.snapshot()
+            migration_events = {canonical_bytes(e): e for e in captured
+                                if e["role"] == "app-migrate"}
+            if migration_events:
+                self._confirm_migration_events(list(migration_events.values()))
+            for event in captured:
                 if event["action"] in [
                     "start",
                     "restart",
@@ -830,7 +849,7 @@ class NativeSchemaTransition:
                         "gateway",
                         "gateway-worker",
                         "guacamole",
-                        "app-migrate",
+                        "app-migrate",  # Only the exact native CID passed the check above.
                     )
                 ):
                     fail("SCHEMA_WRITER_RESTART_OR_FOREIGN_EFFECT")
@@ -950,6 +969,70 @@ class NativeSchemaTransition:
             fail("SCHEMA_MIGRATION_IDENTITY_INVALID")
         return row
 
+    def _confirm_migration_events(self, events):
+        """No role-wide exception: only this issued one-shot's proven epoch."""
+        if any(not (self.directory / name).exists() for name in
+               ("migration-issued.json", "migration-result.json")):
+            fail("SCHEMA_MIGRATION_EVENT_UNISSUED")
+        issued = read_private_json(self.directory / "migration-issued.json")
+        proof = read_private_json(self.directory / "migration-result.json")
+        if (issued.get("operation_id") != self.plan.operation_id
+                or issued.get("phase") != "MIGRATION_ISSUED"
+                or issued.get("plan_sha256") != sha256(canonical_bytes(self.plan.as_dict()))
+                or issued.get("database") != self.spec["database"]
+                or issued.get("image_id") != self.spec["target"]["image_id"]
+                or issued.get("container_name") != self.spec["migration_container"]
+                or issued.get("stop_intent_sha256") != sha256(read_ordinary(
+                    self.directory / "writer-stop-intent.json", private=True))
+                or issued.get("quiescence_sha256") != sha256(read_ordinary(
+                    self.directory / "writer-quiescence-result.json", private=True))
+                or issued.get("backup_sha256") != self.read_backup()["sha256"]):
+            fail("SCHEMA_MIGRATION_EVENT_INTENT_INVALID")
+        row = self.migration_object()
+        if (row is None or row.get("RestartCount") != 0
+                or row["State"].get("Running") is not False
+                or row["State"].get("Status") != "exited"
+                or row["State"].get("Pid") != 0
+                or row["State"].get("OOMKilled") is not False
+                or row["State"].get("ExitCode") != 0
+                or proof.get("container_id") != row["Id"]
+                or proof.get("image_id") != row["Image"]
+                or proof.get("native_exit") != 0
+                or proof.get("database") != self.spec["database"]
+                or proof.get("started_at") != row["State"].get("StartedAt")
+                or proof.get("finished_at") != row["State"].get("FinishedAt")
+                or proof.get("output_sha256") != sha256(read_ordinary(
+                    self.directory / "migration-output.private", private=True))):
+            fail("SCHEMA_MIGRATION_EVENT_IDENTITY_INVALID")
+        self._verify_migration_execution(row)
+        if (sorted(e["action"] for e in events) != ["die", "start"]
+                or any(e["id"] != row["Id"] or not issued["issued_at_ns"]
+                       <= e["time_ns"] <= proof["confirmed_at_ns"] for e in events)
+                or next(e for e in events if e["action"] == "die").get("exit_code") != "0"):
+            fail("SCHEMA_MIGRATION_FOREIGN_OR_REPLAYED_EVENT")
+
+    def _verify_migration_execution(self, row):
+        from .config import SubprocessComposeRenderer
+        from .source_material import validate_projected_container
+
+        root = Path(self.plan.version_root)
+        raw = read_ordinary(root / "docker-compose.yml", private=True)
+        if sha256(raw) != self.spec["target"]["compose_sha256"]:
+            fail("SCHEMA_TARGET_COMPOSE_CHANGED")
+        values = parse_env(read_ordinary(root / ".env", private=True).decode())
+        semantic = dict(values)
+        semantic.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", None)
+        if sha256(canonical_bytes(semantic)) != self.spec["target"]["semantic_env_sha256"]:
+            fail("SCHEMA_TARGET_CONFIG_CHANGED")
+        rendered = SubprocessComposeRenderer(self.docker).render_json(
+            raw.decode(), values,
+            project_directory=str(root))
+        rendered["services"]["app-migrate"]["image"] = self.spec["target"]["image_id"]
+        validate_projected_container(
+            row, role="app-migrate", project=self.plan.project, root=root,
+            config_files=str(root / "docker-compose.yml") + "," + str(self.directory / "migration-compose.json"),
+            rendered=rendered, image=self.inspect(self.spec["target"]["image_id"]))
+
     def issue_migration(self):
         if self.migration_object() is not None:
             fail("SCHEMA_MIGRATION_ALREADY_EXISTS")
@@ -963,6 +1046,15 @@ class NativeSchemaTransition:
                 fail("SCHEMA_MIGRATION_OVERRIDE_CHANGED")
         else:
             atomic_write(override, payload, mode=0o600, replace=False)
+        atomic_write(self.directory / "migration-issued.json", canonical_bytes({
+            "operation_id": self.plan.operation_id, "phase": "MIGRATION_ISSUED",
+            "plan_sha256": sha256(canonical_bytes(self.plan.as_dict())),
+            "database": self.spec["database"], "image_id": self.spec["target"]["image_id"],
+            "container_name": self.spec["migration_container"],
+            "stop_intent_sha256": sha256(read_ordinary(self.directory / "writer-stop-intent.json", private=True)),
+            "quiescence_sha256": sha256(read_ordinary(self.directory / "writer-quiescence-result.json", private=True)),
+            "backup_sha256": self.read_backup()["sha256"], "issued_at_ns": time.time_ns(),
+        }), replace=False)
         self.run(
             [
                 "compose",
@@ -1027,6 +1119,7 @@ class NativeSchemaTransition:
             "output_sha256": sha256(output),
             "schema": state,
             "database": self.spec["database"],
+            "confirmed_at_ns": time.time_ns(),
         }
         atomic_write(
             self.directory / "migration-result.json",

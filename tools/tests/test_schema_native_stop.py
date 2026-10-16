@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="root private native 
 
 
 @pytest.fixture
-def stopped(tmp_path):
+def stopped(tmp_path, monkeypatch):
     n = object.__new__(NativeSchemaTransition)
     n.directory = tmp_path / "registry/journal" / str(uuid4()) / "schema-transition"
     n.directory.mkdir(parents=True)
@@ -62,6 +62,8 @@ def stopped(tmp_path):
     n.sql = lambda query: b"0"
     n.data_digest = lambda: {"synthetic": "unchanged"}
     n._assert_disable_proof = lambda: "disable-proof"
+    scope = {"fixture": "explicit trusted-source boundary; covered separately"}
+    monkeypatch.setattr("runtime_release.source_material.verify_source_workers", lambda *a: scope)
     n._daemon_force_proof = lambda *args: {"time_ns": 61 * 10**9, "message_sha256": "f" * 64}
     n.stop_parent_lock = SimpleNamespace(path=tmp_path / "high.lock", assert_valid=lambda: None)
     path = n.directory / ("stop-events-" + str(uuid4()) + ".jsonl")
@@ -74,6 +76,7 @@ def stopped(tmp_path):
     for role in WRITERS[:-1]:
         initial[role].update(running=True, pid=123)
     intent = {"operation_id": n.plan.operation_id,
+              "source_scope": scope,
               "plan_sha256": sha256(canonical_bytes(n.plan.as_dict())),
               "database": n.spec["database"], "disable_proof_sha256": "disable-proof",
               "legacy_policy": n._legacy_stop_policy(),
@@ -117,6 +120,79 @@ def test_exact_receipt_is_explicitly_non_graceful(stopped):
     receipt = n.confirm_stopped(baseline)
     assert receipt["legacy_non_graceful_roles"] == list(LEGACY_COMMANDS)
     assert receipt["contract"] == "POST_TERMINATION_QUIESCENCE_NOT_CONTINUOUS_IDLE"
+
+
+def _migration_events(cid):
+    return [{"id": cid, "role": "app-migrate", "action": "start", "time_ns": 70 * 10**9,
+             "signal": None, "exit_code": None},
+            {"id": cid, "role": "app-migrate", "action": "die", "time_ns": 71 * 10**9,
+             "signal": None, "exit_code": "0"}]
+
+
+def test_foreign_migration_before_backup_cannot_become_new_baseline(stopped):
+    n, baseline, _ = stopped
+    n.stop_events.snapshot = lambda: _migration_events("e" * 64)
+    n.data_digest = lambda: pytest.fail("must reject before sampling a new digest")
+    with pytest.raises(ReleaseError, match="SCHEMA_MIGRATION_EVENT_UNISSUED"):
+        n.confirm_stopped(baseline)
+    assert not (n.directory / "writer-quiescence-result.json").exists()
+
+
+@pytest.fixture
+def owned_migration(stopped):
+    n, baseline, _ = stopped
+    n.confirm_stopped(baseline)
+    n.spec["target"] = {"image_id": "sha256:" + "b" * 64}
+    n.spec["migration_container"] = "remoteops-c2-migrate-" + n.plan.operation_id
+    # Plan identity changes are bound before constructing the explicit native fixture.
+    import json
+    intent_path = n.directory / "writer-stop-intent.json"
+    intent = json.loads(intent_path.read_text())
+    intent["plan_sha256"] = sha256(canonical_bytes(n.plan.as_dict()))
+    atomic_write(intent_path, canonical_bytes(intent))
+    for role in WRITERS[:-1]:
+        p = n.directory / ("stop-" + role + "-issued.json")
+        invocation = json.loads(p.read_text()); invocation["intent_sha256"] = sha256(canonical_bytes(intent))
+        atomic_write(p, canonical_bytes(invocation))
+        p = n.directory / ("stop-" + role + "-result.json")
+        result = json.loads(p.read_text()); result["invocation"] = invocation
+        atomic_write(p, canonical_bytes(result))
+    (n.directory / "writer-quiescence-result.json").unlink()
+    n.confirm_stopped(baseline)
+    n.read_backup = lambda: {"sha256": "c" * 64}
+    row = {"Id": "9" * 64, "Image": n.spec["target"]["image_id"], "RestartCount": 0,
+           "State": {"Running": False, "Status": "exited", "Pid": 0, "OOMKilled": False,
+                     "ExitCode": 0, "StartedAt": "migration-start", "FinishedAt": "migration-end"}}
+    n.migration_object = lambda: row
+    n._verify_migration_execution = lambda row: None  # Real execution projection covered separately.
+    atomic_write(n.directory / "migration-output.private", b"native H proof\n")
+    atomic_write(n.directory / "migration-issued.json", canonical_bytes({
+        "operation_id": n.plan.operation_id, "phase": "MIGRATION_ISSUED",
+        "plan_sha256": sha256(canonical_bytes(n.plan.as_dict())), "database": n.spec["database"],
+        "image_id": row["Image"], "container_name": n.spec["migration_container"],
+        "stop_intent_sha256": sha256(intent_path.read_bytes()),
+        "quiescence_sha256": sha256((n.directory / "writer-quiescence-result.json").read_bytes()),
+        "backup_sha256": "c" * 64, "issued_at_ns": 69 * 10**9,
+    }))
+    atomic_write(n.directory / "migration-result.json", canonical_bytes({
+        "container_id": row["Id"], "image_id": row["Image"], "native_exit": 0,
+        "database": n.spec["database"], "started_at": "migration-start", "finished_at": "migration-end",
+        "output_sha256": sha256(b"native H proof\n"), "confirmed_at_ns": 72 * 10**9,
+    }))
+    n.stop_events.snapshot = lambda: _migration_events(row["Id"])
+    return n, baseline
+
+
+def test_only_bound_migration_cid_is_consumed(owned_migration):
+    n, baseline = owned_migration
+    assert n.confirm_stopped(baseline)["writers_stopped"] is True
+
+
+def test_foreign_cid_after_own_migration_is_rejected(owned_migration):
+    n, baseline = owned_migration
+    n.stop_events.snapshot = lambda: _migration_events("9" * 64) + _migration_events("e" * 64)
+    with pytest.raises(ReleaseError, match="SCHEMA_MIGRATION_FOREIGN_OR_REPLAYED_EVENT"):
+        n.confirm_stopped(baseline)
 
 
 @pytest.mark.parametrize("change", ["cid", "image", "cmd", "oom", "restart", "started", "pid"])
