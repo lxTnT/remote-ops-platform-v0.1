@@ -7,6 +7,9 @@ import subprocess
 import importlib.util
 import marshal
 import struct
+import ast
+import hashlib
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -25,6 +28,31 @@ from test_runtime_release_effective_health import default_validator, IMAGE_CHECK
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="root private native evidence")
 
 
+def producer_admin_argv(root, project, attempt, image, phase, capture):
+    """Run only the approved producer's argv construction, never run_external."""
+    script = Path(__file__).parents[2] / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+    body = script.read_text().split("<<'PY'\n")[-1].rsplit("\nPY", 1)[0]
+    nodes = []
+    for node in ast.parse(body).body:
+        if isinstance(node, ast.FunctionDef) and node.name in {"compose_prefix", "request_hash", "admin_command"}:
+            if node.name == "admin_command":
+                stop = next(i for i, item in enumerate(node.body) if isinstance(item, ast.Assign)
+                            and isinstance(item.value, ast.Call) and isinstance(item.value.func, ast.Name)
+                            and item.value.func.id == "run_external")
+                node.body = node.body[:stop] + [ast.Return(value=ast.Name(id="argv", ctx=ast.Load()))]
+            nodes.append(node)
+    scope = {"Path": Path, "uuid": uuid, "hashlib": hashlib, "json": json, "root": root,
+             "compose_project": project, "action": "enable", "reason": "ACTIVATION_BEGIN", "operation_id": attempt,
+             "source_commit": "a" * 40, "api_image_digest": image, "worker_id": ("1" if phase == "PREFLIGHT" else "2") * 64,
+             "worker_env_state": "DISABLED" if phase == "PREFLIGHT" else "ENABLED", "input_fingerprint": "3" * 64,
+             "lock_path": Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock"),
+             "attestation_container_path": "/run/remote-ops/proxmox-refresh-control-attestation",
+             "create_proof": lambda *args: capture / ("proof.1" if phase == "PREFLIGHT" else "proof.2")}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(script), "exec"), scope)
+    return scope["admin_command"]("inspect" if phase == "PREFLIGHT" else "apply", phase=phase,
+                                  previous="1" * 64, preflight_ok=phase == "APPLY", mode="preflight" if phase == "PREFLIGHT" else "")
+
+
 def forward_case(tmp_path, monkeypatch, *, existing=True, health="healthy", wrong_probe=False):
     v = default_validator(tmp_path / "material", monkeypatch, status=health,
                           actual_check={**IMAGE_CHECK, "Test": ["CMD", "/wrong"]} if wrong_probe else IMAGE_CHECK)
@@ -34,7 +62,7 @@ def forward_case(tmp_path, monkeypatch, *, existing=True, health="healthy", wron
     rows = data_rows()
     baseline = {"data_objects": {r:NativeSchemaTransition.identity(row) for r,row in rows.items()},
                 "data_lifetimes": {r:NativeSchemaTransition._stop_state(row) for r,row in rows.items()}}
-    spec = {"target": {"root": str(v.adapter.root)}}
+    spec = {"target": {"root": str(v.adapter.root), "image_id": "sha256:" + "c" * 64}}
     plan = OperationPlan(op, "deploy", "synthetic", "synthetic", "target", version_root=str(v.adapter.root),
                          source_commit="a" * 40, services=("api",), metadata={"schema_transition": spec})
     ei, ui = {"operation_id": op, "target": spec["target"]}, {"target": spec["target"], "services": ["api"]}
@@ -93,8 +121,9 @@ def forward_case(tmp_path, monkeypatch, *, existing=True, health="healthy", wron
                   "material_root": plan.version_root, "parent_journal": str(parent), "plan_sha256": a["plan_sha256"],
                   "high_lock_path": "/run/lock/remote-ops-v2-operations.lock", "control_lock_path": "/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock",
                   "control_fd": 9, "parent_fd": 7, "phase": phase, "protocol_kind": "inspect" if index == 1 else "apply",
-                  "protocol_mode": "preflight" if index == 1 else "", "argv": ["docker", "REMOTE_OPS_CONTROL_PHASE=" + phase,
-                  "REMOTE_OPS_CONTROL_INVOCATION_ID=" + attempt, "REMOTE_OPS_CONTROL_SOURCE_COMMIT=" + plan.source_commit]}
+                  "protocol_mode": "preflight" if index == 1 else "", "argv": producer_admin_argv(v.adapter.root,
+                  plan.project, attempt, spec["target"]["image_id"], phase,
+                  cap)}
         execution = {"exit": 0, "timeout": False, "stdout": str(cap / f"out.{index}"), "stderr": str(cap / f"out.{index}.stderr"),
                      "stdout_sha256": sha256(raw), "stderr_sha256": sha256(b"orphan warning\n")}
         files = {}
@@ -164,6 +193,46 @@ def test_nf1_same_claim_confirms_only_after_real_health_recovers(tmp_path, monke
     with pytest.raises(ReleaseError, match="DEPLOY_HEALTHCHECK_UNVERIFIED"): c.run()
     default_validator(tmp_path / "material", monkeypatch, status="healthy")
     assert c.run()["status"] == "PASS" and c.claim.read_bytes() == original and c.calls == []
+
+
+@pytest.mark.parametrize("phase", ["PREFLIGHT", "APPLY"])
+@pytest.mark.parametrize("bad", [None, "printf", "docker", "project", "root", "envfile", "compose", "service",
+    "entrypoint", "python", "module", "endpoint", "command", "mode_reason", "env_action", "env_reason",
+    "operation", "invocation", "source", "phase", "duplicate_env", "positional_env", "extra_env", "request", "image", "previous", "proof"])
+def test_nf3_argv_actual_forward_rejects_wrong_command_or_scope(tmp_path, monkeypatch, phase, bad):
+    c = forward_case(tmp_path, monkeypatch)
+    index = 0 if phase == "PREFLIGHT" else 1
+    path = c.cap / f"out.{index + 1}.intent.json"
+    intent = json.loads(path.read_bytes()); argv = intent["argv"]
+    positions = {"docker": 0, "project": 3, "root": 5, "envfile": 7, "compose": 9}
+    named = {"service": "admin-cli", "entrypoint": "/usr/local/bin/remote-ops-runtime-env", "python": "python",
+             "module": "app.cli", "endpoint": "proxmox-refresh-control"}
+    env = {"env_action": "ACTION", "env_reason": "REASON", "operation": "OPERATION_ID", "invocation": "INVOCATION_ID",
+           "source": "SOURCE_COMMIT", "phase": "PHASE", "request": "REQUEST_HASH", "image": "API_IMAGE_DIGEST", "previous": "PREFLIGHT_WORKER_ID"}
+    if bad == "printf":
+        argv = ["/usr/bin/printf"] + [x for x in argv if x.startswith(tuple("REMOTE_OPS_CONTROL_" + key + "=" for key in ("PHASE", "INVOCATION_ID", "SOURCE_COMMIT")))]
+    elif bad in positions: argv[positions[bad]] = "/usr/bin/docker" if bad == "docker" else "foreign"
+    elif bad in named: argv[argv.index(named[bad])] = "foreign"
+    elif bad == "command": argv[-3] = "disable"
+    elif bad == "mode_reason": argv[-1] = "drain" if phase == "PREFLIGHT" else "EMERGENCY_DISABLE"
+    elif bad in env:
+        key = "REMOTE_OPS_CONTROL_" + env[bad] + "="
+        at = next(i for i,x in enumerate(argv) if x.startswith(key)); argv[at] = key + "foreign"
+    elif bad == "duplicate_env": argv[24:24] = ["-e", argv[25]]
+    elif bad == "positional_env": del argv[24]
+    elif bad == "extra_env": argv[24:24] = ["-e", "UNAUTHORIZED=1"]
+    elif bad == "proof":
+        at = argv.index("--volume") + 1; argv[at] = argv[at].replace("proof.", "unapproved.")
+    intent["argv"] = argv
+    data = canonical_bytes(intent); atomic_write(path, data)
+    c.result["children"][index]["files"]["intent"].update(bytes=len(data), sha256=sha256(data))
+    atomic_write(c.cap / "native-return.json", canonical_bytes(c.result))
+    if bad is None:
+        assert c.run()["status"] == "PASS" and c.link.exists()
+    else:
+        with pytest.raises(ReleaseError, match="ENABLE_FORWARD_NATIVE_UNCONFIRMED"): c.run()
+        assert not c.link.exists() and c.ctx["schema_effects"]["enable"]["state"] == "ISSUED"
+    assert c.calls == []
 
 
 @pytest.mark.parametrize("extra", ["pyc", "module"])

@@ -52,6 +52,67 @@ def verify_native_enable_capture(bound, binding_path, parent_path, parent_sha256
         parser = next(n for n in ast.parse(embedded).body if isinstance(n, ast.FunctionDef) and n.name == "parse_cli")
         namespace = {"Path": Path, "re": re}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[parser], type_ignores=[])), str(script), "exec"), namespace)
+        plan = read_private_json(Path(parent_path))["plan"]
+        if sha256(canonical_bytes(plan)) != bound["plan_sha256"]:
+            reject()
+        image = plan["metadata"]["schema_transition"]["target"]["image_id"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            reject()
+        prefix = ["docker", "compose", "--project-name", plan["project"],
+                  "--project-directory", bound["material_root"], "--env-file", str(Path(bound["material_root"]) / ".env"),
+                  "-f", str(Path(bound["material_root"]) / "docker-compose.yml")]
+        previous_worker, container_names = None, set()
+
+        def authorized_argv(argv, phase):
+            nonlocal previous_worker
+            # Literal docker is resolved by the approved run_external's fixed
+            # PATH. Match its producer protocol, not alternative CLI spellings.
+            if not all(isinstance(x, str) for x in argv) or argv[:len(prefix)] != prefix:
+                reject()
+            options = argv[len(prefix):len(prefix) + 14]
+            name = options[9]
+            if (str(uuid.UUID(name.removeprefix("remote-ops-p2-003-control-"))) != name.removeprefix("remote-ops-p2-003-control-")
+                    or not name.startswith("remote-ops-p2-003-control-") or name in container_names
+                    or options != ["--profile", "admin", "run", "--rm", "--pull", "never", "--no-deps", "-T",
+                                   "--name", name, "--label", "org.opencontainers.image.created_by=remote-ops-proxmox-refresh-control",
+                                   "--label", "org.opencontainers.image.invocation=" + bound["native_invocation_id"]]):
+                reject()
+            keys = ("ACTION", "REASON", "OPERATION_ID", "REQUEST_HASH", "SOURCE_COMMIT", "API_IMAGE_DIGEST",
+                    "WORKER_CONTAINER_ID", "WORKER_ENV_STATE", "PHASE", "INVOCATION_ID", "INPUT_FINGERPRINT",
+                    "PREFLIGHT_OK", "PREFLIGHT_WORKER_ID", "ATTESTATION_PATH")
+            cursor, environment = len(prefix) + 14, {}
+            for key in keys:
+                key = "REMOTE_OPS_CONTROL_" + key
+                if argv[cursor] != "-e" or not argv[cursor + 1].startswith(key + "="):
+                    reject()
+                environment[key.removeprefix("REMOTE_OPS_CONTROL_")] = argv[cursor + 1].split("=", 1)[1]
+                cursor += 2
+            worker, state = environment["WORKER_CONTAINER_ID"], environment["WORKER_ENV_STATE"]
+            if (not re.fullmatch(r"[0-9a-f]{64}|NONE", worker)
+                    or state not in ({"DISABLED", "STOPPED", "ENABLED"} if phase == "PREFLIGHT" else {"ENABLED"})
+                    or not re.fullmatch(r"[0-9a-f]{64}", environment["INPUT_FINGERPRINT"])):
+                reject()
+            if phase == "PREFLIGHT":
+                previous_worker = worker
+            request = {"action": "enable", "api_image_digest": image, "hash_version": "proxmox-refresh-control-request-v1",
+                       "reason": "ACTIVATION_BEGIN", "requested_enabled": True, "source_commit": bound["material_source"],
+                       "worker_container_id": worker, "worker_env_state": state}
+            expected_env = {"ACTION": "enable", "REASON": "ACTIVATION_BEGIN", "OPERATION_ID": bound["native_invocation_id"],
+                            "REQUEST_HASH": sha256(json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()),
+                            "SOURCE_COMMIT": bound["material_source"], "API_IMAGE_DIGEST": image,
+                            "WORKER_CONTAINER_ID": worker, "WORKER_ENV_STATE": state, "PHASE": phase,
+                            "INVOCATION_ID": bound["native_invocation_id"], "INPUT_FINGERPRINT": environment["INPUT_FINGERPRINT"],
+                            "PREFLIGHT_OK": str(phase == "APPLY").lower(), "PREFLIGHT_WORKER_ID": previous_worker,
+                            "ATTESTATION_PATH": "/run/remote-ops/proxmox-refresh-control-attestation"}
+            proof = directory / ("proof.1" if phase == "PREFLIGHT" else "proof.2")
+            suffix = ["--volume", str(proof) + ":" + expected_env["ATTESTATION_PATH"] + ":ro",
+                      "--volume", str(DEFAULT_CONTROL_LOCK_PATH) + ":" + str(DEFAULT_CONTROL_LOCK_PATH) + ":ro",
+                      "--entrypoint", "/usr/local/bin/remote-ops-runtime-env", "admin-cli", "python", "-m", "app.cli",
+                      "proxmox-refresh-control"] + (["inspect", "--mode", "preflight"] if phase == "PREFLIGHT" else ["enable", "--reason", "ACTIVATION_BEGIN"])
+            if environment != expected_env or argv[cursor:] != suffix:
+                reject()
+            container_names.add(name)
+
         children = result["children"]
         if not isinstance(children, list) or not children:
             reject()
@@ -92,19 +153,14 @@ def verify_native_enable_capture(bound, binding_path, parent_path, parent_sha256
                 if execution["exit"] != 0 or execution["timeout"] is not False or values["RESULT"] != "PASS":
                     reject()
                 if (kind, mode, intent["phase"]) in {("inspect", "preflight", "PREFLIGHT"), ("apply", "", "APPLY")}:
-                    argv = intent["argv"]
-                    for item in ("REMOTE_OPS_CONTROL_PHASE=" + intent["phase"],
-                                 "REMOTE_OPS_CONTROL_INVOCATION_ID=" + bound["native_invocation_id"],
-                                 "REMOTE_OPS_CONTROL_SOURCE_COMMIT=" + bound["material_source"]):
-                        if argv.count(item) != 1:
-                            reject()
+                    authorized_argv(intent["argv"], intent["phase"])
                     authorized.append(intent["phase"])
             elif kind not in {"", "scheduler"}:
                 reject()
         if authorized != ["PREFLIGHT", "APPLY"] or {p.name for p in directory.glob("out.*")} != names:
             reject()
         return {"native_children_sha256": sha256(canonical_bytes(children)), "native_child_count": len(children)}
-    except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, SyntaxError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration, RuntimeError, SyntaxError) as exc:
         raise ReleaseError("ENABLE_FORWARD_NATIVE_UNCONFIRMED") from exc
 
 
