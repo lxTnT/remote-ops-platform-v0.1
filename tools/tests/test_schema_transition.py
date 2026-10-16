@@ -19,7 +19,7 @@ from runtime_release.operations import (
 )
 from runtime_release.owner import ActionOutcome
 from runtime_release.schema_transition import SchemaTransition
-from runtime_release.schema_native import SOURCE_HEAD, TARGET_HEAD
+from runtime_release.schema_native import DATA, NativeSchemaTransition, SOURCE_HEAD, TARGET_HEAD
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="Native fd joining and durable journals require Linux"
@@ -57,6 +57,21 @@ else:raise SystemExit(2)
 """
 
 
+def data_rows():
+    """Complete native inspect facts for the four isolated data services."""
+    return {
+        role: {
+            "Id": f"{index + 1:064x}", "Image": "sha256:" + f"{index + 11:064x}",
+            "Mounts": [{"Type": "volume", "Source": "/synthetic/" + role,
+                        "Destination": "/data", "RW": True, "Name": role + "-data"}],
+            "NetworkSettings": {"Networks": {"synthetic-data": {"NetworkID": "9" * 64}}},
+            "Config": {"Entrypoint": ["/entrypoint"], "Cmd": ["daemon"]},
+            "State": {"Running": True, "Pid": 100 + index,
+                      "StartedAt": "2026-10-16T00:00:00.000000001Z"}, "RestartCount": 0,
+        } for index, role in enumerate(DATA)
+    }
+
+
 class NativeHarness:
     def __init__(self, plan, directory):
         self.plan = plan
@@ -72,10 +87,15 @@ class NativeHarness:
         self.state.write_text(json.dumps(data))
 
     def service(self, role):
+        if role in DATA:
+            row = data_rows()[role]
+            if self.data().get("data_identity_drift") and role == "app-mysql":
+                row["Id"] = "f" * 64
+            return row
         return {"role": role}
 
     def identity(self, row):
-        return {"id": "database"}
+        return NativeSchemaTransition.identity(row)
 
     def schema(self):
         return {"head": self.data()["head"]}
@@ -84,10 +104,8 @@ class NativeHarness:
         return {
             "schema": {"head": SOURCE_HEAD},
             "writers": {"api": "source-api"},
-            "data_objects": {
-                "app-mysql": {"id": "database"}, "gateway-db": "gateway-data",
-                "guac-db": "guac-data", "guacd": "guacd-data",
-            },
+            "data_objects": {role: NativeSchemaTransition.identity(row) for role, row in data_rows().items()},
+            "data_lifetimes": {role: NativeSchemaTransition._stop_state(row) for role, row in data_rows().items()},
             "data": "original-eight",
         }
 
@@ -158,9 +176,9 @@ class NativeHarness:
         assert baseline["data"] == "original-eight"
 
     def assert_objects(self, baseline):
-        assert baseline["data_objects"]["app-mysql"] == {"id": "database"}
-        if self.data().get("data_identity_drift"):
-            raise ReleaseError("SCHEMA_DATA_IDENTITY_CHANGED")
+        NativeSchemaTransition.assert_objects(self, baseline)
+
+    _stop_state = staticmethod(NativeSchemaTransition._stop_state)
 
     def confirm_target_roles(self, admission_before):
         if self.data().get("target_scope_wrong") or not self.data()["up"]:
@@ -358,7 +376,7 @@ def transition_case(tmp_path, monkeypatch):
         "version": 1,
         "source": source_spec,
         "target": target_spec,
-        "database": {"id": "database"},
+        "database": NativeSchemaTransition.identity(data_rows()["app-mysql"]),
         "migration_container": "remoteops-c2-migrate-" + op,
     }
     plan = OperationPlan(
@@ -532,6 +550,75 @@ def _interrupt_after_actual_up(c, monkeypatch, *, confirmed=False):
     assert c.context["schema_phase"] == "MIGRATION_CONFIRMED"
     assert c.context["schema_effects"]["target-up"]["state"] == ("CONFIRMED" if confirmed else "ISSUED")
     return original
+
+
+@pytest.mark.parametrize("change", [
+    "none", "actual_started", "actual_restart", "missing_all", "missing_one",
+    "invalid_mapping", "invalid_item", "missing_field", "invalid_started",
+    "invalid_pid", "invalid_restart", "invalid_command", "invalid_mount",
+    "invalid_network", "unbound_identity", "extra_role",
+])
+def test_fc1_issued_basis_consumes_complete_native_lifetimes(
+    transition_case, monkeypatch, change,
+):
+    c = transition_case
+    with monkeypatch.context() as patch:
+        _interrupt_after_actual_up(c, patch)
+    before = json.loads(c.state.read_text())
+    baseline = c.context["schema_data_baseline"]
+    rows = data_rows()
+    original_cid = rows["app-mysql"]["Id"]
+    item = baseline["data_lifetimes"]["app-mysql"]
+    if change == "actual_started":
+        rows["app-mysql"]["State"]["StartedAt"] = "2026-10-16T00:01:00Z"
+    if change == "actual_restart":
+        rows["app-mysql"]["RestartCount"] = 1
+    if change == "missing_all":
+        baseline.pop("data_lifetimes")
+    if change == "missing_one":
+        baseline["data_lifetimes"].pop("app-mysql")
+    if change == "invalid_mapping":
+        baseline["data_lifetimes"] = []
+    if change == "invalid_item":
+        baseline["data_lifetimes"]["app-mysql"] = None
+    if change == "missing_field":
+        item.pop("restart_count")
+    if change == "invalid_started":
+        item["started_at"] = "2026-99-16T00:00:00Z"
+    if change == "invalid_pid":
+        item["pid"] = True
+    if change == "invalid_restart":
+        item["restart_count"] = -1
+    if change == "invalid_command":
+        item["cmd"] = "daemon"
+    if change == "invalid_mount":
+        item["identity"]["mounts"] = ["invalid"]
+    if change == "invalid_network":
+        item["identity"]["networks"] = {"synthetic-data": None}
+    if change == "unbound_identity":
+        item["identity"]["id"] = "e" * 64
+    if change == "extra_role":
+        baseline["data_lifetimes"]["foreign"] = item
+    actual = NativeSchemaTransition.__new__(NativeSchemaTransition)
+    reads = []
+    def service(role):
+        reads.append(role)
+        return rows[role]
+    actual.service = service
+    actual.read_backup = lambda: json.loads((c.native_path / "backup-result.json").read_text())
+    actual.confirm_migration = lambda: {"exit": 0, "head": TARGET_HEAD}
+    actual.runner = lambda *a, **k: pytest.fail("no native action in FC1 evidence consumer")
+    if change == "none":
+        SchemaTransition(c.engine).issued_target_basis(c.context, actual, c.engine._context_plan(c.context))
+        assert set(reads) == set(DATA)
+    else:
+        code = "SCHEMA_DATA_RESTARTED_OR_CHANGED" if change.startswith("actual_") else "SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID"
+        with pytest.raises(ReleaseError, match=code):
+            SchemaTransition(c.engine).issued_target_basis(c.context, actual, c.engine._context_plan(c.context))
+        if not change.startswith("actual_"):
+            assert reads == []
+    assert rows["app-mysql"]["Id"] == original_cid
+    assert json.loads(c.state.read_text()) == before
 
 
 @pytest.mark.parametrize("confirmed", [False, True])

@@ -6,6 +6,8 @@ an absent receipt never authorizes replay. Historical plans omit this module.
 
 from __future__ import annotations
 import json
+import re
+from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,6 +32,62 @@ from .schema_native import (
 
 def fail(code):
     raise ReleaseError(code)
+
+
+def valid_data_lifetimes(baseline):
+    """The new issued-up path requires the complete original native record."""
+    lifetimes = baseline.get("data_lifetimes")
+    if not isinstance(lifetimes, dict) or set(lifetimes) != set(DATA):
+        return False
+    fields = {"identity", "started_at", "restart_count", "pid", "running",
+              "entrypoint", "cmd", "stop_signal", "stop_timeout"}
+    for role, item in lifetimes.items():
+        if not isinstance(item, dict) or set(item) != fields:
+            return False
+        identity = item["identity"]
+        if (not isinstance(identity, dict)
+                or identity != baseline["data_objects"][role]
+                or set(identity) != {"id", "image_id", "mounts", "networks"}
+                or not isinstance(identity["id"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", identity["id"]) is None
+                or not isinstance(identity["image_id"], str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", identity["image_id"]) is None
+                or not isinstance(identity["mounts"], list)
+                or not isinstance(identity["networks"], dict)
+                or item["running"] is not True
+                or type(item["pid"]) is not int or item["pid"] <= 0
+                or type(item["restart_count"]) is not int or item["restart_count"] < 0
+                or not isinstance(item["started_at"], str)
+                or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", item["started_at"]) is None):
+            return False
+        for mount in identity["mounts"]:
+            if (not isinstance(mount, dict)
+                    or set(mount) != {"Type", "Source", "Destination", "RW", "Name"}
+                    or not isinstance(mount["Type"], str) or not mount["Type"]
+                    or not isinstance(mount["Destination"], str)
+                    or not mount["Destination"].startswith("/")
+                    or type(mount["RW"]) is not bool
+                    or any(value is not None and not isinstance(value, str)
+                           for value in (mount["Source"], mount["Name"]))):
+                return False
+        if any(not isinstance(name, str) or not name or not isinstance(value, str)
+               or re.fullmatch(r"[0-9a-f]{64}", value) is None
+               for name, value in identity["networks"].items()):
+            return False
+        try:
+            if datetime.fromisoformat(item["started_at"].replace("Z", "+00:00")).year <= 1:
+                return False
+        except ValueError:
+            return False
+        if any(value is not None and (
+            not isinstance(value, list) or any(not isinstance(arg, str) for arg in value)
+        ) for value in (item["entrypoint"], item["cmd"])):
+            return False
+        if (item["stop_signal"] is not None and not isinstance(item["stop_signal"], str)
+                or item["stop_timeout"] is not None and (
+                    type(item["stop_timeout"]) is not int or item["stop_timeout"] < -1)):
+            return False
+    return True
 
 
 def validated_source_abort(journal_dir, context):
@@ -381,6 +439,7 @@ class SchemaTransition:
             or set(data.get("data_objects", {})) != set(DATA)
             or data["data_objects"] != source.get("data_objects")
             or data["data_objects"].get("app-mysql") != spec["database"]
+            or not valid_data_lifetimes(data)
             or up.get("state") == "CONFIRMED" and not all(
                 up.get("receipt", {}).get(key) is True for key in
                 ("source_verified", "images_verified", "schema_verified", "dependencies_verified", "healthy")
