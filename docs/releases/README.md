@@ -1,5 +1,9 @@
 # 版本与部署索引
 
+## 2026-10-16 正式入口修正候选
+
+[v0.12.0-rc.2](v0.12.0-rc.2.md)：9e7正式Bash入口20模块闭包已独立双轴PASS，复用Node/全锁离线输入后按新SOURCE一次native与同任务升级验收；结果PENDING。rc.1/0bbb/c630完整材料和八load保持，其入口缺陷未升级，不可热改/覆盖。当前业务仍rc.5/host a4。
+
 ## 2026-10-16 FE-013C2候选
 
 [v0.12.0-rc.1](v0.12.0-rc.1.md)：PVE发现与管理员显式登记，29fe累计Spec/Standards PASS；最终SOURCE由本次主线文档集成冻结及实际材料绑定。native/升级/启用/新目标验收PENDING。旧业务仍a60/v0.11.0-rc.5、host a4；10月14日原8自然刷新恢复已接受，下方10月13日PVE OPEN及旧controller是历史。当前不创建正式tag/Release。
