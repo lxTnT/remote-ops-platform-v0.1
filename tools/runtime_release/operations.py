@@ -15,6 +15,7 @@ import subprocess
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
@@ -45,6 +46,83 @@ from .owner import (
 
 class OperationError(ReleaseError):
     pass
+
+
+_HEALTH_FIELDS = ('Interval', 'Timeout', 'StartPeriod', 'StartInterval', 'Retries')
+
+
+def _health_duration(value):
+    if type(value) is int and 0 <= value < 2**63:
+        return value
+    if not isinstance(value, str):
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    units = {'ns':1, 'us':1000, 'µs':1000, 'μs':1000, 'ms':10**6, 's':10**9, 'm':60*10**9, 'h':3600*10**9}
+    total = Decimal(0)
+    position = 0
+    for match in re.finditer(r'([0-9]+(?:\.[0-9]+)?)(ns|us|µs|μs|ms|s|m|h)', value):
+        if match.start() != position:
+            raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+        total += Decimal(match[1]) * units[match[2]]
+        position = match.end()
+    if not position or position != len(value) or total != int(total) or not 0 <= total < 2**63:
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    return int(total)
+
+
+def _normalized_healthcheck(value):
+    if value is None:
+        value = {}
+    if not isinstance(value, Mapping) or set(value) - {'Test', *_HEALTH_FIELDS}:
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    test = value.get('Test')
+    if test == []:
+        test = None
+    if test is not None and (not isinstance(test, list) or any(not isinstance(x, str) for x in test)
+            or (test != ['NONE'] and (len(test) < 2 or test[0] not in {'CMD','CMD-SHELL'} or not test[1]))):
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    result = {'Test':test}
+    for key in _HEALTH_FIELDS:
+        number = value.get(key, 0)
+        if type(number) is not int or not 0 <= number < 2**63:
+            raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+        result[key] = number
+    return result
+
+
+def _effective_healthcheck(service, image_config):
+    expected = _normalized_healthcheck(image_config.get('Healthcheck'))
+    declared = service.get('healthcheck')
+    if declared is None:
+        return expected
+    mapping = {'interval':'Interval', 'timeout':'Timeout', 'start_period':'StartPeriod',
+               'start_interval':'StartInterval', 'retries':'Retries'}
+    if not isinstance(declared, Mapping) or set(declared) - {'test', 'disable', *mapping}:
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    if 'disable' in declared and type(declared['disable']) is not bool:
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    test = declared.get('test')
+    if isinstance(test, str):
+        test = ['CMD-SHELL', test]
+    if test is not None:
+        _normalized_healthcheck({'Test':test})
+    if declared.get('disable') is True:
+        test = ['NONE']
+    if test:
+        expected['Test'] = _normalized_healthcheck({'Test':test})['Test']
+    elif test is not None and test != []:
+        raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+    for key, target in mapping.items():
+        if key in declared:
+            number = declared[key]
+            if key == 'retries':
+                if type(number) is not int or not 0 <= number < 2**63:
+                    raise OperationError('DEPLOY_HEALTHCHECK_UNVERIFIED')
+            else:
+                number = _health_duration(number)
+            # Docker merges zero-valued create fields from the immutable image.
+            if number:
+                expected[target] = number
+    return expected
 
 
 CONFIG_PHASES = (
@@ -995,8 +1073,6 @@ class SubprocessActionAdapter:
                     labels = config['Labels']
                     if (obj.get('Id') != rows[0] or obj.get('Image') != expected_images.get(image)
                             or state['Status'] != 'running'
-                            or (health['Status'] if health is not None else 'none') != (
-                                'healthy' if rendered['services'][service].get('healthcheck') else 'none')
                             or labels.get('com.docker.compose.project') != plan.project
                             or labels.get('com.docker.compose.service') != service):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
@@ -1011,6 +1087,15 @@ class SubprocessActionAdapter:
                             or image_rows[0].get('Id') != expected_images[image]
                             or not isinstance(image_rows[0].get('Config'), Mapping)):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    try:
+                        expected_health = _effective_healthcheck(rendered['services'][service], image_rows[0]['Config'])
+                        actual_health = _normalized_healthcheck(config.get('Healthcheck'))
+                    except OperationError:
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_HEALTHCHECK_UNVERIFIED')
+                    needs_health = expected_health['Test'] not in (None, ['NONE'])
+                    if (actual_health != expected_health
+                            or (health['Status'] if health is not None else 'none') != ('healthy' if needs_health else 'none')):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_HEALTHCHECK_UNVERIFIED')
                     ep, cmd = effective_container_commands(rendered['services'][service], image_rows[0].get('Config') or {})
                     if (object_rows[0]['Config'].get('Entrypoint') != ep
                             or object_rows[0]['Config'].get('Cmd') != cmd):

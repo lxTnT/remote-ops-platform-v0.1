@@ -379,6 +379,9 @@ class SchemaTransition:
             if time.monotonic() >= deadline:
                 fail("SCHEMA_SOURCE_RESTORE_HEALTH_UNCONFIRMED")
             time.sleep(0.25)
+        if baseline is not None:
+            # A confirmed restart receipt never substitutes for fresh original CIDs.
+            native.confirm_source_writers(baseline)
         observed = engine._with_admission(_observe(engine.adapter.observe()))
         before = context.get("admission_before", observed.admission)
         if observed.inflight is not False or type(before) is not bool:
