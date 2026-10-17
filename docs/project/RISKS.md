@@ -1,5 +1,9 @@
 # 项目风险登记册
 
+## 2026-10-17 rc.4实际部分接受后的剩余风险
+
+独立报告cd8c50f7已接受rc.4部署/ON-CAS/ACTIVE/原8自然SUCCESS、限定真实页面与NO_FILE申请/普通释放和安全收尾；这些不再列为待执行。实际RDP/NLA及真实session v1断开/revoke仍待，严格TLS链不受信任、Windows最小权限事实未确认，未激活证书例外或发送RDP凭据。当前指定环境DISABLED/实例MAINTENANCE、无活动租约保留，登记/catalog9与原8/四DATA保持。旧up输出不可恢复、临时proof已删、旧staged pointer缺原字节及补采activity SAFE-only均如实保留，不伪造或重复操作补证。宿主维护0d与业务717分列；详见[接收凭证](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。以下旧日期内容保历史。
+
 ## 2026-10-17 C2真实连接剩余边界
 
 rc.3部署/原ON-CAS/原8自然SUCCESS、25df配置/Java9/ACTIVE/正常登记与安全收尾已独立接受，不再列为待执行。NO_FILE真实首租约503、lease/slot0，申请/reuse及限定v1终态修复50909f1已SOURCE双轴PASS，但须新[rc.4](../releases/v0.12.0-rc.4.md)物料正常部署后实际复验；不热改旧业务镜像、不反写first-outcome。唯一目标X.224严格TLS不受信任，Windows最小权限及合法CA来源未知，ADR-0046/D-054精确测试例外未激活；不得从共享账号或旧8批准推定。新环境已DISABLED/实例MAINTENANCE，旧8/四DATA/Backend25/DBON保持。真实RDP/页面/正常收尾、最终Git/VM/知识库同步仍待；RELEASING消费者测试不签完整force生产者链。详见[接收摘要](../reports/FE-013-C2-rc3接收与rc4修复源码接收-20261017.md)。以下旧日期风险保历史。

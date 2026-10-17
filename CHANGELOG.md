@@ -2,6 +2,8 @@
 
 ## v0.12.0-rc.4（源码接受，2026-10-17）
 
+2026-10-17公司部分接收：部署/ON-CAS/ACTIVE/原8自然SUCCESS、限定双角色真实页面、新NO_FILE一次201及UI普通释放与安全关闭已接受；真实RDP与session断开/revoke仍待。实际材料SOURCE717不改标为独立维护0d或本凭证提交，见[接收记录](docs/reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。下方为原源码变更快照。
+
 - 修复全局传输开启时NO_FILE租约错误prepare(NULL)及默认reuse误要求目录；真实传输与其它安全门禁保持。
 - 用户主动断开后，凭精确已有v1 CONNECT成功凭证接受同session终态，不恢复取消的连接授权或放宽RELEASING围栏。
 - 正式纳入已审host控制回执/入口、目标确认和Secret消费者精确重建修正；完整新候选与公司修复连接待执行，见[rc.4](docs/releases/v0.12.0-rc.4.md)。

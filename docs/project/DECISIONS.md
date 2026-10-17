@@ -1,5 +1,9 @@
 # 项目决策记录
 
+## 2026-10-17 rc.4执行结果记录（非执行凭证）
+
+717/v0.12.0-rc.4与独立宿主维护0d实际完成原25eb、ON/effects/CAS、正常ACTIVE、自然8/8刷新及限定双角色页面和NO_FILE新申请/释放，625与101封存范围已由cd8c50f7独立接受。原up UNKNOWN及已删临时proof不补造，原503不改成功；没有重up/stop/disable/DDL/登记。真实RDP与session断开/revoke未发，Windows权限/证书事实仍待，不据部分接受关闭C2。本文只登记事实，不改变下方执行合同、SOURCE、代码或物料，维护源码独立受审分支保存。见[凭证](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。
+
 ## 2026-10-17 FE-013C2租约闭环最小修复与新候选
 
 真实NO_FILE租约在全局传输开启时错误prepare(NULL)，默认reuse也错误要求目录；仅对实际持久冻结双方向false/目录NULL证明目录不需要，有目录/未知元数据/其它复用门禁保持。直接v1闭环测试另确认用户disconnect原子取消claim后真实既有session终态被拒；同批最小修复保持取消与新连接拒绝，仅在原认证/canonical event、持久断开请求/同reference revoke、锁定session及完整匹配v1 CONNECT成功receipt共同证明下接受该session终态。不恢复claim/intent、不为新session或任意CANCELLED开放，不改authorize/commit/CONNECT/TTL/key及RELEASING当前代次revoke围栏。

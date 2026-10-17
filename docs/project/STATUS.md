@@ -2,9 +2,11 @@
 
 更新：2026-10-17。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
 
-## 当前：rc.3登记结果已接受，rc.4修复源码已接受
+## 当前：rc.4公司部分验收已接受，真实RDP待输入
 
-实际业务3ab/v0.12.0-rc.3已完成原部署、ON/effects/current-active CAS、原8自然新SUCCESS；后续25df正常配置/Java9/D1 ACTIVE/正常ADMIN登记及安全收尾已独立接受，Backend25/DBON/四DATA保持。首次NO_FILE租约确定503，lease/slot0、未launch/RDP；保新环境DISABLED/实例MAINTENANCE、catalog9及原失败。50909f1申请/reuse和限定v1终态修复已双轴PASS，统一纳入[rc.4](../releases/v0.12.0-rc.4.md)正常合并/冻结/完整native及无schema升级，复用已登记对象完成连接，不重DDL或登记。证书链未受信任、Windows账号最小权限事实待人类确认，仅阻实际RDP依赖。见[唯一任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)、[接收摘要](../reports/FE-013-C2-rc3接收与rc4修复源码接收-20261017.md)与[矩阵](../reports/FE-013-C2-验收矩阵-20261016.md)。C2/真实页面与RDP/最终知识库同步尚未关闭；以下为历史时点。
+实际业务717538c/v0.12.0-rc.4已部署，独立宿主0d7fa33已完成原25eb后段/严格ON/effects-current-active-owner；正常新包ACTIVE、Java9、原8自然新SUCCESS及四DATA/Backend25保持。独立报告cd8c50f7接受限定真实双角色页面、新NO_FILE一次201及UI普通释放/slot0/READY与安全关闭。原503原key仍失败、up UNKNOWN与缺失输出不补造；指定新环境DISABLED/实例MAINTENANCE、catalog9及登记保留。实际RDP/NLA、真实session v1断开/远程revoke尚未执行，Windows最小权限事实与证书处置待确认，完整C2仍未关闭。见[本轮接收](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)、[任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)与[矩阵](../reports/FE-013-C2-验收矩阵-20261016.md)。本文为非执行凭证，不反标业务SOURCE或重构建；以下为历史时点。
+
+本轮本地知识库首页/风险/运维/推进四页已同步飞书并逐段精确回读，revision19/22/45/37；见[同步凭证](../reports/FE-013-C2-rc4部分验收知识库同步凭证-20261017.md)。以下保留原日期快照。
 
 ## 2026-10-16 FE-013C2源码接受与候选接续
 
