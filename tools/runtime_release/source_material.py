@@ -212,6 +212,185 @@ def verify_controller_source(value):
     return root
 
 
+RC4_PRE_EFFECT_SCOPE = {
+    'operation_id': '25eb41c9-80dc-4581-ba9c-09e6660aa66a',
+    'target_source': '717538c9295cf525e7b9d0d679accbbc199860a7',
+    'source_source': '3ab8a1d228192363d96efe1db25dc34ad18b8541',
+    'target_root': '/opt/remote-ops-platform/v0.12.0-rc.4',
+    'source_root': '/opt/remote-ops-platform/v0.12.0-rc.3',
+    'base_revision': 'fe013-c2-rc3-pre-rc4-staged-717538c',
+    'target_revision': 'fe013-c2-rc4-staged-717538c',
+    'environment': 'company-dev',
+    'registry_root': '/etc/remote-ops/environments/company-dev',
+    'execution_root': '/var/lib/remote-ops-fe013-c2-execution/717538c-36dfcf7d-64a8-4728-86df-f530de6e62e9',
+    'python': '/usr/bin/python3',
+    'gate': '/var/lib/remote-ops/proxmox-refresh-control/inflight.json',
+}
+RC4_PRE_EFFECT_CONTRACT = 'C2_RC4_PRE_EFFECT_DEPLOY_CONTINUATION_V1'
+
+
+def verify_pre_effect_file(reference, *, expected_path=None, private=True):
+    from .application import _trusted_file
+    from .core import file_identity
+    path = Path(reference['path'])
+    if expected_path is not None and path != Path(expected_path):
+        raise ReleaseError('PRE_EFFECT_DEPLOY_FILE_SCOPE_INVALID')
+    _trusted_file(path, code='PRE_EFFECT_DEPLOY_FILE_INVALID')
+    raw = read_ordinary(path, private=private)
+    if (sha256(raw) != reference['sha256']
+            or file_identity(path.lstat()) != reference['identity']):
+        raise ReleaseError('PRE_EFFECT_DEPLOY_FILE_CHANGED')
+    return raw
+
+
+def verify_rc4_pre_effect_approval(app, context, approval_path):
+    """Verify sealed history and the actual interpreter/complete host source.
+
+    Live business facts and mutexes are independently checked by the facade.
+    There is no production test switch: the single company scope is fixed.
+    """
+    from .application import _trusted_directory, _trusted_file
+    from .core import read_private_json, file_identity
+    from .operations import OperationPlan
+    import sys
+    try:
+        scope = RC4_PRE_EFFECT_SCOPE
+        path = _trusted_file(Path(approval_path), code='PRE_EFFECT_DEPLOY_APPROVAL_INVALID')
+        raw = read_ordinary(path, private=True)
+        approval = json.loads(raw)
+        plan = OperationPlan.from_value(context['plan'])
+        if (approval.get('version') != 1 or approval.get('approved_by') != 'PM'
+                or approval.get('contract') != RC4_PRE_EFFECT_CONTRACT
+                or approval.get('operation_id') != scope['operation_id']
+                or context.get('operation_id') != scope['operation_id']
+                or app.environment != scope['environment']
+                or str(app.registry_root) != scope['registry_root']
+                or str(app.version_root) != scope['target_root']
+                or plan.kind != 'deploy' or plan.environment != scope['environment']
+                or plan.version_root != scope['target_root']
+                or plan.source_commit != scope['target_source']
+                or plan.base_revision != scope['base_revision']
+                or plan.target_revision != scope['target_revision']
+                or plan.metadata.get('previous_version_root') != scope['source_root']
+                or plan.metadata.get('previous_source_commit') != scope['source_source']
+                or plan.metadata.get('profile') != 'ordinary'
+                or plan.metadata.get('schema_transition')
+                or plan.need_drain != ('pve',) or plan.final_state != 'preserve'
+                or plan.services != ('api','sync-worker','revoke-worker','proxmox-refresh-worker',
+                                     'frontend','gateway','gateway-worker','guacamole')
+                or approval.get('plan_sha256') != sha256(canonical_bytes(plan.as_dict()))):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_SCOPE_INVALID')
+        expected = app.engine._initial_context(plan)
+        expected.update(status='UNKNOWN', phase='UNKNOWN', detail='CONTROL_STATE_UNKNOWN',
+                        precondition_receipt=context.get('precondition_receipt'))
+        precondition = context.get('precondition_receipt')
+        if (context != expected or not isinstance(precondition, dict)
+                or not {'source_verified','schema_verified','dependencies_verified'} <= precondition.keys()
+                or any(value is not True for value in precondition.values())):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_NOT_PRE_EFFECT')
+        execution = Path(scope['execution_root'])
+        history = approval['history']
+        original = verify_pre_effect_file(history['original_unknown'])
+        if original != read_ordinary(app.engine._journal_path(plan.operation_id), private=True):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_HISTORY_CHANGED')
+        original_plan = json.loads(verify_pre_effect_file(history['plan'],
+            expected_path=execution/'upgrade/deploy-plan.private.json'))
+        if original_plan != {'operation_plan': plan.as_dict()}:
+            raise ReleaseError('PRE_EFFECT_DEPLOY_PLAN_CHANGED')
+        invocation = json.loads(verify_pre_effect_file(history['invocation'],
+            expected_path=execution/'upgrade/apply-invocation.private.json'))
+        argv = ['/usr/bin/bash', str(Path(scope['target_root'])/'scripts/remoteops'),
+                '--registry-root', str(app.registry_root.parent), '--environment', app.environment,
+                '--version-directory', scope['target_root'], 'deploy','apply','--plan',
+                str(execution/'upgrade/deploy-plan.private.json')]
+        pid = invocation.get('pid')
+        if (invocation.get('argv') != argv or invocation.get('operation_id') != plan.operation_id
+                or invocation.get('source_commit') != plan.source_commit
+                or invocation.get('single_issue') is not True
+                or type(pid) is not int or pid <= 1 or Path('/proc',str(pid)).exists()):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_CALLER_UNCONFIRMED')
+        stdout = verify_pre_effect_file(history['stdout'], expected_path=execution/'upgrade/apply.stdout.private')
+        verify_pre_effect_file(history['stderr'], expected_path=execution/'upgrade/apply.stderr.private')
+        returned = json.loads(stdout)
+        if returned.get('status') != 'UNKNOWN' or returned.get('operation_id') != plan.operation_id:
+            raise ReleaseError('PRE_EFFECT_DEPLOY_RETURN_INVALID')
+        seal_path = Path(history['seal_manifest']['path'])
+        seal = json.loads(verify_pre_effect_file(history['seal_manifest']))
+        _trusted_directory(seal_path.parent)
+        sealed_original = False
+        names = set()
+        for row in seal:
+            relative = Path(row['copy'])
+            if (relative.is_absolute() or '..' in relative.parts or row['copy'] in names):
+                raise ReleaseError('PRE_EFFECT_DEPLOY_SEAL_INVALID')
+            names.add(row['copy'])
+            copied = read_ordinary(_trusted_file(seal_path.parent/relative), private=True)
+            if len(copied) != row['bytes'] or sha256(copied) != row['sha256_private']:
+                raise ReleaseError('PRE_EFFECT_DEPLOY_SEAL_INVALID')
+            if row['original'] == str(app.engine._journal_path(plan.operation_id)):
+                sealed_original = copied == original
+        if not sealed_original or len(seal) != 125:
+            raise ReleaseError('PRE_EFFECT_DEPLOY_SEAL_INVALID')
+        root = verify_controller_source(approval['executor'])
+        if Path(__file__).resolve() != root/'tools/runtime_release/source_material.py':
+            raise ReleaseError('PRE_EFFECT_DEPLOY_EXECUTOR_ROOT_INVALID')
+        modules = {name:str(Path(module.__file__).resolve()) for name,module in sys.modules.items()
+                   if name.startswith('runtime_release') and getattr(module,'__file__',None)}
+        if (not all(Path(value).is_relative_to(root/'tools/runtime_release') for value in modules.values())
+                or sys.flags.isolated != 1 or not sys.dont_write_bytecode):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_EXECUTOR_ROOT_INVALID')
+        python = Path(scope['python'])
+        resolved = _trusted_file(python.resolve(), code='PRE_EFFECT_DEPLOY_INTERPRETER_INVALID')
+        interpreter = {'path':str(python),'resolved':str(resolved),
+                       'sha256':sha256(read_ordinary(resolved)), 'identity':file_identity(resolved.lstat())}
+        if (Path(sys.executable).resolve() != resolved or approval['interpreter'] != interpreter):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_INTERPRETER_INVALID')
+        bindings = approval['bindings']
+        paths = {
+            'source_env': Path(scope['source_root'])/'.env',
+            'source_compose': Path(scope['source_root'])/'docker-compose.yml',
+            'target_env': Path(scope['target_root'])/'.env',
+            'target_compose': Path(scope['target_root'])/'docker-compose.yml',
+            'current': app.registry_root/'current-config.json',
+            'active': app.registry_root/'active-deployment.json',
+            'owner': app.registry_root/'owner/current.json',
+            'host_runtime': app.registry_root/'host-runtime.json',
+            'source_version': Path(scope['source_root'])/'VERSION.json',
+            'source_manifest': Path(scope['source_root'])/'MANIFEST-SHA256.txt',
+            'target_version': Path(scope['target_root'])/'VERSION.json',
+            'target_manifest': Path(scope['target_root'])/'MANIFEST-SHA256.txt',
+            'target_configured': Path(scope['target_root'])/'config/CONFIGURED.json',
+        }
+        if set(bindings) != set(paths):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_FILE_SCOPE_INVALID')
+        for key,target in paths.items():
+            verify_pre_effect_file(bindings[key], expected_path=target,
+                                   private=not key.endswith(('_version','_manifest')))
+        snapshot = json.loads(verify_pre_effect_file(history['source_snapshot'],
+            expected_path=execution/'upgrade/preflight.private.json'))
+        cleanup = json.loads(verify_pre_effect_file(history['cleanup_after'],
+            expected_path=execution/'upgrade/own4a-orphan-cleanup-v2/after.private.json'))
+        if (snapshot['plan'] != original_plan or snapshot['plan_sha256'] != history['plan']['sha256']
+                or cleanup.get('business_unchanged') is not True or cleanup.get('evidence_error') is not None
+                or cleanup.get('original_unknown_unchanged') is not True):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_HISTORY_INVALID')
+        old_complete = json.loads(verify_pre_effect_file(history['old_complete']))
+        if (old_complete.get('operation_id') != '4a20507c-d9c5-4cfb-b585-84eeaa2dc7b2'
+                or old_complete.get('status') != 'COMPLETE' or old_complete.get('schema_phase') != 'COMMITTED'
+                or old_complete['plan']['source_commit'] != scope['source_source']
+                or old_complete['plan']['version_root'] != scope['source_root']
+                or old_complete['plan']['project'] != plan.project):
+            raise ReleaseError('PRE_EFFECT_DEPLOY_HISTORY_INVALID')
+        return approval, {'approval_path':str(path),'approval_sha256':sha256(raw),
+                          'executor':approval['executor'],'interpreter':interpreter,
+                          'loaded_runtime_modules':modules,'actual_argv':list(sys.orig_argv),
+                          'original_unknown_sha256':sha256(original),'plan_sha256':approval['plan_sha256']}, snapshot, cleanup, old_complete
+    except ReleaseError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ReleaseError('PRE_EFFECT_DEPLOY_APPROVAL_INVALID') from exc
+
+
 def trusted_system_bash():
     from .application import _trusted_directory
     from .core import file_identity

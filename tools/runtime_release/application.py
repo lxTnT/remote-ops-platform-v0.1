@@ -543,6 +543,7 @@ class RuntimeApplication:
             migration_resolver=self._resolve_migration_config,
             migration_validator=self._validate_migration_target,
             source_adapter_factory=self._schema_source_adapter,
+            pre_effect_validator=self._validate_rc4_pre_effect,
         )
         self._runtime_ready = True
 
@@ -1166,6 +1167,10 @@ class RuntimeApplication:
             # During the transition current still points at the source while
             # native facts must already be observed through the target adapter.
             adapter.config_operation_plan = replace(plan,kind='config')
+        elif plan.kind == 'deploy' and plan.metadata.get('profile') == 'ordinary':
+            # Current advances only after activation. Observe the real target
+            # recipe without borrowing the base version's scope.
+            adapter.config_operation_plan = replace(plan, kind='config')
         if self.owner_controller is not None:
             self.owner_controller.adapter = adapter
         return adapter
@@ -2517,8 +2522,17 @@ class RuntimeApplication:
 
     def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
                native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
-               enable_exec_continuation: Path | None = None) -> Mapping[str, Any]:
+               enable_exec_continuation: Path | None = None,
+               pre_effect_deploy_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if pre_effect_deploy_approval is not None:
+            if any(value is not None for value in (
+                maintenance_approval, native_controller_binding, enable_forward_approval,
+                enable_exec_continuation,
+            )) or restore_source:
+                _fail('PRE_EFFECT_DEPLOY_OPTION_CONFLICT')
+            return _redact_projection(self.engine.resume(
+                operation_id, pre_effect_approval=pre_effect_deploy_approval).as_dict())
         if enable_forward_approval is not None and native_controller_binding is None:
             _fail('ENABLE_FORWARD_BINDING_REQUIRED')
         if enable_exec_continuation is not None and (native_controller_binding is None or enable_forward_approval is None):
@@ -2631,7 +2645,8 @@ class RuntimeApplication:
                 restore_source=bool(request.get('restore_source')),
                 native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
                 enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
-                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None)
+                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None,
+                pre_effect_deploy_approval=Path(request['pre_effect_deploy_approval']) if request.get('pre_effect_deploy_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
@@ -3455,6 +3470,110 @@ class RuntimeApplication:
         from .c2_producer import verify_api_projection
         verify_api_projection(Path(base.source.version_root), self._project_for_revision(base),
                               base.values, base.source.source_commit)
+
+    def _validate_rc4_pre_effect(self, context, approval_path, high):
+        """Fresh company facts for the one approved pre-effect continuation."""
+        from .source_material import (
+            RC4_PRE_EFFECT_SCOPE, verify_rc4_pre_effect_approval, verify_pre_effect_file,
+        )
+        from .legacy import container_identity
+        from .schema_native import NativeSchemaTransition, DATA
+        approval, evidence, snapshot, cleanup, old = verify_rc4_pre_effect_approval(
+            self, context, approval_path)
+        plan = OperationPlan.from_value(context['plan'])
+        scope = RC4_PRE_EFFECT_SCOPE
+        current = self.store.current()
+        base = self.store.read_revision(plan.base_revision)
+        if (current is None or current.revision != plan.base_revision
+                or base.source.source_commit != scope['source_source']
+                or base.source.version_root != scope['source_root']
+                or self._project_for_revision(base) != plan.project
+                or self.store.read_active_selection() != snapshot['active']
+                or read_private_json(self.registry_root/'owner/current.json') != snapshot['owner']
+                or snapshot['current'] != plan.base_revision):
+            _fail('PRE_EFFECT_DEPLOY_SOURCE_CHANGED')
+        if self._validate_operation_inputs(plan).status != 'PASS':
+            _fail('PRE_EFFECT_DEPLOY_INPUT_INVALID')
+        old_plan = OperationPlan.from_value(old['plan'])
+        native = NativeSchemaTransition(old_plan,
+            self.registry_root/'journal'/old_plan.operation_id/'schema-transition')
+        native.assert_no_activity()
+        native.assert_writer_inventory()
+        control = native.sql(
+            "SELECT enabled FROM proxmox_refresh_control WHERE id=1;"
+            "SELECT COUNT(*) FROM audit_logs WHERE action='PROXMOX_REFRESH_CONTROL_CHANGED' "
+            "AND JSON_UNQUOTE(JSON_EXTRACT(change_summary,'$.operation_id'))='"
+            + plan.operation_id + "';").decode().splitlines()
+        if control != ['1','0'] or native.schema()['head'] != '20261016_0025':
+            _fail('PRE_EFFECT_DEPLOY_CONTROL_HISTORY_INVALID')
+        names = {'api','sync-worker','revoke-worker','proxmox-refresh-worker','frontend',
+                 'gateway','gateway-worker','guacamole',*DATA}
+        if set(snapshot['roles']) != names:
+            _fail('PRE_EFFECT_DEPLOY_ROLES_INVALID')
+        roles = {role:native.service(role) for role in names}
+        for role,row in roles.items():
+            before = snapshot['roles'][role]
+            health = row['State'].get('Health')
+            old_health = before['State'].get('Health')
+            if (container_identity(row) != container_identity(before)
+                    or row['Config'] != before['Config']
+                    or row['HostConfig'] != before['HostConfig']
+                    or row['NetworkSettings']['Networks'] != before['NetworkSettings']['Networks']
+                    or row['State'].get('Running') is not True
+                    or row['State'].get('Paused', False) is not False
+                    or row['State'].get('Restarting', False) is not False
+                    or row['State'].get('StartedAt') != before['State'].get('StartedAt')
+                    or row.get('RestartCount') != before.get('RestartCount')
+                    or row['State'].get('OOMKilled') is not False
+                    or (health.get('Status') if health else None)
+                    != (old_health.get('Status') if old_health else None)):
+                _fail('PRE_EFFECT_DEPLOY_ROLES_CHANGED')
+        expected_ids = {row['Id'] for row in cleanup['all_containers']
+                        if (row['Config'].get('Labels') or {}).get('com.docker.compose.project') == plan.project}
+        actual_ids = native.run(['ps','-aq','--no-trunc','--filter',
+                                 'label=com.docker.compose.project='+plan.project]).decode().split()
+        if set(actual_ids) != expected_ids:
+            _fail('PRE_EFFECT_DEPLOY_PROJECT_CHANGED')
+        gate = Path(scope['gate'])
+        _trusted_directory(gate.parent)
+        if os.path.lexists(gate):
+            _fail('PRE_EFFECT_DEPLOY_GATE_PRESENT')
+        with high.control(self.engine.control_lock_path) as low:
+            low.assert_valid()
+        source_adapter, project = self._build_adapter(Path(scope['source_root']))
+        if project != plan.project:
+            _fail('PRE_EFFECT_DEPLOY_SOURCE_CHANGED')
+        observed = source_adapter.observe()
+        if (observed.env_enabled is not True or observed.db_enabled is not True
+                or observed.admission is not True or observed.inflight is not False
+                or observed.worker_state not in {'RUNNING','ENABLED'}):
+            _fail('PRE_EFFECT_DEPLOY_SOURCE_NOT_ON')
+        before = self._target_adapter(plan).validate_deployment(plan, 'before')
+        if before.status != 'PASS' or not all(before.fields.get(key) is True for key in (
+                'source_verified','schema_verified','dependencies_verified')):
+            _fail('PRE_EFFECT_DEPLOY_BEFORE_UNVERIFIED')
+        # Restore the source adapter for the original first disable. Target
+        # binding still happens only at the original SERVICES_SWITCHED point.
+        self.adapter = self.engine.adapter = source_adapter
+        if self.owner_controller is not None:
+            self.owner_controller.adapter = source_adapter
+        high.assert_valid()
+        with high.control(self.engine.control_lock_path) as low:
+            low.assert_valid()
+        for key,reference in approval['bindings'].items():
+            verify_pre_effect_file(reference, private=not key.endswith(('_version','_manifest')))
+        native.assert_no_activity()
+        if self.store.current().revision != plan.base_revision or os.path.lexists(gate):
+            _fail('PRE_EFFECT_DEPLOY_SOURCE_CHANGED')
+        if sha256(read_ordinary(Path(approval_path), private=True)) != evidence['approval_sha256']:
+            _fail('PRE_EFFECT_DEPLOY_HISTORY_CHANGED')
+        evidence.update(operation_id=plan.operation_id, contract=approval['contract'],
+            source_observation={key:getattr(observed,key) for key in (
+                'env_enabled','db_enabled','worker_state','admission','inflight')},
+            formal_before=dict(before.fields), role_identities={role:container_identity(row)
+                for role,row in roles.items()}, activity_clear=True, control_audit_count=0,
+            schema='20261016_0025', host_runtime_sha256=approval['bindings']['host_runtime']['sha256'])
+        return evidence
 
     def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
         try:

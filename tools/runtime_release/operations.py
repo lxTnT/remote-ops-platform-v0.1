@@ -25,6 +25,7 @@ from .core import (
     atomic_write,
     canonical_bytes,
     file_identity,
+    fsync_directory,
     read_ordinary,
     read_private_json,
     sha256,
@@ -1548,6 +1549,7 @@ class OperationEngine:
         migration_resolver: Callable[..., Any] | None = None,
         migration_validator: Callable[..., Any] | None = None,
         source_adapter_factory: Callable[..., Any] | None = None,
+        pre_effect_validator: Callable[..., Mapping[str, Any]] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -1581,6 +1583,7 @@ class OperationEngine:
         self.migration_resolver = migration_resolver
         self.migration_validator = migration_validator
         self.source_adapter_factory = source_adapter_factory
+        self.pre_effect_validator = pre_effect_validator
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 
@@ -1767,11 +1770,63 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         return self.apply(candidate)
 
-    def resume(self, operation_id: str, *, restore_source: bool = False) -> OperationResult:
+    def resume(self, operation_id: str, *, restore_source: bool = False,
+               pre_effect_approval: Path | None = None) -> OperationResult:
         with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending(exclude=operation_id)
+            if pre_effect_approval is not None:
+                if restore_source:
+                    _raise('PRE_EFFECT_DEPLOY_OPTION_CONFLICT')
+                return self._resume_pre_effect_deploy(operation_id, high, pre_effect_approval)
             return self._resume_locked(operation_id, high,restore_source=restore_source)
+
+    def _resume_pre_effect_deploy(self, operation_id: str, high: HeldLock,
+                                  approval_path: Path) -> OperationResult:
+        """One explicit pre-effect reservation; every existing reservation is final."""
+        path = self._journal_path(operation_id)
+        context = self._read_journal(path)
+        directory = self.journal_dir / operation_id / 'pre-effect-deploy-continuation'
+        if os.path.lexists(directory):
+            _raise('PRE_EFFECT_DEPLOY_RESERVED')
+        if self.pre_effect_validator is None:
+            _raise('PRE_EFFECT_DEPLOY_AUTHORITY_REQUIRED')
+        original = read_ordinary(path, private=True)
+        evidence = self.pre_effect_validator(context, Path(approval_path), high)
+        high.assert_valid()
+        if read_ordinary(path, private=True) != original:
+            _raise('PRE_EFFECT_DEPLOY_HISTORY_CHANGED')
+        plan = OperationPlan.from_value(context['plan'])
+        parent = directory.parent
+        if not parent.exists():
+            parent.mkdir(mode=0o700)
+            fsync_directory(parent.parent)
+        from .application import _trusted_directory
+        _trusted_directory(parent)
+        directory.mkdir(mode=0o700, exist_ok=False)
+        fsync_directory(parent)
+        # Any interruption from here consumes this one entry. No rollback of
+        # reservations, even if only the directory or first copy survived.
+        atomic_write(directory / 'original-unknown.json', original, replace=False)
+        atomic_write(directory / 'approval-consumed.json', canonical_bytes({
+            'path': str(approval_path), 'sha256': evidence['approval_sha256'],
+            'operation_id': operation_id,
+        }), replace=False)
+        atomic_write(directory / 'intent.json', canonical_bytes(evidence), replace=False)
+        context['pre_effect_continuation'] = {
+            'contract': 'C2_RC4_PRE_EFFECT_DEPLOY_CONTINUATION_V1',
+            'original_unknown_sha256': sha256(original),
+            'approval_sha256': evidence['approval_sha256'],
+            'reservation': str(directory),
+        }
+        context['status'] = 'IN_PROGRESS'
+        context['phase'] = 'PRE_EFFECT_CONTINUATION_RESERVED'
+        context['detail'] = ''
+        self._write_journal(context)
+        # Re-enter the complete ordinary path, including its own before and
+        # source observation. No caller may jump directly to disable or up.
+        self._apply_deployment(context, high)
+        return self._result(context)
 
     def _resume_locked(self, operation_id: str, high: HeldLock, *, restore_source: bool = False) -> OperationResult:
         path = self._journal_path(operation_id)
