@@ -19,7 +19,112 @@ from runtime_release.cli import main  # noqa: E402
 from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
 from runtime_release.operations import (  # noqa: E402
     ControlObservation, FakeActionAdapter, OperationEngine, OperationError, OperationPlan,
+    SubprocessActionAdapter,
 )
+from runtime_release import source_material  # noqa: E402
+from runtime_release.config import RUNTIME_ROLE_NAMES  # noqa: E402
+
+
+class BeforeReceiptTests(unittest.TestCase):
+    """Real formal before -> real approval consumer; material/H/IO are seams."""
+
+    def formal_before(self, plan):
+        adapter = SubprocessActionAdapter(root=plan.version_root,project=plan.project,
+            control_script=Path(plan.version_root)/'scripts/proxmox-refresh-control.sh')
+        def read(path, **kwargs):
+            return (b'[{"image":"fixture-image","image_id":"fixture-id"}]'
+                if str(path).endswith('MANIFEST.json') else b'fixture')
+        def run(argv, **kwargs):
+            if argv[1:3] == ['image','inspect']:
+                return SimpleNamespace(returncode=0,stdout='fixture-id\n')
+            if argv[1:3] == ['volume','inspect']:
+                return SimpleNamespace(returncode=0,stdout='fixture-volume\n')
+            role=kwargs['env']['FE012_21_HOST_ROLE']
+            return SimpleNamespace(returncode=0,stdout=(
+                'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role+'\n').encode())
+        rendered={'services':{role:{} for role in RUNTIME_ROLE_NAMES},
+                  'volumes':{'data':{'name':'fixture-volume'}}}
+        with patch('runtime_release.material.verify_release'), patch(
+            'runtime_release.operations.read_ordinary',side_effect=read), patch(
+            'runtime_release.config.parse_env',return_value={}), patch(
+            'runtime_release.config.SubprocessComposeRenderer') as renderer, patch(
+            'runtime_release.config.validate_rendered_runtime_secrets'), patch(
+            'runtime_release.operations.subprocess.run',side_effect=run) as transport:
+            renderer.return_value.render_json.return_value=rendered
+            before=adapter.validate_deployment(plan,'before')
+        self.assertEqual(before.status,'PASS')
+        self.assertEqual(transport.call_count,4)  # image, volume, backend H, gateway H
+        self.assertIs(before.fields['retained_data_verified'],False)
+        return before
+
+    def fixture(self, root):
+        scope=source_material.RC4_PRE_EFFECT_SCOPE
+        plan=OperationPlan(scope['operation_id'],'deploy',scope['environment'],
+            'synthetic',scope['target_revision'],version_root=scope['target_root'],
+            source_commit=scope['target_source'],base_revision=scope['base_revision'],
+            services=('api','sync-worker','revoke-worker','proxmox-refresh-worker',
+                'frontend','gateway','gateway-worker','guacamole'),need_drain=('pve',),
+            metadata={'profile':'ordinary','previous_version_root':scope['source_root'],
+                      'previous_source_commit':scope['source_source']})
+        engine=OperationEngine(root=root,environment=scope['environment'],project='synthetic',
+            adapter=FakeActionAdapter(),journal_dir=root/'journal',
+            high_lock_path=root/'high.lock',control_lock_path=root/'low.lock')
+        # The consumer's prefix only string-compares these production paths;
+        # keep POSIX spelling when this narrow test runs on Windows.
+        app=SimpleNamespace(environment=scope['environment'],registry_root=scope['registry_root'],
+            version_root=scope['target_root'],engine=engine)
+        context=engine._initial_context(plan)
+        context.update(status='UNKNOWN',phase='UNKNOWN',detail='CONTROL_STATE_UNKNOWN',
+                       precondition_receipt=dict(self.formal_before(plan).fields))
+        approval={'version':1,'approved_by':'PM','contract':source_material.RC4_PRE_EFFECT_CONTRACT,
+            'operation_id':plan.operation_id,'plan_sha256':sha256(canonical_bytes(plan.as_dict())),
+            'history':{'original_unknown':{'fixture_history_sentinel':True}}}
+        return app,context,approval
+
+    def consume(self, app, context, approval, history):
+        with patch('runtime_release.application._trusted_file',side_effect=lambda p,**kw:p), patch(
+            'runtime_release.source_material.read_ordinary',return_value=canonical_bytes(approval)), patch(
+            'runtime_release.source_material.verify_pre_effect_file',side_effect=history) as reader:
+            try:
+                return source_material.verify_rc4_pre_effect_approval(app,context,Path('/fixture/approval'))
+            finally:
+                self.history_calls=reader.call_count
+
+    def test_formal_before_false_and_old_all_true_reach_actual_history_consumer(self):
+        class HistoryReached(Exception):pass
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);app,context,approval=self.fixture(root)
+            for retained in (False,True):
+                with self.subTest(retained=retained):
+                    context['precondition_receipt']['retained_data_verified']=retained
+                    original=canonical_bytes(context)
+                    with self.assertRaises(HistoryReached):
+                        self.consume(app,context,approval,HistoryReached)
+                    self.assertEqual(self.history_calls,1)
+                    self.assertEqual(canonical_bytes(context),original)
+                    self.assertEqual(list(root.iterdir()),[])
+
+    def test_invalid_receipts_and_possible_effect_rejected_before_history_or_reservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);app,context,approval=self.fixture(root)
+            cases=[]
+            for key in ('source_verified','schema_verified','dependencies_verified','images_verified','healthy'):
+                cases.extend([(key,False),(key,1)])
+            cases.extend([('retained_data_verified',0),('retained_data_verified','false'),
+                          ('retained_data_verified',None),('unknown_field',False),('unknown_field',True),
+                          ('missing_source',None),('possible_effect',True)])
+            for key,value in cases:
+                with self.subTest(key=key,value=value):
+                    changed=json.loads(json.dumps(context))
+                    if key=='possible_effect':changed['admission_before']=True
+                    elif key=='missing_source':changed['precondition_receipt'].pop('source_verified')
+                    else:changed['precondition_receipt'][key]=value
+                    original=canonical_bytes(changed)
+                    with self.assertRaisesRegex(ReleaseError,'PRE_EFFECT_DEPLOY_NOT_PRE_EFFECT'):
+                        self.consume(app,changed,approval,AssertionError('history must not be read'))
+                    self.assertEqual(self.history_calls,0)
+                    self.assertEqual(canonical_bytes(changed),original)
+                    self.assertEqual(list(root.iterdir()),[])
 
 
 class ScopeTests(unittest.TestCase):

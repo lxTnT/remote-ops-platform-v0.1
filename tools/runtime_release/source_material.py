@@ -284,9 +284,16 @@ def verify_rc4_pre_effect_approval(app, context, approval_path):
         expected.update(status='UNKNOWN', phase='UNKNOWN', detail='CONTROL_STATE_UNKNOWN',
                         precondition_receipt=context.get('precondition_receipt'))
         precondition = context.get('precondition_receipt')
+        required = {'source_verified','schema_verified','dependencies_verified'}
+        defined = required | {'images_verified','healthy','retained_data_verified'}
         if (context != expected or not isinstance(precondition, dict)
-                or not {'source_verified','schema_verified','dependencies_verified'} <= precondition.keys()
-                or any(value is not True for value in precondition.values())):
+                or not required <= precondition.keys() or not precondition.keys() <= defined
+                or any(value is not True for key,value in precondition.items()
+                       if key != 'retained_data_verified')
+                # Ordinary before does not perform supersession retained-data
+                # verification. Preserve its actual False, and old True fixtures.
+                or ('retained_data_verified' in precondition
+                    and type(precondition['retained_data_verified']) is not bool)):
             raise ReleaseError('PRE_EFFECT_DEPLOY_NOT_PRE_EFFECT')
         execution = Path(scope['execution_root'])
         history = approval['history']
