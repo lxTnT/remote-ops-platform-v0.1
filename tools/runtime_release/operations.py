@@ -1550,6 +1550,7 @@ class OperationEngine:
         migration_validator: Callable[..., Any] | None = None,
         source_adapter_factory: Callable[..., Any] | None = None,
         pre_effect_validator: Callable[..., Mapping[str, Any]] | None = None,
+        target_up_validator: Callable[..., Mapping[str, Any]] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -1584,6 +1585,7 @@ class OperationEngine:
         self.migration_validator = migration_validator
         self.source_adapter_factory = source_adapter_factory
         self.pre_effect_validator = pre_effect_validator
+        self.target_up_validator = target_up_validator
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 
@@ -1771,15 +1773,96 @@ class OperationEngine:
         return self.apply(candidate)
 
     def resume(self, operation_id: str, *, restore_source: bool = False,
-               pre_effect_approval: Path | None = None) -> OperationResult:
+               pre_effect_approval: Path | None = None,
+               target_up_approval: Path | None = None) -> OperationResult:
         with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending(exclude=operation_id)
+            if target_up_approval is not None:
+                if restore_source or pre_effect_approval is not None:
+                    _raise('TARGET_UP_OPTION_CONFLICT')
+                return self._resume_target_up(operation_id, high, target_up_approval)
             if pre_effect_approval is not None:
                 if restore_source:
                     _raise('PRE_EFFECT_DEPLOY_OPTION_CONFLICT')
                 return self._resume_pre_effect_deploy(operation_id, high, pre_effect_approval)
             return self._resume_locked(operation_id, high,restore_source=restore_source)
+
+    def _resume_target_up(self, operation_id, high, approval_path):
+        path = self._journal_path(operation_id)
+        context = self._read_journal(path)
+        directory = self.journal_dir / operation_id / 'target-up-confirm-forward'
+        if self.target_up_validator is None:
+            _raise('TARGET_UP_AUTHORITY_REQUIRED')
+        confirming = os.path.lexists(directory)
+        if confirming:
+            # A partial reservation never authorizes a first or second enable.
+            for name in ('original-post-up-unknown.json','approval-consumed.json','intent.json',
+                         'target-confirmed.json','enable-intent.json','enable-parent.json'):
+                if not (directory/name).is_file():
+                    _raise('TARGET_UP_RESERVED')
+        original = read_ordinary(path, private=True)
+        try:
+            evidence = self.target_up_validator(context, Path(approval_path), high, confirming=confirming)
+        except ReleaseError as exc:
+            if confirming and context.get('status') != 'COMPLETE':
+                # The previous caller has released the high lock. Preserve
+                # every failure/capture and hold an uncertain tail explicitly.
+                self._unknown(context,exc.code)
+                return self._result(context)
+            raise
+        high.assert_valid()
+        if read_ordinary(path, private=True) != original:
+            _raise('TARGET_UP_HISTORY_CHANGED')
+        if confirming and evidence.get('native_enable_confirmed') is not True:
+            _raise('TARGET_UP_ENABLE_UNCONFIRMED')
+        if confirming and context.get('status') == 'COMPLETE':
+            return self._result(context)
+        if not confirming:
+            from .application import _trusted_directory
+            _trusted_directory(directory.parent)
+            directory.mkdir(mode=0o700, exist_ok=False)
+            fsync_directory(directory.parent)
+            atomic_write(directory/'original-post-up-unknown.json',original,replace=False)
+            atomic_write(directory/'approval-consumed.json',canonical_bytes({
+                'path':str(approval_path),'sha256':evidence['approval_sha256'],
+                'operation_id':operation_id}),replace=False)
+            atomic_write(directory/'intent.json',canonical_bytes(evidence),replace=False)
+            atomic_write(directory/'target-confirmed.json',canonical_bytes({
+                'confirmation':'TARGET_UP_CONFIRMED_BY_ACTUAL_PLAN',
+                'formal_after':evidence['formal_after'],'target_projection':evidence['target_projection'],
+                'up_return_reconstructed':False}),replace=False)
+            context['target_up_forward'] = {'contract':'C2_RC4_TARGET_UP_CONFIRM_FORWARD_V1',
+                'approval_sha256':evidence['approval_sha256'],
+                'original_post_up_sha256':sha256(original),'reservation':str(directory)}
+        context['status'] = 'IN_PROGRESS'
+        context['phase'] = 'SERVICES_SWITCHED'
+        context['detail'] = ''
+        self._write_journal(context)
+        formal = ActionOutcome('PASS','TARGET_UP_CONFIRMED_BY_ACTUAL_PLAN',fields=evidence['formal_after'])
+        def first_enable():
+            parent = read_ordinary(path,private=True)
+            token = str(uuid.uuid4())
+            atomic_write(directory/'enable-parent.json',parent,replace=False)
+            atomic_write(directory/'enable-intent.json',canonical_bytes({
+                'operation_id':operation_id,'capture_id':token,'parent_sha256':sha256(parent),
+                'issued_at_ns':time.time_ns()}),replace=False)
+            self.adapter.native_capture_id = token
+            returned = _outcome(self._control_call('enable',high,path))
+            if returned.status == 'PASS':
+                try:
+                    proof = self.target_up_validator(context,Path(approval_path),high,confirming=True)
+                except (ReleaseError,OSError,ValueError,KeyError,TypeError) as exc:
+                    return ActionOutcome('UNKNOWN',getattr(exc,'code','TARGET_UP_ENABLE_UNCONFIRMED'))
+                if proof.get('native_enable_confirmed') is not True:
+                    return ActionOutcome('UNKNOWN','TARGET_UP_ENABLE_UNCONFIRMED')
+                atomic_write(directory/'native-confirmed.json',canonical_bytes(proof),replace=False)
+            return returned
+        # Only this shared tail is entered. The original disable/up path is
+        # unreachable here, including when confirming a lost enable return.
+        self._deployment_after_services(context,high,validation=formal,
+            enable_action=(lambda:ActionOutcome('PASS','ENABLE_CONFIRMED')) if confirming else first_enable)
+        return self._result(context)
 
     def _resume_pre_effect_deploy(self, operation_id: str, high: HeldLock,
                                   approval_path: Path) -> OperationResult:
@@ -1834,6 +1917,10 @@ class OperationEngine:
         if context.get("operation_id") != operation_id:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
+        if context.get('target_up_forward'):
+            # This explicitly approved confirm path owns its proof and CAS
+            # gates. Default resume cannot retry even its metadata tail.
+            return self._result(context)
         if context.get('plan',{}).get('metadata',{}).get('schema_transition'):
             from .schema_transition import SchemaTransition
             return SchemaTransition(self).run(context,high,restore_source=restore_source)
@@ -2310,11 +2397,16 @@ class OperationEngine:
                 )
         context["phase"] = "SERVICES_SWITCHED"
         self._write_journal(context)
+        self._deployment_after_services(context, high)
+
+    def _deployment_after_services(self, context, high, *, validation=None, enable_action=None):
+        plan = self._context_plan(context)
+        admission_before = context['admission_before']
         try:
             self._bind_target(context)
         except (ReleaseError, OSError, ValueError):
             return self._unknown(context, 'TARGET_ADAPTER_UNKNOWN')
-        validation = _outcome(self.adapter.validate_deployment(plan, 'after'))
+        validation = _outcome(validation if validation is not None else self.adapter.validate_deployment(plan, 'after'))
         if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
                 ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
             return self._unknown(context, validation.code or 'DEPLOY_EFFECT_UNVERIFIED')
@@ -2328,15 +2420,15 @@ class OperationEngine:
             context['external_effects_confirmed'] = True
             if not self._complete_effects(context, plan):
                 return
-        self._publish_active(context)
+        if context.get('active_published') is not True:
+            self._publish_active(context)
         if context.get("status") in {"UNKNOWN", "FINALIZATION_PENDING"}:
             return
         context["phase"] = "ACTIVE_SELECTED"
         self._write_journal(context)
         if admission_before:
-            result = self._control_call(
-                "enable", high, self._journal_path(plan.operation_id)
-            )
+            result = (enable_action() if enable_action is not None else self._control_call(
+                "enable", high, self._journal_path(plan.operation_id)))
             if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
                 return self._record_outcome(
                     context,

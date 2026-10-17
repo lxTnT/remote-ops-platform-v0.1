@@ -100,6 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     resume.add_argument('--enable-forward-approval', type=Path)
     resume.add_argument('--enable-exec-continuation', type=Path)
     resume.add_argument('--pre-effect-deploy-approval', type=Path)
+    resume.add_argument('--target-up-approval', type=Path)
     supersede = deploy.add_parser("supersede")
     supersede.add_argument("--operation-id", required=True)
     supersede.add_argument("--approval", required=True)

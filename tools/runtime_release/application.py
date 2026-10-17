@@ -544,6 +544,7 @@ class RuntimeApplication:
             migration_validator=self._validate_migration_target,
             source_adapter_factory=self._schema_source_adapter,
             pre_effect_validator=self._validate_rc4_pre_effect,
+            target_up_validator=self._validate_rc4_target_up,
         )
         self._runtime_ready = True
 
@@ -1154,7 +1155,12 @@ class RuntimeApplication:
         if self._injected_adapter is not None:
             adapter = self._injected_adapter
         else:
-            adapter, project = self._build_adapter(Path(plan.version_root))
+            cached=getattr(self,'_target_up_adapter_cache',None)
+            if (cached and cached[0]==plan.as_dict() and cached[1].active
+                    and cached[1] is self.engine._held_high):
+                cached[1].assert_valid();adapter,project=cached[2],cached[2].project
+            else:
+                adapter, project = self._build_adapter(Path(plan.version_root))
             if project != plan.project:
                 _fail("COMPOSE_PROJECT_INVALID")
         self.adapter = adapter
@@ -2523,8 +2529,16 @@ class RuntimeApplication:
     def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
                native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
                enable_exec_continuation: Path | None = None,
-               pre_effect_deploy_approval: Path | None = None) -> Mapping[str, Any]:
+               pre_effect_deploy_approval: Path | None = None,
+               target_up_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if target_up_approval is not None:
+            if restore_source or any(value is not None for value in (
+                    pre_effect_deploy_approval,maintenance_approval,native_controller_binding,
+                    enable_forward_approval,enable_exec_continuation)):
+                _fail('TARGET_UP_OPTION_CONFLICT')
+            return _redact_projection(self.engine.resume(operation_id,
+                target_up_approval=target_up_approval).as_dict())
         if pre_effect_deploy_approval is not None:
             if any(value is not None for value in (
                 maintenance_approval, native_controller_binding, enable_forward_approval,
@@ -2646,7 +2660,8 @@ class RuntimeApplication:
                 native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
                 enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
                 enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None,
-                pre_effect_deploy_approval=Path(request['pre_effect_deploy_approval']) if request.get('pre_effect_deploy_approval') else None)
+                pre_effect_deploy_approval=Path(request['pre_effect_deploy_approval']) if request.get('pre_effect_deploy_approval') else None,
+                target_up_approval=Path(request['target_up_approval']) if request.get('target_up_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
@@ -3470,6 +3485,141 @@ class RuntimeApplication:
         from .c2_producer import verify_api_projection
         verify_api_projection(Path(base.source.version_root), self._project_for_revision(base),
                               base.values, base.source.source_commit)
+
+    def _validate_rc4_target_up(self, context, approval_path, high, *, confirming):
+        from .source_material import (verify_target_up_approval, verify_ordinary_enable_chain,
+            RC4_TARGET_UP_SCOPE,RC4_PRE_EFFECT_SCOPE,verify_pre_effect_file)
+        from .legacy import MigrationRuntime, container_identity
+        from .schema_native import NativeSchemaTransition, DATA
+        approval,evidence,before,old,target_before=verify_target_up_approval(
+            self,context,approval_path,confirming=confirming)
+        plan=OperationPlan.from_value(context['plan']);directory=self.registry_root/'journal'/plan.operation_id/'target-up-confirm-forward'
+        native=NativeSchemaTransition(OperationPlan.from_value(old['plan']),
+            self.registry_root/'journal'/old['operation_id']/'schema-transition')
+        candidate=self.engine.adapter
+        expected_plan=replace(plan,kind='config')
+        target=(candidate if getattr(candidate,'config_operation_plan',None)==expected_plan
+                and candidate.root==Path(plan.version_root) and candidate.project==plan.project else self._target_adapter(plan))
+        def projected(row):
+            return {'identity':container_identity(row),
+                'config_host_network_sha256':sha256(canonical_bytes([row['Config'],row['HostConfig'],row['NetworkSettings']['Networks']])),
+                'state':{k:row['State'].get(k) for k in ('Running','StartedAt','Pid','Paused','Restarting','OOMKilled')},
+                'restart_count':row['RestartCount'],'health':(row['State'].get('Health') or {}).get('Status')}
+        with high.control(self.engine.control_lock_path) as low:
+            high.assert_valid();low.assert_valid()
+            external=MigrationRuntime(target,plan,self.registry_root)
+            roles={role:external._service(role) for role in plan.services}
+            external._worker_receipt(roles['proxmox-refresh-worker'],created=False)
+            for role in DATA:roles[role]=native.service(role)
+            projection={}
+            for role,row in roles.items():
+                previous=target_before['roles'][role]
+                if (container_identity(row)!=container_identity(previous)
+                        or row['Config']!=previous['Config'] or row['HostConfig']!=previous['HostConfig']
+                        or row['NetworkSettings']['Networks']!=previous['NetworkSettings']['Networks']
+                        or row['State'].get('Running') is not True
+                        or any(row['State'].get(k)!=previous['State'].get(k) for k in ('StartedAt','Pid','Paused','Restarting','OOMKilled'))
+                        or row['RestartCount']!=previous['RestartCount']
+                        or (row['State'].get('Health') or {}).get('Status')!=(previous['State'].get('Health') or {}).get('Status')):
+                    _fail('TARGET_UP_ROLE_DRIFT')
+                if role!='guacamole' and role not in DATA and row['Config']['Labels'].get('org.opencontainers.image.revision')!=plan.source_commit:
+                    _fail('TARGET_UP_ROLE_DRIFT')
+                if role in DATA:
+                    original=before['roles'][role]
+                    if (container_identity(row)!=container_identity(original) or row['Config']!=original['Config']
+                            or row['HostConfig']!=original['HostConfig']
+                            or row['NetworkSettings']['Networks']!=original['NetworkSettings']['Networks']
+                            or any(row['State'].get(k)!=original['State'].get(k) for k in ('StartedAt','Pid','Running','OOMKilled'))
+                            or row['RestartCount']!=original['RestartCount']):_fail('TARGET_UP_DATA_DRIFT')
+                projection[role]=projected(row)
+            native.assert_no_activity();native.assert_writer_inventory()
+            if native.schema()['head']!='20261016_0025':_fail('TARGET_UP_SCHEMA_DRIFT')
+            db=native.sql('SELECT enabled FROM proxmox_refresh_control WHERE id=1;').decode().splitlines()
+            if db!=(['1'] if confirming else ['0']):_fail('TARGET_UP_CONTROL_UNCONFIRMED')
+            if not confirming:
+                ready=native.sql("SELECT COUNT(*) FROM proxmox_refresh_control WHERE id=1 AND enabled=0 AND time_block=0 "
+                    "AND owner_hash IS NULL AND claim_until IS NULL AND pending_instance_id IS NULL "
+                    "AND pending_generation IS NULL AND pending_owner_hash IS NULL AND pending_binding_revision IS NULL "
+                    "AND pending_binding_hash IS NULL AND pending_deadline IS NULL "
+                    "AND (circuit_until IS NULL OR circuit_until<=UTC_TIMESTAMP(6));").decode().splitlines()
+                if ready!=['1']:_fail('TARGET_UP_CONTROL_PRECONDITION_INVALID')
+            for root in (Path(plan.version_root),Path(plan.metadata['previous_version_root'])):
+                if parse_env(read_ordinary(root/'.env',private=True).decode()).get(CONTROLLED_CAPABILITY_KEY)!='true':_fail('TARGET_UP_ENV_DRIFT')
+            gate=Path(RC4_PRE_EFFECT_SCOPE['gate'])
+            _trusted_directory(gate.parent)
+            if os.path.lexists(gate):_fail('TARGET_UP_GATE_PRESENT')
+            ids=native.run(['ps','-q','--no-trunc','--filter','label=com.docker.compose.project='+plan.project]).decode().split()
+            if set(ids)!={r['Id'] for r in roles.values()}:_fail('TARGET_UP_ADMIN_OR_INVENTORY_DRIFT')
+            for proc in Path('/proc').iterdir():
+                if not proc.name.isdigit():continue
+                try:argv=(proc/'cmdline').read_bytes().split(b'\0')
+                except OSError:continue
+                if any(a.endswith(b'/scripts/proxmox-refresh-control.sh') for a in argv) and any(a in (b'enable',b'disable') for a in argv):
+                    _fail('TARGET_UP_NATIVE_STILL_RUNNING')
+            expected_active={'environment_ref':self.environment,'project':plan.project,'version_root':plan.version_root,
+                'source_commit':plan.source_commit,'config_revision_at_selection':plan.target_revision,
+                'previous_version_root':plan.metadata['previous_version_root'],'operation_id':plan.operation_id}
+            if self.store.read_active_selection()!=(expected_active if confirming else before['active']):_fail('TARGET_UP_POINTER_DRIFT')
+            current=self.store.current().revision
+            allowed={plan.base_revision,plan.target_revision} if confirming and context.get('effect_completed') is True else {plan.base_revision}
+            if current not in allowed:_fail('TARGET_UP_POINTER_DRIFT')
+            if not context.get('effect_completed') and read_private_json(self.registry_root/'owner/current.json')!=before['owner']:_fail('TARGET_UP_OWNER_DRIFT')
+            since=evidence['original_launch_ns']/1e9
+            raw=native.sql("SELECT UNIX_TIMESTAMP(occurred_at),CAST(change_summary AS CHAR) FROM audit_logs WHERE action='PROXMOX_REFRESH_CONTROL_CHANGED' AND occurred_at>=FROM_UNIXTIME("+str(since)+") ORDER BY occurred_at;").decode().splitlines()
+            audits=[(float(line.split('\t',1)[0]),json.loads(line.split('\t',1)[1])) for line in raw]
+            if len(audits)!=(2 if confirming else 1):_fail('TARGET_UP_AUDIT_CONFLICT')
+            stamp,disable=audits[0];outer=evidence['disable_outer'];outcome=evidence['disable_outer_outcome']
+            if (disable.get('operation_id')!=RC4_TARGET_UP_SCOPE['disable_child'] or disable.get('action')!='disable'
+                    or disable.get('result')!='SUCCESS' or disable.get('reason')!='MAINTENANCE_DISABLE'
+                    or disable.get('requested_enabled') is not False or disable.get('effective_enabled') is not False
+                    or disable.get('source_commit')!=plan.metadata['previous_source_commit']
+                    or disable.get('api_image_digest')!=before['roles']['api']['Image']
+                    or disable.get('worker_container_id')!=before['roles']['proxmox-refresh-worker']['Id']
+                    or disable.get('worker_env_state')!='ENABLED'
+                    or not outer['issued_at_ns']/1e9<=stamp<=outcome['ended_at_ns']/1e9
+                    or disable!=target_before['native_audit_summary']):_fail('TARGET_UP_DISABLE_AUDIT_INVALID')
+            captures=self.registry_root/'journal'/plan.operation_id/'native-control-captures'
+            expected_captures={Path(evidence['source_disable_capture']).name}
+            if confirming:
+                enable=read_private_json(directory/'enable-intent.json');expected_captures.add(enable['capture_id'])
+                frozen=read_private_json(directory/'target-confirmed.json')
+                if (frozen.get('confirmation')!='TARGET_UP_CONFIRMED_BY_ACTUAL_PLAN' or frozen.get('up_return_reconstructed') is not False
+                        or frozen.get('target_projection')!=projection):_fail('TARGET_UP_CONFIRMED_TARGET_DRIFT')
+                formal=ActionOutcome('PASS','TARGET_UP_FORMAL_AFTER_REUSED',fields=frozen['formal_after'])
+                native_proof=verify_ordinary_enable_chain(plan,directory,captures/enable['capture_id'],approval,audits[1],roles)
+                evidence['native_enable_proof']=native_proof
+            else:
+                formal=target.validate_deployment(plan,'after')
+            if {p.name for p in captures.iterdir()}!=expected_captures:_fail('TARGET_UP_CONTROL_CAPTURE_CONFLICT')
+            if formal.status!='PASS' or not all(formal.fields.get(k) is True for k in (
+                    'source_verified','images_verified','schema_verified','dependencies_verified','healthy')):
+                _fail('TARGET_UP_AFTER_UNVERIFIED')
+            high.assert_valid();low.assert_valid()
+        if confirming:
+            observed=target.observe()
+            if (observed.env_enabled,observed.db_enabled,observed.worker_state,observed.admission,observed.inflight)!=(True,True,'RUNNING',True,False):
+                _fail('TARGET_UP_ON_UNCONFIRMED')
+            if context.get('effect_completed') and self._verify_completion(plan).status!='PASS':_fail('TARGET_UP_COMPLETION_DRIFT')
+        high.assert_valid()
+        with high.control(self.engine.control_lock_path) as low:
+            low.assert_valid();native.assert_no_activity()
+            for role in roles:
+                fresh=native.service(role) if role in DATA else external._service(role)
+                if projected(fresh)!=projection[role]:_fail('TARGET_UP_CONFIRMED_TARGET_DRIFT')
+            if native.sql('SELECT enabled FROM proxmox_refresh_control WHERE id=1;').decode().splitlines()!=db:
+                _fail('TARGET_UP_CONTROL_UNCONFIRMED')
+            if os.path.lexists(gate):_fail('TARGET_UP_GATE_PRESENT')
+        for key,reference in approval['bindings'].items():
+            if confirming and key in {'current','active','owner'}:continue
+            verify_pre_effect_file(reference,private=not key.endswith(('_version','_manifest')))
+        if sha256(read_ordinary(Path(approval_path),private=True))!=evidence['approval_sha256']:
+            _fail('TARGET_UP_HISTORY_CHANGED')
+        # Reuse only this exact verified plan/adapter while the same high lock
+        # remains live. Normal config/schema/legacy plans cannot use this cache.
+        self._target_up_adapter_cache=(plan.as_dict(),high,target)
+        evidence.update(formal_after=dict(formal.fields),target_projection=projection,
+            native_enable_confirmed=confirming,up_confirmation='TARGET_UP_CONFIRMED_BY_ACTUAL_PLAN',up_return_reconstructed=False)
+        return evidence
 
     def _validate_rc4_pre_effect(self, context, approval_path, high):
         """Fresh company facts for the one approved pre-effect continuation."""

@@ -227,6 +227,310 @@ RC4_PRE_EFFECT_SCOPE = {
     'gate': '/var/lib/remote-ops/proxmox-refresh-control/inflight.json',
 }
 RC4_PRE_EFFECT_CONTRACT = 'C2_RC4_PRE_EFFECT_DEPLOY_CONTINUATION_V1'
+RC4_TARGET_UP_CONTRACT = 'C2_RC4_TARGET_UP_CONFIRM_FORWARD_V1'
+RC4_TARGET_UP_SCOPE = {
+    'post_up_root': RC4_PRE_EFFECT_SCOPE['execution_root']+'/pre-effect-continuation-db36795',
+    'seal_root': RC4_PRE_EFFECT_SCOPE['execution_root']+'/pre-effect-post-up-seal-b128a886-451e-491a-9f37-9ead5d7a470b',
+    'disable_child': '95e4fe27-813e-416e-90b1-da558017de3e',
+    'native_capture_root': '/var/lib/remote-ops/native-control-captures',
+}
+
+
+def _verify_forward_seal(reference, count, journal_path, journal_bytes):
+    from .application import _trusted_file, _trusted_directory
+    path=Path(reference['path']);rows=json.loads(verify_pre_effect_file(reference));originals={}
+    _trusted_directory(path.parent);names=set();matched=False
+    for row in rows:
+        relative=Path(row['copy'])
+        if relative.is_absolute() or '..' in relative.parts or row['copy'] in names:
+            raise ReleaseError('TARGET_UP_SEAL_INVALID')
+        names.add(row['copy']);raw=read_ordinary(_trusted_file(path.parent/relative),private=True)
+        if len(raw)!=row['bytes'] or sha256(raw)!=row['sha256_private']:
+            raise ReleaseError('TARGET_UP_SEAL_INVALID')
+        if row['original']==str(journal_path):matched=raw==journal_bytes
+        originals[row['original']]=raw
+    if len(rows)!=count or not matched:raise ReleaseError('TARGET_UP_SEAL_INVALID')
+    return originals
+
+
+def verify_target_up_approval(app, context, approval_path, *, confirming):
+    """Bind original failures and actual executor; never reconstruct an up return."""
+    from .application import _trusted_file
+    from .core import read_private_json, file_identity
+    from .operations import OperationPlan
+    try:
+        scope=RC4_PRE_EFFECT_SCOPE;extra=RC4_TARGET_UP_SCOPE
+        path=_trusted_file(Path(approval_path));raw=read_ordinary(path,private=True);approval=json.loads(raw)
+        plan=OperationPlan.from_value(context['plan'])
+        if (approval.get('version')!=1 or approval.get('approved_by')!='PM'
+                or approval.get('contract')!=RC4_TARGET_UP_CONTRACT
+                or approval.get('operation_id')!=scope['operation_id'] or plan.operation_id!=scope['operation_id']
+                or context.get('operation_id')!=plan.operation_id or app.environment!=scope['environment']
+                or str(app.registry_root)!=scope['registry_root'] or str(app.version_root)!=scope['target_root']
+                or plan.kind!='deploy' or plan.environment!=scope['environment']
+                or plan.version_root!=scope['target_root'] or plan.source_commit!=scope['target_source']
+                or plan.base_revision!=scope['base_revision'] or plan.target_revision!=scope['target_revision']
+                or plan.metadata.get('previous_version_root')!=scope['source_root']
+                or plan.metadata.get('previous_source_commit')!=scope['source_source']
+                or plan.metadata.get('profile')!='ordinary' or plan.metadata.get('schema_transition')
+                or plan.need_drain!=('pve',) or plan.final_state!='preserve'
+                or plan.services!=('api','sync-worker','revoke-worker','proxmox-refresh-worker',
+                                   'frontend','gateway','gateway-worker','guacamole')
+                or approval.get('plan_sha256')!=sha256(canonical_bytes(plan.as_dict()))):
+            raise ReleaseError('TARGET_UP_SCOPE_INVALID')
+        base=Path(extra['post_up_root']);history=approval['history'];journal=app.engine._journal_path(plan.operation_id)
+        expected_paths={'pre_effect_approval':base/'approval.private.json',
+            'resume_invocation':base/'resume-invocation.private.json','resume_stdout':base/'resume.stdout.private',
+            'resume_stderr':base/'resume.stderr.private','resume_launch_intent':base/'resume-launch-intent.private.json',
+            'target_snapshot':base/'strict-target-confirm-readonly-v3/full-private.json',
+            'post_up_seal':Path(extra['seal_root'])/'manifest.private.json'}
+        if set(history)!=set(expected_paths)|{'post_up_unknown','disable_intent','disable_outcome','disable_stdout','disable_stderr'}:
+            raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        loaded={key:verify_pre_effect_file(ref,expected_path=expected_paths.get(key)) for key,ref in history.items()}
+        previous=json.loads(loaded['pre_effect_approval'])
+        if (previous.get('contract')!=RC4_PRE_EFFECT_CONTRACT or previous.get('approved_by')!='PM'
+                or previous.get('operation_id')!=plan.operation_id or previous.get('plan_sha256')!=approval['plan_sha256']
+                or approval['bindings']!=previous['bindings']):raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        for key,ref in previous['history'].items():verify_pre_effect_file(ref)
+        first_raw=verify_pre_effect_file(previous['history']['original_unknown']);first=json.loads(first_raw)
+        expected=app.engine._initial_context(plan)
+        expected.update(status='UNKNOWN',phase='UNKNOWN',detail='CONTROL_STATE_UNKNOWN',precondition_receipt=first.get('precondition_receipt'))
+        if first!=expected:raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        # Retain PE-1 semantics: formal ordinary producer has a False N/A field.
+        receipt=first.get('precondition_receipt');required={'source_verified','schema_verified','dependencies_verified'}
+        if (not isinstance(receipt,dict) or not required<=receipt.keys()
+                or not receipt.keys()<=required|{'images_verified','healthy','retained_data_verified'}
+                or any(v is not True for k,v in receipt.items() if k!='retained_data_verified')
+                or 'retained_data_verified' in receipt and type(receipt['retained_data_verified']) is not bool):
+            raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        _verify_forward_seal(previous['history']['seal_manifest'],125,journal,first_raw)
+        original=json.loads(loaded['post_up_unknown'])
+        expected.update(detail='SERVICE_ACTION_UNKNOWN',admission_before=True,
+            pre_effect_continuation={'contract':RC4_PRE_EFFECT_CONTRACT,'original_unknown_sha256':sha256(first_raw),
+                'approval_sha256':sha256(loaded['pre_effect_approval']),
+                'reservation':str(journal.parent/plan.operation_id/'pre-effect-deploy-continuation')})
+        if original!=expected:raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        sealed=_verify_forward_seal(history['post_up_seal'],64,journal,loaded['post_up_unknown'])
+        for key in set(history)-{'post_up_seal','post_up_unknown'}:
+            if sealed.get(history[key]['path'])!=loaded[key]:raise ReleaseError('TARGET_UP_HISTORY_CHANGED')
+        reservation=journal.parent/plan.operation_id/'pre-effect-deploy-continuation'
+        if (read_ordinary(reservation/'original-unknown.json',private=True)!=first_raw
+                or read_private_json(reservation/'approval-consumed.json')!={'path':str(base/'approval.private.json'),
+                    'sha256':sha256(loaded['pre_effect_approval']),'operation_id':plan.operation_id}
+                or read_private_json(reservation/'intent.json').get('approval_sha256')!=sha256(loaded['pre_effect_approval'])):
+            raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        invocation=json.loads(loaded['resume_invocation']);pid=invocation.get('pid')
+        oldroot=previous['executor']['controller_root']
+        argv=['/usr/bin/python3','-I','-B',oldroot+'/tools/remoteops.py','--registry-root',str(app.registry_root.parent),
+            '--environment',app.environment,'--version-directory',scope['target_root'],'deploy','resume',
+            '--operation-id',plan.operation_id,'--pre-effect-deploy-approval',str(base/'approval.private.json')]
+        if (invocation.get('argv')!=argv or invocation.get('operation_id')!=plan.operation_id
+                or invocation.get('single_issue') is not True or type(pid) is not int or pid<=1 or Path('/proc',str(pid)).exists()):
+            raise ReleaseError('TARGET_UP_CALLER_UNCONFIRMED')
+        launch=json.loads(loaded['resume_launch_intent'])
+        if (launch.get('argv')!=argv or launch.get('operation_id')!=plan.operation_id
+                or launch.get('approval_sha256')!=sha256(loaded['pre_effect_approval'])
+                or type(launch.get('created_ns')) is not int or launch['created_ns']<=0):
+            raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        returned=json.loads(loaded['resume_stdout'])
+        if returned.get('status')!='UNKNOWN' or returned.get('operation_id')!=plan.operation_id:
+            raise ReleaseError('TARGET_UP_HISTORY_INVALID')
+        intent=json.loads(loaded['disable_intent']);outcome=json.loads(loaded['disable_outcome'])
+        capture=Path(history['disable_intent']['path']).parent
+        if (capture.parent!=journal.parent/plan.operation_id/'native-control-captures'
+                or Path(history['disable_intent']['path'])!=capture/'intent.json'
+                or intent.get('action')!='disable' or intent.get('parent_journal')!=str(journal)
+                or intent.get('plan_sha256')!=approval['plan_sha256'] or intent.get('root')!=scope['source_root']
+                or intent.get('argv')[:3]!=[scope['source_root']+'/scripts/proxmox-refresh-control.sh','disable','--reason']
+                or intent.get('argv')[3:6]!=['MAINTENANCE_DISABLE','--parent-fd',str(intent.get('parent_fd'))]
+                or intent.get('argv')[6:]!=['--parent-journal',str(journal)]
+                or intent.get('high_lock_path')!=context['high_lock_path'] or type(intent.get('parent_fd')) is not int
+                or intent['parent_fd']<0 or outcome.get('status')!='PASS' or outcome.get('code')!='DISABLE_DRAIN_CONFIRMED'
+                or outcome.get('exit')!=0 or outcome.get('timeout') is not False
+                or outcome.get('fields',{}).get('FENCE_STATE')!='CONFIRMED_FALSE'
+                or outcome.get('stdout_sha256')!=sha256(loaded['disable_stdout'])
+                or outcome.get('stderr_sha256')!=sha256(loaded['disable_stderr'])
+                or intent.get('actual_script')!=scope['source_root']+'/scripts/proxmox-refresh-control.sh'
+                or sha256(read_ordinary(Path(intent['actual_script'])))!=intent['actual_script_sha256']):
+            raise ReleaseError('TARGET_UP_DISABLE_INVALID')
+        for key,suffix in {'disable_outcome':'outcome.json','disable_stdout':'stdout.private','disable_stderr':'stderr.private'}.items():
+            if Path(history[key]['path'])!=capture/suffix:raise ReleaseError('TARGET_UP_DISABLE_INVALID')
+        root=verify_controller_source(approval['executor'])
+        modules={n:str(Path(m.__file__).resolve()) for n,m in sys.modules.items() if n.startswith('runtime_release') and getattr(m,'__file__',None)}
+        if (Path(__file__).resolve()!=root/'tools/runtime_release/source_material.py'
+                or not all(Path(p).is_relative_to(root/'tools/runtime_release') for p in modules.values())
+                or sys.flags.isolated!=1 or not sys.dont_write_bytecode):raise ReleaseError('TARGET_UP_EXECUTOR_INVALID')
+        python=_trusted_file(Path(scope['python']).resolve())
+        interpreter={'path':scope['python'],'resolved':str(python),'sha256':sha256(read_ordinary(python)),
+                     'identity':file_identity(python.lstat())}
+        if Path(sys.executable).resolve()!=python or approval['interpreter']!=interpreter:
+            raise ReleaseError('TARGET_UP_EXECUTOR_INVALID')
+        for key,ref in approval['bindings'].items():
+            if confirming and key in {'current','active','owner'}:continue
+            verify_pre_effect_file(ref,private=not key.endswith(('_version','_manifest')))
+        verify_pre_effect_file(approval['target_native_script'],expected_path=Path(scope['target_root'])/'scripts/proxmox-refresh-control.sh',private=False)
+        directory=journal.parent/plan.operation_id/'target-up-confirm-forward'
+        if not confirming:
+            if context!=original:raise ReleaseError('TARGET_UP_HISTORY_CHANGED')
+        else:
+            marker={'contract':RC4_TARGET_UP_CONTRACT,'approval_sha256':sha256(raw),
+                'original_post_up_sha256':sha256(loaded['post_up_unknown']),'reservation':str(directory)}
+            frozen_intent=read_private_json(directory/'intent.json')
+            frozen_target=read_private_json(directory/'target-confirmed.json')
+            if (context.get('target_up_forward')!=marker or context.get('admission_before') is not True
+                    or read_ordinary(directory/'original-post-up-unknown.json',private=True)!=loaded['post_up_unknown']
+                    or read_private_json(directory/'approval-consumed.json')!={'path':str(path),'sha256':sha256(raw),'operation_id':plan.operation_id}):
+                raise ReleaseError('TARGET_UP_HISTORY_CHANGED')
+            if (frozen_intent.get('approval_sha256')!=sha256(raw) or frozen_intent.get('executor')!=approval['executor']
+                    or frozen_intent.get('interpreter')!=interpreter or frozen_intent.get('original_post_up_sha256')!=sha256(loaded['post_up_unknown'])
+                    or frozen_target!={'confirmation':'TARGET_UP_CONFIRMED_BY_ACTUAL_PLAN',
+                        'formal_after':frozen_intent['formal_after'],'target_projection':frozen_intent['target_projection'],
+                        'up_return_reconstructed':False}
+                    or context.get('activation_receipt')!=frozen_intent['formal_after'] or context.get('active_published') is not True
+                    or context.get('observation_target')!={'operation_id':plan.operation_id,'version_root':plan.version_root,
+                        'source_commit':plan.source_commit,'project':plan.project}):raise ReleaseError('TARGET_UP_HISTORY_CHANGED')
+        snapshot=json.loads(verify_pre_effect_file(previous['history']['source_snapshot']))
+        old=json.loads(verify_pre_effect_file(previous['history']['old_complete']))
+        return approval,{'approval_sha256':sha256(raw),'executor':approval['executor'],'interpreter':interpreter,
+            'loaded_runtime_modules':modules,'actual_argv':list(sys.orig_argv),'disable_outer':intent,
+            'disable_outer_outcome':outcome,'original_post_up_sha256':sha256(loaded['post_up_unknown']),
+            'original_launch_ns':launch['created_ns'],'source_disable_capture':str(capture)},snapshot,old,json.loads(loaded['target_snapshot'])
+    except ReleaseError:raise
+    except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
+        raise ReleaseError('TARGET_UP_APPROVAL_INVALID') from exc
+
+
+def verify_ordinary_enable_chain(plan, reservation, capture, approval, audit, roles):
+    """Confirm the one actual target native success, including a lost outer return.
+
+    The ordinary native's durable producer has no external controller binding.
+    Its UUID is selected by the unique actual DB audit, never an ambient scan.
+    """
+    from .application import _trusted_directory, _trusted_file
+    from .core import read_private_json
+    from .locks import DEFAULT_HIGH_LOCK_PATH, DEFAULT_CONTROL_LOCK_PATH
+    try:
+        reservation=Path(reservation);capture=Path(capture)
+        requested=read_private_json(reservation/'enable-intent.json')
+        parent_raw=read_ordinary(reservation/'enable-parent.json',private=True);parent=json.loads(parent_raw)
+        if (requested['operation_id']!=plan.operation_id or capture.name!=requested['capture_id']
+                or sha256(parent_raw)!=requested['parent_sha256'] or parent['plan']!=plan.as_dict()
+                or parent.get('phase')!='ACTIVE_SELECTED' or parent.get('admission_before') is not True
+                or parent.get('active_published') is not True):raise ValueError()
+        outer=read_private_json(capture/'intent.json');script=Path(plan.version_root)/'scripts/proxmox-refresh-control.sh'
+        journal=Path(outer['parent_journal']);stamp,summary=audit;child=summary['operation_id']
+        if str(uuid.UUID(child))!=child:raise ValueError()
+        expected_argv=[str(script),'enable','--reason','ACTIVATION_BEGIN','--parent-fd',str(outer['parent_fd']),
+                       '--parent-journal',str(journal)]
+        if (outer.get('argv')!=expected_argv or outer.get('action')!='enable' or outer.get('root')!=plan.version_root
+                or journal!=capture.parent.parent.parent/(plan.operation_id+'.json')
+                or outer.get('actual_script')!=str(script) or outer.get('actual_script_sha256')!=approval['target_native_script']['sha256']
+                or outer.get('parent_sha256')!=sha256(parent_raw) or outer.get('plan_sha256')!=approval['plan_sha256']
+                or outer.get('high_lock_path')!=str(DEFAULT_HIGH_LOCK_PATH)
+                or outer.get('control_lock_path')!=str(DEFAULT_CONTROL_LOCK_PATH)
+                or type(outer.get('parent_fd')) is not int or outer['parent_fd']<0
+                or not requested['issued_at_ns']<=outer['issued_at_ns']<=stamp*1e9
+                or outer.get('host_runtime')!=approval['bindings']['host_runtime']):raise ValueError()
+        api_image=roles['api']['Image'];worker=roles['proxmox-refresh-worker']['Id']
+        request={'action':'enable','api_image_digest':api_image,'hash_version':'proxmox-refresh-control-request-v1',
+            'reason':'ACTIVATION_BEGIN','requested_enabled':True,'source_commit':plan.source_commit,
+            'worker_container_id':worker,'worker_env_state':'ENABLED'}
+        request_hash=sha256(json.dumps(request,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode())
+        if (summary.get('action')!='enable' or summary.get('reason')!='ACTIVATION_BEGIN'
+                or summary.get('result')!='SUCCESS' or summary.get('requested_enabled') is not True
+                or summary.get('effective_enabled') is not True or summary.get('request_hash')!=request_hash
+                or any(summary.get(k)!=v for k,v in request.items())):
+            raise ValueError()
+        directory=_trusted_directory(Path(RC4_TARGET_UP_SCOPE['native_capture_root'])/child)
+        if stat.S_IMODE(directory.stat().st_mode)!=0o700:raise ValueError()
+        result=read_private_json(directory/'native-return.json')
+        expected={'contract':'C2_NATIVE_CAPTURE_CHAIN_V1','native_invocation_id':child,'operation_id':plan.operation_id,
+            'action':'enable','result':'PASS','code':'ENABLE_CONFIRMED','control_code':'CONTROL_CHANGED',
+            'fence_state':'CONFIRMED_TRUE','material_root':plan.version_root,'source_commit':plan.source_commit,
+            'actual_script_path':str(script),'actual_script_sha256':approval['target_native_script']['sha256'],
+            'binding_path':None,'binding_sha256':None,'controller_source':None,
+            'plan_sha256':approval['plan_sha256'],'parent_sha256':sha256(parent_raw),'parent_journal':str(journal)}
+        if any(result.get(k)!=v for k,v in expected.items()):raise ValueError()
+        source=read_ordinary(_trusted_file(script))
+        if sha256(source)!=expected['actual_script_sha256']:raise ValueError()
+        embedded=source.decode().split("<<'PY'\n")[-1].rsplit('\nPY',1)[0]
+        parser=next(n for n in ast.parse(embedded).body if isinstance(n,ast.FunctionDef) and n.name=='parse_cli')
+        namespace={'Path':Path,'re':re}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[parser],type_ignores=[])),str(script),'exec'),namespace)
+        prefix=['docker','compose','--project-name',plan.project,'--project-directory',plan.version_root,
+                '--env-file',str(Path(plan.version_root)/'.env'),'-f',str(Path(plan.version_root)/'docker-compose.yml')]
+        phases=[];names=set();container_names=set();fingerprints=set()
+        children=result['children']
+        if not isinstance(children,list) or not children:raise ValueError()
+        for sequence,record in enumerate(children,1):
+            if record.get('sequence')!=sequence or set(record['files'])!={'intent','result','stdout','stderr'}:raise ValueError()
+            payload={}
+            for kind,suffix in {'intent':'.intent.json','result':'.result.json','stdout':'','stderr':'.stderr'}.items():
+                ref=record['files'][kind];name=f'out.{sequence}'+suffix
+                if ref.get('name')!=name:raise ValueError()
+                data=read_ordinary(directory/name,private=True)
+                if ref.get('bytes')!=len(data) or ref.get('sha256')!=sha256(data):raise ValueError()
+                names.add(name);payload[kind]=data
+            intent=json.loads(payload['intent']);outcome=json.loads(payload['result'])
+            if (any(intent.get(k)!=v for k,v in {'action':'enable','native_invocation_id':child,
+                    'material_root':plan.version_root,'source_commit':plan.source_commit,'parent_journal':str(journal),
+                    'plan_sha256':approval['plan_sha256'],'high_lock_path':str(DEFAULT_HIGH_LOCK_PATH),
+                    'control_lock_path':str(DEFAULT_CONTROL_LOCK_PATH),'control_fd':9,'parent_fd':outer['parent_fd']}.items())
+                    or outcome.get('timeout') is not False or type(outcome.get('exit')) is not int
+                    or outcome.get('stdout')!=str(directory/f'out.{sequence}')
+                    or outcome.get('stderr')!=str(directory/f'out.{sequence}.stderr')
+                    or outcome.get('stdout_sha256')!=sha256(payload['stdout'])
+                    or outcome.get('stderr_sha256')!=sha256(payload['stderr'])):raise ValueError()
+            kind,mode=intent.get('protocol_kind'),intent.get('protocol_mode')
+            if kind in {'inspect','apply','status'}:
+                parsed=namespace['parse_cli'](directory/f'out.{sequence}',kind=kind,mode=mode,action='enable')
+                if outcome['exit']!=0 or parsed['RESULT']!='PASS':raise ValueError()
+            elif kind not in {'','scheduler'}:raise ValueError()
+            phase=intent.get('phase')
+            if (kind,mode,phase) not in {('inspect','preflight','PREFLIGHT'),('apply','','APPLY')}:continue
+            if phase=='APPLY' and not intent['issued_at_ns']<=stamp*1e9<=outcome['ended_at_ns']:raise ValueError()
+            argv=intent['argv'];options=argv[len(prefix):len(prefix)+14]
+            if argv[:len(prefix)]!=prefix or len(options)!=14:raise ValueError()
+            name=options[9]
+            if (not name.startswith('remote-ops-p2-003-control-') or name in container_names
+                    or str(uuid.UUID(name.removeprefix('remote-ops-p2-003-control-')))!=name.removeprefix('remote-ops-p2-003-control-')
+                    or options!=['--profile','admin','run','--rm','--pull','never','--no-deps','-T','--name',name,
+                        '--label','org.opencontainers.image.created_by=remote-ops-proxmox-refresh-control',
+                        '--label','org.opencontainers.image.invocation='+child]):raise ValueError()
+            container_names.add(name);cursor=len(prefix)+14;environment={}
+            keys=('ACTION','REASON','OPERATION_ID','REQUEST_HASH','SOURCE_COMMIT','API_IMAGE_DIGEST','WORKER_CONTAINER_ID',
+                'WORKER_ENV_STATE','PHASE','INVOCATION_ID','INPUT_FINGERPRINT','PREFLIGHT_OK','PREFLIGHT_WORKER_ID','ATTESTATION_PATH')
+            for key in keys:
+                if argv[cursor]!='-e' or not argv[cursor+1].startswith('REMOTE_OPS_CONTROL_'+key+'='):raise ValueError()
+                environment[key]=argv[cursor+1].split('=',1)[1];cursor+=2
+            fingerprint=environment['INPUT_FINGERPRINT']
+            if not re.fullmatch(r'[0-9a-f]{64}',fingerprint):raise ValueError()
+            fingerprints.add(fingerprint)
+            env={'ACTION':'enable','REASON':'ACTIVATION_BEGIN','OPERATION_ID':child,'REQUEST_HASH':request_hash,
+                'SOURCE_COMMIT':plan.source_commit,'API_IMAGE_DIGEST':api_image,'WORKER_CONTAINER_ID':worker,
+                'WORKER_ENV_STATE':'ENABLED','PHASE':phase,'INVOCATION_ID':child,'INPUT_FINGERPRINT':fingerprint,
+                'PREFLIGHT_OK':str(phase=='APPLY').lower(),'PREFLIGHT_WORKER_ID':worker,
+                'ATTESTATION_PATH':'/run/remote-ops/proxmox-refresh-control-attestation'}
+            proof=directory/('proof.1' if phase=='PREFLIGHT' else 'proof.2')
+            suffix=['--volume',str(proof)+':'+env['ATTESTATION_PATH']+':ro','--volume',str(DEFAULT_CONTROL_LOCK_PATH)+':'+str(DEFAULT_CONTROL_LOCK_PATH)+':ro',
+                '--entrypoint','/usr/local/bin/remote-ops-runtime-env','admin-cli','python','-m','app.cli','proxmox-refresh-control']
+            suffix+=(['inspect','--mode','preflight'] if phase=='PREFLIGHT' else ['enable','--reason','ACTIVATION_BEGIN'])
+            if environment!=env or argv[cursor:]!=suffix:raise ValueError()
+            attestation=read_private_json(proof);digest=attestation.pop('attestation_hash')
+            if digest!=sha256(json.dumps(attestation,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()):raise ValueError()
+            if any(attestation.get(k)!=v for k,v in {'action':'enable','operation_id':child,'invocation_id':child,
+                    'reason':'ACTIVATION_BEGIN','source_commit':plan.source_commit,'api_image_digest':api_image,
+                    'worker_container_id':worker,'worker_env_state':'ENABLED','request_hash':request_hash,'phase':phase,
+                    'preflight_ok':phase=='APPLY','preflight_worker_id':worker,'input_fingerprint':fingerprint,
+                    'lock_path':str(DEFAULT_CONTROL_LOCK_PATH),'version':'proxmox-refresh-control-attestation-v2'}.items()):raise ValueError()
+            lock=DEFAULT_CONTROL_LOCK_PATH.stat()
+            if attestation.get('lock_inode')!=f'{lock.st_dev}:{lock.st_ino}':raise ValueError()
+            phases.append(phase)
+        if phases!=['PREFLIGHT','APPLY'] or len(fingerprints)!=1 or {p.name for p in directory.glob('out.*')}!=names:raise ValueError()
+        return {'native_invocation_id':child,'native_children':len(children),'native_return_sha256':sha256(read_ordinary(directory/'native-return.json',private=True)),
+                'outer_return_reconstructed':False,'actual_success_confirmed':True}
+    except (OSError,ValueError,KeyError,TypeError,IndexError,StopIteration,SyntaxError,RuntimeError,ReleaseError) as exc:
+        raise ReleaseError('TARGET_UP_ENABLE_UNCONFIRMED') from exc
 
 
 def verify_pre_effect_file(reference, *, expected_path=None, private=True):
