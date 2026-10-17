@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -95,6 +96,7 @@ def write_native_protocol_fixture(plan, reservation, capture, native_root, roles
         for key,suffix in {'intent':'.intent.json','result':'.result.json','stdout':'','stderr':'.stderr'}.items():
             path=directory/(f'out.{sequence}'+suffix);raw=path.read_bytes();files[key]={'name':path.name,'bytes':len(raw),'sha256':sha256(raw)}
         children.append({'sequence':sequence,'files':files})
+        unlink_original_native_proof(proof)
     result={'contract':'C2_NATIVE_CAPTURE_CHAIN_V1','children':children,'native_invocation_id':child,
         'operation_id':plan.operation_id,'action':'enable','result':'PASS','code':'ENABLE_CONFIRMED','control_code':'CONTROL_CHANGED',
         'fence_state':'CONFIRMED_TRUE','material_root':plan.version_root,'source_commit':plan.source_commit,
@@ -106,9 +108,23 @@ def write_native_protocol_fixture(plan, reservation, capture, native_root, roles
     return summary
 
 
+def unlink_original_native_proof(proof):
+    """Execute only the immutable producer's actual unlink branch on a fixture."""
+    native=Path(__file__).parents[2]/'deploy/p2-003/scripts/proxmox-refresh-control.sh'
+    raw=native.read_bytes()
+    assert hashlib.sha256(raw).hexdigest()=='e036ad4b6af595343d021f66cdb32c7e0014cd62b8ad132a4db52156a85ce34e'
+    embedded=raw.decode().split("<<'PY'\n")[-1].rsplit('\nPY',1)[0]
+    producer=next(n for n in ast.parse(embedded).body if isinstance(n,ast.FunctionDef) and n.name=='admin_command')
+    branch=next(n for n in producer.body if isinstance(n,ast.If) and ast.unparse(n.test)=='proof is not None')
+    assert Path(proof).is_file()
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[branch],type_ignores=[])),str(native),'exec'),
+         {'proof':Path(proof),'os':os,'stat':stat})
+    assert not Path(proof).exists()
+
+
 @unittest.skipUnless(os.name=='posix','private native capture modes require POSIX')
 class NativeConsumerTests(unittest.TestCase):
-    def test_real_native_consumer_success_missing_or_changed_proof_rejected(self):
+    def test_actual_unlink_then_durable_consumer_and_required_rejections(self):
         from runtime_release import source_material,locks
         from runtime_release.core import sha256
         from runtime_release.operations import OperationPlan
@@ -139,14 +155,80 @@ class NativeConsumerTests(unittest.TestCase):
                 p.chmod(0o700 if p.is_dir() else 0o600)
             approval={'plan_sha256':outer['plan_sha256'],'target_native_script':{'sha256':sha256(script.read_bytes())},'bindings':{'host_runtime':runtime}}
             scope={**source_material.RC4_TARGET_UP_SCOPE,'native_capture_root':str(native)}
+            directory=native/summary['operation_id'];proofs=[directory/'proof.1',directory/'proof.2']
+            self.assertFalse(any(p.exists() for p in proofs))
+            original={p.name:p.read_bytes() for p in directory.iterdir() if p.is_file()}
+            actual_open=Path.open;actual_stat=Path.stat;actual_lstat=Path.lstat
+            def forbid(original_method):
+                def checked(path,*args,**kwargs):
+                    if path in proofs:raise AssertionError('deleted payload must not be read, statted or recreated')
+                    return original_method(path,*args,**kwargs)
+                return checked
+            def consume(audit=summary):
+                with patch.object(Path,'open',forbid(actual_open)),patch.object(Path,'stat',forbid(actual_stat)),patch.object(Path,'lstat',forbid(actual_lstat)),patch('subprocess.run') as controls:
+                    try:return source_material.verify_ordinary_enable_chain(plan,reservation,capture,approval,(3,audit),roles)
+                    finally:controls.assert_not_called()
+            def rewrite(name,data):
+                path=directory/name;path.write_bytes(data);path.chmod(0o600)
+                graph=json.loads((directory/'native-return.json').read_bytes())
+                for child in graph['children']:
+                    for ref in child['files'].values():
+                        if ref['name']==name:ref.update(bytes=len(data),sha256=sha256(data))
+                (directory/'native-return.json').write_bytes(canonical_bytes(graph))
             with patch.object(source_material,'RC4_TARGET_UP_SCOPE',scope),patch.object(locks,'DEFAULT_HIGH_LOCK_PATH',high),patch.object(locks,'DEFAULT_CONTROL_LOCK_PATH',low):
-                self.assertTrue(source_material.verify_ordinary_enable_chain(plan,reservation,capture,approval,(3,summary),roles)['actual_success_confirmed'])
-                proof=native/summary['operation_id']/'proof.2';raw=proof.read_bytes();proof.write_bytes(b'{}')
-                with self.assertRaisesRegex(ReleaseError,'TARGET_UP_ENABLE_UNCONFIRMED'):
-                    source_material.verify_ordinary_enable_chain(plan,reservation,capture,approval,(3,summary),roles)
-                proof.write_bytes(raw);return_path=native/summary['operation_id']/'native-return.json';return_path.unlink()
-                with self.assertRaisesRegex(ReleaseError,'TARGET_UP_ENABLE_UNCONFIRMED'):
-                    source_material.verify_ordinary_enable_chain(plan,reservation,capture,approval,(3,summary),roles)
+                result=consume();self.assertTrue(result['actual_success_confirmed'])
+                self.assertIs(result['deleted_payload_readback'],False)
+                self.assertEqual(result['attestation_validation_basis'],'BOUND_NATIVE_API_PREFLIGHT_AND_LOCKED_APPLY_SUCCESS')
+                cases=('native-return','child-raw','child-hash','preflight-code','preflight-fence',
+                       'apply-code','apply-fence','argv','request-hash','fingerprint','audit','source')
+                for fault in cases:
+                    with self.subTest(fault=fault):
+                        for name,data in original.items():
+                            path=directory/name;path.write_bytes(data);path.chmod(0o600)
+                        audit=dict(summary)
+                        if fault=='native-return':(directory/'native-return.json').unlink()
+                        elif fault=='child-raw':(directory/'out.2.stderr').unlink()
+                        elif fault=='child-hash':(directory/'out.2').write_bytes(b'corrupt')
+                        elif fault in {'preflight-code','preflight-fence','apply-code','apply-fence'}:
+                            name='out.1' if fault.startswith('preflight') else 'out.2';data=(directory/name).read_bytes()
+                            if fault=='preflight-code':data=data.replace(b'ACTIVATION_PREFLIGHT_OK',b'FENCE_READ_OK')
+                            if fault=='preflight-fence':data=data.replace(b'CONFIRMED_FALSE',b'CONFIRMED_TRUE')
+                            if fault=='apply-code':data=data.replace(b'CONTROL_CHANGED',b'CONTROL_NOOP')
+                            if fault=='apply-fence':data=data.replace(b'CONFIRMED_TRUE',b'CONFIRMED_FALSE')
+                            rewrite(name,data)
+                        elif fault in {'argv','request-hash','fingerprint'}:
+                            name='out.2.intent.json';value=json.loads((directory/name).read_bytes());argv=value['argv']
+                            if fault=='argv':argv[3]='other-project'
+                            else:
+                                prefix='REMOTE_OPS_CONTROL_'+('REQUEST_HASH' if fault=='request-hash' else 'INPUT_FINGERPRINT')+'='
+                                index=next(i for i,v in enumerate(argv) if v.startswith(prefix));argv[index]=prefix+'0'*64
+                            rewrite(name,canonical_bytes(value))
+                        elif fault=='audit':audit['operation_id']=str(uuid.uuid4())
+                        elif fault=='source':audit['source_commit']='c'*40
+                        with self.assertRaisesRegex(ReleaseError,'TARGET_UP_ENABLE_UNCONFIRMED'):consume(audit)
+                        self.assertFalse(any(p.exists() for p in proofs))
+
+    def test_actual_post_native_on_guard_rejects_incomplete_on_without_controls(self):
+        # Run the unchanged actual caller guard, not a second copied predicate.
+        from unittest.mock import patch
+        from runtime_release.operations import ControlObservation
+        source=Path(sys.modules[RuntimeApplication.__module__].__file__).read_text(encoding='utf-8')
+        cls=next(n for n in ast.parse(source).body if isinstance(n,ast.ClassDef) and n.name=='RuntimeApplication')
+        method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='_validate_rc4_target_up')
+        branch=next(n for n in method.body if isinstance(n,ast.If) and isinstance(n.test,ast.Name) and n.test.id=='confirming')
+        code=compile(ast.fix_missing_locations(ast.Module(body=[branch],type_ignores=[])),'actual-post-native-on-guard','exec')
+        def fail(reason):raise ReleaseError(reason)
+        good={'env_enabled':True,'db_enabled':True,'worker_state':'RUNNING','admission':True,'inflight':False}
+        cases=[{}]+[{key:False if key!='worker_state' else 'STOPPED'} for key in good if key!='inflight']+[{'inflight':True}]
+        with patch('subprocess.run') as controls:
+            for drift in cases:
+                with self.subTest(drift=drift):
+                    observed=ControlObservation(**{**good,**drift})
+                    namespace={'confirming':True,'target':SimpleNamespace(observe=lambda:observed),'context':{'effect_completed':False},'_fail':fail}
+                    if drift:
+                        with self.assertRaisesRegex(ReleaseError,'TARGET_UP_ON_UNCONFIRMED'):exec(code,namespace)
+                    else:exec(code,namespace)
+            controls.assert_not_called()
 
 
 class CliTests(unittest.TestCase):

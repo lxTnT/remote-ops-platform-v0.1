@@ -488,6 +488,10 @@ def verify_ordinary_enable_chain(plan, reservation, capture, approval, audit, ro
             elif kind not in {'','scheduler'}:raise ValueError()
             phase=intent.get('phase')
             if (kind,mode,phase) not in {('inspect','preflight','PREFLIGHT'),('apply','','APPLY')}:continue
+            expected_code='ACTIVATION_PREFLIGHT_OK' if phase=='PREFLIGHT' else result['control_code']
+            expected_fence='CONFIRMED_FALSE' if phase=='PREFLIGHT' else 'CONFIRMED_TRUE'
+            if (parsed['CODE']!=expected_code or parsed['FENCE_STATE']!=expected_fence
+                    or parsed['DRAIN_STATE']!='NOT_ATTEMPTED'):raise ValueError()
             if phase=='APPLY' and not intent['issued_at_ns']<=stamp*1e9<=outcome['ended_at_ns']:raise ValueError()
             argv=intent['argv'];options=argv[len(prefix):len(prefix)+14]
             if argv[:len(prefix)]!=prefix or len(options)!=14:raise ValueError()
@@ -516,19 +520,17 @@ def verify_ordinary_enable_chain(plan, reservation, capture, approval, audit, ro
                 '--entrypoint','/usr/local/bin/remote-ops-runtime-env','admin-cli','python','-m','app.cli','proxmox-refresh-control']
             suffix+=(['inspect','--mode','preflight'] if phase=='PREFLIGHT' else ['enable','--reason','ACTIVATION_BEGIN'])
             if environment!=env or argv[cursor:]!=suffix:raise ValueError()
-            attestation=read_private_json(proof);digest=attestation.pop('attestation_hash')
-            if digest!=sha256(json.dumps(attestation,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()):raise ValueError()
-            if any(attestation.get(k)!=v for k,v in {'action':'enable','operation_id':child,'invocation_id':child,
-                    'reason':'ACTIVATION_BEGIN','source_commit':plan.source_commit,'api_image_digest':api_image,
-                    'worker_container_id':worker,'worker_env_state':'ENABLED','request_hash':request_hash,'phase':phase,
-                    'preflight_ok':phase=='APPLY','preflight_worker_id':worker,'input_fingerprint':fingerprint,
-                    'lock_path':str(DEFAULT_CONTROL_LOCK_PATH),'version':'proxmox-refresh-control-attestation-v2'}.items()):raise ValueError()
-            lock=DEFAULT_CONTROL_LOCK_PATH.stat()
-            if attestation.get('lock_inode')!=f'{lock.st_dev}:{lock.st_ino}':raise ValueError()
+            # admin_command unlinks the temporary proof before persisting its
+            # native graph. Bound native/API algorithms validate that payload
+            # at preflight and again under the apply transaction lock. The
+            # specific durable success protocol is evidence of those checks;
+            # no deleted payload/hash/historical inode is reconstructed here.
             phases.append(phase)
         if phases!=['PREFLIGHT','APPLY'] or len(fingerprints)!=1 or {p.name for p in directory.glob('out.*')}!=names:raise ValueError()
         return {'native_invocation_id':child,'native_children':len(children),'native_return_sha256':sha256(read_ordinary(directory/'native-return.json',private=True)),
-                'outer_return_reconstructed':False,'actual_success_confirmed':True}
+                'outer_return_reconstructed':False,'actual_success_confirmed':True,
+                'deleted_payload_readback':False,
+                'attestation_validation_basis':'BOUND_NATIVE_API_PREFLIGHT_AND_LOCKED_APPLY_SUCCESS'}
     except (OSError,ValueError,KeyError,TypeError,IndexError,StopIteration,SyntaxError,RuntimeError,ReleaseError) as exc:
         raise ReleaseError('TARGET_UP_ENABLE_UNCONFIRMED') from exc
 
