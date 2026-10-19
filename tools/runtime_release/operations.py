@@ -1892,6 +1892,47 @@ class OperationEngine:
     def resume_operation(self, operation_id: str) -> OperationResult:
         return self.resume(operation_id)
 
+    def confirm_config(self, operation_id: str) -> OperationResult:
+        """Finalize one proven config effect without replaying external actions.
+
+        FE-013D's host ``confirm`` path is intentionally narrower than the
+        ordinary continuation API.  It accepts only a config journal that is
+        already in ``UNKNOWN``/``FINALIZATION_PENDING`` with the exact
+        operation identity and an immutable proof that the external effect
+        completed.  No control call, service start/stop, or file publication is
+        issued here; only the existing completion receipt and revision CAS may
+        run.
+        """
+
+        with self._operation_lock() as high:
+            high.assert_valid()
+            context = self._read_journal(self._journal_path(operation_id))
+            if context.get("operation_id") != operation_id or context.get("kind") != "config":
+                _raise("CONFIRMATION_REQUIRED")
+            status = context.get("status")
+            if status in {"COMMITTED", "COMPLETE"}:
+                return self._result(context)
+            if status not in {"UNKNOWN", "FINALIZATION_PENDING"}:
+                context["status"] = "UNKNOWN"
+                context["phase"] = "UNKNOWN"
+                context["detail"] = "CONFIRMATION_REQUIRED"
+                self._write_journal(context)
+                return self._result(context)
+            if context.get("external_effects_confirmed") is not True:
+                context["status"] = "UNKNOWN"
+                context["phase"] = "UNKNOWN"
+                context["detail"] = "CONFIRMATION_REQUIRED"
+                self._write_journal(context)
+                return self._result(context)
+            plan = OperationPlan.from_value(context["plan"])
+            if plan.operation_id != operation_id or plan.kind != "config":
+                _raise("CONFIRMATION_REQUIRED")
+            if not context.get("effect_completed"):
+                if not self._complete_effects(context, plan):
+                    return self._result(context)
+            self._publish_revision(context, allow_retry=True)
+            return self._result(context)
+
     def status(self) -> dict[str, Any]:
         journal = self._latest_journal()
         observed = self._with_admission(_observe(self.adapter.observe()))

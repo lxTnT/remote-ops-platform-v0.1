@@ -66,6 +66,7 @@ from app.workspaces.reuse import (
     binding_fingerprint,
     evaluate_reuse,
 )
+from app.workspaces.onboarding import lock_maintenance_fence
 
 logger = logging.getLogger(__name__)
 
@@ -936,6 +937,12 @@ def acquire_lease(
             )
         if minutes < 1 or minutes * 60 > settings.workspace_renewal_max_seconds:
             raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
+        # Acquire is a final activity transaction.  Lock the singleton fence
+        # before the acquisition idempotency row and all environment/
+        # instance/slot locks.  The held-fence check intentionally happens
+        # after the acquisition row is read/created so a first maintenance
+        # rejection is a durable idempotent outcome.
+        maintenance_fence = lock_maintenance_fence(session)
         key_hash = _hash_idempotency_key(idempotency_key)
         request_fingerprint = _acquisition_fingerprint(
             environment_id=environment_id,
@@ -992,6 +999,12 @@ def acquire_lease(
                     ) from exc
                 return _replay_acquisition(session, existing, request_fingerprint)
             acquisition_record_new = True
+        if maintenance_fence.phase != "IDLE":
+            raise AppError(
+                "WORKSPACE_CONFIGURATION_MAINTENANCE",
+                "Workspace configuration is under maintenance",
+                status_code=409,
+            )
         if _preflight_error is not None:
             raise _preflight_error
         environment, evaluation = _environment_for_acquisition(

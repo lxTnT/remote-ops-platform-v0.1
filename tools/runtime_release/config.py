@@ -161,6 +161,10 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 # the old .env.example.  They are intentionally explicit instead of being
 # silently generated from a shell scan at runtime.
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
+    "APP_RESOURCE_ONBOARDING_ENABLED",
+    "APP_RESOURCE_ONBOARDING_SOCKET_PATH",
+    "RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY",
+    "RESOURCE_ONBOARDING_SOCKET_GID",
     "APP_REGISTRATION_SOURCE_JSON",
     "APP_REGISTRATION_ENABLED",
     "REGISTRATION_SOURCE_PROOF_FILE",
@@ -252,6 +256,7 @@ FLOAT_KEYS = frozenset(
 )
 BOOL_KEYS = frozenset(
     {
+        "APP_RESOURCE_ONBOARDING_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
         "APP_FILE_TRANSFER_ENABLED",
         "APP_P2_003E_ACCEPTANCE_UI_ENABLED",
@@ -384,7 +389,9 @@ class ConfigSchema:
     def example_values(self) -> dict[str, str]:
         result: dict[str, str] = {}
         for name, spec in self.fields.items():
-            if name in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
+            if name in {'APP_RESOURCE_ONBOARDING_ENABLED','APP_RESOURCE_ONBOARDING_SOCKET_PATH',
+                        'RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY','RESOURCE_ONBOARDING_SOCKET_GID',
+                        'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
                         'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256'}:
                 continue  # Optional extension is absent in historical examples/revisions.
             if spec.value_type == "bool":
@@ -839,6 +846,7 @@ SERVICE_PREFLIGHT_ROLES = frozenset(
 for _service_role in SERVICE_PREFLIGHT_ROLES:
     ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
+ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_RESOURCE_ONBOARDING_ENABLED', 'APP_RESOURCE_ONBOARDING_SOCKET_PATH'}
 
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
@@ -1303,6 +1311,17 @@ class NetworkReference:
         return {"name": self.name, **dict(sorted(self.attributes.items()))}
 
 
+def _numeric_groups(value):
+    if not isinstance(value, (list, tuple)):
+        raise _error("ROLE_GROUP_INVALID")
+    result = tuple(str(item) for item in value)
+    if any(not re.fullmatch(r"[0-9]+", item) or int(item) > 4294967294 for item in result):
+        raise _error("ROLE_GROUP_INVALID")
+    if len(set(result)) != len(result):
+        raise _error("ROLE_GROUP_INVALID")
+    return result
+
+
 @dataclass(frozen=True)
 class RoleSnapshot:
     role: str
@@ -1318,6 +1337,7 @@ class RoleSnapshot:
     volumes: tuple[VolumeReference, ...] = ()
     database_client: DatabaseClient | None = None
     fact_scope: str = "actual"
+    group_add: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, role: str, value: Mapping[str, Any]) -> "RoleSnapshot":
@@ -1346,6 +1366,7 @@ class RoleSnapshot:
                 "networks",
                 "volumes",
                 "image",
+                "group_add",
             }
             nested = {key: item for key, item in value.items() if key not in reserved}
         if not isinstance(nested, Mapping):
@@ -1434,6 +1455,7 @@ class RoleSnapshot:
             volumes,
             None,
             fact_scope,
+            _numeric_groups(value.get("group_add", ())),
         )
 
     def with_database_client(self, client: DatabaseClient) -> "RoleSnapshot":
@@ -1456,6 +1478,7 @@ class RoleSnapshot:
             if self.database_client
             else None,
             "fact_scope": self.fact_scope,
+            **({"group_add": list(self.group_add)} if self.group_add else {}),
         }
 
 
@@ -1569,6 +1592,7 @@ def synthetic_role_snapshots_from_compose(
             volumes=volumes,
             database_client=clients.get(role),
             fact_scope="actual",
+            group_add=_numeric_groups(service.get("group_add", ())),
         )
     return snapshots
 
@@ -1971,6 +1995,8 @@ def render_role_expectations(
             raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
         if current.user != override.user and f"role.{role}.user" not in approved:
             raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.group_add != override.group_add and f"role.{role}.group_add" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
         if current.ports != override.ports and f"role.{role}.ports" not in approved:
             raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
         if current.networks != override.networks and f"role.{role}.networks" not in approved:
@@ -1984,6 +2010,7 @@ def render_role_expectations(
     from .c2_config import role_environment
     expectations = {role: replace(snapshot, environment=role_environment(role, snapshot.environment, target))
                     for role,snapshot in expectations.items()}
+    expectations = _onboarding_roles(expectations, base, target)
     return expectations
 
 
@@ -2151,6 +2178,8 @@ def _validate_role_render_projection(
         if tuple(actual_command) != snapshot.command:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         if (service.get('user') or None) != (snapshot.user or None):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        if _numeric_groups(service.get('group_add', ())) != snapshot.group_add:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         actual_ports = tuple(
             PortReference.from_value(item) for item in service.get("ports", [])
@@ -2857,18 +2886,28 @@ def create_plan(
         raise _error("CONFIG_UNKNOWN_KEY")
     if base.environment != target.environment or base.source != target.source:
         raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
-    def stable_roles(roles):
+    def stable_roles(roles, values):
         result={}
+        binding = _onboarding_socket(values)
         for role,snapshot in roles.items():
             value=snapshot.to_mapping()
             value['environment']={k:v for k,v in value['environment'].items()
                 if not (role in {'api','p2-003e-readiness','p2-003e-readiness-gate'}
-                        and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})}
+                        and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})
+                and not (role == 'api' and k in _ONBOARDING_ENV)}
+            if role == 'api' and binding:
+                value['volumes'] = [v for v in value['volumes'] if v['target'] != _ONBOARDING_TARGET]
+                value['bind_refs'] = [v for v in value['bind_refs'] if ':' + _ONBOARDING_TARGET + ':' not in v]
+                groups = [g for g in value.get('group_add', []) if g != binding[1]]
+                if groups:
+                    value['group_add'] = groups
+                else:
+                    value.pop('group_add', None)
             result[role]=value
         return result
     if (
         base.role_values.keys() != target.role_values.keys()
-        or stable_roles(base.role_values) != stable_roles(target.role_values)
+        or stable_roles(base.role_values, base.values) != stable_roles(target.role_values, target.values)
         or base.capability_rules != target.capability_rules
     ):
         raise _error("CONFIG_ROLE_IDENTITY_MISMATCH")
@@ -3154,6 +3193,124 @@ def _service_preflight_compose(compose_text: str, roles: Mapping[str, RoleSnapsh
     return ''.join(result)
 
 
+_ONBOARDING_ENV = ("APP_RESOURCE_ONBOARDING_ENABLED", "APP_RESOURCE_ONBOARDING_SOCKET_PATH")
+_ONBOARDING_TARGET = "/run/remote-ops-onboarding"
+
+
+def _onboarding_socket(values):
+    enabled = str(values.get(_ONBOARDING_ENV[0], "false")).lower()
+    if enabled not in {"true", "false"}:
+        raise _error("CONFIG_ONBOARDING_INVALID")
+    if enabled == "false":
+        return None
+    host = values.get("RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY", "")
+    gid = str(values.get("RESOURCE_ONBOARDING_SOCKET_GID", ""))
+    # This projection only supports one dedicated directory and one fixed
+    # in-container endpoint. No file mount or caller-defined Docker options.
+    if (not isinstance(host, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", host)
+            or host == "/" or any(part in {".", "..", ""} for part in host[1:].split("/"))
+            or values.get(_ONBOARDING_ENV[1]) != _ONBOARDING_TARGET + "/control.sock"
+            or not re.fullmatch(r"[0-9]+", gid) or not 0 < int(gid) <= 4294967294):
+        raise _error("CONFIG_ONBOARDING_INVALID")
+    return host, gid
+
+
+def _onboarding_compose(text, values):
+    if _ONBOARDING_ENV[0] not in values:
+        return text
+    binding = _onboarding_socket(values)
+    if binding is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    result, role, in_services, inserted = [], None, False, set()
+    for line in lines:
+        if line and not line[0].isspace() and not line.startswith("#"):
+            in_services = line.strip() == "services:"
+            role = None
+        match = re.fullmatch(r"  ([a-z0-9-]+):\s*\n?", line) if in_services else None
+        if match:
+            role = match[1]
+        result.append(line)
+        if role == "api" and re.fullmatch(r"    environment:\s*\n?", line):
+            if "env" in inserted:
+                raise _error("CONFIG_ONBOARDING_INVALID")
+            result.append("      APP_RESOURCE_ONBOARDING_ENABLED: ${APP_RESOURCE_ONBOARDING_ENABLED:-false}\n")
+            if binding:
+                result.append("      APP_RESOURCE_ONBOARDING_SOCKET_PATH: /run/remote-ops-onboarding/control.sock\n")
+            inserted.add("env")
+        if binding and role == "api" and re.fullmatch(r"    volumes:\s*\n?", line):
+            result.extend([
+                "      - type: bind\n",
+                "        source: ${RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY}\n",
+                "        target: /run/remote-ops-onboarding\n",
+                "        read_only: true\n",
+                "        bind: {create_host_path: false}\n",
+            ])
+            inserted.add("volume")
+        if binding and match and role == "api":
+            result.append('    group_add: ["${RESOURCE_ONBOARDING_SOCKET_GID}"]\n')
+            inserted.add("group")
+    if inserted != ({"env", "volume", "group"} if binding else {"env"}):
+        raise _error("CONFIG_ONBOARDING_INVALID")
+    return "".join(result)
+
+
+def _onboarding_roles(roles, base, target):
+    if _ONBOARDING_ENV[0] not in target:
+        return dict(roles)
+    binding = _onboarding_socket(target)
+    previous = _onboarding_socket(base)
+    result = dict(roles)
+    snapshot = result.get("api")
+    if snapshot is None:
+        raise _error("CONFIG_ONBOARDING_INVALID")
+    env = dict(snapshot.environment)
+    env.pop(_ONBOARDING_ENV[0], None)
+    env.pop(_ONBOARDING_ENV[1], None)
+    volumes = tuple(v for v in snapshot.volumes if v.target != _ONBOARDING_TARGET)
+    groups = snapshot.group_add
+    if previous:
+        groups = tuple(g for g in groups if g != previous[1])
+    if binding:
+        host, gid = binding
+        env[_ONBOARDING_ENV[0]] = "true"
+        env[_ONBOARDING_ENV[1]] = _ONBOARDING_TARGET + "/control.sock"
+        volumes += (VolumeReference.from_value({"type": "bind", "source": host,
+                    "target": _ONBOARDING_TARGET, "read_only": True}),)
+        if gid not in groups:
+            groups += (gid,)
+    result["api"] = replace(snapshot, environment=env, volumes=volumes,
+                           group_add=groups, bind_refs=tuple(
+                               f"{v.source}:{v.target}:{'ro' if v.read_only else 'rw'}" for v in volumes))
+    return result
+
+
+def _validate_onboarding_render(rendered, values):
+    binding = _onboarding_socket(values)
+    services = rendered.get("services", {})
+    for role, service in services.items():
+        env = service.get("environment") or {}
+        mounts = service.get("volumes") or []
+        socket_mounts = [v for v in mounts if isinstance(v, Mapping) and v.get("target") == _ONBOARDING_TARGET]
+        if role != "api":
+            if any(k in env for k in _ONBOARDING_ENV) or socket_mounts:
+                raise _error("CONFIG_ONBOARDING_ROLE_VIOLATION")
+            continue
+        if _ONBOARDING_ENV[0] in values and str(env.get(_ONBOARDING_ENV[0], "false")).lower() != str(values[_ONBOARDING_ENV[0]]).lower():
+            raise _error("CONFIG_ONBOARDING_INVALID")
+        if binding:
+            host, gid = binding
+            if (len(socket_mounts) != 1 or socket_mounts[0].get("type") != "bind"
+                    or socket_mounts[0].get("source") != host
+                    or socket_mounts[0].get("read_only") is not True
+                    or socket_mounts[0].get("bind", {}).get("create_host_path") is not False
+                    or env.get(_ONBOARDING_ENV[1]) != _ONBOARDING_TARGET + "/control.sock"
+                    or gid not in _numeric_groups(service.get("group_add", ()))):
+                raise _error("CONFIG_ONBOARDING_INVALID")
+        elif socket_mounts or _ONBOARDING_ENV[1] in env:
+            raise _error("CONFIG_ONBOARDING_INVALID")
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -3172,6 +3329,7 @@ def build_compose_render(
     compose_text = _pve_mapping_compose(compose_text,mapping)
     from .c2_config import project_compose, role_environment, validate_render
     compose_text = project_compose(compose_text, mapping_values)
+    compose_text = _onboarding_compose(compose_text, mapping_values)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
@@ -3197,6 +3355,7 @@ def build_compose_render(
     )
     validate_pve_host_projection(rendered,mapping)
     validate_render(rendered, mapping_values)
+    _validate_onboarding_render(rendered, mapping_values)
     render_role_values = {role: replace(snapshot,environment=role_environment(role,snapshot.environment,mapping_values))
                          for role,snapshot in (render_role_values or {}).items()}
     validate_secret_role_isolation(rendered)

@@ -1,0 +1,459 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import type {
+  CurrentUser,
+  PlatformApi,
+  ResourceOnboardingOperation,
+  WorkspaceInstanceAdmin,
+} from '@/api/platform'
+import { ApiError } from '@/api/platform'
+
+import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
+
+const admin: CurrentUser = {
+  id: 'admin-redacted',
+  name: '脱敏管理员',
+  role: 'ADMIN',
+  status: 'ACTIVE',
+}
+
+const operator: CurrentUser = { ...admin, role: 'OPERATOR' }
+
+const pool = {
+  id: 'pool-redacted',
+  name: '合成共享池',
+  pool_type: 'SHARED' as const,
+  enabled: true,
+  compatibility_configured: true,
+  member_count: 1,
+  ready_member_count: 1,
+}
+
+const vm = {
+  node: 'synthetic-node',
+  vm_id: 901,
+  name: '合成来源虚拟机',
+  status: 'RUNNING',
+  selection_marker: 'a'.repeat(64),
+}
+
+const instance: WorkspaceInstanceAdmin = {
+  id: 'instance-redacted',
+  workspace_instance_id: 'instance-redacted',
+  pool_id: pool.id,
+  dedicated_environment_id: null,
+  assignment_type: 'POOL',
+  vm_name: '合成向导实例',
+  status: 'MAINTENANCE',
+  reuse_status: 'CLEANUP_REQUIRED',
+  reuse_verified_at: null,
+  last_heartbeat_at: null,
+  compatibility_configured: true,
+  proxmox_configured: true,
+  vm_ip_configured: true,
+  guacamole_configured: true,
+  proxmox_status: 'RUNNING',
+  proxmox_status_reason: null,
+  proxmox_last_synced_at: null,
+  proxmox_last_error_at: null,
+  proxmox_last_error_code: null,
+  proxmox_node: vm.node,
+  proxmox_vm_id: vm.vm_id,
+  vm_ip: null,
+  guacamole_connection_id: 'cid-redacted',
+  compatibility_key: null,
+  compatibility_marker: 'MATCHED',
+}
+
+function operation(
+  overrides: Partial<ResourceOnboardingOperation> = {},
+): ResourceOnboardingOperation {
+  return {
+    id: 'operation-redacted',
+    operation_key: '11111111-1111-4111-8111-111111111111',
+    mode: 'CREATE',
+    proxmox_node: vm.node,
+    proxmox_vm_id: vm.vm_id,
+    pve_selection_marker: vm.selection_marker,
+    pool_id: pool.id,
+    dedicated_environment_id: null,
+    instance_id: null,
+    retry_of: null,
+    status: 'QUEUED',
+    stage: 'ACCEPTED',
+    reason_code: 'NONE',
+    credentials_received: true,
+    result_instance_id: null,
+    ...overrides,
+  }
+}
+
+function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
+  return {
+    getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+      available: true,
+      modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+      reason_code: null,
+      certificate_policy: 'STRICT_NLA',
+    }),
+    listResourceOnboardingOperations: vi.fn().mockResolvedValue({
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: 100,
+    }),
+    listRegistrationVms: vi.fn().mockResolvedValue({
+      availability: 'AVAILABLE',
+      reason: null,
+      snapshot_at: '2026-10-19T00:00:00Z',
+      total: 1,
+      offset: 0,
+      limit: 100,
+      items: [vm],
+    }),
+    listWorkspacePools: vi.fn().mockResolvedValue([pool]),
+    listRemoteEnvironmentOptions: vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'environment-redacted',
+          name: '合成专属环境',
+          hospital_id: 'hospital-redacted',
+          status: 'ENABLED',
+          workspace_policy: 'DEDICATED',
+        },
+      ],
+      total: 1,
+      offset: 0,
+      limit: 100,
+    }),
+    createResourceOnboardingOperation: vi.fn().mockResolvedValue(operation()),
+    getResourceOnboardingOperation: vi.fn(),
+    confirmResourceOnboardingOperation: vi.fn(),
+    ...overrides,
+  } as unknown as PlatformApi
+}
+
+async function openCreate(wrapper: ReturnType<typeof mount>) {
+  await flushPromises()
+  await wrapper.get('[data-testid="open-resource-onboarding"]').trigger('click')
+  await flushPromises()
+}
+
+async function fillCreateForm(wrapper: ReturnType<typeof mount>) {
+  await wrapper
+    .get('[data-testid="onboarding-vm"]')
+    .setValue(vm.selection_marker)
+  await wrapper.get('[data-testid="onboarding-pool"]').setValue(pool.id)
+  await wrapper
+    .get('[data-testid="onboarding-hostname"]')
+    .setValue('192.0.2.10')
+  await wrapper.get('[data-testid="onboarding-port"]').setValue('3389')
+  await wrapper.get('[data-testid="onboarding-username"]').setValue('admin')
+  await wrapper
+    .get('[data-testid="onboarding-password"]')
+    .setValue('secret-not-rendered')
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('ResourceOnboardingWizard', () => {
+  it('keeps the existing approved-connection surface separate and submits one reviewed create operation', async () => {
+    const create = vi.fn().mockResolvedValue(
+      operation({
+        status: 'COMPLETED',
+        stage: 'COMPLETED',
+        result_instance_id: 'instance-created-redacted',
+      }),
+    )
+    const api = apiWith({ createResourceOnboardingOperation: create })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api, user: admin, instances: [] },
+    })
+
+    await openCreate(wrapper)
+    await fillCreateForm(wrapper)
+    await wrapper.get('form').trigger('submit')
+
+    expect(wrapper.find('[data-testid="onboarding-review"]').exists()).toBe(
+      true,
+    )
+    expect(create).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create).toHaveBeenCalledWith({
+      operation_key: expect.any(String),
+      mode: 'CREATE',
+      proxmox_node: vm.node,
+      proxmox_vm_id: vm.vm_id,
+      pve_selection_marker: vm.selection_marker,
+      pool_id: pool.id,
+      dedicated_environment_id: null,
+      credentials: {
+        hostname: '192.0.2.10',
+        port: 3389,
+        username: 'admin',
+        password: 'secret-not-rendered',
+        domain: null,
+      },
+    })
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+    expect(wrapper.text()).toContain('已登记为维护')
+  })
+
+  it('fails closed for invalid business fields before review or API submission', async () => {
+    const create = vi.fn()
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({ createResourceOnboardingOperation: create }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await openCreate(wrapper)
+    await wrapper
+      .get('[data-testid="onboarding-vm"]')
+      .setValue(vm.selection_marker)
+    await wrapper.get('[data-testid="onboarding-pool"]').setValue(pool.id)
+    await wrapper
+      .get('[data-testid="onboarding-hostname"]')
+      .setValue('rdp://192.0.2.10/path')
+    await wrapper.get('[data-testid="onboarding-port"]').setValue('70000')
+    await wrapper.get('[data-testid="onboarding-username"]').setValue('admin')
+    await wrapper
+      .get('[data-testid="onboarding-password"]')
+      .setValue('secret-not-rendered')
+    await wrapper.get('form').trigger('submit')
+
+    expect(wrapper.find('[data-testid="onboarding-review"]').exists()).toBe(
+      false,
+    )
+    expect(wrapper.text()).toContain('请输入主机地址')
+    expect(wrapper.text()).toContain('端口必须是 1 到 65535 的整数')
+    expect(create).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+  })
+
+  it('retains the same operation key for an unknown network result and never echoes credentials', async () => {
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network dropped'))
+      .mockResolvedValueOnce(operation({ status: 'QUEUED' }))
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({ createResourceOnboardingOperation: create }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await openCreate(wrapper)
+    await fillCreateForm(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="retry-onboarding"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('network dropped')
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+    const firstKey = create.mock.calls[0][0].operation_key
+    await wrapper.get('[data-testid="retry-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(create.mock.calls[1][0].operation_key).toBe(firstKey)
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+  })
+
+  it('shows the fixed unavailable reason and keeps the entry disabled when capabilities are off', async () => {
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+            available: false,
+            modes: [],
+            reason_code: 'FEATURE_DISABLED',
+          }),
+        }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper
+        .get('[data-testid="open-resource-onboarding"]')
+        .attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="resource-onboarding-unavailable"]').text(),
+    ).toContain('接入能力未启用')
+  })
+
+  it('maps CSRF and missing-endpoint failures to fixed text without echoing server messages', async () => {
+    const failures = [
+      {
+        error: new ApiError(
+          403,
+          'CSRF_ORIGIN_INVALID',
+          'secret-not-rendered server detail',
+        ),
+        text: '请求来源校验失败，请刷新页面后重试。',
+      },
+      {
+        error: new ApiError(
+          404,
+          'OPERATION_NOT_FOUND',
+          'secret-not-rendered endpoint detail',
+        ),
+        text: '接入接口暂不可用（ONBOARDING_ENDPOINT_NOT_FOUND）。',
+      },
+    ]
+    for (const failure of failures) {
+      const wrapper = mount(ResourceOnboardingWizard, {
+        props: {
+          api: apiWith({
+            createResourceOnboardingOperation: vi
+              .fn()
+              .mockRejectedValue(failure.error),
+          }),
+          user: admin,
+          instances: [],
+        },
+      })
+      await openCreate(wrapper)
+      await fillCreateForm(wrapper)
+      await wrapper.get('form').trigger('submit')
+      await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain(failure.text)
+      expect(wrapper.text()).not.toContain('secret-not-rendered')
+      expect(wrapper.find('[data-testid="retry-onboarding"]').exists()).toBe(
+        false,
+      )
+      wrapper.unmount()
+    }
+  })
+
+  it('does not render an onboarding entry for an operator', async () => {
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api: apiWith(), user: operator, instances: [] },
+    })
+    await flushPromises()
+    expect(
+      wrapper.find('[data-testid="resource-onboarding-entry"]').exists(),
+    ).toBe(false)
+    expect(
+      wrapper.find('[data-testid="open-resource-onboarding"]').exists(),
+    ).toBe(false)
+  })
+
+  it('sends explicit username/domain actions for a wizard-origin credential update', async () => {
+    const update = vi.fn().mockResolvedValue(
+      operation({
+        mode: 'CREDENTIAL_UPDATE',
+        instance_id: instance.id,
+        pool_id: instance.pool_id,
+        status: 'QUEUED',
+      }),
+    )
+    const completed = operation({
+      mode: 'CREATE',
+      status: 'COMPLETED',
+      result_instance_id: instance.id,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          listResourceOnboardingOperations: vi.fn().mockResolvedValue({
+            items: [completed],
+            total: 1,
+            offset: 0,
+            limit: 100,
+          }),
+          createResourceOnboardingOperation: update,
+        }),
+        user: admin,
+        instances: [instance],
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-credential-update"]').trigger('click')
+    await wrapper
+      .get('[data-testid="onboarding-update-password"]')
+      .setValue('secret-not-rendered')
+    await wrapper
+      .get('[data-testid="onboarding-username-action"]')
+      .setValue('SET')
+    await wrapper
+      .get('[data-testid="onboarding-username-value"]')
+      .setValue('new-admin')
+    await wrapper
+      .get('[data-testid="onboarding-domain-action"]')
+      .setValue('CLEAR')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+
+    expect(update).toHaveBeenCalledWith({
+      operation_key: expect.any(String),
+      mode: 'CREDENTIAL_UPDATE',
+      instance_id: instance.id,
+      proxmox_node: vm.node,
+      proxmox_vm_id: vm.vm_id,
+      credentials: {
+        password: 'secret-not-rendered',
+        username_action: 'SET',
+        username: 'new-admin',
+        domain_action: 'CLEAR',
+      },
+    })
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+  })
+
+  it('confirms a NEEDS_ATTENTION operation by original id without replaying the terminal submit', async () => {
+    const create = vi.fn().mockResolvedValue(
+      operation({
+        status: 'NEEDS_ATTENTION',
+        stage: 'NEEDS_ATTENTION',
+        reason_code: 'CONFIG_EFFECT_UNKNOWN',
+        credentials_received: true,
+      }),
+    )
+    const confirm = vi.fn().mockResolvedValue(
+      operation({
+        status: 'COMPLETED',
+        stage: 'COMPLETED',
+        result_instance_id: 'instance-created-redacted',
+      }),
+    )
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          createResourceOnboardingOperation: create,
+          confirmResourceOnboardingOperation: confirm,
+        }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await openCreate(wrapper)
+    await fillCreateForm(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="confirm-onboarding"]').exists()).toBe(
+      true,
+    )
+    await wrapper.get('[data-testid="confirm-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith('operation-redacted')
+    expect(wrapper.text()).toContain('已登记为维护')
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+  })
+})

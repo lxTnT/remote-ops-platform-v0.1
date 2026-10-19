@@ -1,0 +1,457 @@
+"""Administrator resource-onboarding API.
+
+The public API persists only the operation reservation and non-secret state.
+Credentials are validated in memory and sent once through the bounded Unix
+socket client; no request, response, audit, or exception contains them.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
+from pydantic import ConfigDict, Field, SecretStr, field_validator, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.auth import require_admin
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.api.schema import ApiModel
+from app.core.config import Settings, get_settings
+from app.db.models import ResourceOnboardingOperation, User
+from app.onboarding_contract import (
+    MAX_REQUEST_BYTES,
+    PROTOCOL_VERSION,
+    OnboardingMode,
+)
+from app.workspaces.onboarding import (
+    confirm_operation,
+    create_operation,
+    operation_projection,
+    submit_credentials,
+)
+from app.workspaces.onboarding_rpc import OnboardingRpcClient
+
+router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
+DBSession = Annotated[Session, Depends(get_db)]
+AdminUser = Annotated[User, Depends(require_admin)]
+SettingsDependency = Annotated[Settings, Depends(get_settings)]
+
+
+def _reject_control_chars(value: str, *, field: str, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value):
+        raise ValueError(f"{field} is invalid")
+    if len(value) > 255 or "\x00" in value or "\r" in value or "\n" in value:
+        raise ValueError(f"{field} is invalid")
+    return value
+
+
+def _clean_text(value: str, *, field: str) -> str:
+    value = _reject_control_chars(value, field=field).strip()
+    if not value:
+        raise ValueError(f"{field} is invalid")
+    return value
+
+
+class CreateCredentials(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hostname: str = Field(min_length=1, max_length=255)
+    port: int = Field(ge=1, le=65535, strict=True)
+    username: str = Field(min_length=1, max_length=255)
+    password: SecretStr
+    domain: str | None
+
+    @field_validator("hostname", "username")
+    @classmethod
+    def validate_identity(cls, value: str, info: Any) -> str:
+        return _clean_text(value, field=info.field_name)
+
+    @field_validator("domain")
+    @classmethod
+    def validate_domain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = _reject_control_chars(value, field="domain", allow_empty=True).strip()
+        return value or None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        if not secret or "\x00" in secret or "\r" in secret or "\n" in secret:
+            raise ValueError("password is invalid")
+        return value
+
+
+class UpdateCredentials(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: SecretStr
+    username_action: Literal["KEEP", "SET"]
+    username: str | None = Field(default=None, max_length=255)
+    domain_action: Literal["KEEP", "SET", "CLEAR"]
+    domain: str | None = Field(default=None, max_length=255)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_text(value, field="username")
+
+    @field_validator("domain")
+    @classmethod
+    def validate_domain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_control_chars(value, field="domain", allow_empty=True).strip()
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        if not secret or "\x00" in secret or "\r" in secret or "\n" in secret:
+            raise ValueError("password is invalid")
+        return value
+
+    @model_validator(mode="after")
+    def validate_actions(self) -> UpdateCredentials:
+        if self.username_action == "SET" and self.username is None:
+            raise ValueError("username is required when username_action is SET")
+        if self.username_action == "KEEP" and self.username is not None:
+            raise ValueError("username must be omitted when username_action is KEEP")
+        if self.domain_action == "SET" and self.domain is None:
+            raise ValueError("domain is required when domain_action is SET")
+        if self.domain_action != "SET" and self.domain is not None:
+            raise ValueError("domain must be omitted unless domain_action is SET")
+        return self
+
+
+class ResourceOnboardingCreateRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation_key: UUID
+    mode: OnboardingMode
+    proxmox_node: str | None = Field(default=None, max_length=128)
+    proxmox_vm_id: int | None = Field(default=None, ge=0, le=2**31 - 1, strict=True)
+    pve_selection_marker: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    pool_id: UUID | None = None
+    dedicated_environment_id: UUID | None = None
+    compatibility_key: str | None = Field(default=None, max_length=255)
+    instance_id: UUID | None = None
+    retry_of: UUID | None = None
+    credentials: CreateCredentials | UpdateCredentials
+
+    @field_validator("operation_key", "retry_of", "pool_id", "dedicated_environment_id", "instance_id", mode="before")
+    @classmethod
+    def canonical_uuid(cls, value: object) -> object:
+        if value is None or isinstance(value, UUID):
+            return value
+        if not isinstance(value, str) or value != value.strip() or value != value.lower():
+            raise ValueError("UUID must use canonical lowercase text")
+        parsed = UUID(value)
+        if str(parsed) != value:
+            raise ValueError("UUID must use canonical lowercase text")
+        return parsed
+
+    @field_validator("proxmox_node")
+    @classmethod
+    def clean_node(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_text(value, field="proxmox_node")
+
+    @field_validator("compatibility_key")
+    @classmethod
+    def clean_compatibility_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_text(value, field="compatibility_key")
+
+    @model_validator(mode="after")
+    def validate_mode_contract(self) -> ResourceOnboardingCreateRequest:
+        if self.mode == OnboardingMode.CREATE:
+            if not isinstance(self.credentials, CreateCredentials):
+                raise ValueError("CREATE requires CREATE credentials")
+            if self.proxmox_node is None or self.proxmox_vm_id is None:
+                raise ValueError("CREATE requires a Proxmox target")
+            if self.pve_selection_marker is None:
+                raise ValueError("CREATE requires pve_selection_marker")
+            if (self.pool_id is None) == (self.dedicated_environment_id is None):
+                raise ValueError("CREATE requires exactly one assignment")
+            if self.instance_id is not None:
+                raise ValueError("CREATE cannot include instance_id")
+        else:
+            if not isinstance(self.credentials, UpdateCredentials):
+                raise ValueError("CREDENTIAL_UPDATE requires update credentials")
+            if self.instance_id is None:
+                raise ValueError("CREDENTIAL_UPDATE requires instance_id")
+            if any(
+                value is not None
+                for value in (
+                    self.pool_id,
+                    self.dedicated_environment_id,
+                    self.compatibility_key,
+                )
+            ):
+                raise ValueError("CREDENTIAL_UPDATE cannot change assignment")
+        return self
+
+
+class ResourceOnboardingOperationResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    operation_key: UUID
+    mode: OnboardingMode
+    status: str
+    stage: str
+    reason_code: str
+    credentials_received: bool
+    proxmox_node: str
+    proxmox_vm_id: int
+    pool_id: UUID | None
+    dedicated_environment_id: UUID | None
+    instance_id: UUID | None
+    result_instance_id: UUID | None
+    retry_of: UUID | None
+    last_host_sequence: int
+    backend_reachable: bool | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ResourceOnboardingOperationListResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ResourceOnboardingOperationResponse]
+    offset: int
+    limit: int
+    total: int
+
+
+class ResourceOnboardingCapabilitiesResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ready: bool
+    available: bool
+    available_modes: list[OnboardingMode]
+    modes: list[OnboardingMode]
+    certificate_policy: Literal["STRICT"]
+    rpc_version: int
+    reason_code: str | None
+
+
+def _body_size_guard(request: Request) -> None:
+    value = request.headers.get("content-length")
+    if value is not None:
+        try:
+            if int(value) > MAX_REQUEST_BYTES:
+                raise AppError("REQUEST_TOO_LARGE", "Request body is too large", 413)
+        except ValueError:
+            raise AppError("INVALID_INPUT", "Request body is invalid", 422) from None
+
+
+def _response(
+    operation: ResourceOnboardingOperation,
+    *,
+    backend_reachable: bool | None = None,
+) -> ResourceOnboardingOperationResponse:
+    projection = operation_projection(operation)
+    return ResourceOnboardingOperationResponse(
+        id=projection["id"],
+        operation_key=UUID(projection["operation_key"]),
+        mode=OnboardingMode(projection["mode"]),
+        status=projection["status"],
+        stage=projection["stage"],
+        reason_code=projection["reason_code"],
+        credentials_received=projection["credentials_received"],
+        proxmox_node=projection["proxmox_node"],
+        proxmox_vm_id=projection["proxmox_vm_id"],
+        pool_id=projection["pool_id"],
+        dedicated_environment_id=projection["dedicated_environment_id"],
+        instance_id=projection["instance_id"],
+        result_instance_id=projection["result_instance_id"],
+        retry_of=projection["retry_of"],
+        last_host_sequence=projection["last_host_sequence"],
+        backend_reachable=backend_reachable,
+        created_at=projection["created_at"],
+        updated_at=projection["updated_at"],
+    )
+
+
+def _ensure_feature(settings: Settings) -> None:
+    if not settings.resource_onboarding_enabled:
+        raise AppError("FEATURE_DISABLED", "Resource onboarding is unavailable", 503)
+
+
+def _credential_mapping(credentials: CreateCredentials | UpdateCredentials) -> dict[str, Any]:
+    if isinstance(credentials, CreateCredentials):
+        return {
+            "hostname": credentials.hostname,
+            "port": credentials.port,
+            "username": credentials.username,
+            "password": credentials.password.get_secret_value(),
+            "domain": credentials.domain,
+        }
+    return {
+        "password": credentials.password.get_secret_value(),
+        "username_action": credentials.username_action,
+        "username": credentials.username,
+        "domain_action": credentials.domain_action,
+        "domain": credentials.domain,
+    }
+
+
+@router.get("/capabilities", response_model=ResourceOnboardingCapabilitiesResponse)
+def capabilities(
+    response: Response,
+    settings: SettingsDependency,
+    _admin: AdminUser,
+) -> ResourceOnboardingCapabilitiesResponse:
+    response.headers["Cache-Control"] = "no-store"
+    modes = [OnboardingMode.CREATE, OnboardingMode.CREDENTIAL_UPDATE]
+    if not settings.resource_onboarding_enabled:
+        return ResourceOnboardingCapabilitiesResponse(
+            ready=False,
+            available=False,
+            available_modes=[],
+            modes=[],
+            certificate_policy="STRICT",
+            rpc_version=PROTOCOL_VERSION,
+            reason_code="FEATURE_DISABLED",
+        )
+    rpc = OnboardingRpcClient(settings)
+    try:
+        probe = rpc.capabilities()
+    except Exception:
+        probe = {"available": False, "reason_code": "HOST_UNAVAILABLE"}
+    available = bool(probe.get("available", True)) and rpc.enabled
+    reason = None if available else str(probe.get("reason_code") or "HOST_UNAVAILABLE")
+    return ResourceOnboardingCapabilitiesResponse(
+        ready=available,
+        available=available,
+        available_modes=modes if available else [],
+        modes=modes if available else [],
+        certificate_policy="STRICT",
+        rpc_version=PROTOCOL_VERSION,
+        reason_code=reason,
+    )
+
+
+@router.post(
+    "/operations",
+    response_model=ResourceOnboardingOperationResponse,
+    status_code=202,
+    dependencies=[Depends(_body_size_guard)],
+)
+def create_onboarding_operation(
+    payload: ResourceOnboardingCreateRequest,
+    request: Request,
+    response: Response,
+    session: DBSession,
+    admin: AdminUser,
+    settings: SettingsDependency,
+) -> ResourceOnboardingOperationResponse:
+    del request
+    _ensure_feature(settings)
+    operation = create_operation(
+        session,
+        actor_user_id=admin.id,
+        operation_key=payload.operation_key,
+        mode=payload.mode,
+        proxmox_node=payload.proxmox_node,
+        proxmox_vm_id=payload.proxmox_vm_id,
+        pve_selection_marker=payload.pve_selection_marker,
+        pool_id=payload.pool_id,
+        dedicated_environment_id=payload.dedicated_environment_id,
+        compatibility_key=payload.compatibility_key,
+        instance_id=payload.instance_id,
+        retry_of=payload.retry_of,
+    )
+    rpc = OnboardingRpcClient(settings)
+    operation = submit_credentials(
+        session,
+        operation_id=operation.id,
+        credentials=_credential_mapping(payload.credentials),
+        rpc=rpc,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return _response(operation, backend_reachable=rpc.enabled)
+
+
+@router.get("/operations", response_model=ResourceOnboardingOperationListResponse)
+def list_onboarding_operations(
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> ResourceOnboardingOperationListResponse:
+    total = int(session.scalar(select(func.count(ResourceOnboardingOperation.id))) or 0)
+    operations = session.scalars(
+        select(ResourceOnboardingOperation)
+        .order_by(ResourceOnboardingOperation.created_at.desc(), ResourceOnboardingOperation.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    response.headers["Cache-Control"] = "no-store"
+    return ResourceOnboardingOperationListResponse(
+        items=[_response(operation) for operation in operations],
+        offset=offset,
+        limit=limit,
+        total=total,
+    )
+
+
+@router.get("/operations/{operation_id}", response_model=ResourceOnboardingOperationResponse)
+def get_onboarding_operation(
+    operation_id: Annotated[UUID, Path()],
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    settings: SettingsDependency,
+) -> ResourceOnboardingOperationResponse:
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
+    backend_reachable: bool | None = None
+    if settings.resource_onboarding_enabled:
+        rpc = OnboardingRpcClient(settings)
+        try:
+            probe = rpc.status(operation_id)
+            backend_reachable = bool(probe.get("backend_reachable", True))
+        except Exception:
+            backend_reachable = False
+    response.headers["Cache-Control"] = "no-store"
+    return _response(operation, backend_reachable=backend_reachable)
+
+
+@router.post(
+    "/operations/{operation_id}/confirm",
+    response_model=ResourceOnboardingOperationResponse,
+    dependencies=[Depends(_body_size_guard)],
+)
+def confirm_onboarding_operation(
+    operation_id: Annotated[UUID, Path()],
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    settings: SettingsDependency,
+) -> ResourceOnboardingOperationResponse:
+    _ensure_feature(settings)
+    rpc = OnboardingRpcClient(settings)
+    operation = confirm_operation(
+        session,
+        operation_id=operation_id,
+        rpc=rpc,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return _response(operation, backend_reachable=rpc.enabled)
+
+
+__all__ = ["router"]

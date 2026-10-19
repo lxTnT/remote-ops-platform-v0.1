@@ -1957,7 +1957,7 @@ def load_controller_binding():
     # Same closed, source-only strategy as the installed official entrypoint.
     modules = ("__init__", "core", "layout", "material", "config", "config_continuation",
                "locks", "owner", "operations", "application", "legacy", "cli", "c2_shared",
-               "c2_config", "c2_producer", "schema_native", "schema_transition", "source_material")
+               "c2_config", "c2_producer", "schema_native", "schema_versions", "schema_transition", "source_material")
     sources = {}
     for name in modules:
         relative = "tools/runtime_release/" + name + ".py"

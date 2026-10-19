@@ -1,0 +1,1291 @@
+<script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+} from 'vue'
+
+import {
+  ApiError,
+  type CurrentUser,
+  type PlatformApi,
+  type RegistrationVm,
+  type ResourceOnboardingCapabilities,
+  type ResourceOnboardingCreateInput,
+  type ResourceOnboardingDomainAction,
+  type ResourceOnboardingOperation,
+  type ResourceOnboardingOperationInput,
+  type ResourceOnboardingStatus,
+  type ResourceOnboardingUpdateInput,
+  type ResourceOnboardingUsernameAction,
+  type RemoteEnvironmentOption,
+  type WorkspaceInstanceAdmin,
+  type WorkspacePool,
+} from '@/api/platform'
+import { createUuid } from '@/uuid'
+
+const props = defineProps<{
+  api: PlatformApi
+  user: CurrentUser
+  instances: WorkspaceInstanceAdmin[]
+}>()
+
+const emit = defineEmits<{
+  completed: [operation: ResourceOnboardingOperation]
+}>()
+
+type WizardMode = 'CREATE' | 'CREDENTIAL_UPDATE'
+type WizardStep = 'FORM' | 'REVIEW' | 'RESULT'
+type CapabilityState = 'LOADING' | 'AVAILABLE' | 'UNAVAILABLE' | 'ERROR'
+
+const terminalStatuses = new Set<ResourceOnboardingStatus>([
+  'COMPLETED',
+  'FAILED',
+])
+
+const statusLabels: Record<ResourceOnboardingStatus, string> = {
+  AWAITING_INPUT: '等待凭据输入',
+  QUEUED: '已排队',
+  WAITING_FOR_IDLE: '等待当前会话结束',
+  APPLYING: '正在应用配置',
+  REGISTERING: '配置已应用，正在登记',
+  COMPLETED: '已登记为维护',
+  FAILED: '接入失败',
+  NEEDS_ATTENTION: '效果待确认',
+}
+
+const stageLabels: Record<string, string> = {
+  AWAITING_INPUT: '等待输入',
+  ACCEPTED: '已接收',
+  WAITING_FOR_IDLE: '等待空闲',
+  PREPARING: '准备中',
+  STAGING: '暂存配置',
+  APPLYING_CATALOG: '应用连接目录',
+  VERIFYING_JAVA: '核对连接加载',
+  ACTIVATING: '恢复连接入口',
+  REGISTERING: '登记实例',
+  REGISTERED: '已登记',
+  ENDING_MAINTENANCE: '结束维护状态',
+  COMPLETED: '已完成',
+  FAILED: '失败',
+  NEEDS_ATTENTION: '需确认',
+}
+
+const fixedReasonLabels: Record<string, string> = {
+  NONE: '无',
+  INPUT_REQUIRED: '仍需凭据输入',
+  INVALID_INPUT: '输入未通过校验',
+  HOST_UNAVAILABLE: '受控接入服务暂不可用',
+  HOST_IDENTITY_UNAVAILABLE: '受控接入身份暂不可确认',
+  HOST_SOURCE_MISMATCH: '受控来源已变化',
+  PEER_FORBIDDEN: '受控接入权限未通过',
+  CREDENTIAL_INPUT_CONFLICT: '同一操作键的凭据不一致',
+  TARGET_RESERVATION_CONFLICT: '目标正在被其他操作处理',
+  RESOURCE_ONBOARDING_IN_PROGRESS: '目标已有接入操作进行中',
+  WORKSPACE_CONFIGURATION_MAINTENANCE: '配置维护正在进行',
+  ACTOR_NOT_AUTHORIZED: '当前账号没有接入权限',
+  SOURCE_CHANGED: '受控来源已变化',
+  TARGET_CHANGED: '目标状态已变化',
+  WAITING_FOR_IDLE: '等待当前会话结束',
+  CONFIG_FAILED: '配置应用失败',
+  CONFIG_EFFECT_UNKNOWN: '配置效果暂时无法确认',
+  JAVA_LOAD_UNCONFIRMED: '连接加载效果暂时无法确认',
+  REGISTRATION_CONFLICT: '实例登记冲突',
+  CONFIRMATION_REQUIRED: '需要确认原操作',
+  OPERATION_NOT_FOUND: '原操作不存在',
+  PROTOCOL_INVALID: '接入请求格式无效',
+  FEATURE_DISABLED: '接入能力未启用',
+}
+
+const wizardOpen = ref(false)
+const wizardMode = ref<WizardMode>('CREATE')
+const wizardStep = ref<WizardStep>('FORM')
+const capabilityState = ref<CapabilityState>('LOADING')
+const capability = ref<ResourceOnboardingCapabilities | null>(null)
+const capabilityMessage = ref('')
+const capabilityErrorCode = ref('')
+const formError = ref('')
+const fieldErrors = reactive<Record<string, string>>({})
+const loadingFormOptions = ref(false)
+const formOptionsError = ref('')
+const submitting = ref(false)
+const polling = ref(false)
+const operation = ref<ResourceOnboardingOperation | null>(null)
+const operationError = ref('')
+const operationKey = ref<string | null>(null)
+const unknownSubmitAvailable = ref(false)
+const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
+const registrationVms = ref<RegistrationVm[]>([])
+const availablePools = ref<WorkspacePool[]>([])
+const availableEnvironments = ref<RemoteEnvironmentOption[]>([])
+const completedOperations = ref<ResourceOnboardingOperation[]>([])
+const selectedInstanceId = ref('')
+const dialog = ref<HTMLElement | null>(null)
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+
+const form = reactive({
+  vmMarker: '',
+  assignmentType: 'POOL' as 'POOL' | 'DEDICATED',
+  poolId: '',
+  dedicatedEnvironmentId: '',
+  hostname: '',
+  port: '3389',
+  username: '',
+  password: '',
+  domain: '',
+  usernameAction: 'KEEP' as ResourceOnboardingUsernameAction,
+  usernameValue: '',
+  domainAction: 'KEEP' as ResourceOnboardingDomainAction,
+  domainValue: '',
+})
+
+const isAdmin = computed(() => props.user.role === 'ADMIN')
+const supportsCreate = computed(
+  () =>
+    capability.value?.available === true &&
+    capability.value.modes.includes('CREATE'),
+)
+const supportsUpdate = computed(
+  () =>
+    capability.value?.available === true &&
+    capability.value.modes.includes('CREDENTIAL_UPDATE'),
+)
+const capabilityReady = computed(
+  () => isAdmin.value && capabilityState.value === 'AVAILABLE',
+)
+const selectedVm = computed(() =>
+  registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
+)
+const eligibleInstances = computed(() => {
+  const completedResultIds = new Set(
+    completedOperations.value
+      .filter(
+        (item) =>
+          item.mode === 'CREATE' &&
+          item.status === 'COMPLETED' &&
+          item.result_instance_id,
+      )
+      .map((item) => item.result_instance_id as string),
+  )
+  return props.instances.filter((instance) => {
+    const candidate = instance as WorkspaceInstanceAdmin & {
+      onboarding_origin?: string | null
+      credential_update_available?: boolean
+      active_facts?: boolean
+    }
+    const fromOperation = completedResultIds.has(instance.id)
+    const fromInstanceMarker =
+      candidate.onboarding_origin === 'RESOURCE_ONBOARDING' ||
+      candidate.credential_update_available === true
+    return (
+      instance.status === 'MAINTENANCE' &&
+      candidate.credential_update_available !== false &&
+      candidate.active_facts !== true &&
+      (fromOperation || fromInstanceMarker)
+    )
+  })
+})
+const selectedAssignmentLabel = computed(() => {
+  if (wizardMode.value === 'CREDENTIAL_UPDATE' && selectedInstance.value) {
+    return selectedInstance.value.pool_id
+      ? '原共享池归属（保持不变）'
+      : '原专属环境归属（保持不变）'
+  }
+  return form.assignmentType === 'POOL' ? '共享池' : '专属环境'
+})
+const currentStatusLabel = computed(() => {
+  const status = operation.value?.status
+  return status ? statusLabels[status] : ''
+})
+const operationCanConfirm = computed(
+  () => operation.value?.status === 'NEEDS_ATTENTION',
+)
+const operationCanResendCredentials = computed(
+  () =>
+    operation.value?.status === 'AWAITING_INPUT' &&
+    operation.value.credentials_received === false &&
+    Boolean(form.password),
+)
+const operationIsTerminal = computed(() => {
+  const status = operation.value?.status
+  return status ? terminalStatuses.has(status) : false
+})
+
+function clearCredentialFields(): void {
+  form.username = ''
+  form.password = ''
+  form.domain = ''
+  form.usernameValue = ''
+  form.domainValue = ''
+}
+
+function clearFormErrors(): void {
+  formError.value = ''
+  formOptionsError.value = ''
+  operationError.value = ''
+  Object.keys(fieldErrors).forEach((key) => delete fieldErrors[key])
+}
+
+function clearPoll(): void {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  polling.value = false
+}
+
+function closeWizard(): void {
+  clearPoll()
+  clearCredentialFields()
+  wizardOpen.value = false
+  wizardStep.value = 'FORM'
+  operation.value = null
+  operationKey.value = null
+  unknownSubmitAvailable.value = false
+  selectedInstance.value = null
+  selectedInstanceId.value = ''
+  registrationVms.value = []
+  availablePools.value = []
+  availableEnvironments.value = []
+  clearFormErrors()
+}
+
+function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
+  clearFormErrors()
+  clearPoll()
+  wizardMode.value = mode
+  wizardStep.value = 'FORM'
+  operation.value = null
+  operationKey.value = null
+  unknownSubmitAvailable.value = false
+  selectedInstance.value = instance ?? null
+  selectedInstanceId.value = instance?.id ?? ''
+  form.vmMarker = ''
+  form.assignmentType =
+    mode === 'CREATE' ? 'POOL' : instance?.pool_id ? 'POOL' : 'DEDICATED'
+  form.poolId = instance?.pool_id ?? ''
+  form.dedicatedEnvironmentId = instance?.dedicated_environment_id ?? ''
+  form.hostname = ''
+  form.port = '3389'
+  form.username = ''
+  form.password = ''
+  form.domain = ''
+  form.usernameAction = 'KEEP'
+  form.usernameValue = ''
+  form.domainAction = 'KEEP'
+  form.domainValue = ''
+}
+
+function codeLabel(code: string | null | undefined): string {
+  if (!code) return ''
+  return fixedReasonLabels[code] ?? '操作未完成'
+}
+
+function fixedErrorMessage(
+  error: unknown,
+  fallback = '接入操作暂时无法完成',
+): string {
+  if (!(error instanceof ApiError)) {
+    return '无法确认接入操作是否已接收，请使用相同操作键重新确认。'
+  }
+  if (error.status === 401) return '登录状态已失效，请重新登录。'
+  if (error.status === 403) {
+    if (error.code.toUpperCase().includes('CSRF')) {
+      return '请求来源校验失败，请刷新页面后重试。'
+    }
+    return '当前账号没有接入权限。'
+  }
+  if (error.status === 404) {
+    return '接入接口暂不可用（ONBOARDING_ENDPOINT_NOT_FOUND）。'
+  }
+  if (error.status === 409)
+    return codeLabel(error.code) || '目标正在被其他操作处理。'
+  if (error.status === 422) return '输入未通过校验（INVALID_INPUT）。'
+  return codeLabel(error.code) || fallback
+}
+
+function hasControlCharacters(value: string): boolean {
+  return value.includes(String.fromCharCode(0)) || /[\r\n]/.test(value)
+}
+
+function setFieldError(field: string, message: string): void {
+  fieldErrors[field] = message
+}
+
+function validateForm(): boolean {
+  clearFormErrors()
+  let valid = true
+  if (wizardMode.value === 'CREATE') {
+    if (!selectedVm.value) {
+      setFieldError('vmMarker', '请选择受控来源中的虚拟机。')
+      valid = false
+    }
+    if (form.assignmentType === 'POOL' && !form.poolId) {
+      setFieldError('poolId', '请选择共享池。')
+      valid = false
+    }
+    if (form.assignmentType === 'DEDICATED' && !form.dedicatedEnvironmentId) {
+      setFieldError('dedicatedEnvironmentId', '请选择专属环境。')
+      valid = false
+    }
+    const hostname = form.hostname.trim()
+    if (
+      !hostname ||
+      hasControlCharacters(hostname) ||
+      hostname.includes('://') ||
+      hostname.includes('/') ||
+      hostname.includes('\\')
+    ) {
+      setFieldError('hostname', '请输入主机地址，不要填写 URL、路径或换行。')
+      valid = false
+    }
+    const port = Number(form.port)
+    if (
+      !/^\d+$/.test(form.port) ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      setFieldError('port', '端口必须是 1 到 65535 的整数。')
+      valid = false
+    }
+    if (!form.username.trim() || hasControlCharacters(form.username)) {
+      setFieldError('username', '请输入 Windows 用户名。')
+      valid = false
+    }
+    if (!form.password || hasControlCharacters(form.password)) {
+      setFieldError('password', '请输入密码；密码不能包含换行或 NUL。')
+      valid = false
+    }
+    if (hasControlCharacters(form.domain)) {
+      setFieldError('domain', '域信息不能包含换行或 NUL。')
+      valid = false
+    }
+  } else {
+    if (!selectedInstance.value) {
+      setFieldError('instanceId', '请选择需要更正的向导实例。')
+      valid = false
+    }
+    if (!form.password || hasControlCharacters(form.password)) {
+      setFieldError('password', '请输入新密码；密码不能包含换行或 NUL。')
+      valid = false
+    }
+    if (form.usernameAction === 'SET') {
+      if (
+        !form.usernameValue.trim() ||
+        hasControlCharacters(form.usernameValue)
+      ) {
+        setFieldError('usernameValue', '请输入新的 Windows 用户名。')
+        valid = false
+      }
+    }
+    if (form.domainAction === 'SET') {
+      if (!form.domainValue.trim() || hasControlCharacters(form.domainValue)) {
+        setFieldError('domainValue', '请输入新的域信息。')
+        valid = false
+      }
+    }
+  }
+  if (!valid) formError.value = '请先修正标记的输入。'
+  return valid
+}
+
+function ensureOperationKey(): string {
+  if (!operationKey.value) operationKey.value = createUuid()
+  return operationKey.value
+}
+
+function createPayload(): ResourceOnboardingCreateInput {
+  const vm = selectedVm.value
+  if (!vm) throw new Error('missing VM')
+  const payload: ResourceOnboardingCreateInput = {
+    operation_key: ensureOperationKey(),
+    mode: 'CREATE',
+    proxmox_node: vm.node,
+    proxmox_vm_id: vm.vm_id,
+    pve_selection_marker: vm.selection_marker,
+    pool_id: form.assignmentType === 'POOL' ? form.poolId : null,
+    dedicated_environment_id:
+      form.assignmentType === 'DEDICATED' ? form.dedicatedEnvironmentId : null,
+    credentials: {
+      hostname: form.hostname.trim(),
+      port: Number(form.port),
+      username: form.username.trim(),
+      password: form.password,
+      domain: form.domain.trim() || null,
+    },
+  }
+  return payload
+}
+
+function updatePayload(): ResourceOnboardingUpdateInput {
+  const instance = selectedInstance.value
+  if (!instance) throw new Error('missing instance')
+  const credentials: ResourceOnboardingUpdateInput['credentials'] = {
+    password: form.password,
+    username_action: form.usernameAction,
+    domain_action: form.domainAction,
+  }
+  if (form.usernameAction === 'SET') {
+    credentials.username = form.usernameValue.trim()
+  }
+  if (form.domainAction === 'SET') {
+    credentials.domain = form.domainValue.trim()
+  }
+  const payload: ResourceOnboardingUpdateInput = {
+    operation_key: ensureOperationKey(),
+    mode: 'CREDENTIAL_UPDATE',
+    instance_id: instance.id,
+    credentials,
+  }
+  if (instance.proxmox_node) payload.proxmox_node = instance.proxmox_node
+  if (Number.isInteger(instance.proxmox_vm_id)) {
+    payload.proxmox_vm_id = instance.proxmox_vm_id
+  }
+  const marker = (
+    instance as WorkspaceInstanceAdmin & {
+      pve_selection_marker?: string | null
+    }
+  ).pve_selection_marker
+  if (marker) payload.pve_selection_marker = marker
+  return payload
+}
+
+function currentPayload(): ResourceOnboardingOperationInput {
+  return wizardMode.value === 'CREATE' ? createPayload() : updatePayload()
+}
+
+function openCreateWizard(): void {
+  if (!supportsCreate.value || !isAdmin.value) return
+  resetForm('CREATE')
+  wizardOpen.value = true
+  void loadFormOptions()
+  focusDialog()
+}
+
+function openUpdateWizard(instance: WorkspaceInstanceAdmin): void {
+  if (!supportsUpdate.value || !isAdmin.value) return
+  resetForm('CREDENTIAL_UPDATE', instance)
+  wizardOpen.value = true
+  focusDialog()
+}
+
+function selectUpdateInstance(id: string): void {
+  const next = eligibleInstances.value.find((item) => item.id === id)
+  if (!next) return
+  selectedInstance.value = next
+  selectedInstanceId.value = next.id
+  form.password = ''
+  form.usernameAction = 'KEEP'
+  form.usernameValue = ''
+  form.domainAction = 'KEEP'
+  form.domainValue = ''
+  clearFormErrors()
+}
+
+function focusDialog(): void {
+  void nextTick(() => {
+    dialog.value?.querySelector<HTMLElement>('select, input, button')?.focus()
+  })
+}
+
+async function loadCapabilities(): Promise<void> {
+  if (!isAdmin.value) {
+    capabilityState.value = 'UNAVAILABLE'
+    capabilityMessage.value = '仅管理员可以使用资源接入向导。'
+    return
+  }
+  const getCapabilities = props.api.getResourceOnboardingCapabilities
+  if (!getCapabilities) {
+    capabilityState.value = 'UNAVAILABLE'
+    capabilityMessage.value = '接入能力尚未加载。'
+    return
+  }
+  capabilityState.value = 'LOADING'
+  capabilityMessage.value = ''
+  capabilityErrorCode.value = ''
+  try {
+    const next = await getCapabilities()
+    capability.value = next
+    if (!next.available) {
+      capabilityState.value = 'UNAVAILABLE'
+      capabilityErrorCode.value = next.reason_code ?? 'FEATURE_DISABLED'
+      capabilityMessage.value =
+        fixedReasonLabels[next.reason_code ?? 'FEATURE_DISABLED'] ??
+        '接入能力暂不可用。'
+    } else {
+      capabilityState.value = 'AVAILABLE'
+    }
+  } catch (error) {
+    capabilityState.value = 'ERROR'
+    capabilityMessage.value = fixedErrorMessage(error, '接入能力读取失败')
+  }
+}
+
+async function loadFormOptions(): Promise<void> {
+  if (wizardMode.value !== 'CREATE') return
+  loadingFormOptions.value = true
+  formOptionsError.value = ''
+  const listVms = props.api.listRegistrationVms
+  const listPools = props.api.listWorkspacePools
+  const listEnvironments = props.api.listRemoteEnvironmentOptions
+  try {
+    const [vmPage, poolItems, environmentPage] = await Promise.all([
+      listVms ? listVms(0) : Promise.reject(new Error('vm source unavailable')),
+      listPools ? listPools({ enabled: true }) : Promise.resolve([]),
+      listEnvironments
+        ? listEnvironments({ limit: 100 })
+        : Promise.resolve({ items: [], total: 0, offset: 0, limit: 100 }),
+    ])
+    if (vmPage.availability !== 'AVAILABLE') {
+      throw new Error('vm source unavailable')
+    }
+    registrationVms.value = vmPage.items
+    availablePools.value = poolItems.filter(
+      (pool) => pool.enabled && pool.compatibility_configured,
+    )
+    availableEnvironments.value = environmentPage.items
+    if (!form.poolId) form.poolId = availablePools.value[0]?.id ?? ''
+  } catch {
+    formOptionsError.value =
+      '无法读取受控虚拟机或归属选项，请重试；未观察到不代表资源已删除。'
+  } finally {
+    loadingFormOptions.value = false
+  }
+}
+
+async function loadCompletedOperations(): Promise<void> {
+  const listOperations = props.api.listResourceOnboardingOperations
+  if (!listOperations || !isAdmin.value) return
+  try {
+    const page = await listOperations({ limit: 100 })
+    completedOperations.value = page.items
+  } catch {
+    completedOperations.value = []
+  }
+}
+
+function advanceToReview(): void {
+  if (!validateForm()) return
+  wizardStep.value = 'REVIEW'
+  clearFormErrors()
+}
+
+function backToForm(): void {
+  if (submitting.value) return
+  wizardStep.value = 'FORM'
+  formError.value = ''
+}
+
+function isUnknownSubmitError(error: unknown): boolean {
+  return (
+    !(error instanceof ApiError) || [408, 502, 503, 504].includes(error.status)
+  )
+}
+
+function rememberCompletedOperation(next: ResourceOnboardingOperation): void {
+  if (next.status !== 'COMPLETED') return
+  completedOperations.value = [
+    next,
+    ...completedOperations.value.filter((item) => item.id !== next.id),
+  ]
+}
+
+function schedulePoll(next: ResourceOnboardingOperation): void {
+  clearPoll()
+  if (
+    !props.api.getResourceOnboardingOperation ||
+    terminalStatuses.has(next.status) ||
+    next.status === 'NEEDS_ATTENTION'
+  ) {
+    if (next.status === 'COMPLETED') {
+      rememberCompletedOperation(next)
+      emit('completed', next)
+    }
+    return
+  }
+  polling.value = true
+  pollTimer = setTimeout(() => {
+    void refreshOperation()
+  }, 1500)
+}
+
+async function refreshOperation(): Promise<void> {
+  const current = operation.value
+  const getOperation = props.api.getResourceOnboardingOperation
+  if (!current || !getOperation) return
+  try {
+    const next = await getOperation(current.id)
+    operation.value = next
+    operationError.value = ''
+    if (next.status === 'COMPLETED') {
+      rememberCompletedOperation(next)
+      emit('completed', next)
+    }
+    schedulePoll(next)
+  } catch (error) {
+    polling.value = false
+    operationError.value = fixedErrorMessage(error, '操作状态暂时无法确认')
+  }
+}
+
+async function submitOperation(): Promise<void> {
+  if (submitting.value) return
+  if (operation.value?.status === 'NEEDS_ATTENTION') {
+    await confirmOperation()
+    return
+  }
+  if (operation.value && !operationCanResendCredentials.value) return
+  if (!operation.value && !validateForm()) return
+  const createOperation = props.api.createResourceOnboardingOperation
+  if (!createOperation) {
+    operationError.value = '接入接口尚未加载（ONBOARDING_ENDPOINT_NOT_FOUND）。'
+    return
+  }
+  submitting.value = true
+  operationError.value = ''
+  try {
+    const result = await createOperation(currentPayload())
+    operation.value = result
+    unknownSubmitAvailable.value = false
+    wizardStep.value = 'RESULT'
+    if (result.credentials_received) clearCredentialFields()
+    rememberCompletedOperation(result)
+    schedulePoll(result)
+  } catch (error) {
+    operationError.value = fixedErrorMessage(error)
+    if (isUnknownSubmitError(error)) {
+      unknownSubmitAvailable.value = true
+      wizardStep.value = 'RESULT'
+    } else {
+      formError.value = operationError.value
+    }
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function confirmOperation(): Promise<void> {
+  const current = operation.value
+  const confirm = props.api.confirmResourceOnboardingOperation
+  if (!current || !confirm || submitting.value) return
+  submitting.value = true
+  operationError.value = ''
+  try {
+    const next = await confirm(current.id)
+    operation.value = next
+    if (next.status === 'COMPLETED') {
+      rememberCompletedOperation(next)
+      emit('completed', next)
+    }
+    schedulePoll(next)
+  } catch (error) {
+    operationError.value = fixedErrorMessage(error, '原操作暂时无法确认')
+  } finally {
+    submitting.value = false
+  }
+}
+
+onMounted(() => {
+  void loadCapabilities()
+  void loadCompletedOperations()
+})
+
+onBeforeUnmount(() => {
+  clearPoll()
+  clearCredentialFields()
+})
+</script>
+
+<template>
+  <div
+    v-if="isAdmin"
+    class="onboarding-entry"
+    data-testid="resource-onboarding-entry"
+  >
+    <button
+      class="primary-button"
+      type="button"
+      data-testid="open-resource-onboarding"
+      :disabled="!capabilityReady || !supportsCreate"
+      @click="openCreateWizard"
+    >
+      准备新 RDP 连接并登记
+    </button>
+    <button
+      v-if="supportsUpdate && eligibleInstances.length"
+      class="secondary-button"
+      type="button"
+      data-testid="open-credential-update"
+      :disabled="!capabilityReady"
+      @click="openUpdateWizard(eligibleInstances[0])"
+    >
+      更正接入凭据（{{ eligibleInstances.length }}）
+    </button>
+    <span
+      v-if="capabilityState === 'LOADING'"
+      class="onboarding-capability-note"
+      role="status"
+    >
+      正在读取接入能力…
+    </span>
+    <span
+      v-else-if="capabilityReady && capability?.certificate_policy === 'STRICT'"
+      class="onboarding-capability-note"
+      data-testid="resource-onboarding-certificate-policy"
+      role="status"
+    >
+      新连接使用严格证书校验；页面不提供跳过证书或 NLA 的选项。
+    </span>
+    <span
+      v-else-if="capabilityState !== 'AVAILABLE' || !supportsCreate"
+      class="onboarding-capability-note"
+      data-testid="resource-onboarding-unavailable"
+      role="status"
+    >
+      {{ capabilityMessage || '接入能力暂不可用。' }}
+      <code v-if="capabilityErrorCode">{{ capabilityErrorCode }}</code>
+    </span>
+  </div>
+
+  <div
+    v-if="wizardOpen"
+    class="modal-backdrop"
+    role="presentation"
+    data-testid="resource-onboarding-backdrop"
+  >
+    <section
+      ref="dialog"
+      class="modal-card onboarding-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="resource-onboarding-title"
+    >
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">管理员资源接入</p>
+          <h2 id="resource-onboarding-title">
+            {{
+              wizardMode === 'CREATE' ? '准备新 RDP 连接并登记' : '更正接入凭据'
+            }}
+          </h2>
+        </div>
+        <button
+          class="icon-button"
+          type="button"
+          aria-label="关闭"
+          :disabled="submitting"
+          @click="closeWizard"
+        >
+          ×
+        </button>
+      </div>
+
+      <ol class="onboarding-progress" aria-label="接入向导步骤">
+        <li :class="{ active: wizardStep === 'FORM' }">1. 填写业务字段</li>
+        <li :class="{ active: wizardStep === 'REVIEW' }">2. 审阅</li>
+        <li :class="{ active: wizardStep === 'RESULT' }">3. 查看操作状态</li>
+      </ol>
+
+      <form
+        v-if="wizardStep === 'FORM'"
+        class="onboarding-form"
+        @submit.prevent="advanceToReview"
+      >
+        <template v-if="wizardMode === 'CREATE'">
+          <label for="onboarding-vm"
+            >来源虚拟机
+            <select
+              id="onboarding-vm"
+              v-model="form.vmMarker"
+              data-testid="onboarding-vm"
+              :disabled="loadingFormOptions"
+            >
+              <option value="">请选择受控来源中的虚拟机</option>
+              <option
+                v-for="vm in registrationVms"
+                :key="vm.selection_marker"
+                :value="vm.selection_marker"
+              >
+                {{ vm.name }} · {{ vm.node }} / {{ vm.vm_id }} · {{ vm.status }}
+              </option>
+            </select>
+            <span v-if="fieldErrors.vmMarker" class="field-error">{{
+              fieldErrors.vmMarker
+            }}</span>
+          </label>
+          <button
+            class="secondary-button compact-button"
+            type="button"
+            :disabled="loadingFormOptions"
+            data-testid="reload-onboarding-options"
+            @click="loadFormOptions"
+          >
+            {{ loadingFormOptions ? '读取中…' : '刷新来源' }}
+          </button>
+          <p v-if="formOptionsError" class="form-error" role="alert">
+            {{ formOptionsError }}
+          </p>
+
+          <label for="onboarding-assignment"
+            >归属类型
+            <select
+              id="onboarding-assignment"
+              v-model="form.assignmentType"
+              data-testid="onboarding-assignment"
+            >
+              <option value="POOL">共享池</option>
+              <option value="DEDICATED">专属环境</option>
+            </select>
+          </label>
+          <label v-if="form.assignmentType === 'POOL'" for="onboarding-pool"
+            >共享池
+            <select
+              id="onboarding-pool"
+              v-model="form.poolId"
+              data-testid="onboarding-pool"
+            >
+              <option value="">请选择共享池</option>
+              <option
+                v-for="pool in availablePools"
+                :key="pool.id"
+                :value="pool.id"
+              >
+                {{ pool.name }}
+              </option>
+            </select>
+            <span v-if="!availablePools.length" class="muted"
+              >当前没有已启用的共享池可供选择。</span
+            >
+            <span v-if="fieldErrors.poolId" class="field-error">{{
+              fieldErrors.poolId
+            }}</span>
+          </label>
+          <label v-else for="onboarding-environment"
+            >专属环境
+            <select
+              id="onboarding-environment"
+              v-model="form.dedicatedEnvironmentId"
+              data-testid="onboarding-environment"
+            >
+              <option value="">请选择专属环境</option>
+              <option
+                v-for="environment in availableEnvironments"
+                :key="environment.id"
+                :value="environment.id"
+              >
+                {{ environment.name }}
+              </option>
+            </select>
+            <span v-if="!availableEnvironments.length" class="muted"
+              >当前没有可用的专属环境选项。</span
+            >
+            <span
+              v-if="fieldErrors.dedicatedEnvironmentId"
+              class="field-error"
+              >{{ fieldErrors.dedicatedEnvironmentId }}</span
+            >
+          </label>
+
+          <label for="onboarding-hostname"
+            >主机地址
+            <input
+              id="onboarding-hostname"
+              v-model="form.hostname"
+              data-testid="onboarding-hostname"
+              autocomplete="off"
+              placeholder="例如 192.0.2.10"
+            />
+            <span v-if="fieldErrors.hostname" class="field-error">{{
+              fieldErrors.hostname
+            }}</span>
+          </label>
+          <label for="onboarding-port"
+            >端口
+            <input
+              id="onboarding-port"
+              v-model="form.port"
+              data-testid="onboarding-port"
+              inputmode="numeric"
+              autocomplete="off"
+            />
+            <span v-if="fieldErrors.port" class="field-error">{{
+              fieldErrors.port
+            }}</span>
+          </label>
+          <label for="onboarding-username"
+            >Windows 用户名
+            <input
+              id="onboarding-username"
+              v-model="form.username"
+              data-testid="onboarding-username"
+              autocomplete="username"
+            />
+            <span v-if="fieldErrors.username" class="field-error">{{
+              fieldErrors.username
+            }}</span>
+          </label>
+          <label for="onboarding-password"
+            >Windows 密码
+            <input
+              id="onboarding-password"
+              v-model="form.password"
+              data-testid="onboarding-password"
+              type="password"
+              autocomplete="new-password"
+            />
+            <span v-if="fieldErrors.password" class="field-error">{{
+              fieldErrors.password
+            }}</span>
+          </label>
+          <label for="onboarding-domain"
+            >域（可选）
+            <input
+              id="onboarding-domain"
+              v-model="form.domain"
+              data-testid="onboarding-domain"
+              autocomplete="off"
+            />
+            <span v-if="fieldErrors.domain" class="field-error">{{
+              fieldErrors.domain
+            }}</span>
+          </label>
+        </template>
+
+        <template v-else>
+          <label for="onboarding-instance"
+            >向导实例
+            <select
+              id="onboarding-instance"
+              v-model="selectedInstanceId"
+              data-testid="onboarding-instance"
+              @change="selectUpdateInstance(selectedInstanceId)"
+            >
+              <option
+                v-for="candidate in eligibleInstances"
+                :key="candidate.id"
+                :value="candidate.id"
+              >
+                {{ candidate.vm_name }} · {{ candidate.proxmox_node }} /
+                {{ candidate.proxmox_vm_id }}
+              </option>
+            </select>
+            <span class="muted"
+              >仅允许更正本向导产生、仍处于维护且无活动事实的实例；提交时服务端会再次核对。</span
+            >
+            <span v-if="fieldErrors.instanceId" class="field-error">{{
+              fieldErrors.instanceId
+            }}</span>
+          </label>
+          <p class="notice">
+            VM、CID、主机地址、端口、归属、NLA 和证书政策保持不变；不会自动尝试
+            RDP 登录。
+          </p>
+          <label for="onboarding-update-password"
+            >新 Windows 密码
+            <input
+              id="onboarding-update-password"
+              v-model="form.password"
+              data-testid="onboarding-update-password"
+              type="password"
+              autocomplete="new-password"
+            />
+            <span v-if="fieldErrors.password" class="field-error">{{
+              fieldErrors.password
+            }}</span>
+          </label>
+          <label for="onboarding-username-action"
+            >用户名
+            <select
+              id="onboarding-username-action"
+              v-model="form.usernameAction"
+              data-testid="onboarding-username-action"
+            >
+              <option value="KEEP">保持原用户名</option>
+              <option value="SET">更改用户名</option>
+            </select>
+          </label>
+          <label
+            v-if="form.usernameAction === 'SET'"
+            for="onboarding-username-value"
+            >新用户名
+            <input
+              id="onboarding-username-value"
+              v-model="form.usernameValue"
+              data-testid="onboarding-username-value"
+              autocomplete="username"
+            />
+            <span v-if="fieldErrors.usernameValue" class="field-error">{{
+              fieldErrors.usernameValue
+            }}</span>
+          </label>
+          <label for="onboarding-domain-action"
+            >域信息
+            <select
+              id="onboarding-domain-action"
+              v-model="form.domainAction"
+              data-testid="onboarding-domain-action"
+            >
+              <option value="KEEP">保持原域信息</option>
+              <option value="SET">更改域信息</option>
+              <option value="CLEAR">明确清空域信息</option>
+            </select>
+          </label>
+          <label
+            v-if="form.domainAction === 'SET'"
+            for="onboarding-domain-value"
+            >新域信息
+            <input
+              id="onboarding-domain-value"
+              v-model="form.domainValue"
+              data-testid="onboarding-domain-value"
+              autocomplete="off"
+            />
+            <span v-if="fieldErrors.domainValue" class="field-error">{{
+              fieldErrors.domainValue
+            }}</span>
+          </label>
+        </template>
+
+        <p class="muted onboarding-security-note">
+          密码只在本页内存中使用；接受后立即清除，不写入 URL、localStorage 或
+          sessionStorage。配置完成不等于 Windows 登录验证。
+        </p>
+        <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
+        <div class="form-actions">
+          <button class="secondary-button" type="button" @click="closeWizard">
+            取消
+          </button>
+          <button
+            class="primary-button"
+            type="submit"
+            data-testid="review-onboarding"
+          >
+            审阅并继续
+          </button>
+        </div>
+      </form>
+
+      <section
+        v-else-if="wizardStep === 'REVIEW'"
+        class="onboarding-review"
+        data-testid="onboarding-review"
+      >
+        <p class="muted">
+          请确认以下业务字段。点击提交后后台只会创建一个受控操作，不能在此页面编辑内部
+          CID、目录或命令。
+        </p>
+        <dl class="data-list">
+          <div v-if="wizardMode === 'CREATE'">
+            <dt>来源虚拟机</dt>
+            <dd>
+              {{ selectedVm?.name }} · {{ selectedVm?.node }} /
+              {{ selectedVm?.vm_id }}
+            </dd>
+          </div>
+          <div v-else>
+            <dt>目标实例</dt>
+            <dd>
+              {{ selectedInstance?.vm_name }} ·
+              {{ selectedInstance?.proxmox_node }} /
+              {{ selectedInstance?.proxmox_vm_id }}
+            </dd>
+          </div>
+          <div>
+            <dt>归属</dt>
+            <dd>{{ selectedAssignmentLabel }}</dd>
+          </div>
+          <template v-if="wizardMode === 'CREATE'">
+            <div>
+              <dt>主机地址</dt>
+              <dd>{{ form.hostname.trim() }}</dd>
+            </div>
+            <div>
+              <dt>端口</dt>
+              <dd>{{ form.port }}</dd>
+            </div>
+            <div>
+              <dt>用户名</dt>
+              <dd>{{ form.username.trim() }}</dd>
+            </div>
+            <div>
+              <dt>域</dt>
+              <dd>{{ form.domain.trim() || '未填写' }}</dd>
+            </div>
+          </template>
+          <template v-else>
+            <div>
+              <dt>用户名</dt>
+              <dd>
+                {{
+                  form.usernameAction === 'KEEP'
+                    ? '保持原用户名'
+                    : form.usernameValue.trim()
+                }}
+              </dd>
+            </div>
+            <div>
+              <dt>域</dt>
+              <dd>
+                {{
+                  form.domainAction === 'KEEP'
+                    ? '保持原域信息'
+                    : form.domainAction === 'CLEAR'
+                      ? '明确清空'
+                      : form.domainValue.trim()
+                }}
+              </dd>
+            </div>
+          </template>
+          <div>
+            <dt>密码</dt>
+            <dd>已填写（不会显示）</dd>
+          </div>
+        </dl>
+        <p class="notice">
+          提交后后台会按状态推进；当前会话繁忙时显示等待，不会强制断开或自动试探密码。
+        </p>
+        <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="submitting"
+            @click="backToForm"
+          >
+            返回修改
+          </button>
+          <button
+            class="primary-button"
+            type="button"
+            data-testid="submit-onboarding"
+            :disabled="submitting"
+            @click="submitOperation"
+          >
+            {{ submitting ? '提交中…' : '确认并提交一次' }}
+          </button>
+        </div>
+      </section>
+
+      <section v-else class="onboarding-result" data-testid="onboarding-result">
+        <div v-if="operation" class="onboarding-operation-status">
+          <p class="eyebrow">操作状态</p>
+          <h3>{{ currentStatusLabel }}</h3>
+          <p class="muted">
+            阶段：{{ stageLabels[operation.stage] ?? operation.stage }}
+          </p>
+          <p v-if="operation.reason_code !== 'NONE'" class="notice">
+            {{ codeLabel(operation.reason_code) }}
+            <code>{{ operation.reason_code }}</code>
+          </p>
+          <dl class="data-list">
+            <div>
+              <dt>操作 ID</dt>
+              <dd>{{ operation.id }}</dd>
+            </div>
+            <div>
+              <dt>凭据接收</dt>
+              <dd>
+                {{
+                  operation.credentials_received
+                    ? '已接收并清除页面输入'
+                    : '尚未确认接收'
+                }}
+              </dd>
+            </div>
+            <div v-if="operation.result_instance_id">
+              <dt>登记实例</dt>
+              <dd>{{ operation.result_instance_id }}</dd>
+            </div>
+          </dl>
+          <p v-if="operation.status === 'WAITING_FOR_IDLE'" class="notice">
+            当前有活动会话，后台会等待空闲后继续；不会强制断开。
+          </p>
+          <p
+            v-else-if="
+              operation.status === 'APPLYING' ||
+              operation.status === 'REGISTERING'
+            "
+            class="notice"
+          >
+            后台正在处理，页面只读取原操作状态。
+          </p>
+          <p v-else-if="operation.status === 'NEEDS_ATTENTION'" class="notice">
+            效果暂时无法确认。只能确认原操作，页面不会重新发布或盲目显示成功。
+          </p>
+          <p v-if="operationError" class="form-error" role="alert">
+            {{ operationError }}
+          </p>
+          <div class="form-actions">
+            <button
+              v-if="operationCanConfirm"
+              class="primary-button"
+              type="button"
+              data-testid="confirm-onboarding"
+              :disabled="submitting"
+              @click="confirmOperation"
+            >
+              {{ submitting ? '确认中…' : '确认原操作状态' }}
+            </button>
+            <button
+              v-else-if="operationCanResendCredentials"
+              class="primary-button"
+              type="button"
+              data-testid="resend-onboarding"
+              :disabled="submitting"
+              @click="submitOperation"
+            >
+              {{ submitting ? '重送中…' : '使用相同操作键重送凭据' }}
+            </button>
+            <button
+              v-if="
+                operationIsTerminal || operation.status === 'NEEDS_ATTENTION'
+              "
+              class="secondary-button"
+              type="button"
+              data-testid="close-onboarding-result"
+              @click="closeWizard"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+        <div v-else class="onboarding-operation-status">
+          <p class="form-error" role="alert">
+            {{ operationError || '操作尚未返回状态。' }}
+          </p>
+          <p v-if="unknownSubmitAvailable" class="muted">
+            网络结果未知时保留原操作键；重试只会重送同一操作，不会创建第二个
+            CID。
+          </p>
+          <div v-if="unknownSubmitAvailable" class="form-actions">
+            <button
+              class="primary-button"
+              type="button"
+              data-testid="retry-onboarding"
+              :disabled="submitting"
+              @click="submitOperation"
+            >
+              {{ submitting ? '重试中…' : '使用相同操作键重试' }}
+            </button>
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="submitting"
+              @click="closeWizard"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+        <p v-if="!operation && operationError" class="muted">
+          网络结果未知时请保持当前操作键；不要新建第二个操作。
+        </p>
+      </section>
+    </section>
+  </div>
+</template>

@@ -1,0 +1,2518 @@
+"""Bounded FE-013D host onboarding service.
+
+This module is deliberately small at the trust boundary.  The API process can
+only submit credentials for an existing operation through a private Unix
+socket.  A root-owned job store records the accepted input, and one worker
+advances the operation through a typed adapter.  The adapter is the only place
+that knows how to call the existing catalog/configuration consumers.
+
+The module has no database or web dependencies.  The API side owns operation
+metadata and authorization; the host never trusts a role string from a socket
+request.  The shared wire names are loaded from ``onboarding_contract.py`` so
+the source checkout and the packaged runtime use the same protocol.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+from .core import ReleaseError, canonical_bytes, sha256
+
+
+def _load_contract():
+    """Load the exact shared contract in source and packaged layouts."""
+
+    try:
+        from . import onboarding_contract as contract  # type: ignore
+
+        return contract
+    except ImportError:
+        pass
+    try:
+        from app import onboarding_contract as contract  # type: ignore
+
+        return contract
+    except ImportError:
+        pass
+    source = Path(__file__).resolve().parents[2] / "backend" / "app" / "onboarding_contract.py"
+    if not source.is_file():
+        raise ImportError("shared FE-013D onboarding contract is unavailable")
+    spec = importlib.util.spec_from_file_location("_remote_ops_onboarding_contract", source)
+    if spec is None or spec.loader is None:
+        raise ImportError("shared FE-013D onboarding contract cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_CONTRACT = _load_contract()
+PROTOCOL_VERSION = _CONTRACT.PROTOCOL_VERSION
+MAX_REQUEST_BYTES = _CONTRACT.MAX_REQUEST_BYTES
+RPC_TIMEOUT_SECONDS = _CONTRACT.RPC_TIMEOUT_SECONDS
+RPC_ACTIONS = _CONTRACT.RPC_ACTIONS
+DOMAIN_CLI_COMMAND = _CONTRACT.DOMAIN_CLI_COMMAND
+DOMAIN_CLI_ACTIONS = _CONTRACT.DOMAIN_CLI_ACTIONS
+OnboardingMode = _CONTRACT.OnboardingMode
+OnboardingStatus = _CONTRACT.OnboardingStatus
+OnboardingStage = _CONTRACT.OnboardingStage
+PUBLIC_STATUSES = _CONTRACT.PUBLIC_STATUSES
+TERMINAL_STATUSES = _CONTRACT.TERMINAL_STATUSES
+REASON_CODES = _CONTRACT.REASON_CODES
+RPC_REQUEST_FIELDS = _CONTRACT.RPC_REQUEST_FIELDS
+CREATE_CREDENTIAL_FIELDS = _CONTRACT.CREATE_CREDENTIAL_FIELDS
+UPDATE_CREDENTIAL_FIELDS = _CONTRACT.UPDATE_CREDENTIAL_FIELDS
+USERNAME_ACTIONS = _CONTRACT.USERNAME_ACTIONS
+DOMAIN_ACTIONS = _CONTRACT.DOMAIN_ACTIONS
+
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,255}\Z")
+_SAFE_NODE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_NO_SECRET_KEYS = frozenset(
+    {
+        "password",
+        "credential_hmac",
+        "hmac_sha256",
+        "raw",
+        "stdout",
+        "stderr",
+        "secret",
+        "token",
+    }
+)
+
+
+def _journal_safe(value: Any, *, key: str = "") -> Any:
+    """Make a bounded, non-secret journal projection.
+
+    CLI helpers attach captured streams under private underscore keys.  They
+    are written only to the root-private raw files, never into JSON journal
+    records.  Nested mappings are handled as well so a future adapter cannot
+    accidentally serialize a password-shaped field.
+    """
+
+    if key.startswith("_") or key.lower() in _NO_SECRET_KEYS:
+        return None
+    if isinstance(value, bytes):
+        return {"bytes": len(value), "sha256": sha256(value)}
+    if isinstance(value, Mapping):
+        return {
+            str(k): item
+            for k, raw in value.items()
+            if not str(k).startswith("_") and str(k).lower() not in _NO_SECRET_KEYS
+            for item in [_journal_safe(raw, key=str(k))]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_journal_safe(item, key=key) for item in value]
+    if isinstance(value, (str, int, bool, type(None), float)):
+        return value
+    return str(value)
+
+
+class OnboardingProtocolError(ReleaseError):
+    """A fixed, public protocol failure without echoed input."""
+
+
+class OnboardingSecurityError(ReleaseError):
+    """A fixed, private host identity or filesystem failure."""
+
+
+class OnboardingEffectUnknown(ReleaseError):
+    """An external effect was issued but cannot be proven from journal facts."""
+
+
+def _error(code: str) -> ReleaseError:
+    return ReleaseError(code)
+
+
+def _canonical_uuid(value: Any, *, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str) or not _UUID_RE.fullmatch(value):
+        raise _error("PROTOCOL_INVALID")
+    try:
+        if str(uuid.UUID(value)) != value:
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise _error("PROTOCOL_INVALID") from None
+    return value
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
+def parse_json_frame(raw: bytes) -> dict[str, Any]:
+    """Parse one bounded newline-delimited JSON request/response frame."""
+
+    if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
+        raise _error("PROTOCOL_INVALID")
+    body = raw[:-1]
+    try:
+        value = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_strict_object_pairs,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError()),
+        )
+    except (UnicodeError, ValueError, TypeError):
+        raise _error("PROTOCOL_INVALID") from None
+    if not isinstance(value, dict):
+        raise _error("PROTOCOL_INVALID")
+    return value
+
+
+def encode_json_frame(value: Mapping[str, Any]) -> bytes:
+    try:
+        raw = json.dumps(
+            dict(value),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8") + b"\n"
+    except (TypeError, ValueError):
+        raise _error("PROTOCOL_INVALID") from None
+    if len(raw) > MAX_REQUEST_BYTES:
+        raise _error("PROTOCOL_INVALID")
+    return raw
+
+
+def _read_frame(connection: socket.socket) -> bytes:
+    data = bytearray()
+    while len(data) <= MAX_REQUEST_BYTES:
+        chunk = connection.recv(min(4096, MAX_REQUEST_BYTES + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\n" in chunk:
+            if data[-1:] != b"\n" or data.count(b"\n") != 1:
+                raise _error("PROTOCOL_INVALID")
+            break
+    if len(data) > MAX_REQUEST_BYTES or not data.endswith(b"\n"):
+        raise _error("PROTOCOL_INVALID")
+    return bytes(data)
+
+
+def _send_frame(connection: socket.socket, value: Mapping[str, Any]) -> None:
+    connection.sendall(encode_json_frame(value))
+
+
+def _safe_string(value: Any, *, name: str, maximum: int, required: bool = True) -> str:
+    if not isinstance(value, str) or len(value) > maximum or "\x00" in value or "\r" in value or "\n" in value:
+        raise _error("INVALID_INPUT")
+    if required and not value:
+        raise _error("INVALID_INPUT")
+    return value
+
+
+def validate_credentials(value: Any) -> dict[str, Any]:
+    """Validate CREATE or CREDENTIAL_UPDATE input without deciding its mode.
+
+    The mode is returned by the trusted API domain CLI.  The socket therefore
+    accepts only one of the two frozen credential shapes and never accepts a
+    target, actor, path, command, or role field.
+    """
+
+    if not isinstance(value, dict):
+        raise _error("INVALID_INPUT")
+    keys = set(value)
+    is_create = keys == set(CREATE_CREDENTIAL_FIELDS)
+    is_update = "username_action" in keys or "domain_action" in keys
+    if is_create == is_update:
+        raise _error("INVALID_INPUT")
+    result: dict[str, Any] = {}
+    if is_create:
+        result["hostname"] = _safe_string(value.get("hostname"), name="hostname", maximum=255)
+        port = value.get("port")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise _error("INVALID_INPUT")
+        result["port"] = port
+        result["username"] = _safe_string(value.get("username"), name="username", maximum=255)
+        result["password"] = _safe_string(value.get("password"), name="password", maximum=4096)
+        domain = value.get("domain")
+        if domain is not None:
+            domain = _safe_string(domain, name="domain", maximum=255, required=False)
+        result["domain"] = domain or None
+        return result
+    required = {"password", "username_action", "domain_action"}
+    if not required <= keys or not keys <= set(UPDATE_CREDENTIAL_FIELDS):
+        raise _error("INVALID_INPUT")
+    result["password"] = _safe_string(value.get("password"), name="password", maximum=4096)
+    username_action = value.get("username_action")
+    domain_action = value.get("domain_action")
+    if username_action not in USERNAME_ACTIONS or domain_action not in DOMAIN_ACTIONS:
+        raise _error("INVALID_INPUT")
+    result["username_action"] = username_action
+    result["domain_action"] = domain_action
+    if username_action == "SET":
+        result["username"] = _safe_string(value.get("username"), name="username", maximum=255)
+    elif "username" in keys:
+        raise _error("INVALID_INPUT")
+    if domain_action == "SET":
+        result["domain"] = _safe_string(value.get("domain"), name="domain", maximum=255)
+    elif domain_action == "CLEAR":
+        if "domain" in keys and value.get("domain") not in (None, ""):
+            raise _error("INVALID_INPUT")
+        result["domain"] = None
+    elif "domain" in keys:
+        raise _error("INVALID_INPUT")
+    return result
+
+
+def _public_credentials_shape(value: Mapping[str, Any]) -> str:
+    keys = set(value)
+    if keys == set(CREATE_CREDENTIAL_FIELDS):
+        return "CREATE"
+    if {"password", "username_action", "domain_action"} <= keys:
+        return "CREDENTIAL_UPDATE"
+    return "INVALID"
+
+
+def _public_projection(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only fixed non-secret result fields."""
+
+    allowed = {
+        "version",
+        "ok",
+        "action",
+        "operation_id",
+        "status",
+        "stage",
+        "reason_code",
+        "sequence",
+        "credentials_received",
+        "backend_reachable",
+        "accepted",
+        "generation",
+        "result_instance_id",
+        "retry_of",
+    }
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        if key not in allowed or isinstance(item, (str, int, bool, type(None))):
+            if key in allowed:
+                result[key] = item
+    return result
+
+
+@dataclass(frozen=True)
+class PeerCredentials:
+    pid: int
+    uid: int
+    gid: int
+
+
+@dataclass(frozen=True)
+class ApiContainerIdentity:
+    """Stable identity of the unique API container process on the host."""
+
+    pid: int
+    uid: int
+    gid: int | None = None
+    pid_starttime: str | None = None
+    pid_namespace: str | None = None
+    cgroup_sha256: str | None = None
+    container_id: str | None = None
+
+
+def read_socket_peer(connection: socket.socket) -> PeerCredentials:
+    if os.name != "posix" or not hasattr(socket, "SO_PEERCRED"):
+        raise OnboardingSecurityError("PEER_FORBIDDEN")
+    try:
+        raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", raw)
+    except (OSError, struct.error):
+        raise OnboardingSecurityError("PEER_FORBIDDEN") from None
+    if pid <= 0 or uid < 0 or gid < 0:
+        raise OnboardingSecurityError("PEER_FORBIDDEN")
+    return PeerCredentials(pid=pid, uid=uid, gid=gid)
+
+
+def _proc_starttime(pid: int) -> str:
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    tail = raw.rsplit(")", 1)[1].split()
+    if len(tail) <= 19:
+        raise ValueError
+    return tail[19]
+
+
+def _proc_uid_gid(pid: int) -> tuple[int, int]:
+    values: dict[str, int] = {}
+    for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
+        if line.startswith(("Uid:", "Gid:")):
+            name, raw = line.split(":", 1)
+            values[name] = int(raw.split()[0])
+    return values["Uid"], values["Gid"]
+
+
+def _proc_identity(pid: int) -> ApiContainerIdentity:
+    uid, gid = _proc_uid_gid(pid)
+    namespace = os.readlink(f"/proc/{pid}/ns/pid")
+    cgroup = Path(f"/proc/{pid}/cgroup").read_bytes()
+    return ApiContainerIdentity(
+        pid=pid,
+        uid=uid,
+        gid=gid,
+        pid_starttime=_proc_starttime(pid),
+        pid_namespace=namespace,
+        cgroup_sha256=hashlib.sha256(cgroup).hexdigest(),
+    )
+
+
+class PeerIdentityVerifier(Protocol):
+    def verify(self, peer: PeerCredentials) -> None: ...
+
+
+class ProcPeerIdentityVerifier:
+    """Bind SO_PEERCRED to a fresh, unique API container identity.
+
+    ``identity_provider`` must resolve the currently unique API container
+    through the trusted runtime (normally Docker inspect).  The request never
+    supplies or overrides this identity.
+    """
+
+    def __init__(self, identity_provider: Callable[[], ApiContainerIdentity]):
+        self.identity_provider = identity_provider
+
+    def verify(self, peer: PeerCredentials) -> None:
+        try:
+            expected = self.identity_provider()
+            observed = _proc_identity(peer.pid)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE") from None
+        if (
+            peer.pid != expected.pid
+            or peer.uid != expected.uid
+            or expected.gid is not None and peer.gid != expected.gid
+            or observed.uid != expected.uid
+            or expected.gid is not None and observed.gid != expected.gid
+            or expected.pid_starttime is None
+            or observed.pid_starttime != expected.pid_starttime
+            or expected.pid_namespace is None
+            or observed.pid_namespace != expected.pid_namespace
+            or expected.cgroup_sha256 is None
+            or observed.cgroup_sha256 != expected.cgroup_sha256
+        ):
+            raise OnboardingSecurityError("PEER_FORBIDDEN")
+
+
+class DockerApiIdentityProvider:
+    """Read the unique API container identity without accepting commands."""
+
+    def __init__(self, *, project: str, working_dir: Path, expected_uid: int, expected_gid: int | None = None, expected_source_commit: str | None = None, docker: str = "docker"):
+        self.project = project
+        self.working_dir = Path(working_dir)
+        self.expected_uid = expected_uid
+        self.expected_gid = expected_gid
+        self.expected_source_commit = expected_source_commit
+        self.docker = docker
+
+    def _run(self, args: Sequence[str]) -> bytes:
+        try:
+            completed = subprocess.run(
+                [self.docker, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=RPC_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE") from None
+        if completed.returncode != 0 or len(completed.stdout) > 512 * 1024:
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        return completed.stdout
+
+    def __call__(self) -> ApiContainerIdentity:
+        raw = self._run(
+            [
+                "ps",
+                "-q",
+                "--no-trunc",
+                "--filter",
+                f"label=com.docker.compose.project={self.project}",
+                "--filter",
+                "label=com.docker.compose.service=api",
+            ]
+        )
+        ids = raw.decode("ascii").split()
+        if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", ids[0]):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        try:
+            rows = json.loads(self._run(["inspect", ids[0]]).decode("utf-8"))
+            row = rows[0]
+            labels = row["Config"]["Labels"]
+            if (
+                row["Id"] != ids[0]
+                or row["State"]["Running"] is not True
+                or labels.get("com.docker.compose.project") != self.project
+                or labels.get("com.docker.compose.service") != "api"
+                or labels.get("com.docker.compose.project.working_dir") != str(self.working_dir)
+                or self.expected_source_commit is not None
+                and labels.get("org.opencontainers.image.revision") != self.expected_source_commit
+                or not isinstance(row["State"]["Pid"], int)
+                or row["State"]["Pid"] <= 0
+            ):
+                raise ValueError
+            observed = _proc_identity(row["State"]["Pid"])
+            if observed.uid != self.expected_uid or (
+                self.expected_gid is not None and observed.gid != self.expected_gid
+            ):
+                raise ValueError
+            return ApiContainerIdentity(
+                pid=observed.pid,
+                uid=observed.uid,
+                gid=observed.gid,
+                pid_starttime=observed.pid_starttime,
+                pid_namespace=observed.pid_namespace,
+                cgroup_sha256=observed.cgroup_sha256,
+                container_id=ids[0],
+            )
+        except (OSError, UnicodeError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE") from None
+
+
+@dataclass(frozen=True)
+class AdapterResult:
+    status: str
+    stage: str
+    reason_code: str = "NONE"
+    fields: Mapping[str, Any] = field(default_factory=dict)
+    clear_credentials: bool = False
+    retry_after_seconds: float | None = None
+
+
+class OnboardingAdapter(Protocol):
+    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> None: ...
+
+    def execute(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: "ExecutionContext") -> AdapterResult: ...
+
+    def confirm(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: "ExecutionContext") -> AdapterResult: ...
+
+
+class JobStore:
+    """Root-private durable job and HMAC store."""
+
+    def __init__(self, root: Path, *, hmac_key_path: Path | None = None, require_root: bool = True):
+        self.root = Path(root)
+        self.hmac_key_path = Path(hmac_key_path or self.root / "hmac.key")
+        self.worker_lock_path = self.root / "worker.lock"
+        self._worker_lock_fd: int | None = None
+        self.require_root = require_root
+        self.service_boot_id = self._read_service_boot_id()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self.root.chmod(0o700)
+        except OSError:
+            if require_root:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        self._secure_directory(self.root)
+        self._key = self._load_or_create_key()
+        self._lock = threading.RLock()
+
+    def acquire_worker_lock(self) -> None:
+        if os.name != "posix":
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        if self._worker_lock_fd is not None:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        try:
+            import fcntl
+
+            fd = os.open(
+                self.worker_lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            info = self.worker_lock_path.lstat()
+            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+                os.close(fd)
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+            self._worker_lock_fd = fd
+        except OSError:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+
+    def release_worker_lock(self) -> None:
+        fd, self._worker_lock_fd = self._worker_lock_fd, None
+        if fd is None:
+            return
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except (ImportError, OSError):
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_service_boot_id() -> str:
+        if os.name == "posix":
+            try:
+                value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+                if _UUID_RE.fullmatch(value):
+                    return value
+            except (OSError, UnicodeError):
+                pass
+        return uuid.uuid4().hex
+
+    def _secure_directory(self, path: Path) -> None:
+        try:
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            if path.is_symlink() or not path.is_dir() or os.name == "posix" and mode != 0o700:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            if os.name == "posix":
+                if self.require_root and os.geteuid() != 0:
+                    raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+                if self.require_root and path.lstat().st_uid != 0:
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        except OSError:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+
+    def _load_or_create_key(self) -> bytes:
+        parent = self.hmac_key_path.parent
+        self._secure_directory(parent)
+        try:
+            if self.hmac_key_path.is_symlink() or not self.hmac_key_path.is_file():
+                if self.hmac_key_path.exists():
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                fd = os.open(self.hmac_key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                try:
+                    os.write(fd, secrets.token_bytes(32))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            item = self.hmac_key_path.lstat()
+            if os.name == "posix" and (stat.S_IMODE(item.st_mode) != 0o600 or (self.require_root and item.st_uid != 0)):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            key = self.hmac_key_path.read_bytes()
+            if len(key) != 32:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            return key
+        except FileExistsError:
+            return self._load_or_create_key()
+        except OSError:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+
+    @staticmethod
+    def _atomic_write(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
+        temporary = path.with_name(path.name + f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
+        fd = -1
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+            with os.fdopen(fd, "wb") as stream:
+                fd = -1
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _read_mapping(path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_strict_object_pairs)
+        except (OSError, UnicodeError, ValueError, TypeError):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        if not isinstance(value, dict):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        return value
+
+    def _job_dir(self, operation_id: str) -> Path:
+        return self.root / operation_id
+
+    def _job_json(self, operation_id: str) -> Path:
+        return self._job_dir(operation_id) / "job.json"
+
+    def _credentials_json(self, operation_id: str) -> Path:
+        return self._job_dir(operation_id) / "credentials.json"
+
+    def _hmac(self, credentials: Mapping[str, Any]) -> str:
+        return hmac.new(self._key, canonical_bytes(credentials), hashlib.sha256).hexdigest()
+
+    def create_or_replay(self, operation_id: str, credentials: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        with self._lock:
+            digest = self._hmac(credentials)
+            directory = self._job_dir(operation_id)
+            if directory.exists():
+                job = self.load_job(operation_id)
+                if not hmac.compare_digest(str(job.get("credential_hmac", "")), digest):
+                    raise _error("CREDENTIAL_INPUT_CONFLICT")
+                return job, True
+            try:
+                directory.mkdir(mode=0o700)
+                self._secure_directory(directory)
+            except FileExistsError:
+                return self.create_or_replay(operation_id, credentials)
+            now = time.time()
+            job = {
+                "version": 1,
+                "operation_id": operation_id,
+                "status": OnboardingStatus.QUEUED.value,
+                "stage": OnboardingStage.ACCEPTED.value,
+                "reason_code": "NONE",
+                "sequence": 0,
+                "credentials_received": True,
+                "credential_hmac": digest,
+                "created_at": now,
+                "updated_at": now,
+                "boot_id": self.service_boot_id,
+            }
+            self._atomic_write(self._credentials_json(operation_id), canonical_bytes(dict(credentials)))
+            self._atomic_write(self._job_json(operation_id), canonical_bytes(job))
+            self.append_journal(operation_id, {"event": "ACCEPTED", "stage": job["stage"], "status": job["status"]})
+            return job, False
+
+    def existing_replay(self, operation_id: str, credentials: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Return an existing job after HMAC verification without creating one."""
+
+        with self._lock:
+            directory = self._job_dir(operation_id)
+            if not directory.exists():
+                return None
+            if directory.is_symlink() or not directory.is_dir():
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            job = self.load_job(operation_id)
+            digest = self._hmac(credentials)
+            if not hmac.compare_digest(str(job.get("credential_hmac", "")), digest):
+                raise _error("CREDENTIAL_INPUT_CONFLICT")
+            return job
+
+    def load_job(self, operation_id: str) -> dict[str, Any]:
+        with self._lock:
+            path = self._job_json(operation_id)
+            if not path.is_file() or path.is_symlink():
+                raise _error("OPERATION_NOT_FOUND")
+            job = self._read_mapping(path)
+            if job.get("operation_id") != operation_id or job.get("version") != 1:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            job.setdefault("job_dir", str(path.parent))
+            return job
+
+    def load_credentials(self, operation_id: str) -> dict[str, Any]:
+        with self._lock:
+            path = self._credentials_json(operation_id)
+            if not path.is_file() or path.is_symlink() or stat.S_IMODE(path.lstat().st_mode) != 0o600:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            value = self._read_mapping(path)
+            if self._hmac(value) != self.load_job(operation_id).get("credential_hmac"):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            return value
+
+    def update_job(self, operation_id: str, **changes: Any) -> dict[str, Any]:
+        with self._lock:
+            job = self.load_job(operation_id)
+            old_seq = job.get("sequence")
+            if type(old_seq) is not int or old_seq < 0:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            job.update(changes)
+            job["sequence"] = old_seq + 1
+            job["updated_at"] = time.time()
+            self._atomic_write(self._job_json(operation_id), canonical_bytes(job))
+            return job
+
+    def append_journal(self, operation_id: str, event: Mapping[str, Any]) -> None:
+        with self._lock:
+            directory = self._job_dir(operation_id)
+            self._secure_directory(directory)
+            path = directory / "journal.jsonl"
+            item = {
+                "version": 1,
+                "operation_id": operation_id,
+                "recorded_at": time.time(),
+                "pid": os.getpid(),
+                "boot_id": self.service_boot_id,
+                **{
+                    str(key): _journal_safe(value, key=str(key))
+                    for key, value in event.items()
+                    if str(key).lower() not in _NO_SECRET_KEYS and not str(key).startswith("_")
+                },
+            }
+            raw = canonical_bytes(item) + b"\n"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def journal(self, operation_id: str) -> list[dict[str, Any]]:
+        path = self._job_dir(operation_id) / "journal.jsonl"
+        if not path.exists():
+            return []
+        try:
+            rows = [parse_json_frame(line) for line in path.read_bytes().splitlines(keepends=True)]
+        except (OSError, ReleaseError):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        return rows
+
+    def clear_credentials(self, operation_id: str) -> None:
+        with self._lock:
+            path = self._credentials_json(operation_id)
+            if path.exists():
+                if path.is_symlink():
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                path.unlink()
+                self.append_journal(operation_id, {"event": "CREDENTIALS_CLEARED"})
+
+    def existing_jobs(self) -> list[dict[str, Any]]:
+        result = []
+        for path in sorted(self.root.iterdir(), key=lambda item: item.name):
+            if not path.is_dir() or not _UUID_RE.fullmatch(path.name):
+                continue
+            try:
+                result.append(self.load_job(path.name))
+            except ReleaseError:
+                continue
+        return result
+
+
+@dataclass
+class ExecutionContext:
+    store: JobStore
+    operation_id: str
+
+    def transition(self, *, status: str, stage: str, reason_code: str = "NONE", **fields: Any) -> dict[str, Any]:
+        if status not in PUBLIC_STATUSES or stage not in {item.value for item in OnboardingStage}:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        safe = {key: value for key, value in fields.items() if key not in _NO_SECRET_KEYS}
+        job = self.store.update_job(self.operation_id, status=status, stage=stage, reason_code=reason_code, **safe)
+        self.store.append_journal(self.operation_id, {"event": "STATE", "status": status, "stage": stage, "reason_code": reason_code, **safe})
+        return job
+
+    def intent(self, *, stage: str, argv: Sequence[str], effect: str) -> None:
+        if stage not in {item.value for item in OnboardingStage}:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        if any(not isinstance(item, str) or not item or len(item) > 256 or "\x00" in item for item in argv):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        self.store.append_journal(
+            self.operation_id,
+            {
+                "event": "INTENT",
+                "stage": stage,
+                "effect": effect,
+                "argv": list(argv),
+                "start_monotonic_ns": time.monotonic_ns(),
+            },
+        )
+
+    def result(self, *, stage: str, result: Mapping[str, Any], stdout: bytes = b"", stderr: bytes = b"") -> None:
+        directory = self.store._job_dir(self.operation_id)
+        raw_dir = directory / "raw"
+        raw_dir.mkdir(mode=0o700, exist_ok=True)
+        for name, data in (("stdout", stdout), ("stderr", stderr)):
+            if len(data) > 1024 * 1024:
+                data = data[: 1024 * 1024]
+            JobStore._atomic_write(raw_dir / f"{stage.lower()}-{name}.bin", data)
+        safe = _journal_safe(dict(result))
+        self.store.append_journal(
+            self.operation_id,
+            {
+                "event": "RESULT",
+                "stage": stage,
+                "result": safe,
+                "stdout_sha256": sha256(stdout),
+                "stderr_sha256": sha256(stderr),
+            },
+        )
+
+
+class FixedDomainCli:
+    """Run only the fixed API-container resource-onboarding command."""
+
+    def __init__(
+        self,
+        *,
+        container_id: str | None = None,
+        container_provider: Callable[[], ApiContainerIdentity] | None = None,
+        runner: Callable[..., Any] | None = None,
+    ):
+        if container_id is None and container_provider is None:
+            raise ValueError("API container identity is required")
+        if container_id is not None and not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise ValueError("invalid API container id")
+        self.container_id = container_id
+        self.container_provider = container_provider
+        self.runner = runner or subprocess.run
+
+    def _current_container_id(self) -> str:
+        value = self.container_id
+        if self.container_provider is not None:
+            identity = self.container_provider()
+            value = identity.container_id
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        return value
+
+    def argv(self, action: str, operation_id: str) -> list[str]:
+        if action not in DOMAIN_CLI_ACTIONS:
+            raise _error("PROTOCOL_INVALID")
+        _canonical_uuid(operation_id)
+        return [
+            "docker",
+            "exec",
+            "-i",
+            self._current_container_id(),
+            "/usr/local/bin/remote-ops-runtime-env",
+            "python",
+            "-m",
+            "app.cli",
+            DOMAIN_CLI_COMMAND,
+            action,
+            "--operation-id",
+            operation_id,
+        ]
+
+    def invoke(self, action: str, operation_id: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        argv = self.argv(action, operation_id)
+        raw_input = canonical_bytes(dict(payload or {})) + b"\n"
+        if len(raw_input) > MAX_REQUEST_BYTES:
+            raise _error("PROTOCOL_INVALID")
+        try:
+            completed = self.runner(
+                argv,
+                input=raw_input,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=RPC_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise OnboardingEffectUnknown("HOST_IDENTITY_UNAVAILABLE") from None
+        stdout = bytes(getattr(completed, "stdout", b"") or b"")
+        stderr = bytes(getattr(completed, "stderr", b"") or b"")
+        try:
+            response = parse_json_frame(stdout if stdout.endswith(b"\n") else stdout + b"\n")
+        except ReleaseError:
+            raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN") from None
+        if completed.returncode != 0:
+            # The API CLI owns the fixed reason.  Preserve only a reason from
+            # the shared finite vocabulary; never expose stderr or arbitrary
+            # process output across the root/API boundary.
+            reason = response.get("reason_code")
+            if not isinstance(reason, str) or reason not in REASON_CODES:
+                reason = response.get("code")
+            if not isinstance(reason, str) or reason not in REASON_CODES:
+                reason = "CONFIG_EFFECT_UNKNOWN"
+            raise OnboardingEffectUnknown(reason)
+        if response.get("operation_id") not in (None, operation_id):
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        response["_stdout"] = stdout
+        response["_stderr"] = stderr
+        return response
+
+
+class RuntimeApplicationConfigWorkflow:
+    """Bridge onboarding to the existing formal config operation engine.
+
+    The workflow deliberately publishes a candidate catalog only from the
+    engine's file-publisher phase and always includes Guacamole as an actual
+    consumer.  It does not invent a second config format or a second control
+    lock.  ``confirm`` accepts only the exact formal operation journal and
+    delegates to the engine's bounded finalization path.
+    """
+
+    def __init__(self, *, application: Any, catalog_path: Path):
+        self.application = application
+        self.catalog_path = Path(catalog_path)
+
+    @staticmethod
+    def _result_mapping(value: Any) -> dict[str, Any]:
+        if hasattr(value, "as_dict") and callable(value.as_dict):
+            value = value.as_dict()
+        if isinstance(value, Mapping):
+            return {str(key): item for key, item in value.items() if isinstance(item, (str, int, bool, type(None), float, list, tuple, dict))}
+        return {"status": "UNKNOWN", "reason_code": "CONFIG_EFFECT_UNKNOWN"}
+
+    def current_declarations(self) -> list[dict[str, Any]]:
+        current = self.application.store.current()
+        if current is None:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        revision = self.application.store.read_revision(current.revision)
+        raw = revision.values.get("APP_REGISTRATION_SOURCE_JSON")
+        if not isinstance(raw, str) or not raw:
+            return []
+        try:
+            payload = json.loads(raw)
+            declarations = payload["declarations"]
+        except (KeyError, TypeError, ValueError):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+        if not isinstance(declarations, list):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        return [dict(item) for item in declarations if isinstance(item, Mapping)]
+
+    def current_config_evidence(
+        self,
+        operation_id: str,
+        *,
+        formal_operation_id: str | None = None,
+        formal_plan_sha256: str | None = None,
+    ) -> bool:
+        """Prove the normal config journal and current revision are bound."""
+
+        formal = formal_operation_id or operation_id
+        try:
+            journal = self.application.engine._read_journal(self.application.engine._journal_path(formal))
+            plan = journal.get("plan")
+            if (
+                journal.get("operation_id") != formal
+                or journal.get("kind") != "config"
+                or journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}
+                or journal.get("external_effects_confirmed") is not True
+                or journal.get("effect_completed") is not True
+                or not isinstance(plan, Mapping)
+            ):
+                return False
+            if formal_plan_sha256 is not None and sha256(canonical_bytes(dict(plan))) != formal_plan_sha256:
+                return False
+            target_revision = plan.get("target_revision")
+            if not isinstance(target_revision, str) or not target_revision.startswith(f"onboarding-{operation_id}-"):
+                return False
+            current = self.application.store.current()
+            if current is None or current.revision not in {plan.get("base_revision"), plan.get("target_revision")}:
+                return False
+            revision = self.application.store.read_revision(current.revision)
+            if current.revision == plan.get("target_revision"):
+                return revision.source.source_commit == plan.get("source_commit") and revision.source.version_root == plan.get("version_root")
+            base_revision = plan.get("base_revision")
+            return isinstance(base_revision, str) and revision.revision == base_revision
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError):
+            return False
+
+    def root_role_evidence(self, formal_operation_id: str) -> bool:
+        """Validate actual runtime roles against the formal config/source plan."""
+
+        try:
+            from .operations import OperationPlan
+
+            journal = self.application.engine._read_journal(
+                self.application.engine._journal_path(formal_operation_id)
+            )
+            plan_value = journal.get("plan")
+            if not isinstance(plan_value, Mapping):
+                return False
+            plan = OperationPlan.from_value(plan_value)
+            if plan.kind != "config" or plan.operation_id != formal_operation_id:
+                return False
+            adapter = self.application.engine.effect_adapter(plan)
+            result = adapter.validate_deployment(plan, "after")
+            if not hasattr(result, "status") or result.status != "PASS":
+                return False
+            fields = getattr(result, "fields", {})
+            return all(
+                fields.get(key) is True
+                for key in (
+                    "source_verified",
+                    "images_verified",
+                    "schema_verified",
+                    "dependencies_verified",
+                    "healthy",
+                )
+            )
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError):
+            return False
+
+    def apply(
+        self,
+        *,
+        operation_id: str,
+        generation: int,
+        source_values: Path,
+        candidate_catalog: Path,
+        mode: str,
+        phase: str = "staged-off",
+        catalog_path: Path | None = None,
+        before_apply: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> Mapping[str, Any]:
+        del generation, mode, candidate_catalog
+        application = self.application
+        try:
+            current = application.store.current()
+            if current is None:
+                return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIG_FAILED"}
+            if phase not in {"staged-off", "shadow-reload", "active"}:
+                return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIG_FAILED"}
+            base = application.store.read_revision(current.revision)
+            if catalog_path is None:
+                catalog_path = Path(base.values["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"])
+            catalog_path = Path(catalog_path)
+            if catalog_path.is_symlink() or not catalog_path.is_absolute() or not catalog_path.is_file():
+                return {"status": "NEEDS_ATTENTION", "reason_code": "SOURCE_CHANGED"}
+            target_revision = f"onboarding-{operation_id}-{phase}"
+            snapshot = Path(application.registry_root) / "onboarding" / operation_id / f"snapshot-{phase}.json"
+            snapshot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not snapshot.exists():
+                values = dict(base.values)
+                values["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"] = str(catalog_path)
+                payload = {
+                    "version": 1,
+                    "environment": application.environment,
+                    "source": base.source.to_mapping(),
+                    "values": values,
+                    "role_values": {
+                        key: value.to_mapping() if hasattr(value, "to_mapping") else value
+                        for key, value in base.role_values.items()
+                    },
+                    "sampled_at": time.time(),
+                    "pve_host_mapping": base.pve_host_mapping,
+                }
+                JobStore._atomic_write(snapshot, canonical_bytes(payload))
+            revision_path = application.store.revisions / f"{target_revision}.json"
+            if not revision_path.exists():
+                application.config_import(snapshot=snapshot, revision=target_revision, registration_source=source_values)
+            plan_path = snapshot.parent / f"plan-{phase}.json"
+            if plan_path.exists():
+                plan_payload = json.loads(plan_path.read_text(encoding="utf-8"))
+            else:
+                fields = (
+                    "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
+                    "APP_REGISTRATION_SOURCE_JSON",
+                    "APP_REGISTRATION_ENABLED",
+                    "REGISTRATION_SOURCE_PROOF_FILE",
+                    "REGISTRATION_SOURCE_PROOF_SHA256",
+                ) if phase == "shadow-reload" else (
+                    "APP_REGISTRATION_SOURCE_JSON",
+                    "APP_REGISTRATION_ENABLED",
+                    "REGISTRATION_SOURCE_PROOF_FILE",
+                    "REGISTRATION_SOURCE_PROOF_SHA256",
+                )
+                plan_payload = application.configplan(
+                    base_revision=current.revision,
+                    target_revision=target_revision,
+                    allowed_fields=fields,
+                )
+                JobStore._atomic_write(plan_path, canonical_bytes(plan_payload))
+            if callable(before_apply):
+                before_apply(str(plan_payload["operation_plan"]["operation_id"]), plan_payload)
+            result = application.apply({"config_plan": plan_payload["config_plan"], "operation_plan": plan_payload["operation_plan"]})
+            projected = self._result_mapping(result)
+            projected["formal_operation_id"] = plan_payload["operation_plan"]["operation_id"]
+            projected["reason_code"] = projected.get("detail", "NONE") or "NONE"
+            return projected
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError) as exc:
+            return {"status": "NEEDS_ATTENTION", "reason_code": getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN")}
+
+    def activate(
+        self,
+        *,
+        operation_id: str,
+        generation: int,
+        source_values: Path,
+        candidate_catalog: Path,
+        mode: str,
+        before_apply: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> Mapping[str, Any]:
+        return self.apply(
+            operation_id=operation_id,
+            generation=generation,
+            source_values=source_values,
+            candidate_catalog=candidate_catalog,
+            mode=mode,
+            phase="active",
+            catalog_path=candidate_catalog,
+            before_apply=before_apply,
+        )
+
+    def confirm(self, *, operation_id: str, generation: int) -> Mapping[str, Any]:
+        del generation
+        application = self.application
+        try:
+            path = application.engine._journal_path(operation_id)
+            journal = application.engine._read_journal(path)
+            if journal.get("operation_id") != operation_id or journal.get("kind") != "config":
+                return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+            if journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}:
+                return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+            # The bounded seam performs only completion/CAS publication; it
+            # never replays control or service actions.
+            confirmer = getattr(application.engine, "confirm_config", None)
+            result = confirmer(operation_id) if confirmer is not None else application.engine.resume(operation_id)
+            projected = self._result_mapping(result)
+            projected["formal_operation_id"] = operation_id
+            projected["reason_code"] = projected.get("detail", "NONE") or "NONE"
+            return projected
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError) as exc:
+            return {"status": "NEEDS_ATTENTION", "reason_code": getattr(exc, "code", "CONFIRMATION_REQUIRED")}
+
+
+class ProductionOnboardingAdapter:
+    """Actual host workflow adapter.
+
+    ``producer`` and ``config_workflow`` are injectable only to isolate
+    external side effects in local tests.  The defaults import the existing
+    official generator and ``c2_producer.produce``; absent runtime facts fail
+    closed and never fabricate ACTIVE/Java/registration proof.
+    """
+
+    def __init__(
+        self,
+        *,
+        runtime_root: Path,
+        environment: str,
+        source_commit: str,
+        catalog_path: Path,
+        cli: FixedDomainCli,
+        reader: Any | None = None,
+        provider_values: Mapping[str, Any] | None = None,
+        pve_host_mapping: Mapping[str, str] | None = None,
+        producer: Callable[..., Mapping[str, Any]] | None = None,
+        config_workflow: Any | None = None,
+        application: Any | None = None,
+    ):
+        self.runtime_root = Path(runtime_root)
+        self.environment = environment
+        self.source_commit = source_commit
+        self.catalog_path = Path(catalog_path)
+        self.cli = cli
+        self.reader = reader
+        self.provider_values = dict(provider_values or {})
+        self.pve_host_mapping = dict(pve_host_mapping or {})
+        self.producer = producer
+        self.config_workflow = config_workflow or (
+            RuntimeApplicationConfigWorkflow(application=application, catalog_path=self.catalog_path)
+            if application is not None
+            else None
+        )
+
+    @staticmethod
+    def _response_bytes(response: Mapping[str, Any], key: str) -> bytes:
+        value = response.get(key, b"")
+        return value if isinstance(value, bytes) else b""
+
+    @staticmethod
+    def _operation(response: Mapping[str, Any]) -> Mapping[str, Any]:
+        value = response.get("operation")
+        return value if isinstance(value, Mapping) else response
+
+    @classmethod
+    def _response_value(cls, response: Mapping[str, Any], key: str, default: Any = None) -> Any:
+        if key in response:
+            return response[key]
+        operation = cls._operation(response)
+        return operation.get(key, default)
+
+    @classmethod
+    def _response_status(cls, response: Mapping[str, Any], default: str | None = None) -> str | None:
+        value = cls._response_value(response, "status", default)
+        return value if isinstance(value, str) else default
+
+    @staticmethod
+    def _response_generation(response: Mapping[str, Any]) -> int | None:
+        value = response.get("generation")
+        if value is None and isinstance(response.get("fence"), Mapping):
+            value = response["fence"].get("generation")
+        if type(value) is int and value >= 0:
+            return value
+        return None
+
+    def _cli(self, action: str, operation_id: str, payload: Mapping[str, Any], context: ExecutionContext, stage: str) -> dict[str, Any]:
+        argv = self.cli.argv(action, operation_id)
+        context.intent(stage=stage, argv=argv, effect=f"api-cli:{action}")
+        response = self.cli.invoke(action, operation_id, payload)
+        context.result(stage=stage, result=response, stdout=self._response_bytes(response, "_stdout"), stderr=self._response_bytes(response, "_stderr"))
+        return response
+
+    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> None:
+        """Perform the bounded read-only authorize preflight before ACK storage."""
+
+        try:
+            validated = validate_credentials(dict(credentials))
+        except (ReleaseError, TypeError, ValueError):
+            raise OnboardingEffectUnknown("INVALID_INPUT") from None
+        response = self.cli.invoke("authorize", operation_id, {"preflight": True})
+        self._check_reply(response, operation_id)
+        operation = response.get("operation")
+        preflight = response.get("preflight")
+        if not isinstance(operation, Mapping) or not isinstance(preflight, Mapping):
+            raise OnboardingEffectUnknown("PROTOCOL_INVALID")
+        if set(preflight) != {"operation_id", "actor_active", "mode", "reservation", "fresh_target"}:
+            raise OnboardingEffectUnknown("PROTOCOL_INVALID")
+        mode = preflight.get("mode")
+        if (
+            preflight.get("operation_id") != operation_id
+            or preflight.get("actor_active") is not True
+            or preflight.get("reservation") is not True
+            or preflight.get("fresh_target") is not True
+            or mode not in {OnboardingMode.CREATE.value, OnboardingMode.CREDENTIAL_UPDATE.value}
+            or operation.get("mode") != mode
+            or operation.get("id") != operation_id
+            or operation.get("status") in TERMINAL_STATUSES
+        ):
+            raise OnboardingEffectUnknown("ACTOR_NOT_AUTHORIZED" if preflight.get("actor_active") is not True else "TARGET_CHANGED")
+        if _public_credentials_shape(validated) != mode:
+            raise OnboardingEffectUnknown("INVALID_INPUT")
+
+    @staticmethod
+    def _check_reply(response: Mapping[str, Any], operation_id: str, generation: int | None = None) -> None:
+        operation = response.get("operation")
+        if not isinstance(operation, Mapping):
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        response_operation_id = operation.get("id")
+        top_level_operation_id = response.get("operation_id")
+        if response_operation_id != operation_id or (
+            top_level_operation_id is not None and top_level_operation_id != operation_id
+        ):
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        if generation is not None:
+            top_level_generation = response.get("generation")
+            fence = response.get("fence")
+            fence_generation = fence.get("generation") if isinstance(fence, Mapping) else None
+            observed = [value for value in (top_level_generation, fence_generation) if value is not None]
+            if not observed or any(type(value) is not int or value != generation for value in observed):
+                raise OnboardingEffectUnknown("TARGET_CHANGED")
+
+    def _verify_java_active(self, job: Mapping[str, Any]) -> bool:
+        """Require the real Java consumer to report the exact candidate digest."""
+
+        candidate_value = job.get("candidate_catalog")
+        if not isinstance(candidate_value, str):
+            return False
+        return self._verify_loaded_catalog(Path(candidate_value))
+
+    def _verify_loaded_catalog(self, expected_path: Path) -> bool:
+        if self.reader is None or expected_path.is_symlink() or not expected_path.is_file():
+            return False
+        expected = sha256(expected_path.read_bytes())
+        try:
+            loaded = self.reader.loaded_catalog()
+        except (OSError, ReleaseError, ValueError, TypeError):
+            return False
+        if not isinstance(loaded, tuple) or len(loaded) != 2:
+            return False
+        digest, identity = loaded
+        return digest == expected and isinstance(identity, Mapping) and bool(identity)
+
+    @staticmethod
+    def _source_marker(values_path: Path) -> str | None:
+        try:
+            values = json.loads(values_path.read_text(encoding="utf-8"))
+            raw = values.get("APP_REGISTRATION_SOURCE_JSON")
+            source = json.loads(raw) if isinstance(raw, str) else None
+            marker = source.get("source_version_marker") if isinstance(source, Mapping) else None
+            return marker if isinstance(marker, str) and _UUID_RE.fullmatch(marker) else None
+        except (OSError, UnicodeError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _declarations(authorized: Mapping[str, Any], *names: str) -> Any:
+        for name in names:
+            value = authorized.get(name)
+            if isinstance(value, list):
+                return value
+        return authorized.get("declarations")
+
+    def _resume_authorized(self, job: Mapping[str, Any]) -> dict[str, Any]:
+        connection_id = job.get("connection_id")
+        if not isinstance(connection_id, str):
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        declarations = job.get("new_declarations")
+        target = next(
+            (dict(item) for item in declarations or () if isinstance(item, Mapping) and item.get("connection_id") == connection_id),
+            {"connection_id": connection_id, "certificate_policy": "STRICT"},
+        )
+        return {
+            "mode": job.get("mode"),
+            "target": target,
+            "old_declarations": job.get("old_declarations", []),
+            "new_declarations": job.get("new_declarations", []),
+            "shadow_declarations": job.get("shadow_declarations", []),
+            "active_declarations": job.get("active_declarations", []),
+        }
+
+    @staticmethod
+    def _job_file(job: Mapping[str, Any], value: Any) -> Path | None:
+        if not isinstance(value, str):
+            return None
+        path = Path(value)
+        job_dir = Path(str(job.get("job_dir", "")))
+        try:
+            if path.is_symlink() or not path.is_file() or job_dir.resolve() not in path.resolve().parents:
+                return None
+        except OSError:
+            return None
+        return path
+
+    def _resume_candidate(self, job: Mapping[str, Any]) -> Path:
+        candidate = self._job_file(job, job.get("candidate_catalog"))
+        if candidate is None:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        base_digest = job.get("catalog_base_sha256")
+        if not isinstance(base_digest, str) or not self.catalog_path.is_file() or sha256(self.catalog_path.read_bytes()) != base_digest:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        return candidate
+
+    def _approval_for_resume(
+        self,
+        job: Mapping[str, Any],
+        context: ExecutionContext,
+        phase: str,
+        declarations: list[dict[str, Any]],
+    ) -> Path:
+        expected = canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": declarations})
+        field = f"{phase}_approval_path"
+        path = self._job_file(job, job.get(field))
+        if path is not None:
+            if path.read_bytes() != expected:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            return path
+        path = Path(str(job["job_dir"])) / f"approval-{phase}.json"
+        JobStore._atomic_write(path, expected)
+        context.store.update_job(str(job["operation_id"]), **{field: str(path)})
+        return path
+
+    def _phase_output(
+        self,
+        job: Mapping[str, Any],
+        context: ExecutionContext,
+        phase: str,
+        candidate: Path,
+        approval: Path,
+        authorized: Mapping[str, Any],
+        state: str,
+    ) -> Path:
+        field = f"{phase}_output_path"
+        output = self._job_file(job, job.get(field))
+        if output is None:
+            stage = OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.STAGING.value
+            for row in reversed(context.store.journal(str(job["operation_id"]))):
+                if row.get("event") != "RESULT" or row.get("stage") != stage:
+                    continue
+                result = row.get("result")
+                if isinstance(result, Mapping):
+                    output = self._job_file(job, result.get("output_path"))
+                    if output is not None:
+                        break
+        if output is not None:
+            context.store.update_job(str(job["operation_id"]), **{field: str(output)})
+            return output
+        output = Path(str(job["job_dir"])) / f"producer-{phase}"
+        context.intent(
+            stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.STAGING.value,
+            argv=["registration-source", "produce", state, phase],
+            effect="official-c2-producer",
+        )
+        result = self._produce_state(job=job, candidate=candidate, approval=approval, output=output, authorized=authorized, state=state)
+        context.result(stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.STAGING.value, result=result)
+        created = self._job_file(job, result.get("output_path") if isinstance(result, Mapping) else None)
+        if created is None:
+            raise OnboardingEffectUnknown("CONFIG_FAILED")
+        context.store.update_job(str(job["operation_id"]), **{field: str(created)})
+        return created
+
+    def _apply_resume_phase(
+        self,
+        job: Mapping[str, Any],
+        context: ExecutionContext,
+        generation: int,
+        phase: str,
+        source_values: Path,
+        candidate_catalog: Path,
+        mode: str,
+    ) -> Mapping[str, Any]:
+        if self.config_workflow is None:
+            raise OnboardingEffectUnknown("CONFIG_FAILED")
+        context.intent(
+            stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.APPLYING_CATALOG.value,
+            argv=["config", "import-plan-apply", phase],
+            effect="normal-config-import-plan-apply",
+        )
+        result = self.config_workflow.apply(
+            operation_id=str(job["operation_id"]),
+            generation=generation,
+            source_values=source_values,
+            candidate_catalog=candidate_catalog,
+            mode=mode,
+            phase=phase,
+            catalog_path=candidate_catalog,
+            before_apply=lambda child, plan: self._bind_formal_operation(context, str(job["operation_id"]), phase, child, plan),
+        )
+        context.result(stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.APPLYING_CATALOG.value, result=result if isinstance(result, Mapping) else {})
+        return result
+
+    def _finish_registration(self, job: Mapping[str, Any], generation: int, context: ExecutionContext) -> AdapterResult:
+        operation_id = str(job["operation_id"])
+        inspect = self._cli("inspect", operation_id, self._root_inspect_payload(job, generation, effect_phase="active"), context, OnboardingStage.VERIFYING_JAVA.value)
+        self._check_reply(inspect, operation_id, generation)
+        if any(self._response_value(inspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        if self._response_status(inspect) not in {"APPLYING", "REGISTERING", "COMPLETED"} or not self._verify_java_active(job):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
+        complete_payload = {"generation": generation}
+        for key in ("connection_id", "source_version_marker", "vm_name"):
+            if key in job:
+                complete_payload[key] = job[key]
+        complete = self._cli("complete", operation_id, complete_payload, context, OnboardingStage.REGISTERED.value)
+        self._check_reply(complete, operation_id, generation)
+        if self._response_status(complete) not in {"REGISTERING", "COMPLETED", "PASS", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.REGISTERED.value, "REGISTRATION_CONFLICT")
+        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.REGISTERED.value, reason_code="NONE", context=context)
+        ending = self._cli("end-maintenance", operation_id, {"generation": generation}, context, OnboardingStage.ENDING_MAINTENANCE.value)
+        self._check_reply(ending, operation_id, generation)
+        if self._response_status(ending) not in {"COMPLETED", "PASS", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIG_EFFECT_UNKNOWN")
+        return AdapterResult("PASS", OnboardingStage.COMPLETED.value, fields={"generation": generation, "result_instance_id": self._response_value(complete, "result_instance_id")}, clear_credentials=self._response_value(ending, "credentials_released") is True)
+
+    def _continue_active(self, job: Mapping[str, Any], generation: int, context: ExecutionContext, *, run_config: bool) -> AdapterResult:
+        candidate = self._resume_candidate(job)
+        authorized = self._resume_authorized(job)
+        active_declarations = job.get("active_declarations")
+        if not isinstance(active_declarations, list):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        approval = self._approval_for_resume(job, context, "active", active_declarations)
+        output = self._phase_output(job, context, "active", candidate, approval, authorized, "ACTIVE")
+        operation_id = str(job["operation_id"])
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.ACTIVATING.value, reason_code="NONE", generation=generation, host_phase="active")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.ACTIVATING.value, reason_code="NONE", context=context)
+        if run_config:
+            applied = self._apply_resume_phase(job, context, generation, "active", output, candidate, str(authorized.get("mode")))
+            if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+                return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, "CONFIG_EFFECT_UNKNOWN")
+        fresh = context.store.load_job(operation_id)
+        if isinstance(fresh.get("active_formal_operation_id"), str):
+            pass
+        context.store.update_job(operation_id, source_version_marker=self._source_marker(output) or fresh.get("source_version_marker"))
+        context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="active")
+        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
+        return self._finish_registration(context.store.load_job(operation_id), generation, context)
+
+    def _continue_shadow(self, job: Mapping[str, Any], generation: int, context: ExecutionContext, *, run_config: bool) -> AdapterResult:
+        candidate = self._resume_candidate(job)
+        authorized = self._resume_authorized(job)
+        declarations = job.get("shadow_declarations")
+        if not isinstance(declarations, list):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        approval = self._approval_for_resume(job, context, "shadow", declarations)
+        output = self._phase_output(job, context, "shadow", candidate, approval, authorized, "STAGED")
+        operation_id = str(job["operation_id"])
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", context=context)
+        if run_config:
+            context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+            applied = self._apply_resume_phase(job, context, generation, "shadow-reload", output, candidate, str(authorized.get("mode")))
+            if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+                return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_EFFECT_UNKNOWN")
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
+        inspect = self._cli("inspect", operation_id, {}, context, OnboardingStage.VERIFYING_JAVA.value)
+        self._check_reply(inspect, operation_id, generation)
+        if self._response_status(inspect) not in {"APPLYING", "REGISTERING", "COMPLETED"} or not self._verify_loaded_catalog(candidate):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+        return self._continue_active(context.store.load_job(operation_id), generation, context, run_config=True)
+
+    def _continue_staged(self, job: Mapping[str, Any], generation: int, context: ExecutionContext) -> AdapterResult:
+        self._resume_candidate(job)
+        authorized = self._resume_authorized(job)
+        declarations = job.get("old_declarations")
+        if not isinstance(declarations, list):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        approval = self._approval_for_resume(job, context, "staged_off", declarations)
+        output = self._phase_output(job, context, "staged_off", self.catalog_path, approval, authorized, "STAGED")
+        operation_id = str(job["operation_id"])
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="staged-off")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", context=context)
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="staged-off")
+        applied = self._apply_resume_phase(job, context, generation, "staged-off", output, self.catalog_path, str(authorized.get("mode")))
+        if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_EFFECT_UNKNOWN")
+        return self._continue_shadow(context.store.load_job(operation_id), generation, context, run_config=True)
+
+    def _resume_tail(self, job: Mapping[str, Any], context: ExecutionContext) -> AdapterResult | None:
+        """Resume one durable phase, confirming only its original child."""
+
+        stage = str(job.get("stage", ""))
+        phase = job.get("host_phase")
+        if phase not in {"staged-off", "shadow-reload", "active"}:
+            return None
+        allowed = {
+            OnboardingStage.STAGING.value,
+            OnboardingStage.APPLYING_CATALOG.value,
+            OnboardingStage.VERIFYING_JAVA.value,
+            OnboardingStage.ACTIVATING.value,
+            OnboardingStage.REGISTERING.value,
+            OnboardingStage.ENDING_MAINTENANCE.value,
+        }
+        if stage not in allowed:
+            return None
+        generation = job.get("generation")
+        if type(generation) is not int or generation < 0 or self.config_workflow is None:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        if stage == OnboardingStage.STAGING.value:
+            if phase == "staged-off":
+                return self._continue_staged(job, generation, context)
+            if phase == "shadow-reload":
+                return self._continue_shadow(job, generation, context, run_config=True)
+            return self._continue_active(job, generation, context, run_config=True)
+        formal_operation_id = str(job.get("active_formal_operation_id") or job.get("formal_operation_id") or "")
+        if not formal_operation_id:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        preinspect = self._cli("inspect", str(job["operation_id"]), self._root_inspect_payload(job, generation, effect_phase=str(phase)), context, OnboardingStage.NEEDS_ATTENTION.value)
+        self._check_reply(preinspect, str(job["operation_id"]), generation)
+        if any(self._response_value(preinspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        context.intent(stage=stage, argv=["config", "confirm", "<original-operation>"], effect="confirm-only")
+        confirmed = self.config_workflow.confirm(operation_id=formal_operation_id, generation=generation)
+        context.result(stage=stage, result=confirmed if isinstance(confirmed, Mapping) else {})
+        if not isinstance(confirmed, Mapping) or confirmed.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIG_EFFECT_UNKNOWN")
+        fresh = context.store.load_job(str(job["operation_id"]))
+        if phase == "staged-off":
+            return self._continue_shadow(fresh, generation, context, run_config=True)
+        if phase == "shadow-reload":
+            if not self._verify_loaded_catalog(self._resume_candidate(fresh)):
+                return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+            return self._continue_active(fresh, generation, context, run_config=True)
+        if not self._verify_loaded_catalog(self._resume_candidate(fresh)):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+        return self._finish_registration(fresh, generation, context)
+    def _authorized(self, operation_id: str, context: ExecutionContext) -> dict[str, Any]:
+        response = self._cli("authorize", operation_id, {}, context, OnboardingStage.PREPARING.value)
+        self._check_reply(response, operation_id)
+        operation = self._operation(response)
+        mode = self._response_value(response, "mode")
+        if mode not in {OnboardingMode.CREATE.value, OnboardingMode.CREDENTIAL_UPDATE.value}:
+            raise OnboardingEffectUnknown("ACTOR_NOT_AUTHORIZED")
+        normalized = dict(response)
+        normalized.update({key: value for key, value in operation.items() if key not in normalized})
+        old_declarations = normalized.get("old_declarations")
+        new_declarations = normalized.get("new_declarations")
+        shadow_declarations = normalized.get("shadow_declarations")
+        active_declarations = normalized.get("active_declarations")
+        current_reader = getattr(self.config_workflow, "current_declarations", None)
+        if callable(current_reader):
+            old_declarations = current_reader()
+        all_declarations = normalized.get("declarations")
+        target = normalized.get("target") if isinstance(normalized.get("target"), Mapping) else normalized
+        target_tuple = (target.get("proxmox_node"), target.get("proxmox_vm_id"), target.get("connection_id"))
+        if isinstance(all_declarations, list):
+            selected = [item for item in all_declarations if isinstance(item, Mapping) and (item.get("proxmox_node"), item.get("proxmox_vm_id"), item.get("connection_id")) == target_tuple]
+            if selected:
+                new_declarations = selected
+        if isinstance(old_declarations, list) and isinstance(new_declarations, list):
+            merged = {item.get("connection_id"): dict(item) for item in [*old_declarations, *new_declarations] if isinstance(item, Mapping) and item.get("connection_id")}
+            shadow_declarations = list(merged.values())
+            active_declarations = list(shadow_declarations)
+        if not all(isinstance(value, list) for value in (old_declarations, new_declarations, shadow_declarations, active_declarations)):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        normalized.update({"old_declarations": old_declarations, "new_declarations": new_declarations, "shadow_declarations": shadow_declarations, "active_declarations": active_declarations})
+        context.store.update_job(operation_id, mode=mode, old_declarations=old_declarations, new_declarations=new_declarations, shadow_declarations=shadow_declarations, active_declarations=active_declarations)
+        return normalized
+
+    def _root_inspect_payload(self, job: Mapping[str, Any], generation: int, *, effect_phase: str = "active") -> dict[str, Any]:
+        formal = str(job.get("active_formal_operation_id") or job.get("formal_operation_id") or "")
+        evidence = getattr(self.config_workflow, "current_config_evidence", None)
+        current_verified = bool(
+            callable(evidence)
+            and evidence(
+                str(job["operation_id"]),
+                formal_operation_id=formal or None,
+                formal_plan_sha256=job.get("formal_plan_sha256"),
+            )
+        )
+        role_reader = getattr(self.config_workflow, "root_role_evidence", None)
+        roles_verified = bool(callable(role_reader) and formal and role_reader(formal))
+        expected_catalog = self.catalog_path if effect_phase == "staged-off" else Path(str(job.get("candidate_catalog", "")))
+        effects_verified = self._verify_loaded_catalog(expected_catalog)
+        return {
+            "evidence_source": "ROOT_CONFIG_JOURNAL_V1",
+            "evidence_operation_id": str(job["operation_id"]),
+            "evidence_generation": generation,
+            "caller_ended": True,
+            "roles_verified": roles_verified,
+            "current_verified": current_verified,
+            "effects_verified": effects_verified,
+            "old_declarations": job.get("old_declarations", []),
+            "new_declarations": job.get("new_declarations", []),
+            "shadow_declarations": job.get("shadow_declarations", []),
+            "active_declarations": job.get("active_declarations", []),
+        }
+
+    def _report(self, operation_id: str, generation: int, *, status: str, stage: str, reason_code: str, context: ExecutionContext) -> None:
+        job = context.store.load_job(operation_id)
+        response = self._cli(
+            "report",
+            operation_id,
+            {
+                "sequence": int(job.get("sequence", 0)),
+                "status": status,
+                "stage": stage,
+                "reason_code": reason_code,
+                "credentials_received": True,
+            },
+            context,
+            stage,
+        )
+        self._check_reply(response, operation_id)
+        if response.get("accepted") is False or self._response_status(response) in {"FAILED", "NEEDS_ATTENTION"}:
+            raise OnboardingEffectUnknown(reason_code if reason_code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
+
+    def _write_declarations(self, job: Mapping[str, Any], authorized: Mapping[str, Any], declarations: Any | None = None, *, name: str = "approval.json") -> Path:
+        if declarations is None:
+            declarations = authorized.get("declarations")
+        if not isinstance(declarations, list):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        # The API CLI is the authority for the non-secret declaration.  It is
+        # still schema-checked before the official producer consumes it.
+        normalized: list[dict[str, Any]] = []
+        for item in declarations:
+            if not isinstance(item, dict) or set(item) != {
+                "provider", "proxmox_node", "proxmox_vm_id", "connection_id", "certificate_policy"
+            }:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            if (
+                item["provider"] != "primary"
+                or not isinstance(item["proxmox_node"], str)
+                or not _SAFE_NODE_RE.fullmatch(item["proxmox_node"])
+                or type(item["proxmox_vm_id"]) is not int
+                or not 0 <= item["proxmox_vm_id"] <= 2**31 - 1
+                or not isinstance(item["connection_id"], str)
+                or not _SAFE_ID_RE.fullmatch(item["connection_id"])
+                or item["certificate_policy"] not in {"STRICT", "TEST_DEDICATED_EXCEPTION"}
+            ):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            normalized.append(dict(item))
+        path = Path(job["job_dir"]) / name
+        payload = {"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": normalized}
+        JobStore._atomic_write(path, canonical_bytes(payload))
+        return path
+
+    @staticmethod
+    def _official_generator():
+        source_path = Path(__file__).resolve().parents[2] / "deploy" / "p2-003" / "scripts" / "p2-003e-generate-catalog.py"
+        package_path = Path(__file__).resolve().parents[2] / "scripts" / "p2-003e-generate-catalog.py"
+        path = next((item for item in (source_path, package_path) if item.is_file() and not item.is_symlink()), None)
+        if path is None:
+            raise OnboardingEffectUnknown("HOST_SOURCE_MISMATCH")
+        spec = importlib.util.spec_from_file_location("_remote_ops_catalog_generator", path)
+        if spec is None or spec.loader is None:
+            raise OnboardingEffectUnknown("HOST_SOURCE_MISMATCH")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _write_candidate(self, job: Mapping[str, Any], credentials: Mapping[str, Any], authorized: Mapping[str, Any]) -> tuple[Path, str]:
+        mode = str(authorized["mode"])
+        target = authorized.get("target")
+        if not isinstance(target, Mapping):
+            target = authorized
+        connection_id = target.get("connection_id")
+        if not isinstance(connection_id, str) or not _SAFE_ID_RE.fullmatch(connection_id):
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        candidate = Path(job["job_dir"]) / "candidate" / "connection_catalog"
+        candidate.parent.mkdir(mode=0o700, exist_ok=True)
+        if not self.catalog_path.is_file() or self.catalog_path.is_symlink():
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        shutil.copyfile(self.catalog_path, candidate)
+        candidate.chmod(0o600)
+        policy = target.get("certificate_policy", "STRICT")
+        if policy not in {"STRICT", "TEST_DEDICATED_EXCEPTION"}:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        generator = self._official_generator()
+        if mode == OnboardingMode.CREDENTIAL_UPDATE.value:
+            updated = self._update_catalog_credentials(
+                candidate.read_bytes(),
+                connection_id=connection_id,
+                credentials=credentials,
+                properties_escape=generator.properties_escape,
+            )
+            JobStore._atomic_write(candidate, updated)
+            return candidate, connection_id
+        hostname = credentials["hostname"]
+        port = credentials["port"]
+        username = credentials["username"]
+        domain = credentials.get("domain")
+        record = generator.CatalogRecord(
+            connection_id,
+            hostname,
+            str(port),
+            username,
+            credentials["password"],
+            domain,
+            policy == "TEST_DEDICATED_EXCEPTION",
+        )
+        # Use the official generator's record encoder, while preserving every
+        # unrelated byte in the shadow catalog.  ``write_catalog(upsert)``
+        # intentionally normalizes comments/blank lines for its standalone
+        # CLI; onboarding must retain the old catalog's bytes and only replace
+        # the selected connection rows.
+        encoded_rows = [row.encode("iso-8859-1") for row in generator._record_rows(record)]
+        original = candidate.read_bytes()
+        prefix = f"connection.{connection_id}.".encode("ascii")
+        kept = [line for line in original.splitlines(keepends=True) if not line.startswith(prefix)]
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        base = b"".join(kept)
+        if base and not base.endswith((b"\n", b"\r")):
+            base += newline
+        updated = base + newline.join(encoded_rows) + newline
+        JobStore._atomic_write(candidate, updated)
+        return candidate, connection_id
+
+    @staticmethod
+    def _update_catalog_credentials(
+        raw: bytes,
+        *,
+        connection_id: str,
+        credentials: Mapping[str, Any],
+        properties_escape: Callable[[str], str],
+    ) -> bytes:
+        """Change only credential properties, retaining every other byte."""
+
+        prefix = f"connection.{connection_id}.parameter."
+        updates: dict[str, str] = {"password": str(credentials["password"])}
+        if credentials.get("username_action") == "SET":
+            updates["username"] = str(credentials["username"])
+        remove = {"domain"} if credentials.get("domain_action") == "CLEAR" else set()
+        if credentials.get("domain_action") == "SET":
+            updates["domain"] = str(credentials["domain"])
+        seen: set[str] = set()
+        lines: list[bytes] = []
+        for line in raw.splitlines(keepends=True):
+            body = line.rstrip(b"\r\n")
+            ending = line[len(body) :]
+            try:
+                text = body.decode("iso-8859-1")
+            except UnicodeDecodeError:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+            stripped = text.lstrip(" \t\f")
+            if not stripped or stripped.startswith(("#", "!")):
+                lines.append(line)
+                continue
+            delimiter = next((index for index, char in enumerate(stripped) if char in "=:") , None)
+            if delimiter is None:
+                lines.append(line)
+                continue
+            key = stripped[:delimiter].rstrip(" \t\f")
+            if not key.startswith(prefix):
+                lines.append(line)
+                continue
+            property_name = key[len(prefix) :]
+            if property_name not in updates and property_name not in remove:
+                lines.append(line)
+                continue
+            seen.add(property_name)
+            if property_name in remove:
+                continue
+            leading = text[: len(text) - len(stripped)]
+            key_and_delimiter = leading + stripped[: delimiter + 1]
+            replacement = key_and_delimiter + properties_escape(updates[property_name])
+            lines.append(replacement.encode("iso-8859-1") + ending)
+        required = {"password"}
+        if "username" in updates:
+            required.add("username")
+        if not required <= seen:
+            raise OnboardingEffectUnknown("TARGET_CHANGED")
+        if "domain" in updates and "domain" not in seen:
+            newline = b"\r\n" if b"\r\n" in raw else b"\n"
+            if lines and not lines[-1].endswith((b"\n", b"\r")):
+                lines.append(newline)
+            lines.append(
+                (f"connection.{connection_id}.parameter.domain=" + properties_escape(updates["domain"])).encode("iso-8859-1")
+                + newline
+            )
+        return b"".join(lines)
+
+    def _produce_state(self, *, job: Mapping[str, Any], candidate: Path, approval: Path, output: Path, authorized: Mapping[str, Any], state: str) -> Mapping[str, Any]:
+        producer = self.producer
+        if producer is None:
+            from .c2_producer import DockerSourceReader, produce
+
+            if self.reader is None or not self.provider_values:
+                raise OnboardingEffectUnknown("CONFIG_FAILED")
+            reader = self.reader
+            if isinstance(reader, Mapping):
+                reader = DockerSourceReader(Path(reader["root"]), str(reader["project"]))
+            return produce(
+                reader=reader,
+                catalog_path=candidate,
+                declarations_path=approval,
+                output=output,
+                environment=self.environment,
+                version_root=self.runtime_root,
+                source_commit=self.source_commit,
+                state=state,
+                provider_values=self.provider_values,
+                pve_host_mapping=self.pve_host_mapping,
+            )
+        return dict(
+            producer(
+                reader=self.reader,
+                catalog_path=candidate,
+                declarations_path=approval,
+                output=output,
+                environment=self.environment,
+                version_root=self.runtime_root,
+                source_commit=self.source_commit,
+                state=state,
+                provider_values=self.provider_values,
+                pve_host_mapping=self.pve_host_mapping,
+                authorized=authorized,
+            )
+        )
+
+    @staticmethod
+    def _bind_formal_operation(
+        context: ExecutionContext,
+        operation_id: str,
+        phase: str,
+        child_id: str,
+        plan_payload: Mapping[str, Any],
+    ) -> None:
+        plan = plan_payload.get("operation_plan")
+        if not isinstance(plan, Mapping) or plan.get("operation_id") != child_id or plan.get("kind") != "config":
+            raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN")
+        changes = {
+            "formal_phase": phase,
+            "formal_plan_sha256": sha256(canonical_bytes(dict(plan))),
+        }
+        changes["active_formal_operation_id" if phase == "active" else "formal_operation_id"] = child_id
+        context.store.update_job(operation_id, **changes)
+
+    def execute(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: ExecutionContext) -> AdapterResult:
+        operation_id = str(job["operation_id"])
+        resumed = self._resume_tail(job, context)
+        if resumed is not None:
+            return resumed
+        authorized = self._authorized(operation_id, context)
+        if not isinstance(self._declarations(authorized, "old_declarations", "oldD"), list) or not isinstance(self._declarations(authorized, "new_declarations", "declarations"), list):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.PREPARING.value, "SOURCE_CHANGED")
+        begin = self._cli("begin-maintenance", operation_id, {}, context, OnboardingStage.WAITING_FOR_IDLE.value)
+        generation = self._response_generation(begin)
+        if generation is None:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.WAITING_FOR_IDLE.value, "CONFIRMATION_REQUIRED")
+        context.store.update_job(operation_id, generation=generation)
+        self._check_reply(begin, operation_id, generation)
+        if self._response_status(begin) in {OnboardingStatus.WAITING_FOR_IDLE.value, "WAITING_FOR_IDLE"}:
+            self._report(operation_id, generation, status=OnboardingStatus.WAITING_FOR_IDLE.value, stage=OnboardingStage.WAITING_FOR_IDLE.value, reason_code="WAITING_FOR_IDLE", context=context)
+            return AdapterResult("WAITING", OnboardingStage.WAITING_FOR_IDLE.value, "WAITING_FOR_IDLE", retry_after_seconds=2.0)
+        if self._response_status(begin) not in {OnboardingStatus.APPLYING.value, "MAINTENANCE", "ACCEPTED", "PASS"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.WAITING_FOR_IDLE.value, "WORKSPACE_CONFIGURATION_MAINTENANCE")
+        if self.config_workflow is None:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_FAILED")
+        target = authorized.get("target") if isinstance(authorized.get("target"), Mapping) else authorized
+        old_declarations = self._declarations(authorized, "old_declarations", "oldD")
+        new_declarations = self._declarations(authorized, "new_declarations", "declarations")
+        shadow_declarations = self._declarations(authorized, "shadow_declarations")
+        if shadow_declarations is None and isinstance(old_declarations, list) and isinstance(new_declarations, list):
+            by_id = {item.get("connection_id"): item for item in [*old_declarations, *new_declarations] if isinstance(item, Mapping)}
+            shadow_declarations = list(by_id.values())
+        active_declarations = self._declarations(authorized, "active_declarations", "new_declarations", "declarations")
+        context.intent(
+            stage=OnboardingStage.PREPARING.value,
+            argv=["catalog", "candidate-write", "<server-owned-job>"],
+            effect="catalog-candidate-write",
+        )
+        candidate, connection_id = self._write_candidate(job, credentials, authorized)
+        base_catalog_digest = sha256(self.catalog_path.read_bytes())
+        context.store.update_job(
+            operation_id,
+            candidate_catalog=str(candidate),
+            catalog_base_sha256=base_catalog_digest,
+            connection_id=connection_id,
+            source_version_marker=authorized.get("source_version_marker", target.get("source_version_marker")),
+            vm_name=authorized.get("vm_name", target.get("vm_name")),
+        )
+        # 1. Move the API source to STAGED with the old catalog and old D.
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="staged-off")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", context=context)
+        context.intent(
+            stage=OnboardingStage.STAGING.value,
+            argv=["registration-source", "approval", "STAGED", "old"],
+            effect="approval-old-write",
+        )
+        old_approval = self._write_declarations(job, authorized, old_declarations, name="approval-old.json")
+        old_output = Path(job["job_dir"]) / "producer-staged-off"
+        context.intent(
+            stage=OnboardingStage.STAGING.value,
+            argv=["registration-source", "produce", "STAGED", "old"],
+            effect="official-c2-producer",
+        )
+        staged_off = self._produce_state(job=job, candidate=self.catalog_path, approval=old_approval, output=old_output, authorized=authorized, state="STAGED")
+        context.result(stage=OnboardingStage.STAGING.value, result=staged_off)
+        staged_off_path = staged_off.get("output_path")
+        if not isinstance(staged_off_path, str) or not Path(staged_off_path).is_file():
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "CONFIG_FAILED")
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="staged-off")
+        context.intent(
+            stage=OnboardingStage.APPLYING_CATALOG.value,
+            argv=["config", "import-plan-apply", "staged-off"],
+            effect="normal-config-import-plan-apply",
+        )
+        staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=self.catalog_path, mode=authorized["mode"], phase="staged-off", catalog_path=self.catalog_path, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan))
+        context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=staged_applied if isinstance(staged_applied, Mapping) else {})
+        if not isinstance(staged_applied, Mapping) or staged_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+            code = str(staged_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(staged_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
+        if isinstance(staged_applied.get("formal_operation_id"), str):
+            context.store.update_job(operation_id, formal_operation_id=staged_applied["formal_operation_id"])
+        # 2. Publish the shadow catalog path via normal config planning; the
+        # existing publisher changes only .env/Compose and recreates Guac.
+        if sha256(self.catalog_path.read_bytes()) != context.store.load_job(operation_id).get("catalog_base_sha256"):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "SOURCE_CHANGED")
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+        context.intent(
+            stage=OnboardingStage.STAGING.value,
+            argv=["registration-source", "approval", "STAGED", "shadow"],
+            effect="approval-shadow-write",
+        )
+        shadow_approval = self._write_declarations(job, authorized, shadow_declarations, name="approval-shadow.json")
+        shadow_output = Path(job["job_dir"]) / "producer-shadow"
+        context.intent(
+            stage=OnboardingStage.STAGING.value,
+            argv=["registration-source", "produce", "STAGED", "shadow"],
+            effect="official-c2-producer",
+        )
+        shadow = self._produce_state(job=job, candidate=candidate, approval=shadow_approval, output=shadow_output, authorized=authorized, state="STAGED")
+        context.result(stage=OnboardingStage.STAGING.value, result=shadow)
+        shadow_path = shadow.get("output_path")
+        if not isinstance(shadow_path, str) or not Path(shadow_path).is_file():
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "CONFIG_FAILED")
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+        context.intent(
+            stage=OnboardingStage.APPLYING_CATALOG.value,
+            argv=["config", "import-plan-apply", "shadow-reload"],
+            effect="normal-config-import-plan-apply",
+        )
+        shadow_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(shadow_path), candidate_catalog=candidate, mode=authorized["mode"], phase="shadow-reload", catalog_path=candidate, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "shadow-reload", child, plan))
+        context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=shadow_applied if isinstance(shadow_applied, Mapping) else {})
+        if not isinstance(shadow_applied, Mapping) or shadow_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+            code = str(shadow_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(shadow_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
+        if isinstance(shadow_applied.get("formal_operation_id"), str):
+            context.store.update_job(operation_id, formal_operation_id=shadow_applied["formal_operation_id"])
+        # The shadow catalog is still an APPLYING effect.  Registration only
+        # becomes visible after ACTIVE has been produced and applied; moving
+        # to REGISTERING here would make the next ACTIVATING projection a
+        # forbidden status regression in the API sequence guard.
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
+        self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
+        inspect = self._cli("inspect", operation_id, {}, context, OnboardingStage.VERIFYING_JAVA.value)
+        self._check_reply(inspect, operation_id, generation)
+        if self._response_status(inspect) not in {"APPLYING", "REGISTERING", "COMPLETED"} or not self._verify_java_active(context.store.load_job(operation_id)):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+        # 3. Prove the Java-loaded shadow, then activate source/API only.
+        context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.ACTIVATING.value, reason_code="NONE", generation=generation, host_phase="active")
+        context.intent(
+            stage=OnboardingStage.ACTIVATING.value,
+            argv=["registration-source", "approval", "ACTIVE", "active"],
+            effect="approval-active-write",
+        )
+        active_approval = self._write_declarations(job, authorized, active_declarations, name="approval-active.json")
+        active_output = Path(job["job_dir"]) / "producer-active"
+        context.intent(
+            stage=OnboardingStage.ACTIVATING.value,
+            argv=["registration-source", "produce", "ACTIVE", "active"],
+            effect="official-c2-producer",
+        )
+        active = self._produce_state(job=job, candidate=candidate, approval=active_approval, output=active_output, authorized=authorized, state="ACTIVE")
+        context.result(stage=OnboardingStage.ACTIVATING.value, result=active)
+        active_path = active.get("output_path")
+        activate = getattr(self.config_workflow, "activate", None)
+        if not callable(activate) or not isinstance(active_path, str) or not Path(active_path).is_file():
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, "CONFIG_FAILED")
+        context.intent(
+            stage=OnboardingStage.ACTIVATING.value,
+            argv=["config", "import-plan-apply", "active"],
+            effect="normal-config-import-plan-apply",
+        )
+        active_applied = activate(operation_id=operation_id, generation=generation, source_values=Path(active_path), candidate_catalog=candidate, mode=authorized["mode"], before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "active", child, plan))
+        context.result(stage=OnboardingStage.ACTIVATING.value, result=active_applied if isinstance(active_applied, Mapping) else {})
+        if not isinstance(active_applied, Mapping) or active_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
+            code = str(active_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(active_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
+        active_changes: dict[str, Any] = {"source_version_marker": self._source_marker(Path(active_path)) or context.store.load_job(operation_id).get("source_version_marker")}
+        if isinstance(active_applied.get("formal_operation_id"), str):
+            active_changes["active_formal_operation_id"] = active_applied["formal_operation_id"]
+        context.store.update_job(operation_id, **active_changes)
+        context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="active")
+        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
+        inspect = self._cli("inspect", operation_id, self._root_inspect_payload(context.store.load_job(operation_id), generation), context, OnboardingStage.VERIFYING_JAVA.value)
+        self._check_reply(inspect, operation_id, generation)
+        if self._response_status(inspect) not in {"APPLYING", "REGISTERING", "COMPLETED"} or not self._verify_java_active(context.store.load_job(operation_id)):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
+        complete_payload = {"generation": generation, "connection_id": connection_id}
+        for key in ("source_version_marker", "vm_name"):
+            value = context.store.load_job(operation_id).get(key)
+            if value is not None:
+                complete_payload[key] = value
+        complete = self._cli("complete", operation_id, complete_payload, context, OnboardingStage.REGISTERED.value)
+        self._check_reply(complete, operation_id, generation)
+        if self._response_status(complete) not in {"REGISTERING", "COMPLETED", "PASS", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.REGISTERED.value, "REGISTRATION_CONFLICT")
+        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.REGISTERED.value, reason_code="NONE", context=context)
+        context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.ENDING_MAINTENANCE.value, reason_code="NONE", generation=generation, result_instance_id=self._response_value(complete, "result_instance_id"), host_phase="active")
+        ending = self._cli("end-maintenance", operation_id, {"generation": generation}, context, OnboardingStage.ENDING_MAINTENANCE.value)
+        self._check_reply(ending, operation_id, generation)
+        if self._response_status(ending) not in {"COMPLETED", "PASS", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIG_EFFECT_UNKNOWN")
+        return AdapterResult("PASS", OnboardingStage.COMPLETED.value, "NONE", fields={"generation": generation, "result_instance_id": self._response_value(complete, "result_instance_id")}, clear_credentials=self._response_value(ending, "credentials_released") is True)
+
+    def confirm(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: ExecutionContext) -> AdapterResult:
+        # Confirm never replays up/stop/disable.  The config workflow must
+        # inspect the original immutable operation and only apply a lawful
+        # tail/CAS when it can prove the exact target and generation.
+        if self.config_workflow is None:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        if job.get("host_phase") in {"staged-off", "shadow-reload"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        if job.get("stage") == OnboardingStage.ACTIVATING.value and not job.get("active_formal_operation_id"):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        generation = job.get("generation")
+        if type(generation) is not int or generation < 0:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        inspect = self._cli(
+            "inspect",
+            str(job["operation_id"]),
+            self._root_inspect_payload(job, generation),
+            context,
+            OnboardingStage.NEEDS_ATTENTION.value,
+        )
+        self._check_reply(inspect, str(job["operation_id"]), generation)
+        if any(self._response_value(inspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        context.intent(stage=OnboardingStage.NEEDS_ATTENTION.value, argv=["config", "confirm", "<original-operation>"], effect="confirm-only")
+        formal_operation_id = str(job.get("active_formal_operation_id") or job.get("formal_operation_id") or job["operation_id"])
+        result = self.config_workflow.confirm(operation_id=formal_operation_id, generation=generation)
+        context.result(stage=OnboardingStage.NEEDS_ATTENTION.value, result=result if isinstance(result, Mapping) else {})
+        if not isinstance(result, Mapping) or result.get("status") not in {"PASS", "COMMITTED", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        return AdapterResult("WAITING", OnboardingStage.REGISTERING.value, "NONE", retry_after_seconds=0.0)
+
+
+class OnboardingHostService:
+    """Private Unix socket endpoint plus one durable worker."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: Path,
+        job_root: Path,
+        adapter: OnboardingAdapter,
+        peer_verifier: PeerIdentityVerifier,
+        hmac_key_path: Path | None = None,
+        require_root: bool = True,
+        poll_interval: float = 2.0,
+        max_connections: int = 16,
+        socket_gid: int | None = None,
+    ):
+        self.socket_path = Path(socket_path)
+        self.job_root = Path(job_root)
+        self.store = JobStore(self.job_root, hmac_key_path=hmac_key_path, require_root=require_root)
+        self.adapter = adapter
+        self.peer_verifier = peer_verifier
+        self.poll_interval = max(0.05, min(float(poll_interval), 60.0))
+        self.max_connections = max(1, min(int(max_connections), 64))
+        if socket_gid is not None and (type(socket_gid) is not int or socket_gid <= 0):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        self.socket_gid = socket_gid
+        self._listener: socket.socket | None = None
+        self._stop = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+        self._server_thread: threading.Thread | None = None
+        self._socket_identity: tuple[int, int] | None = None
+        self._queue: list[tuple[float, str]] = []
+        self._queued: set[str] = set()
+        self._condition = threading.Condition()
+        self._connections = threading.BoundedSemaphore(self.max_connections)
+
+    def _prepare_socket(self) -> None:
+        if os.name != "posix":
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        parent = self.socket_path.parent
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        item = parent.lstat()
+        if item.st_uid != 0:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        if self.socket_gid is not None:
+            if stat.S_IMODE(item.st_mode) != 0o710 or item.st_gid != self.socket_gid:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        elif stat.S_IMODE(item.st_mode) not in {0o700, 0o710}:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        if self.socket_path.exists() or self.socket_path.is_symlink():
+            if self.socket_path.is_symlink() or not stat.S_ISSOCK(self.socket_path.lstat().st_mode):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(0.1)
+                probe.connect(str(self.socket_path))
+            except OSError:
+                self.socket_path.unlink()
+            else:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            finally:
+                probe.close()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.socket_path))
+        if self.socket_gid is not None:
+            try:
+                os.chown(self.socket_path, 0, self.socket_gid)
+            except OSError:
+                listener.close()
+                self.socket_path.unlink(missing_ok=True)
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        os.chmod(self.socket_path, 0o660)
+        try:
+            info = self.socket_path.lstat()
+            self._socket_identity = (info.st_dev, info.st_ino)
+        except OSError:
+            listener.close()
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        listener.listen(self.max_connections)
+        listener.setblocking(False)
+        self._listener = listener
+
+    def start(self) -> None:
+        if self._listener is not None:
+            return
+        self.store.acquire_worker_lock()
+        try:
+            self._prepare_socket()
+        except Exception:
+            self.store.release_worker_lock()
+            raise
+        self._stop.clear()
+        self._worker_thread = threading.Thread(target=self._worker_loop, name="remoteops-onboarding-worker", daemon=True)
+        self._server_thread = threading.Thread(target=self._server_loop, name="remoteops-onboarding-socket", daemon=True)
+        self._worker_thread.start()
+        self._server_thread.start()
+        for job in self.store.existing_jobs():
+            if job.get("status") in {"QUEUED", "WAITING_FOR_IDLE", "APPLYING", "REGISTERING"}:
+                self._schedule(str(job["operation_id"]))
+
+    def serve_forever(self) -> None:
+        self.start()
+        while not self._stop.wait(0.25):
+            pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._condition:
+            self._condition.notify_all()
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
+        for thread in (self._server_thread, self._worker_thread):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+        alive = [
+            thread
+            for thread in (self._server_thread, self._worker_thread)
+            if thread is not None and thread.is_alive()
+        ]
+        if alive:
+            # Keep the process lease and socket identity until the slow worker
+            # exits; another service must not take over the job root or unlink
+            # a socket that may have been replaced by its successor.
+            return
+        self._server_thread = None
+        self._worker_thread = None
+        try:
+            if self._socket_identity is not None and self.socket_path.exists() and self.socket_path.is_socket():
+                info = self.socket_path.lstat()
+                if (info.st_dev, info.st_ino) == self._socket_identity:
+                    self.socket_path.unlink()
+        except OSError:
+            pass
+        self._socket_identity = None
+        self.store.release_worker_lock()
+
+    def _schedule(self, operation_id: str, *, delay: float = 0.0) -> None:
+        with self._condition:
+            if operation_id in self._queued:
+                return
+            self._queued.add(operation_id)
+            self._queue.append((time.monotonic() + max(0.0, delay), operation_id))
+            self._queue.sort()
+            self._condition.notify_all()
+
+    def _next_job(self) -> str | None:
+        with self._condition:
+            while not self._stop.is_set():
+                if not self._queue:
+                    self._condition.wait(0.25)
+                    continue
+                due, operation_id = self._queue[0]
+                wait = due - time.monotonic()
+                if wait > 0:
+                    self._condition.wait(min(wait, 0.25))
+                    continue
+                self._queue.pop(0)
+                self._queued.discard(operation_id)
+                return operation_id
+        return None
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            operation_id = self._next_job()
+            if operation_id is None:
+                continue
+            try:
+                self._process(operation_id)
+            except (OSError, ReleaseError, ValueError, TypeError) as exc:
+                try:
+                    code = getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN")
+                    if code not in REASON_CODES:
+                        code = "CONFIG_EFFECT_UNKNOWN"
+                    status = OnboardingStatus.FAILED.value if code == "ACTOR_NOT_AUTHORIZED" else OnboardingStatus.NEEDS_ATTENTION.value
+                    self.store.update_job(operation_id, status=status, stage=OnboardingStage.FAILED.value if status == "FAILED" else OnboardingStage.NEEDS_ATTENTION.value, reason_code=code)
+                    self.store.append_journal(operation_id, {"event": "WORKER_EXCEPTION", "status": status, "reason_code": code})
+                except ReleaseError:
+                    pass
+
+    def _process(self, operation_id: str, *, confirm: bool = False) -> None:
+        job = self.store.load_job(operation_id)
+        credentials = self.store.load_credentials(operation_id)
+        context = ExecutionContext(self.store, operation_id)
+        if job.get("status") in TERMINAL_STATUSES:
+            return
+        confirm = confirm or job.get("confirm_requested") is True
+        if confirm:
+            if job.get("confirm_requested") is True:
+                self.store.update_job(operation_id, confirm_requested=False)
+            result = self.adapter.confirm(job, credentials, context)
+        else:
+            result = self.adapter.execute(job, credentials, context)
+        if not isinstance(result, AdapterResult):
+            result = AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIG_EFFECT_UNKNOWN")
+        reason = result.reason_code if result.reason_code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN"
+        fields = dict(result.fields)
+        if result.status == "PASS":
+            context.transition(status=OnboardingStatus.COMPLETED.value, stage=OnboardingStage.COMPLETED.value, reason_code="NONE", **fields)
+            if result.clear_credentials:
+                self.store.clear_credentials(operation_id)
+            return
+        if result.status == "WAITING":
+            context.transition(
+                status=OnboardingStatus.WAITING_FOR_IDLE.value,
+                stage=result.stage,
+                reason_code=reason,
+                confirm_requested=confirm and reason != "NONE",
+                **fields,
+            )
+            self._schedule(operation_id, delay=result.retry_after_seconds if result.retry_after_seconds is not None else self.poll_interval)
+            return
+        if result.status == "FAILED":
+            context.transition(status=OnboardingStatus.FAILED.value, stage=result.stage, reason_code=reason, **fields)
+            return
+        context.transition(status=OnboardingStatus.NEEDS_ATTENTION.value, stage=result.stage, reason_code=reason, **fields)
+
+    def _dispatch(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        action = request.get("action")
+        if request.get("version") != PROTOCOL_VERSION or action not in RPC_ACTIONS:
+            raise _error("PROTOCOL_INVALID")
+        if set(request) != set(RPC_REQUEST_FIELDS[action]):
+            raise _error("PROTOCOL_INVALID")
+        operation_id = _canonical_uuid(request.get("operation_id"), allow_none=action == "status")
+        if action == "status" and operation_id is None:
+            return {
+                "version": PROTOCOL_VERSION,
+                "ok": True,
+                "action": "status",
+                "status": "OK",
+                "backend_reachable": True,
+            }
+        assert operation_id is not None
+        if action == "submit":
+            credentials = validate_credentials(request.get("credentials"))
+            existing = self.store.existing_replay(operation_id, credentials)
+            if existing is not None:
+                # Every replay is HMAC-checked first.  It returns the durable
+                # root state as-is; submit never re-authorizes or advances an
+                # UNKNOWN/NEEDS_ATTENTION operation.
+                job, replay = existing, True
+                if job.get("status") in {"QUEUED", "WAITING_FOR_IDLE", "APPLYING", "REGISTERING"}:
+                    self._schedule(operation_id)
+            else:
+                preflight = getattr(self.adapter, "authorize_submission", None)
+                if not callable(preflight):
+                    raise OnboardingSecurityError("HOST_UNAVAILABLE")
+                preflight(operation_id, credentials)
+                job, replay = self.store.create_or_replay(operation_id, credentials)
+                if job.get("status") in {"QUEUED", "WAITING_FOR_IDLE", "APPLYING", "REGISTERING"}:
+                    self._schedule(operation_id)
+            return {
+                "version": PROTOCOL_VERSION,
+                "ok": True,
+                "action": "submit",
+                "accepted": True,
+                "operation_id": operation_id,
+                "status": job.get("status", "QUEUED"),
+                "stage": job.get("stage", "ACCEPTED"),
+                "reason_code": "NONE",
+                "sequence": job.get("sequence", 0),
+                "credentials_received": True,
+                **({"replayed": True} if replay else {}),
+            }
+        if action == "status":
+            job = self.store.load_job(operation_id)
+            return {"version": PROTOCOL_VERSION, "ok": True, "action": "status", **_public_projection(job), "backend_reachable": True}
+        job = self.store.load_job(operation_id)
+        if job.get("status") != OnboardingStatus.NEEDS_ATTENTION.value:
+            return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm", "operation_id": operation_id, "status": job.get("status"), "stage": job.get("stage"), "reason_code": job.get("reason_code", "NONE"), "sequence": job.get("sequence", 0)}
+        # Confirmation is deliberately synchronous only for the short durable
+        # transition; the actual adapter confirm runs on the one worker.
+        with self._condition:
+            # Mark as queued only after the original job remains immutable and
+            # the worker owns the continuation.  No effects are replayed here.
+            job = self.store.update_job(operation_id, status=OnboardingStatus.QUEUED.value, stage=OnboardingStage.ACCEPTED.value, reason_code="CONFIRMATION_REQUIRED", confirm_requested=True)
+            self.store.append_journal(operation_id, {"event": "CONFIRM_QUEUED", "status": "QUEUED", "stage": "ACCEPTED"})
+            self._schedule(operation_id)
+        return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm", "operation_id": operation_id, "status": job["status"], "stage": job["stage"], "reason_code": "NONE", "sequence": job["sequence"]}
+
+    def _handle_connection(self, connection: socket.socket) -> None:
+        try:
+            connection.settimeout(RPC_TIMEOUT_SECONDS)
+            try:
+                peer = read_socket_peer(connection)
+                self.peer_verifier.verify(peer)
+            except OnboardingSecurityError as exc:
+                _send_frame(connection, {"version": PROTOCOL_VERSION, "ok": False, "code": exc.code})
+                return
+            try:
+                request = parse_json_frame(_read_frame(connection))
+                response = self._dispatch(request)
+            except ReleaseError as exc:
+                response = {"version": PROTOCOL_VERSION, "ok": False, "code": exc.code}
+            _send_frame(connection, response)
+        except (OSError, ReleaseError):
+            try:
+                _send_frame(connection, {"version": PROTOCOL_VERSION, "ok": False, "code": "PROTOCOL_INVALID"})
+            except OSError:
+                pass
+        finally:
+            connection.close()
+
+    def _server_loop(self) -> None:
+        listener = self._listener
+        if listener is None:
+            return
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([listener], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                continue
+            if not self._connections.acquire(blocking=False):
+                connection.close()
+                continue
+            thread = threading.Thread(target=self._connection_wrapper, args=(connection,), daemon=True)
+            thread.start()
+
+    def _connection_wrapper(self, connection: socket.socket) -> None:
+        try:
+            self._handle_connection(connection)
+        finally:
+            self._connections.release()
+
+    def request(self, payload: Mapping[str, Any], *, timeout: float = RPC_TIMEOUT_SECONDS) -> dict[str, Any]:
+        """Client helper used by the API integration and local tests."""
+
+        if os.name != "posix":
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(timeout)
+            connection.connect(str(self.socket_path))
+            connection.sendall(encode_json_frame(payload))
+            return parse_json_frame(_read_frame(connection))
+        finally:
+            connection.close()
+
+
+class OnboardingSocketClient:
+    def __init__(self, socket_path: Path):
+        self.socket_path = Path(socket_path)
+
+    def request(self, payload: Mapping[str, Any], *, timeout: float = RPC_TIMEOUT_SECONDS) -> dict[str, Any]:
+        if os.name != "posix":
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(timeout)
+            connection.connect(str(self.socket_path))
+            connection.sendall(encode_json_frame(payload))
+            return parse_json_frame(_read_frame(connection))
+        finally:
+            connection.close()
+
+
+# Stable descriptive aliases for the installer and local integration harness.
+OnboardingService = OnboardingHostService
+OnboardingRpcServer = OnboardingHostService
+OnboardingClient = OnboardingSocketClient
+
+
+__all__ = [
+    "AdapterResult",
+    "ApiContainerIdentity",
+    "DockerApiIdentityProvider",
+    "ExecutionContext",
+    "FixedDomainCli",
+    "JobStore",
+    "OnboardingAdapter",
+    "OnboardingHostService",
+    "OnboardingService",
+    "OnboardingRpcServer",
+    "OnboardingMode",
+    "OnboardingStage",
+    "OnboardingStatus",
+    "OnboardingSocketClient",
+    "OnboardingClient",
+    "PeerCredentials",
+    "PeerIdentityVerifier",
+    "ProcPeerIdentityVerifier",
+    "ProductionOnboardingAdapter",
+    "encode_json_frame",
+    "parse_json_frame",
+    "read_socket_peer",
+    "validate_credentials",
+]

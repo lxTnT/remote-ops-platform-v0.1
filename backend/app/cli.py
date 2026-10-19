@@ -4,26 +4,36 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
+from pydantic import SecretStr
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.errors import AppError
 from app.auth.local import hash_password, normalize_username, validate_password
 from app.core.config import get_settings
 from app.db.models import (
     LocalCredential,
+    ResourceOnboardingMode,
+    ResourceOnboardingOperation,
+    ResourceOnboardingStatus,
     User,
     UserIdentity,
     UserIdentityProvider,
     UserRole,
     UserStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
 )
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
+from app.onboarding_contract import MAX_REQUEST_BYTES
 from app.proxmox.control import (
     ControlError,
     drain_snapshot,
@@ -38,6 +48,15 @@ from app.proxmox.control import (
     status as refresh_control_status,
 )
 from app.workspaces.file_transfer_admin import update_transfer_kill_switch
+from app.workspaces.onboarding import (
+    begin_maintenance,
+    complete_registration,
+    end_maintenance,
+    inspect_evidence_projection,
+    inspect_operation,
+    report_operation,
+    safe_cli_result,
+)
 
 
 def _session_local() -> sessionmaker[Session]:
@@ -206,6 +225,470 @@ def _print_refresh_status(values: dict[str, object]) -> None:
         print(f"{key.upper()}: {rendered}")
 
 
+def _read_onboarding_stdin() -> dict[str, Any]:
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    if len(raw) > MAX_REQUEST_BYTES:
+        raise ValueError("PROTOCOL_INVALID")
+    if not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, TypeError):
+        raise ValueError("PROTOCOL_INVALID") from None
+    if not isinstance(payload, dict):
+        raise ValueError("PROTOCOL_INVALID")
+    if any(key in payload for key in ("password", "credentials", "secret", "token")):
+        raise ValueError("PROTOCOL_INVALID")
+    return payload
+
+
+def _onboarding_uuid(value: str) -> UUID:
+    try:
+        parsed = UUID(value)
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError("PROTOCOL_INVALID") from None
+    if str(parsed) != value:
+        raise ValueError("PROTOCOL_INVALID")
+    return parsed
+
+
+def _onboarding_output(payload: dict[str, Any], *, passed: bool = True) -> int:
+    print(
+        json.dumps(
+            {"result": "PASS" if passed else "FAIL", **payload},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    )
+    return 0 if passed else 1
+
+
+def _fresh_onboarding_pve_proof(
+    session: Session,
+    operation_id: UUID,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Read the selected VM outside the final fence transaction.
+
+    The final registration transaction receives only this typed, non-secret
+    proof.  A stale marker or unavailable provider fails closed before the
+    fence/operation locks are acquired.
+    """
+
+    from app.core.config import get_settings
+    from app.proxmox.provider import HttpProxmoxProvider, ProxmoxProviderError
+    from app.registration_source import selection_marker
+
+    operation, _fence = inspect_operation(session, operation_id=operation_id)
+    node = operation.proxmox_node
+    vm_id = operation.proxmox_vm_id
+    expected_marker = operation.pve_selection_marker
+    session.rollback()
+    try:
+        settings = get_settings()
+        if settings.proxmox_api_token is None:
+            token_path = Path("/run/secrets/proxmox_api_token")
+            if token_path.is_file():
+                token = token_path.read_text(encoding="utf-8").strip()
+                if token:
+                    settings = settings.model_copy(
+                        update={"proxmox_api_token": SecretStr(token)}
+                    )
+        snapshots = HttpProxmoxProvider(settings).discover_vms()
+    except (ProxmoxProviderError, OSError, ValueError):
+        raise AppError("TARGET_CHANGED", "Fresh resource observation is unavailable", 409) from None
+    snapshot = next((item for item in snapshots if item.node == node and item.vm_id == vm_id), None)
+    if snapshot is None:
+        raise AppError("TARGET_CHANGED", "Selected resource changed", 409)
+    marker = selection_marker(node, vm_id, snapshot.name, snapshot.status.value)
+    if marker != expected_marker:
+        raise AppError("TARGET_CHANGED", "Selected resource changed", 409)
+    enriched = dict(result)
+    enriched["pve_selection_marker"] = marker
+    enriched["vm_name"] = snapshot.name
+    return enriched
+
+
+def _onboarding_mode(operation: ResourceOnboardingOperation) -> str:
+    mode = getattr(operation.mode, "value", operation.mode)
+    if mode not in {
+        ResourceOnboardingMode.CREATE.value,
+        ResourceOnboardingMode.CREDENTIAL_UPDATE.value,
+    }:
+        raise AppError("PROTOCOL_INVALID", "Invalid onboarding operation mode", 503)
+    return str(mode)
+
+
+def _validate_onboarding_actor_target(
+    session: Session, operation: ResourceOnboardingOperation
+) -> str:
+    """Recheck durable actor, target and reservation facts at the CLI seam."""
+
+    actor = session.get(User, operation.actor_user_id)
+    if actor is None or actor.role != UserRole.ADMIN or actor.status != UserStatus.ACTIVE:
+        raise AppError("ACTOR_NOT_AUTHORIZED", "Administrator permission is required", 403)
+    mode = _onboarding_mode(operation)
+    if operation.active_reservation is not True:
+        raise AppError("TARGET_CHANGED", "The onboarding reservation changed", 409)
+    if (
+        not isinstance(operation.proxmox_node, str)
+        or not operation.proxmox_node
+        or type(operation.proxmox_vm_id) is not int
+        or operation.proxmox_vm_id < 0
+        or not isinstance(operation.connection_id, str)
+        or not operation.connection_id
+    ):
+        raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+    if mode == ResourceOnboardingMode.CREATE.value:
+        existing = session.scalar(
+            select(WorkspaceInstance.id)
+            .where(
+                WorkspaceInstance.proxmox_node == operation.proxmox_node,
+                WorkspaceInstance.proxmox_vm_id == operation.proxmox_vm_id,
+            )
+            .with_for_update()
+        )
+        if existing is not None:
+            raise AppError(
+                "REGISTRATION_CONFLICT",
+                "Resource is already registered",
+                409,
+            )
+    else:
+        if operation.instance_id is None:
+            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+        instance = session.scalar(
+            select(WorkspaceInstance)
+            .where(WorkspaceInstance.id == operation.instance_id)
+            .with_for_update()
+        )
+        if (
+            instance is None
+            or instance.status != WorkspaceInstanceStatus.MAINTENANCE
+            or instance.proxmox_node != operation.proxmox_node
+            or instance.proxmox_vm_id != operation.proxmox_vm_id
+            or instance.guacamole_connection_id != operation.connection_id
+        ):
+            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+    return mode
+
+
+def _onboarding_preflight(
+    session: Session, operation_id: UUID
+) -> dict[str, Any]:
+    """Return a read-only proof used before root stores credentials."""
+
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
+    mode = _validate_onboarding_actor_target(session, operation)
+    if getattr(operation.status, "value", operation.status) in {
+        ResourceOnboardingStatus.COMPLETED.value,
+        ResourceOnboardingStatus.FAILED.value,
+    }:
+        raise AppError("TARGET_CHANGED", "The onboarding operation is no longer active", 409)
+    expected = (
+        operation.actor_user_id,
+        operation.proxmox_node,
+        operation.proxmox_vm_id,
+        operation.pve_selection_marker,
+        operation.connection_id,
+        operation.instance_id,
+        operation.active_reservation,
+    )
+    # PVE discovery is deliberately outside the final row locks.  The helper
+    # also checks the immutable selection marker against the fresh snapshot.
+    fresh = _fresh_onboarding_pve_proof(session, operation_id, {})
+    fresh_marker = fresh.get("pve_selection_marker")
+    operation = session.scalar(
+        select(ResourceOnboardingOperation)
+        .where(ResourceOnboardingOperation.id == operation_id)
+        .with_for_update()
+    )
+    if operation is None:
+        raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
+    current = (
+        operation.actor_user_id,
+        operation.proxmox_node,
+        operation.proxmox_vm_id,
+        operation.pve_selection_marker,
+        operation.connection_id,
+        operation.instance_id,
+        operation.active_reservation,
+    )
+    if current != expected or fresh_marker != operation.pve_selection_marker:
+        raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+    mode = _validate_onboarding_actor_target(session, operation)
+    if getattr(operation.status, "value", operation.status) in {
+        ResourceOnboardingStatus.COMPLETED.value,
+        ResourceOnboardingStatus.FAILED.value,
+    }:
+        raise AppError("TARGET_CHANGED", "The onboarding operation is no longer active", 409)
+    result = safe_cli_result(operation)
+    result["preflight"] = {
+        "operation_id": str(operation.id),
+        "actor_active": True,
+        "mode": mode,
+        "reservation": True,
+        "fresh_target": True,
+    }
+    session.rollback()
+    return result
+
+
+def resource_onboarding_command(action: str, operation_id_text: str) -> int:
+    """Run one fixed, non-secret domain action inside the API container."""
+
+    if action not in {
+        "authorize",
+        "begin-maintenance",
+        "report",
+        "complete",
+        "end-maintenance",
+        "inspect",
+    }:
+        return _onboarding_output({"reason_code": "PROTOCOL_INVALID"}, passed=False)
+    try:
+        operation_id = _onboarding_uuid(operation_id_text)
+        payload = _read_onboarding_stdin()
+        with _session_local()() as session:
+            if action == "inspect":
+                evidence_keys = {
+                    "evidence_source",
+                    "evidence_operation_id",
+                    "evidence_generation",
+                    "caller_ended",
+                    "roles_verified",
+                    "current_verified",
+                    "effects_verified",
+                    "old_declarations",
+                    "new_declarations",
+                    "shadow_declarations",
+                    "active_declarations",
+                }
+                if set(payload) - ({"generation", "confirm_only"} | evidence_keys):
+                    raise ValueError("PROTOCOL_INVALID")
+                operation, fence = inspect_operation(session, operation_id=operation_id)
+                requested_generation = payload.get("generation")
+                if requested_generation is not None:
+                    if type(requested_generation) is not int or requested_generation < 0:
+                        raise ValueError("PROTOCOL_INVALID")
+                    if requested_generation != fence.generation:
+                        raise AppError("TARGET_CHANGED", "Maintenance generation changed", 503)
+                result = safe_cli_result(operation, fence=fence, generation=fence.generation)
+                result.update(inspect_evidence_projection(operation, fence, payload))
+                return _onboarding_output(result)
+            if action == "authorize":
+                if payload.get("preflight") is True:
+                    if set(payload) != {"preflight"}:
+                        raise ValueError("PROTOCOL_INVALID")
+                    return _onboarding_output(_onboarding_preflight(session, operation_id))
+                allowed = {"sequence"}
+                if set(payload) - allowed:
+                    raise ValueError("PROTOCOL_INVALID")
+                operation, _fence = inspect_operation(session, operation_id=operation_id)
+                mode = _validate_onboarding_actor_target(session, operation)
+                current_status = getattr(operation.status, "value", operation.status)
+                if current_status in {
+                    ResourceOnboardingStatus.COMPLETED.value,
+                    ResourceOnboardingStatus.FAILED.value,
+                }:
+                    return _onboarding_output(safe_cli_result(operation))
+                if current_status in {
+                    ResourceOnboardingStatus.APPLYING.value,
+                    ResourceOnboardingStatus.REGISTERING.value,
+                }:
+                    # Once a host effect has started, do not read a newly
+                    # active source or move the operation back to QUEUED.
+                    # Resume/confirm uses the root job's immutable declarations.
+                    return _onboarding_output(safe_cli_result(operation))
+                if current_status == ResourceOnboardingStatus.AWAITING_INPUT.value:
+                    # The root preflight is intentionally repeated before the
+                    # first durable worker transition.  It closes the window
+                    # between the socket ACK and the candidate write while
+                    # keeping provider I/O outside operation/fence locks.
+                    _fresh_onboarding_pve_proof(session, operation_id, {})
+                    operation, _fence = inspect_operation(session, operation_id=operation_id)
+                    mode = _validate_onboarding_actor_target(session, operation)
+                    current_status = getattr(operation.status, "value", operation.status)
+                    if current_status in {
+                        ResourceOnboardingStatus.COMPLETED.value,
+                        ResourceOnboardingStatus.FAILED.value,
+                    }:
+                        return _onboarding_output(safe_cli_result(operation))
+                    if current_status in {
+                        ResourceOnboardingStatus.APPLYING.value,
+                        ResourceOnboardingStatus.REGISTERING.value,
+                    }:
+                        return _onboarding_output(safe_cli_result(operation))
+                sequence = payload.get("sequence")
+                if current_status == ResourceOnboardingStatus.AWAITING_INPUT.value:
+                    if sequence is None:
+                        sequence = operation.last_host_sequence + 1
+                    operation = report_operation(
+                        session,
+                        operation_id=operation_id,
+                        sequence=sequence,
+                        status="QUEUED",
+                        stage="ACCEPTED",
+                        reason_code="NONE",
+                        credentials_received=True,
+                    )
+                result = safe_cli_result(operation)
+                if current_status not in {
+                    ResourceOnboardingStatus.AWAITING_INPUT.value,
+                    ResourceOnboardingStatus.QUEUED.value,
+                    ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
+                    ResourceOnboardingStatus.NEEDS_ATTENTION.value,
+                }:
+                    raise AppError("CONFIRMATION_REQUIRED", "Onboarding operation requires confirmation", 409)
+                try:
+                    from app.workspaces.registration import current_source
+
+                    source = current_source()
+                    if (
+                        mode == ResourceOnboardingMode.CREATE.value
+                        and operation.source_version_marker is not None
+                        and operation.source_version_marker != source.marker
+                    ):
+                        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+                    declaration = next(
+                        (
+                            item
+                            for item in source.declared
+                            if item["proxmox_node"] == operation.proxmox_node
+                            and item["proxmox_vm_id"] == operation.proxmox_vm_id
+                        ),
+                        None,
+                    )
+                    declarations = list(source.declared)
+                    if declaration is not None and mode == "CREATE":
+                        # A CREATE operation always owns a fresh server CID.
+                        # Reusing an old declaration would make the host's
+                        # CREATE path overwrite the existing connection's
+                        # credentials while leaving its old bytes unprotected.
+                        raise AppError(
+                            "REGISTRATION_CONFLICT",
+                            "Approved resource is already mapped to this VM",
+                            409,
+                        )
+                    if declaration is not None and mode == "CREDENTIAL_UPDATE":
+                        # Updates are bound to the instance CID captured when
+                        # the operation was reserved.  Never select another
+                        # declaration when the source changed underneath it.
+                        if declaration["connection_id"] != operation.connection_id:
+                            raise AppError(
+                                "TARGET_CHANGED",
+                                "Approved resource mapping changed",
+                                409,
+                            )
+                    elif mode == "CREDENTIAL_UPDATE":
+                        # Root may reconcile an old D with the current B from
+                        # its private config evidence, but the API must not
+                        # manufacture or reselect an update CID here.
+                        raise AppError(
+                            "TARGET_CHANGED",
+                            "Approved resource mapping changed",
+                            409,
+                        )
+                    else:
+                        connection_id = operation.connection_id
+                        if not isinstance(connection_id, str) or not connection_id:
+                            raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+                        if any(
+                            item.get("connection_id") == connection_id
+                            for item in declarations
+                        ):
+                            raise AppError(
+                                "TARGET_CHANGED",
+                                "Approved resource mapping changed",
+                                409,
+                            )
+                        declaration = {
+                            "provider": "primary",
+                            "proxmox_node": operation.proxmox_node,
+                            "proxmox_vm_id": operation.proxmox_vm_id,
+                            "connection_id": connection_id,
+                            "certificate_policy": "STRICT",
+                        }
+                        declarations.append(declaration)
+                    operation.source_version_marker = source.marker
+                    session.commit()
+                    result["operation"].update(
+                        {
+                            "source_version_marker": source.marker,
+                            "connection_id": declaration["connection_id"],
+                            "declarations": declarations,
+                        }
+                    )
+                except AppError:
+                    raise
+                return _onboarding_output(result)
+            if action == "begin-maintenance":
+                if payload:
+                    raise ValueError("PROTOCOL_INVALID")
+                operation, fence = begin_maintenance(session, operation_id=operation_id)
+                return _onboarding_output(
+                    safe_cli_result(operation, fence=fence, generation=fence.generation)
+                )
+            if action == "report":
+                allowed = {"sequence", "status", "stage", "reason_code", "credentials_received"}
+                if set(payload) - allowed or not {"sequence", "status", "stage"} <= set(payload):
+                    raise ValueError("PROTOCOL_INVALID")
+                operation = report_operation(
+                    session,
+                    operation_id=operation_id,
+                    sequence=payload["sequence"],
+                    status=payload["status"],
+                    stage=payload["stage"],
+                    reason_code=payload.get("reason_code", "NONE"),
+                    credentials_received=payload.get("credentials_received"),
+                )
+                return _onboarding_output(safe_cli_result(operation))
+            if action == "complete":
+                allowed = {
+                    "generation",
+                    "connection_id",
+                    "source_version_marker",
+                    "vm_name",
+                    "pve_selection_marker",
+                }
+                if set(payload) - allowed or "generation" not in payload:
+                    raise ValueError("PROTOCOL_INVALID")
+                result = {key: value for key, value in payload.items() if key != "generation"}
+                result = _fresh_onboarding_pve_proof(session, operation_id, result)
+                operation, fence = complete_registration(
+                    session,
+                    operation_id=operation_id,
+                    generation=payload["generation"],
+                    result=result,
+                )
+                return _onboarding_output(
+                    safe_cli_result(operation, fence=fence, generation=fence.generation)
+                )
+            if action == "end-maintenance":
+                if set(payload) != {"generation"}:
+                    raise ValueError("PROTOCOL_INVALID")
+                operation, fence = end_maintenance(
+                    session,
+                    operation_id=operation_id,
+                    generation=payload["generation"],
+                )
+                return _onboarding_output(
+                    safe_cli_result(operation, fence=fence, generation=fence.generation)
+                )
+    except ValueError as error:
+        del error
+        return _onboarding_output({"reason_code": "PROTOCOL_INVALID"}, passed=False)
+    except AppError as error:
+        return _onboarding_output({"reason_code": error.code}, passed=False)
+    except Exception:
+        return _onboarding_output({"reason_code": "HOST_UNAVAILABLE"}, passed=False)
+    return _onboarding_output({"reason_code": "PROTOCOL_INVALID"}, passed=False)
+
+
 def proxmox_refresh_control_command(
     action: str,
     reason: str | None,
@@ -370,6 +853,19 @@ def main() -> int:
     inspect_parser.add_argument(
         "--mode", choices=("schema", "preflight", "fence", "drain"), required=True
     )
+    onboarding = subparsers.add_parser("resource-onboarding")
+    onboarding.add_argument(
+        "resource_action",
+        choices=(
+            "authorize",
+            "begin-maintenance",
+            "report",
+            "complete",
+            "end-maintenance",
+            "inspect",
+        ),
+    )
+    onboarding.add_argument("--operation-id", required=True)
     args = parser.parse_args()
     if args.command == "bootstrap-admin":
         return bootstrap_admin(args.username)
@@ -401,6 +897,8 @@ def main() -> int:
             args.refresh_action,
             getattr(args, "reason", None),
         )
+    if args.command == "resource-onboarding":
+        return resource_onboarding_command(args.resource_action, args.operation_id)
     return 1
 
 

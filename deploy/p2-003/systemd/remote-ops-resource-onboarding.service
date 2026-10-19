@@ -1,0 +1,28 @@
+[Unit]
+Description=RemoteOps FE-013D resource onboarding host worker
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@RUNTIME_ROOT@/scripts/remoteops resource-onboarding-host --profile @PROFILE_PATH@
+ExecStartPre=/usr/bin/python3 -I -B @RUNTIME_ROOT@/scripts/runtime-layout.py @RUNTIME_ROOT@ --json --expected-source @SOURCE_COMMIT@
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+# Config publication uses atomic rename in the runtime root, so the complete
+# root is the controlled dynamic write boundary.  Immutable source/material
+# subtrees and release identity files remain read-only inside that boundary.
+ReadOnlyPaths=@RUNTIME_ROOT@/scripts @RUNTIME_ROOT@/templates @RUNTIME_ROOT@/offline-images @RUNTIME_ROOT@/VERSION.json @RUNTIME_ROOT@/SOURCE-COMMIT.txt @RUNTIME_ROOT@/MANIFEST-SHA256.txt @RUNTIME_ROOT@/RELEASE-NOTES.md @PROFILE_DIR@
+ReadWritePaths=@JOB_ROOT@ @SOCKET_PARENT@ @REGISTRY_ROOT@ @RUNTIME_ROOT@ /run/lock/remote-ops-v2-operations.lock /run/lock/remote-ops-p2-003-proxmox-refresh-control.lock
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

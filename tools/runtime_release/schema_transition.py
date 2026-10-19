@@ -23,6 +23,7 @@ from .core import (
     fsync_directory,
 )
 from .config import parse_env
+from .schema_versions import schema_pair, spec_schema_pair, BACKEND_0025, BACKEND_0026, SOURCE_0025_COMMIT
 from .material import verify_release
 from .schema_native import (
     NativeSchemaTransition,
@@ -101,11 +102,12 @@ def validated_source_abort(journal_dir, context):
     try:
         plan = context["plan"]
         spec = plan["metadata"]["schema_transition"]
+        source_head, _target_head = spec_schema_pair(spec)
         if (
             context.get("kind") != "deploy"
             or context.get("schema_phase") != "SOURCE_RESTORED"
             or context.get("schema_effects", {}).get("migration") is not None
-            or spec["source"]["head"] != SOURCE_HEAD
+            or spec["source"]["head"] != source_head
         ):
             return False
         path = (
@@ -120,7 +122,7 @@ def validated_source_abort(journal_dir, context):
         return (
             value.get("operation_id") == context["operation_id"]
             and value.get("plan_sha256") == sha256(canonical_bytes(plan))
-            and value.get("source_head") == SOURCE_HEAD
+            and value.get("source_head") == source_head
             and value.get("source_restored") is True
             and value.get("ddl_never_issued") is True
             and value.get("target_published") is False
@@ -154,17 +156,20 @@ def optional_plan(plan, source_revision, *, docker="docker"):
     ):
         return plan
     if (
-        source["backend"]["heads"] != [SOURCE_HEAD]
-        or target["backend"]["heads"] != [TARGET_HEAD]
+        len(source["backend"]["heads"]) != 1
+        or len(target["backend"]["heads"]) != 1
         or source["gateway"]["heads"] != target["gateway"]["heads"]
         or plan.metadata.get("profile") != "ordinary"
     ):
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    source_head, target_head = schema_pair(source["backend"]["heads"][0], target["backend"]["heads"][0])
+    if (source_head, target_head) == (BACKEND_0025, BACKEND_0026) and source_revision.source.source_commit != SOURCE_0025_COMMIT:
+        fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
     graph = target["backend"].get("revisions")
-    if not isinstance(graph, dict) or graph.get(TARGET_HEAD) != SOURCE_HEAD:
+    if not isinstance(graph, dict) or graph.get(target_head) != source_head:
         fail("SCHEMA_MIGRATION_GRAPH_INVALID")
     seen = set()
-    cursor = TARGET_HEAD
+    cursor = target_head
     while cursor is not None:
         if cursor in seen or cursor not in graph:
             fail("SCHEMA_MIGRATION_GRAPH_INVALID")
@@ -175,12 +180,12 @@ def optional_plan(plan, source_revision, *, docker="docker"):
         "source": {
             "root": str(source_root),
             "source_commit": source_revision.source.source_commit,
-            "head": SOURCE_HEAD,
+            "head": source_head,
         },
         "target": {
             "root": str(target_root),
             "source_commit": plan.source_commit,
-            "head": TARGET_HEAD,
+            "head": target_head,
             "graph_sha256": sha256(canonical_bytes(graph)),
         },
         "gateway_head": source["gateway"]["heads"][0],
@@ -194,7 +199,7 @@ def optional_plan(plan, source_revision, *, docker="docker"):
         docker=docker,
     )
     spec["database"] = native.identity(native.service("app-mysql"))
-    if native.schema()["head"] != SOURCE_HEAD:
+    if native.schema()["head"] != source_head:
         fail("SCHEMA_SOURCE_HEAD_MISMATCH")
     source_api = native.service("api")
     source_labels = source_api["Config"].get("Labels") or {}
@@ -262,6 +267,7 @@ class SchemaTransition:
     def __init__(self, engine, native_factory=NativeSchemaTransition):
         self.engine = engine
         self.native_factory = native_factory
+        self.source_head, self.target_head = SOURCE_HEAD, TARGET_HEAD
 
     def save(self, context, phase=None):
         if phase:
@@ -527,6 +533,7 @@ class SchemaTransition:
         its original migration/backup/phase evidence and retained physical data.
         """
         spec = plan.metadata["schema_transition"]
+        self.source_head, self.target_head = spec_schema_pair(spec)
         effects = context.get("schema_effects", {})
         if not isinstance(effects, dict):
             fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
@@ -545,7 +552,7 @@ class SchemaTransition:
             "backup_sha256": backup.get("sha256") if isinstance(backup, dict) else None,
             "database": spec["database"], "image_id": spec["target"]["image_id"],
             "container_name": spec["migration_container"],
-            "source_head": SOURCE_HEAD, "target_head": TARGET_HEAD,
+            "source_head": self.source_head, "target_head": self.target_head,
         }
         if (
             context.get("schema_phase") != "MIGRATION_CONFIRMED"
@@ -562,8 +569,8 @@ class SchemaTransition:
             or effects["stop-writers"].get("intent") != source.get("writers")
             or effects["stop-writers"].get("receipt", {}).get("writers_stopped") is not True
             or not data.get("data")
-            or data.get("schema", {}).get("head") != SOURCE_HEAD
-            or source.get("schema", {}).get("head") != SOURCE_HEAD
+            or data.get("schema", {}).get("head") != self.source_head
+            or source.get("schema", {}).get("head") != self.source_head
             or set(data.get("data_objects", {})) != set(DATA)
             or data["data_objects"] != source.get("data_objects")
             or data["data_objects"].get("app-mysql") != spec["database"]
@@ -588,12 +595,13 @@ class SchemaTransition:
 
         engine = self.engine
         spec = plan.metadata["schema_transition"]
+        self.source_head, self.target_head = spec_schema_pair(spec)
         if (
             context.get("schema_effects", {}).get("migration") is not None
             or native.migration_object() is not None
         ):
             fail("SCHEMA_SOURCE_RESTORE_DDL_NOT_PROVEN_UNISSUED")
-        if native.schema()["head"] != SOURCE_HEAD:
+        if native.schema()["head"] != self.source_head:
             fail("SCHEMA_SOURCE_RESTORE_SCHEMA_CHANGED")
         if engine.revision_store is not None:
             current = engine.revision_store.current()
@@ -682,7 +690,7 @@ class SchemaTransition:
         receipt = {
             "operation_id": plan.operation_id,
             "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
-            "source_head": SOURCE_HEAD,
+            "source_head": self.source_head,
             "source_restored": True,
             "ddl_never_issued": True,
             "original_admission": before,
@@ -892,6 +900,7 @@ class SchemaTransition:
         engine = self.engine
         plan = OperationPlan.from_value(context["plan"])
         spec = plan.metadata["schema_transition"]
+        self.source_head, self.target_head = spec_schema_pair(spec)
         if context.get("status") == "ABORTED_SOURCE_RESTORED":
             return engine._result(context)
         if (
@@ -902,10 +911,12 @@ class SchemaTransition:
         if (
             plan.kind != "deploy"
             or spec.get("version") != 1
-            or spec["source"]["head"] != SOURCE_HEAD
-            or spec["target"]["head"] != TARGET_HEAD
+            or spec["source"]["head"] != self.source_head
+            or spec["target"]["head"] != self.target_head
         ):
             fail("SCHEMA_TRANSITION_INVALID")
+        if (self.source_head, self.target_head) == (BACKEND_0025, BACKEND_0026) and spec["source"]["source_commit"] != SOURCE_0025_COMMIT:
+            fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
         if (
             spec["target"]["root"] != plan.version_root
             or spec["target"]["source_commit"] != plan.source_commit
@@ -967,13 +978,13 @@ class SchemaTransition:
                 result = _outcome(
                     engine.adapter.validate_deployment(source_plan, "before")
                 )
-                if result.status != "PASS" or native.schema()["head"] != SOURCE_HEAD:
+                if result.status != "PASS" or native.schema()["head"] != self.source_head:
                     fail("SCHEMA_SOURCE_VALIDATION_FAILED")
                 # Target validation before DDL is material-only, never target SERVICE.
                 target, contracts = material_schema(Path(plan.version_root))
                 if target.layout.source_commit != plan.source_commit or contracts[
                     "backend"
-                ]["heads"] != [TARGET_HEAD]:
+                ]["heads"] != [self.target_head]:
                     fail("SCHEMA_TARGET_MATERIAL_CHANGED")
                 observed = engine._with_admission(_observe(engine.adapter.observe()))
                 if observed.admission is None or observed.inflight is not False:
@@ -1041,7 +1052,7 @@ class SchemaTransition:
                     context,
                     high,
                     "backup",
-                    {"database": spec["database"], "head": SOURCE_HEAD},
+                    {"database": spec["database"], "head": self.source_head},
                     native.backup,
                     native.read_backup,
                 )
@@ -1056,8 +1067,8 @@ class SchemaTransition:
                     "database": spec["database"],
                     "image_id": spec["target"]["image_id"],
                     "container_name": spec["migration_container"],
-                    "source_head": SOURCE_HEAD,
-                    "target_head": TARGET_HEAD,
+                    "source_head": self.source_head,
+                    "target_head": self.target_head,
                 }
                 context["schema_migration_receipt"] = self.effect(
                     context,

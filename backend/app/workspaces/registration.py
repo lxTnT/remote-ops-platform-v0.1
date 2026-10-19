@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
 from app.core.config import Settings, get_settings
-from app.db.models import WorkspaceInstance
+from app.db.models import (
+    AuditLog,
+    ResourceOnboardingOperation,
+    ResourceOnboardingStage,
+    ResourceOnboardingStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceReuseStatus,
+)
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
 from app.registration_source import RegistrationSource, SourceError, active_source, selection_marker
 
@@ -130,3 +140,88 @@ def validate_new_selection(
     if payload.guacamole_connection_id in bound_connection_ids(session):
         raise AppError("WORKSPACE_INSTANCE_CONFLICT", "Resource is already registered", 409)
     return vm, source
+
+
+def register_workspace_instance_in_transaction(
+    session: Session,
+    *,
+    actor_user_id: UUID | None,
+    proxmox_node: str,
+    proxmox_vm_id: int,
+    vm_name: str,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    compatibility_key: str | None,
+    vm_ip: str | None,
+    connection_id: str,
+    registration_source_marker: str,
+    source_ip: str | None = None,
+    audit_action: str = "WORKSPACE_INSTANCE_CREATED",
+    audit_fields: list[str] | None = None,
+    pve_selection_marker: str | None = None,
+    source_version_marker: str | None = None,
+    onboarding_operation: ResourceOnboardingOperation | None = None,
+) -> WorkspaceInstance:
+    """Create a maintained instance and its audit in the caller transaction.
+
+    FE-013D calls this helper while holding the maintenance fence.  The
+    operation result is updated before the caller commits, so a registration
+    cannot be observed without its audit or vice versa.  The legacy admin
+    registration route uses the same helper and retains its existing policy
+    validation before entering this transaction.
+    """
+
+    if (pool_id is None) == (dedicated_environment_id is None):
+        raise AppError(
+            "WORKSPACE_ASSIGNMENT_INVALID",
+            "Exactly one workspace assignment is required",
+            status_code=422,
+        )
+    instance = WorkspaceInstance(
+        pool_id=pool_id,
+        dedicated_environment_id=dedicated_environment_id,
+        proxmox_node=proxmox_node,
+        proxmox_vm_id=proxmox_vm_id,
+        vm_name=vm_name,
+        compatibility_key=compatibility_key,
+        vm_ip=vm_ip,
+        guacamole_connection_id=connection_id,
+        registration_source_marker=registration_source_marker,
+        status=WorkspaceInstanceStatus.MAINTENANCE,
+        reuse_status=(
+            WorkspaceReuseStatus.CLEANUP_REQUIRED
+            if pool_id is not None
+            else WorkspaceReuseStatus.READY
+        ),
+    )
+    session.add(instance)
+    session.flush()
+    fields = audit_fields or [
+        "proxmox_node",
+        "proxmox_vm_id",
+        "vm_name",
+        "assignment",
+        "guacamole_connection_id",
+    ]
+    markers: dict[str, str] = {"registration_source_marker": registration_source_marker}
+    if source_version_marker is not None:
+        markers["rdp_source_version_marker"] = source_version_marker
+    if pve_selection_marker is not None:
+        markers["pve_selection_marker"] = pve_selection_marker
+    session.add(
+        AuditLog(
+            actor_user_id=actor_user_id,
+            action=audit_action,
+            object_type="WORKSPACE_INSTANCE",
+            object_id=instance.id,
+            result="SUCCESS",
+            source_ip=source_ip,
+            change_summary={"fields": sorted(fields), "registration_sources": markers},
+        )
+    )
+    if onboarding_operation is not None:
+        onboarding_operation.result_instance_id = instance.id
+        onboarding_operation.connection_id = connection_id
+        onboarding_operation.status = ResourceOnboardingStatus.REGISTERING
+        onboarding_operation.stage = ResourceOnboardingStage.REGISTERED
+    return instance

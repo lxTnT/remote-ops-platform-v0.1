@@ -122,8 +122,11 @@ def mysql_factory(monkeypatch):
         root = Path(__file__).resolve().parents[1]
         config = Config(str(root / "alembic.ini"))
         config.set_main_option("script_location", str(root / "alembic"))
-        assert ScriptDirectory.from_config(config).get_heads() == ["20260913_0023"]
-        command.upgrade(config, "head")
+        historical_head = "20260913_0023"
+        assert ScriptDirectory.from_config(config).get_revision(historical_head) is not None
+        # This suite validates the FE-012-21 binary against its frozen source
+        # contract; do not silently upgrade its disposable schema to FE-013D.
+        command.upgrade(config, historical_head)
         factory = sessionmaker(engine, class_=Session, expire_on_commit=False)
         yield factory
     finally:

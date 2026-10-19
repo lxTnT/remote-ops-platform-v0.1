@@ -29,6 +29,7 @@ from .core import (
     sha256,
 )
 from .config import parse_env
+from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, spec_schema_pair
 
 SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
@@ -186,6 +187,7 @@ class NativeSchemaTransition:
     def __init__(self, plan, directory: Path, *, docker="docker", runner=None):
         self.plan = plan
         self.spec = plan.metadata["schema_transition"]
+        self.source_head, self.target_head = spec_schema_pair(self.spec)
         self.directory = Path(directory)
         self.docker = docker
         self.runner = runner or subprocess.run
@@ -306,11 +308,108 @@ class NativeSchemaTransition:
         rows = raw.decode().splitlines()
         if not rows:
             fail("SCHEMA_HEAD_UNAVAILABLE")
-        if rows[0] == SOURCE_HEAD and len(rows) == 1:
-            return {"head": SOURCE_HEAD, "marker": None}
-        if rows == [TARGET_HEAD, "varchar(36)\tYES\t<NULL>"]:
-            return {"head": TARGET_HEAD, "marker": "nullable-varchar36-default-null"}
+        if rows[0] == BACKEND_0024 and len(rows) == 1:
+            return {"head": BACKEND_0024, "marker": None}
+        if rows[0] in {BACKEND_0025, BACKEND_0026} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+            if rows[0] == BACKEND_0026:
+                self._validate_onboarding_schema()
+            return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
+
+    def _validate_onboarding_schema(self):
+        """Read the exact additive 026 layout without importing target writers."""
+        names = {
+            "resource_onboarding_operations": {
+                "id", "actor_user_id", "operation_key", "mode", "proxmox_node",
+                "proxmox_vm_id", "pve_selection_marker", "source_version_marker", "pool_id",
+                "dedicated_environment_id", "compatibility_key", "instance_id",
+                "active_reservation", "connection_id", "result_instance_id",
+                "metadata_fingerprint", "retry_of", "status", "stage", "reason_code",
+                "last_host_sequence", "credentials_received", "created_at", "updated_at",
+            },
+            "guacamole_maintenance_fence": {
+                "scope", "holder_operation_id", "generation", "phase", "acquired_at", "released_at",
+            },
+        }
+        raw = self.sql(
+            "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN "
+            "('resource_onboarding_operations','guacamole_maintenance_fence') "
+            "ORDER BY TABLE_NAME,ORDINAL_POSITION;"
+        ).decode().splitlines()
+        columns = {table: {} for table in names}
+        for line in raw:
+            pieces = line.split("\t")
+            if len(pieces) != 4 or pieces[0] not in columns or pieces[1] in columns[pieces[0]]:
+                fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+            columns[pieces[0]][pieces[1]] = (pieces[2].lower(), pieces[3])
+        if any(set(columns[table]) != expected for table, expected in names.items()):
+            fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        op = columns["resource_onboarding_operations"]
+        nullable = {"source_version_marker", "pool_id", "dedicated_environment_id", "compatibility_key", "instance_id", "active_reservation", "connection_id", "result_instance_id", "retry_of"}
+        if any(value[1] != ("YES" if name in nullable else "NO") for name, value in op.items()):
+            fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        for name in ("id", "actor_user_id", "pool_id", "dedicated_environment_id", "instance_id", "result_instance_id", "retry_of"):
+            if op[name][0] != "binary(16)":
+                fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        for name, kind in {
+            "operation_key":"varchar(36)", "proxmox_node":"varchar(128)",
+            "pve_selection_marker":"char(64)", "source_version_marker":"char(36)",
+            "compatibility_key":"varchar(255)", "connection_id":"varchar(255)",
+            "metadata_fingerprint":"char(64)", "reason_code":"varchar(64)",
+            "last_host_sequence":"bigint", "credentials_received":"tinyint(1)",
+            "active_reservation":"tinyint(1)", "created_at":"datetime(6)", "updated_at":"datetime(6)",
+        }.items():
+            if op[name][0] != kind:
+                fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        if op["proxmox_vm_id"][0] not in {"int", "int(11)"}:
+            fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        expected_enums = {
+            "mode": {"create", "credential_update"},
+            "status": {"awaiting_input", "queued", "waiting_for_idle", "applying", "registering", "completed", "failed", "needs_attention"},
+            "stage": {"awaiting_input", "accepted", "waiting_for_idle", "preparing", "staging", "applying_catalog", "verifying_java", "activating", "registering", "registered", "ending_maintenance", "completed", "failed", "needs_attention"},
+        }
+        for name, expected in expected_enums.items():
+            kind = op[name][0]
+            if not kind.startswith("enum(") or not kind.endswith(")") or set(re.findall(r"'([a-z_]+)'", kind)) != expected:
+                fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        fence = columns["guacamole_maintenance_fence"]
+        for name, kind in {"scope":"varchar(32)", "holder_operation_id":"binary(16)", "generation":"bigint", "phase":"varchar(32)", "acquired_at":"datetime(6)", "released_at":"datetime(6)"}.items():
+            if fence[name] != (kind, "YES" if name in {"holder_operation_id","acquired_at","released_at"} else "NO"):
+                fail("SCHEMA_ONBOARDING_LAYOUT_INVALID")
+        index_rows = self.sql(
+            "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') "
+            "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN "
+            "('resource_onboarding_operations','guacamole_maintenance_fence') GROUP BY TABLE_NAME,INDEX_NAME,NON_UNIQUE;"
+        ).decode().splitlines()
+        indexes = set()
+        for line in index_rows:
+            pieces = line.split("\t")
+            if len(pieces) != 4:
+                fail("SCHEMA_ONBOARDING_INDEX_INVALID")
+            indexes.add((pieces[0], pieces[2], pieces[3]))
+        required = {
+            ("resource_onboarding_operations", "0", "id"),
+            ("resource_onboarding_operations", "0", "actor_user_id,operation_key"),
+            ("resource_onboarding_operations", "0", "proxmox_node,proxmox_vm_id,active_reservation"),
+            ("resource_onboarding_operations", "0", "instance_id,active_reservation"),
+            ("resource_onboarding_operations", "1", "proxmox_node,proxmox_vm_id,status"),
+            ("resource_onboarding_operations", "1", "status,created_at"),
+            ("resource_onboarding_operations", "1", "result_instance_id"),
+            ("resource_onboarding_operations", "1", "instance_id,status"),
+            ("guacamole_maintenance_fence", "0", "scope"),
+        }
+        if not required <= indexes:
+            fail("SCHEMA_ONBOARDING_INDEX_INVALID")
+        valid = self.sql(
+            "SELECT COUNT(*) FROM guacamole_maintenance_fence;"
+            "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE scope='GLOBAL' AND generation>=0 AND "
+            "((holder_operation_id IS NULL AND phase='IDLE') OR "
+            "(holder_operation_id IS NOT NULL AND generation>0 AND phase IN ('APPLYING','REGISTERING','ENDING_MAINTENANCE') "
+            "AND EXISTS (SELECT 1 FROM resource_onboarding_operations o WHERE o.id=holder_operation_id AND o.active_reservation=1 AND o.status NOT IN ('COMPLETED','FAILED'))));"
+        ).decode().splitlines()
+        if valid != ["1", "1"]:
+            fail("SCHEMA_ONBOARDING_FENCE_INVALID")
 
     def assert_no_activity(self):
         queries = [
@@ -332,9 +431,16 @@ class NativeSchemaTransition:
 
     def data_digest(self):
         """Stream deterministic existing columns; no row values are stored/logged."""
+        source_head = getattr(self, "source_head", SOURCE_HEAD)
+        if source_head == BACKEND_0024:
+            exclusions = " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='registration_source_marker')"
+        else:
+            # The 025 marker is existing business provenance. Only the two
+            # additive 026 tables are absent from the source data projection.
+            exclusions = " AND TABLE_NAME NOT IN ('resource_onboarding_operations','guacamole_maintenance_fence')"
         rows = (
             self.sql(
-                "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'alembic_version' AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='registration_source_marker') ORDER BY TABLE_NAME,ORDINAL_POSITION;"
+                "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'alembic_version'" + exclusions + " ORDER BY TABLE_NAME,ORDINAL_POSITION;"
             )
             .decode()
             .splitlines()
@@ -923,7 +1029,7 @@ class NativeSchemaTransition:
             "database": self.spec["database"],
             "head": self.schema()["head"],
         }
-        if result["head"] != SOURCE_HEAD:
+        if result["head"] != self.source_head:
             fail("SCHEMA_BACKUP_HEAD_CHANGED")
         atomic_write(receipt, canonical_bytes(result), mode=0o600, replace=False)
         return result
@@ -1180,15 +1286,22 @@ class NativeSchemaTransition:
         if b"FE012_21_PREFLIGHT=PASS MODE=FORWARD_MIGRATION" not in output:
             fail("SCHEMA_MIGRATION_PROOF_UNAVAILABLE")
         state = self.schema()
-        if state["head"] != TARGET_HEAD:
+        if state["head"] != self.target_head:
             fail("SCHEMA_MIGRATION_POSTCONDITION_INVALID")
-        if (
+        if self.source_head == BACKEND_0024 and (
             self.sql(
                 "SELECT COUNT(*) FROM workspace_instances WHERE registration_source_marker IS NOT NULL;"
             ).strip()
             != b"0"
         ):
             fail("SCHEMA_LEGACY_PROVENANCE_CHANGED")
+        if self.target_head == BACKEND_0026:
+            initial = self.sql(
+                "SELECT COUNT(*) FROM resource_onboarding_operations;"
+                "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE scope='GLOBAL' AND holder_operation_id IS NULL AND generation=0 AND phase='IDLE';"
+            ).decode().splitlines()
+            if initial != ["0", "1"]:
+                fail("SCHEMA_ONBOARDING_INITIAL_STATE_INVALID")
         atomic_write(self.directory / "migration-output.private", output, mode=0o600)
         receipt = {
             "container_id": row["Id"],

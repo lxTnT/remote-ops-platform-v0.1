@@ -39,6 +39,7 @@ from app.guacamole.provider import (
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
+from app.workspaces.onboarding import assert_new_activity_allowed
 from app.workspaces.service import (
     _locked_lease,
     complete_release,
@@ -885,6 +886,7 @@ def launch_lease(
             provider=proxmox_provider,
             source_ip=source_ip,
         )
+        assert_new_activity_allowed(session)
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)
@@ -1109,6 +1111,7 @@ def authorize_launch_claim(
 
     if operation not in CLAIM_OPERATIONS:
         raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
     _ensure_lease_not_expired(lease)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
@@ -1216,6 +1219,7 @@ def commit_launch_claim(
 ) -> GuacamoleAuthorizationResult:
     """Commit exactly one Gateway-created browser session digest."""
 
+    assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
     _ensure_lease_not_expired(lease)
     intent = session.scalar(
@@ -1282,6 +1286,7 @@ def record_connect_event(
 
     actor_user_id: UUID | None = None
     try:
+        assert_new_activity_allowed(session)
         lease = _locked_lease(session, lease_id)
         actor_user_id = lease.user_id
         # A tunnel event that belongs to an already fenced RELEASING handoff

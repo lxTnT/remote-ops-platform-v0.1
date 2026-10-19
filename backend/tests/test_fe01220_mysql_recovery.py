@@ -43,7 +43,20 @@ from fixtures.fe01220_isolated.guard import (
     verify_proof_hashes,
 )
 from fixtures.fe01220_isolated.profile_b_gate import _run_profile_b_target_gate
-from sqlalchemy import create_engine, event, func, inspect, select, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+    event,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -495,18 +508,31 @@ def _initialize_case_seed(sessions: sessionmaker[Session], owner_hash: str) -> N
         )
     )
     with sessions() as setup:
-        controls = list(setup.scalars(select(ProxmoxRefreshControl)))
-        assert len(controls) == 1 and controls[0].id == 1
+        # This recovery fixture intentionally runs against the historical
+        # 0022 schema; the current ORM has additive 0024/0026 columns.
+        control_table = Table(
+            "proxmox_refresh_control",
+            MetaData(),
+            Column("id", Integer),
+            Column("enabled", Boolean),
+            Column("owner_hash", String(64)),
+        )
+        controls = setup.execute(select(control_table)).mappings().all()
+        assert len(controls) == 1 and controls[0]["id"] == 1
         control = controls[0]
-        assert control.enabled is False and control.owner_hash is None
+        assert control["enabled"] is False and control["owner_hash"] is None
         assert setup.scalar(audit_count) == 0
-        control.enabled = True
-        control.owner_hash = owner_hash
+        setup.execute(
+            control_table.update()
+            .where(control_table.c.id == 1)
+            .values(enabled=True, owner_hash=owner_hash)
+        )
         setup.commit()
     with sessions() as readback:
-        controls = list(readback.scalars(select(ProxmoxRefreshControl)))
-        assert len(controls) == 1 and controls[0].id == 1
-        assert controls[0].enabled is True and controls[0].owner_hash == owner_hash
+        control_table = Table("proxmox_refresh_control", MetaData(), autoload_with=readback.bind)
+        controls = readback.execute(select(control_table)).mappings().all()
+        assert len(controls) == 1 and controls[0]["id"] == 1
+        assert controls[0]["enabled"] is True and controls[0]["owner_hash"] == owner_hash
         assert readback.scalar(audit_count) == 0
 
 
@@ -985,10 +1011,15 @@ def test_case_migration_seed_updates_once_and_reads_fresh(owner_label: str) -> N
             assert after["id"] == 1 and after["enabled"] == 1 and after["owner_hash"] == owner
             assert connection.execute(text("SELECT COUNT(*) FROM audit_logs")).scalar_one() == 0
         with Session(engine) as old_setup:
-            old_setup.add(ProxmoxRefreshControl(id=1, enabled=True, owner_hash=owner))
+            control_table = Table(
+                "proxmox_refresh_control", MetaData(), autoload_with=old_setup.bind
+            )
             with pytest.raises(
                 IntegrityError, match="UNIQUE constraint failed: proxmox_refresh_control.id"
             ):
+                old_setup.execute(
+                    control_table.insert().values(id=1, enabled=True, owner_hash=owner)
+                )
                 old_setup.commit()
             old_setup.rollback()
     finally:

@@ -90,6 +90,11 @@ class Settings(BaseSettings):
     # Host-produced non-secret C2 declaration; never the RDP catalog itself.
     registration_source_json: str | None = None
     registration_enabled: bool = False
+    # FE-013D is dark unless the host supplies a verified Unix socket.  The
+    # API never receives a Docker socket, catalog mount, or root path.
+    resource_onboarding_enabled: bool = False
+    resource_onboarding_socket_path: str | None = None
+    resource_onboarding_rpc_timeout_seconds: float = Field(default=5.0, gt=0, le=5)
     proxmox_api_token: SecretStr | None = None
     # The controlled runtime injects the PVE CA bundle as a read-only file.
     # Keep this unset by default so an unconfigured Proxmox provider remains a

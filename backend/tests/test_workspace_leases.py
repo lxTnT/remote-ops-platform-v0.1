@@ -28,6 +28,7 @@ from app.db.models import (
     GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
+    GuacamoleMaintenanceFence,
     GuacamoleRevokeOutbox,
     Hospital,
     ProxmoxStatus,
@@ -54,6 +55,7 @@ from app.proxmox.provider import (
     ProxmoxProviderError,
     ProxmoxVmSnapshot,
 )
+from app.onboarding_contract import OnboardingMode
 from app.workspaces.reuse import (
     DIRECTORY_CLEANUP_FAILED,
     DIRECTORY_NOT_REQUIRED,
@@ -63,11 +65,13 @@ from app.workspaces.reuse import (
     binding_fingerprint,
 )
 from app.workspaces.service import (
+    acquire_lease,
     complete_release,
     expire_due_leases,
     mark_disconnected,
     mark_in_use,
 )
+from app.workspaces.onboarding import create_operation
 
 
 @pytest.fixture
@@ -170,6 +174,87 @@ def _client(
     if proxmox_provider is not None:
         application.dependency_overrides[get_proxmox_provider] = lambda: proxmox_provider
     return TestClient(application)
+
+
+def test_maintenance_rejection_is_first_outcome_for_acquire(workspace_db) -> None:
+    operator, admin, environment, _instance, _ = _seed(workspace_db)
+    key = "fe013d-maintenance-first-outcome"
+    with workspace_db() as session:
+        operation = create_operation(
+            session,
+            actor_user_id=admin.id,
+            operation_key=uuid.uuid4(),
+            mode=OnboardingMode.CREATE,
+            proxmox_node="maintenance-node",
+            proxmox_vm_id=991_001,
+            pve_selection_marker="a" * 64,
+            pool_id=None,
+            dedicated_environment_id=environment.id,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+        )
+        session.add(
+            GuacamoleMaintenanceFence(
+                scope="GLOBAL",
+                holder_operation_id=operation.id,
+                generation=1,
+                phase="APPLYING",
+            )
+        )
+        session.commit()
+
+    with workspace_db() as session:
+        with pytest.raises(AppError) as first:
+            acquire_lease(
+                session,
+                environment_id=environment.id,
+                user_id=operator.id,
+                duration_minutes=30,
+                reason="maintenance first outcome",
+                idempotency_key=key,
+            )
+        assert first.value.code == "WORKSPACE_CONFIGURATION_MAINTENANCE"
+        record = session.scalar(
+            select(WorkspaceLeaseAcquisition).where(
+                WorkspaceLeaseAcquisition.user_id == operator.id
+            )
+        )
+        assert record is not None
+        assert record.result_error_code == "WORKSPACE_CONFIGURATION_MAINTENANCE"
+        assert record.result_status_code == 409
+        assert record.lease_id is None
+
+    with workspace_db() as session:
+        fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+        assert fence is not None
+        fence.phase = "IDLE"
+        fence.holder_operation_id = None
+        fence.released_at = utcnow()
+        session.commit()
+
+    with workspace_db() as session:
+        with pytest.raises(AppError) as replay:
+            acquire_lease(
+                session,
+                environment_id=environment.id,
+                user_id=operator.id,
+                duration_minutes=30,
+                reason="maintenance first outcome",
+                idempotency_key=key,
+            )
+        assert replay.value.code == "WORKSPACE_CONFIGURATION_MAINTENANCE"
+
+    with workspace_db() as session:
+        lease = acquire_lease(
+            session,
+            environment_id=environment.id,
+            user_id=operator.id,
+            duration_minutes=30,
+            reason="new key after maintenance",
+            idempotency_key=f"{key}-new",
+        )
+        assert lease.user_id == operator.id
 
 
 def test_file_transfer_settings_exposes_redacted_editor_name(workspace_db) -> None:

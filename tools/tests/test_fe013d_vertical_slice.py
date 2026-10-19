@@ -1,0 +1,553 @@
+"""FE-013D vertical seams against the real runtime config consumers.
+
+The test intentionally keeps Docker/Java at their existing adapter boundary:
+``FakeActionAdapter`` records the Compose effect and the C2 ``Reader`` exposes
+the same bounded source/provider facts used by the production producer.  The
+three config calls themselves are the real ``RuntimeApplication`` methods.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+TOOLS = Path(__file__).parents[1]
+TESTS = Path(__file__).parent
+for entry in (str(TOOLS), str(TESTS)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+from runtime_release.application import RuntimeApplication  # noqa: E402
+from runtime_release.c2_producer import produce  # noqa: E402
+from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
+from runtime_release.onboarding import (  # noqa: E402
+    ExecutionContext,
+    ProductionOnboardingAdapter,
+    RuntimeApplicationConfigWorkflow,
+)
+from runtime_release.operations import FakeActionAdapter  # noqa: E402
+
+from test_c2_sources import Reader  # noqa: E402
+from test_runtime_release_bootstrap import package as _bootstrap_package  # noqa: E402
+from test_runtime_release_integration import FakeRenderer  # noqa: E402
+
+
+@pytest.fixture
+def prepared_package(tmp_path: Path):
+    """Reuse the bootstrap fixture's real material/registry setup in place."""
+
+    factory = getattr(_bootstrap_package, "__wrapped__", _bootstrap_package)
+    generator = factory(tmp_path)
+    try:
+        value = next(generator)
+    except StopIteration:
+        return
+    try:
+        yield value
+    finally:
+        try:
+            next(generator)
+        except StopIteration:
+            pass
+
+
+def _declaration(connection_id: str, vm_id: int) -> dict[str, object]:
+    return {
+        "provider": "primary",
+        "proxmox_node": "synthetic-node",
+        "proxmox_vm_id": vm_id,
+        "connection_id": connection_id,
+        "certificate_policy": "STRICT",
+    }
+
+
+class _OnboardingRenderer(FakeRenderer):
+    """Compose boundary seam that retains the real registration projections."""
+
+    def render_json(self, compose_text, env, *, project_directory=None):
+        rendered = super().render_json(
+            compose_text,
+            env,
+            project_directory=project_directory,
+        )
+        for service in ("api", "guacamole"):
+            environment = rendered["services"].setdefault(service, {}).setdefault("environment", {})
+            for key in (
+                "APP_REGISTRATION_SOURCE_JSON",
+                "APP_REGISTRATION_ENABLED",
+                "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
+            ):
+                if key in env:
+                    environment[key] = env[key]
+        return rendered
+
+
+@pytest.mark.skipif(os.name != "posix", reason="real private runtime publication is Linux-only")
+def test_real_runtime_application_three_phase_config_chain(prepared_package):
+    """Use real import/plan/apply for staged, shadow and ACTIVE phases."""
+
+    package = prepared_package
+    renderer = _OnboardingRenderer()
+    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    application = RuntimeApplication(
+        package.registry,
+        "synthetic",
+        package.root,
+        renderer=renderer,
+        adapter=action_adapter,
+    )
+    lock_root = package.registry.parent / "vertical-locks"
+    lock_root.mkdir(mode=0o700)
+    application.engine.high_lock_path = lock_root / "high.lock"
+    application.engine.control_lock_path = lock_root / "control.lock"
+    workflow = RuntimeApplicationConfigWorkflow(
+        application=application,
+        catalog_path=package.inputs / "catalog.properties",
+    )
+
+    old_catalog = package.inputs / "catalog.properties"
+    old_bytes = old_catalog.read_bytes()
+    reader = Reader(old_catalog)
+    old_declarations = [_declaration("bound", 900)]
+    new_declarations = [_declaration("new", 901)]
+    shadow_declarations = old_declarations + new_declarations
+    credentials = {
+        "hostname": "synthetic.invalid",
+        "port": 3389,
+        "username": "synthetic-user",
+        "password": "synthetic-password",
+        "domain": None,
+    }
+    operation_id = str(uuid4())
+    job_dir = package.inputs / "onboarding-job"
+    job_dir.mkdir(mode=0o700)
+    job = {"job_dir": str(job_dir)}
+    adapter = ProductionOnboardingAdapter(
+        runtime_root=package.root,
+        environment="synthetic",
+        source_commit=package.revision.source.source_commit,
+        catalog_path=old_catalog,
+        cli=SimpleNamespace(),
+        reader=reader,
+        provider_values=reader.provider_values,
+        config_workflow=workflow,
+    )
+    authorized = {
+        "mode": "CREATE",
+        "target": new_declarations[0],
+        "old_declarations": old_declarations,
+        "new_declarations": new_declarations,
+        "shadow_declarations": shadow_declarations,
+        "active_declarations": shadow_declarations,
+    }
+    candidate, _ = adapter._write_candidate(job, credentials, authorized)
+    assert old_catalog.read_bytes() == old_bytes
+    assert b"connection.bound.parameter.password=synthetic-not-a-real-password\n" in candidate.read_bytes()
+    assert b"connection.new.parameter.password=synthetic-password\n" in candidate.read_bytes()
+
+    def approval(name: str, declarations: list[dict[str, object]]) -> Path:
+        path = job_dir / name
+        path.write_bytes(canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": declarations}))
+        path.chmod(0o600)
+        return path
+
+    def produce_phase(name: str, catalog: Path, declarations: list[dict[str, object]], state: str):
+        return produce(
+            reader=reader,
+            catalog_path=catalog,
+            declarations_path=approval(name + "-approval.json", declarations),
+            output=job_dir / name,
+            environment="synthetic",
+            version_root=package.root,
+            source_commit=package.revision.source.source_commit,
+            state=state,
+            provider_values=reader.provider_values,
+        )
+
+    staged = produce_phase("staged-off", old_catalog, old_declarations, "STAGED")
+    staged_result = workflow.apply(
+        operation_id=operation_id,
+        generation=1,
+        source_values=Path(staged["output_path"]),
+        candidate_catalog=old_catalog,
+        mode="CREATE",
+        phase="staged-off",
+        catalog_path=old_catalog,
+    )
+    assert staged_result["status"] == "COMMITTED"
+
+    reader.consumed = True
+    shadow = produce_phase("shadow-reload", candidate, shadow_declarations, "STAGED")
+    shadow_result = workflow.apply(
+        operation_id=operation_id,
+        generation=1,
+        source_values=Path(shadow["output_path"]),
+        candidate_catalog=candidate,
+        mode="CREATE",
+        phase="shadow-reload",
+        catalog_path=candidate,
+    )
+    assert shadow_result["status"] == "COMMITTED"
+    reader.path = candidate
+
+    active = produce_phase("active", candidate, shadow_declarations, "ACTIVE")
+    active_result = workflow.activate(
+        operation_id=operation_id,
+        generation=1,
+        source_values=Path(active["output_path"]),
+        candidate_catalog=candidate,
+        mode="CREATE",
+    )
+    assert active_result["status"] == "COMMITTED"
+    assert old_catalog.read_bytes() == old_bytes
+
+    registry = package.registry / "synthetic"
+    staged_plan = json.loads((registry / "onboarding" / operation_id / "plan-staged-off.json").read_text())
+    shadow_plan = json.loads((registry / "onboarding" / operation_id / "plan-shadow-reload.json").read_text())
+    active_plan = json.loads((registry / "onboarding" / operation_id / "plan-active.json").read_text())
+    staged_services = set(staged_plan["operation_plan"]["services"])
+    shadow_services = set(shadow_plan["operation_plan"]["services"])
+    active_services = set(active_plan["operation_plan"]["services"])
+    assert "api" in staged_services
+    assert "guacamole" in shadow_services
+    assert active_services <= {"api"}
+    for plan in (staged_plan, shadow_plan, active_plan):
+        operation = plan["operation_plan"]
+        assert operation["source_commit"] == package.revision.source.source_commit
+        assert operation["version_root"] == str(package.root)
+    assert application.store.current().revision == active_plan["operation_plan"]["target_revision"]
+
+
+def test_backend_projection_keeps_status_monotonic_for_three_phases():
+    """Feed the exact host sequence through the real backend projection."""
+
+    pytest.importorskip("sqlalchemy")
+    backend = Path(__file__).parents[2] / "backend"
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+    # Some developer environments expose an unrelated ``app`` package on
+    # PYTHONPATH.  Remove that already-imported package before loading the
+    # repository's backend projection seam.
+    for module_name in list(sys.modules):
+        if module_name == "app" or module_name.startswith("app."):
+            del sys.modules[module_name]
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+
+    from app.db.base import Base
+    from app.db.models import Hospital, User, UserRole, UserStatus, WorkspacePool
+    from app.onboarding_contract import OnboardingMode
+    from app.workspaces.onboarding import apply_host_projection, create_operation
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            user = User(name="synthetic", role=UserRole.ADMIN, status=UserStatus.ACTIVE)
+            pool = WorkspacePool(name="synthetic", compatibility_key="rdp-default", enabled=True)
+            hospital = Hospital(external_hospital_id="synthetic", name="synthetic")
+            session.add_all([user, pool, hospital])
+            session.flush()
+            operation = create_operation(
+                session,
+                actor_user_id=user.id,
+                operation_key=uuid4(),
+                mode=OnboardingMode.CREATE,
+                proxmox_node="synthetic-node",
+                proxmox_vm_id=901,
+                pve_selection_marker="a" * 64,
+                pool_id=pool.id,
+                dedicated_environment_id=None,
+                compatibility_key="rdp-default",
+                instance_id=None,
+                retry_of=None,
+            )
+            session.commit()
+            for sequence, stage in enumerate(("STAGING", "VERIFYING_JAVA", "ACTIVATING"), start=1):
+                apply_host_projection(
+                    session,
+                    operation_id=operation.id,
+                    sequence=sequence,
+                    status="APPLYING",
+                    stage=stage,
+                    reason_code="NONE",
+                )
+            apply_host_projection(
+                session,
+                operation_id=operation.id,
+                sequence=4,
+                status="REGISTERING",
+                stage="VERIFYING_JAVA",
+                reason_code="NONE",
+            )
+            assert operation.status.value == "REGISTERING"
+            assert operation.stage.value == "VERIFYING_JAVA"
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="real config journal/CAS recovery is Linux-only")
+def test_real_config_unknown_before_cas_confirms_once_without_control_replay(prepared_package, monkeypatch):
+    """A completed external effect may finalize its original child CAS once."""
+
+    package = prepared_package
+    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    application = RuntimeApplication(
+        package.registry,
+        "synthetic",
+        package.root,
+        renderer=_OnboardingRenderer(),
+        adapter=action_adapter,
+    )
+    lock_root = package.registry.parent / "unknown-locks"
+    lock_root.mkdir(mode=0o700)
+    application.engine.high_lock_path = lock_root / "high.lock"
+    application.engine.control_lock_path = lock_root / "control.lock"
+    workflow = RuntimeApplicationConfigWorkflow(
+        application=application,
+        catalog_path=package.inputs / "catalog.properties",
+    )
+    old_catalog = package.inputs / "catalog.properties"
+    reader = Reader(old_catalog)
+    job_dir = package.inputs / "unknown-job"
+    job_dir.mkdir(mode=0o700)
+    old_declaration = _declaration("bound", 900)
+    approval = job_dir / "approval.json"
+    approval.write_bytes(canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": [old_declaration]}))
+    approval.chmod(0o600)
+    produced = produce(
+        reader=reader,
+        catalog_path=old_catalog,
+        declarations_path=approval,
+        output=job_dir / "producer-staged",
+        environment="synthetic",
+        version_root=package.root,
+        source_commit=package.revision.source.source_commit,
+        state="STAGED",
+        provider_values=reader.provider_values,
+    )
+    operation_id = str(uuid4())
+
+    def fail_publish(**kwargs):
+        del kwargs
+        raise ReleaseError("CURRENT_CONFIG_PUBLISH_UNKNOWN")
+
+    monkeypatch.setattr(application.store, "publish", fail_publish)
+    applied = workflow.apply(
+        operation_id=operation_id,
+        generation=1,
+        source_values=Path(produced["output_path"]),
+        candidate_catalog=old_catalog,
+        mode="CREATE",
+        phase="staged-off",
+        catalog_path=old_catalog,
+    )
+    assert applied["status"] in {"FINALIZATION_PENDING", "UNKNOWN"}
+    formal_id = applied["formal_operation_id"]
+    plan_path = package.registry / "synthetic" / "onboarding" / operation_id / "plan-staged-off.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))["operation_plan"]
+    plan_hash = sha256(canonical_bytes(plan))
+    assert workflow.current_config_evidence(operation_id, formal_operation_id=formal_id, formal_plan_sha256=plan_hash)
+    before_mutations = [call for call in action_adapter.calls if call in {"disable", "enable", "up"}]
+
+    journal_path = application.engine._journal_path(formal_id)
+    with application.engine._operation_lock() as high:
+        high.assert_valid()
+        journal = application.engine._read_journal(journal_path)
+        journal.update(status="UNKNOWN", phase="UNKNOWN", external_effects_confirmed=False)
+        application.engine._write_journal(journal)
+    rejected = workflow.confirm(operation_id=formal_id, generation=1)
+    assert rejected["status"] in {"UNKNOWN", "NEEDS_ATTENTION"}
+
+    with application.engine._operation_lock() as high:
+        high.assert_valid()
+        journal = application.engine._read_journal(journal_path)
+        journal.update(status="FINALIZATION_PENDING", phase="FINALIZATION_PENDING", external_effects_confirmed=True, effect_completed=True)
+        application.engine._write_journal(journal)
+    monkeypatch.undo()
+    confirmed = workflow.confirm(operation_id=formal_id, generation=1)
+    assert confirmed["status"] in {"COMMITTED", "COMPLETE"}
+    assert application.store.current().revision == plan["target_revision"]
+    after_mutations = [call for call in action_adapter.calls if call in {"disable", "enable", "up"}]
+    assert after_mutations == before_mutations
+
+
+@pytest.mark.parametrize("resume_phase", ["staged-off", "shadow-reload", "active"])
+@pytest.mark.skipif(os.name != "posix", reason="real three-phase restart seam is Linux-only")
+def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package, resume_phase):
+    package = prepared_package
+    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    application = RuntimeApplication(
+        package.registry,
+        "synthetic",
+        package.root,
+        renderer=_OnboardingRenderer(),
+        adapter=action_adapter,
+    )
+    lock_root = package.registry.parent / f"resume-{resume_phase}-locks"
+    lock_root.mkdir(mode=0o700)
+    application.engine.high_lock_path = lock_root / "high.lock"
+    application.engine.control_lock_path = lock_root / "control.lock"
+    workflow = RuntimeApplicationConfigWorkflow(
+        application=application,
+        catalog_path=package.inputs / "catalog.properties",
+    )
+    old_catalog = package.inputs / "catalog.properties"
+    reader = Reader(old_catalog)
+    old_declarations = [_declaration("bound", 900)]
+    new_declarations = [_declaration("new", 901)]
+    shadow_declarations = old_declarations + new_declarations
+    operation_id = str(uuid4())
+    job_dir = package.inputs / f"resume-{resume_phase}"
+    job_dir.mkdir(mode=0o700)
+    adapter = ProductionOnboardingAdapter(
+        runtime_root=package.root,
+        environment="synthetic",
+        source_commit=package.revision.source.source_commit,
+        catalog_path=old_catalog,
+        cli=SimpleNamespace(),
+        reader=reader,
+        provider_values=reader.provider_values,
+        config_workflow=workflow,
+    )
+    credentials = {
+        "hostname": "synthetic.invalid",
+        "port": 3389,
+        "username": "synthetic-user",
+        "password": "synthetic-password",
+        "domain": None,
+    }
+    authorized = {
+        "mode": "CREATE",
+        "target": new_declarations[0],
+        "old_declarations": old_declarations,
+        "new_declarations": new_declarations,
+        "shadow_declarations": shadow_declarations,
+        "active_declarations": shadow_declarations,
+    }
+    job = {"job_dir": str(job_dir)}
+    candidate, _ = adapter._write_candidate(job, credentials, authorized)
+
+    def approval(name: str, declarations: list[dict[str, object]]) -> Path:
+        path = job_dir / name
+        path.write_bytes(canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": declarations}))
+        path.chmod(0o600)
+        return path
+
+    def produced(name: str, catalog: Path, declarations: list[dict[str, object]], state: str):
+        return produce(
+            reader=reader,
+            catalog_path=catalog,
+            declarations_path=approval(name + "-approval.json", declarations),
+            output=job_dir / name,
+            environment="synthetic",
+            version_root=package.root,
+            source_commit=package.revision.source.source_commit,
+            state=state,
+            provider_values=reader.provider_values,
+        )
+
+    staged = produced("staged-off", old_catalog, old_declarations, "STAGED")
+    staged_result = workflow.apply(
+        operation_id=operation_id,
+        generation=1,
+        source_values=Path(staged["output_path"]),
+        candidate_catalog=old_catalog,
+        mode="CREATE",
+        phase="staged-off",
+        catalog_path=old_catalog,
+    )
+    phase_ids = {"staged-off": staged_result["formal_operation_id"]}
+    if resume_phase in {"shadow-reload", "active"}:
+        reader.consumed = True
+        shadow = produced("shadow-reload", candidate, shadow_declarations, "STAGED")
+        shadow_result = workflow.apply(
+            operation_id=operation_id,
+            generation=1,
+            source_values=Path(shadow["output_path"]),
+            candidate_catalog=candidate,
+            mode="CREATE",
+            phase="shadow-reload",
+            catalog_path=candidate,
+        )
+        phase_ids["shadow-reload"] = shadow_result["formal_operation_id"]
+        reader.path = candidate
+    if resume_phase == "active":
+        active = produced("active", candidate, shadow_declarations, "ACTIVE")
+        active_output_path = str(active["output_path"])
+        active_result = workflow.activate(
+            operation_id=operation_id,
+            generation=1,
+            source_values=Path(active["output_path"]),
+            candidate_catalog=candidate,
+            mode="CREATE",
+        )
+        phase_ids["active"] = active_result["formal_operation_id"]
+
+    class Cli:
+        def __init__(self):
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        @staticmethod
+        def argv(action, operation_id):
+            return ["fixed", action, operation_id]
+
+        def invoke(self, action, received_id, payload):
+            self.calls.append((action, dict(payload)))
+            if action == "inspect":
+                if payload.get("evidence_source") is None:
+                    reader.path = candidate
+                response = {"operation": {"id": received_id, "status": "REGISTERING"}, "generation": 1, "fence": {"generation": 1}}
+                if payload.get("evidence_source") is not None:
+                    response.update({key: True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")})
+                return response
+            if action == "complete":
+                return {"operation": {"id": received_id, "status": "REGISTERING", "result_instance_id": "synthetic-instance"}, "generation": 1, "fence": {"generation": 1}}
+            if action == "end-maintenance":
+                return {"operation": {"id": received_id, "status": "COMPLETED"}, "generation": 1, "fence": {"generation": 1}, "credentials_released": True}
+            if action == "report":
+                return {"operation": {"id": received_id, "status": payload.get("status")}, "sequence": payload.get("sequence")}
+            raise AssertionError(f"unexpected action {action}")
+
+    cli = Cli()
+    adapter.cli = cli
+    store = __import__("runtime_release.onboarding", fromlist=["JobStore"]).JobStore(package.inputs / f"resume-jobs-{resume_phase}", require_root=False)
+    store.create_or_replay(operation_id, credentials)
+    formal_id = phase_ids[resume_phase]
+    plan_path = package.registry / "synthetic" / "onboarding" / operation_id / f"plan-{resume_phase}.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))["operation_plan"]
+    store.update_job(
+        operation_id,
+        status="NEEDS_ATTENTION",
+        stage="APPLYING_CATALOG",
+        generation=1,
+        host_phase=resume_phase,
+        mode="CREATE",
+        candidate_catalog=str(candidate),
+        catalog_base_sha256=sha256(old_catalog.read_bytes()),
+        connection_id="new",
+        old_declarations=old_declarations,
+        new_declarations=new_declarations,
+        shadow_declarations=shadow_declarations,
+        active_declarations=shadow_declarations,
+        **({"active_formal_operation_id": formal_id} if resume_phase == "active" else {"formal_operation_id": formal_id}),
+        **({"active_output_path": active_output_path} if resume_phase == "active" else {}),
+        formal_plan_sha256=sha256(canonical_bytes(plan)),
+    )
+    context = ExecutionContext(store, operation_id)
+    result = adapter._resume_tail(store.load_job(operation_id), context)
+    assert result is not None and result.status == "PASS"
+    assert not any(action in {"authorize", "begin-maintenance"} for action, _payload in cli.calls)
+    assert candidate.read_bytes() != old_catalog.read_bytes()
+    phase_dir = package.registry / "synthetic" / "onboarding" / operation_id
+    assert (phase_dir / "plan-active.json").is_file()
+    if resume_phase == "staged-off":
+        assert (phase_dir / "plan-shadow-reload.json").is_file()

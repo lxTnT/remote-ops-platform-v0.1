@@ -340,6 +340,14 @@ export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
   guacamole_connection_id: string | null
   compatibility_key: string | null
   compatibility_marker: WorkspaceInstanceCompatibilityMarker
+  /** Present when the backend can prove this instance came from FE-013D. */
+  onboarding_origin?: 'RESOURCE_ONBOARDING' | null
+  /** Server-side gate for the dedicated credential-correction flow. */
+  credential_update_available?: boolean
+  /** True when current lease/session facts block credential correction. */
+  active_facts?: boolean
+  /** Source marker retained for a subsequent credential-only operation. */
+  pve_selection_marker?: string | null
 }
 
 export interface RemoteEnvironmentOption {
@@ -441,6 +449,123 @@ export interface RegistrationRdpOptions {
   source_version_marker: string | null
   items: RegistrationRdpOption[]
 }
+
+export type ResourceOnboardingMode = 'CREATE' | 'CREDENTIAL_UPDATE'
+export type ResourceOnboardingStatus =
+  | 'AWAITING_INPUT'
+  | 'QUEUED'
+  | 'WAITING_FOR_IDLE'
+  | 'APPLYING'
+  | 'REGISTERING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'NEEDS_ATTENTION'
+export type ResourceOnboardingStage =
+  | 'AWAITING_INPUT'
+  | 'ACCEPTED'
+  | 'WAITING_FOR_IDLE'
+  | 'PREPARING'
+  | 'STAGING'
+  | 'APPLYING_CATALOG'
+  | 'VERIFYING_JAVA'
+  | 'ACTIVATING'
+  | 'REGISTERING'
+  | 'REGISTERED'
+  | 'ENDING_MAINTENANCE'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'NEEDS_ATTENTION'
+
+export type ResourceOnboardingUsernameAction = 'KEEP' | 'SET'
+export type ResourceOnboardingDomainAction = 'KEEP' | 'SET' | 'CLEAR'
+
+export interface ResourceOnboardingCapabilities {
+  ready?: boolean
+  available: boolean
+  available_modes?: ResourceOnboardingMode[]
+  modes: ResourceOnboardingMode[]
+  reason_code: string | null
+  certificate_policy?: 'STRICT' | string | null
+  rpc_version?: number
+}
+
+export interface ResourceOnboardingAssignment {
+  pool_id: string | null
+  dedicated_environment_id: string | null
+}
+
+export interface ResourceOnboardingOperation {
+  id: string
+  operation_key: string
+  mode: ResourceOnboardingMode
+  proxmox_node: string
+  proxmox_vm_id: number
+  pve_selection_marker?: string
+  pool_id: string | null
+  dedicated_environment_id: string | null
+  instance_id: string | null
+  retry_of: string | null
+  status: ResourceOnboardingStatus
+  stage: ResourceOnboardingStage
+  reason_code: string
+  credentials_received: boolean
+  result_instance_id: string | null
+  last_host_sequence?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ResourceOnboardingOperationPage {
+  items: ResourceOnboardingOperation[]
+  total: number
+  offset: number
+  limit: number
+}
+
+export interface ResourceOnboardingCreateCredentials {
+  hostname: string
+  port: number
+  username: string
+  password: string
+  domain: string | null
+}
+
+export interface ResourceOnboardingUpdateCredentials {
+  password: string
+  username_action: ResourceOnboardingUsernameAction
+  username?: string
+  domain_action: ResourceOnboardingDomainAction
+  domain?: string
+}
+
+export interface ResourceOnboardingCreateInput {
+  operation_key: string
+  mode: 'CREATE'
+  proxmox_node: string
+  proxmox_vm_id: number
+  pve_selection_marker: string
+  pool_id?: string | null
+  dedicated_environment_id?: string | null
+  compatibility_key?: string | null
+  credentials: ResourceOnboardingCreateCredentials
+}
+
+export interface ResourceOnboardingUpdateInput {
+  operation_key: string
+  mode: 'CREDENTIAL_UPDATE'
+  proxmox_node?: string
+  proxmox_vm_id?: number
+  pve_selection_marker?: string
+  pool_id?: string | null
+  dedicated_environment_id?: string | null
+  compatibility_key?: string | null
+  instance_id: string
+  retry_of?: string | null
+  credentials: ResourceOnboardingUpdateCredentials
+}
+
+export type ResourceOnboardingOperationInput =
+  ResourceOnboardingCreateInput | ResourceOnboardingUpdateInput
 
 export interface WorkspaceLease {
   id: string
@@ -931,6 +1056,21 @@ export interface PlatformApi {
     node: string,
     vmId: number,
   ): Promise<RegistrationRdpOptions>
+  getResourceOnboardingCapabilities?(): Promise<ResourceOnboardingCapabilities>
+  listResourceOnboardingOperations?(query?: {
+    offset?: number
+    limit?: number
+    instanceId?: string
+  }): Promise<ResourceOnboardingOperationPage>
+  createResourceOnboardingOperation?(
+    input: ResourceOnboardingOperationInput,
+  ): Promise<ResourceOnboardingOperation>
+  getResourceOnboardingOperation?(
+    id: string,
+  ): Promise<ResourceOnboardingOperation>
+  confirmResourceOnboardingOperation?(
+    id: string,
+  ): Promise<ResourceOnboardingOperation>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
   ): Promise<WorkspaceInstanceAdmin>
@@ -1192,6 +1332,41 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         proxmox_node: node,
         proxmox_vm_id: vmId,
       }),
+    ),
+  getResourceOnboardingCapabilities: () =>
+    request<ResourceOnboardingCapabilities>(
+      '/api/v1/admin/resource-onboarding/capabilities',
+    ),
+  listResourceOnboardingOperations: (query = {}) =>
+    request<ResourceOnboardingOperation[] | ResourceOnboardingOperationPage>(
+      pathWithQuery('/api/v1/admin/resource-onboarding/operations', {
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 100,
+        instance_id: query.instanceId,
+      }),
+    ).then((payload) =>
+      Array.isArray(payload)
+        ? {
+            items: payload,
+            total: payload.length,
+            offset: query.offset ?? 0,
+            limit: query.limit ?? 100,
+          }
+        : payload,
+    ),
+  createResourceOnboardingOperation: (input) =>
+    request<ResourceOnboardingOperation>(
+      '/api/v1/admin/resource-onboarding/operations',
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  getResourceOnboardingOperation: (id) =>
+    request<ResourceOnboardingOperation>(
+      `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}`,
+    ),
+  confirmResourceOnboardingOperation: (id) =>
+    request<ResourceOnboardingOperation>(
+      `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}/confirm`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
   createWorkspaceInstance: (input) =>
     request<WorkspaceInstanceAdmin>('/api/v1/workspace-instances', {

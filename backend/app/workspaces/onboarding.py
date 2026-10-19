@@ -1,0 +1,1150 @@
+"""FE-013D durable operation state and the Guacamole maintenance fence.
+
+This module is the shared backend seam for the API and the fixed domain CLI.
+It deliberately accepts only non-secret operation metadata.  Credential
+material is handed to :mod:`onboarding_rpc` and is never written to a model,
+audit row, exception, or log.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import exists, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.errors import AppError
+from app.db.models import (
+    AuditLog,
+    GuacamoleLaunchClaim,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    GuacamoleMaintenanceFence,
+    RemoteSession,
+    ResourceOnboardingMode,
+    ResourceOnboardingOperation,
+    ResourceOnboardingStage,
+    ResourceOnboardingStatus,
+    User,
+    UserRole,
+    UserStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    WorkspacePool,
+    WorkspacePolicy,
+    RemoteEnvironment,
+)
+from app.onboarding_contract import (
+    FENCE_SCOPE as CONTRACT_FENCE_SCOPE,
+    PUBLIC_STATUSES,
+    REASON_CODES,
+    TERMINAL_STATUSES,
+    OnboardingMode,
+    OnboardingStage,
+    OnboardingStatus,
+)
+from app.registration_source import selection_marker
+from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
+from app.workspaces.registration import register_workspace_instance_in_transaction
+
+FENCE_SCOPE = CONTRACT_FENCE_SCOPE
+FENCE_IDLE = "IDLE"
+_NODE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_MARKER_RE = re.compile(r"[0-9a-f]{64}\Z")
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,255}\Z")
+_DECLARATION_KEYS = frozenset(
+    {"provider", "proxmox_node", "proxmox_vm_id", "connection_id", "certificate_policy"}
+)
+_CERTIFICATE_POLICIES = frozenset({"STRICT", "TEST_DEDICATED_EXCEPTION"})
+_INSPECT_EVIDENCE_KEYS = frozenset(
+    {
+        "evidence_source",
+        "evidence_operation_id",
+        "evidence_generation",
+        "caller_ended",
+        "roles_verified",
+        "current_verified",
+        "effects_verified",
+        "old_declarations",
+        "new_declarations",
+        "shadow_declarations",
+        "active_declarations",
+    }
+)
+
+ACTIVE_LEASE_STATUSES = {
+    WorkspaceLeaseStatus.LEASED,
+    WorkspaceLeaseStatus.IN_USE,
+    WorkspaceLeaseStatus.DISCONNECTED,
+    WorkspaceLeaseStatus.RELEASING,
+}
+_STATUS_ORDER = {
+    OnboardingStatus.AWAITING_INPUT.value: 0,
+    OnboardingStatus.QUEUED.value: 1,
+    OnboardingStatus.WAITING_FOR_IDLE.value: 2,
+    OnboardingStatus.APPLYING.value: 3,
+    OnboardingStatus.REGISTERING.value: 4,
+    OnboardingStatus.COMPLETED.value: 5,
+    OnboardingStatus.FAILED.value: 5,
+    OnboardingStatus.NEEDS_ATTENTION.value: 5,
+}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _enum_value(value: object) -> str:
+    return str(getattr(value, "value", value))
+
+
+def _app_error(code: str, status_code: int = 409) -> AppError:
+    messages = {
+        "HOST_UNAVAILABLE": "Onboarding service is temporarily unavailable",
+        "FEATURE_DISABLED": "Resource onboarding is unavailable",
+        "OPERATION_NOT_FOUND": "Onboarding operation was not found",
+        "TARGET_RESERVATION_CONFLICT": "The selected resource is already being onboarded",
+        "RESOURCE_ONBOARDING_IN_PROGRESS": "Resource onboarding is already in progress",
+        "WORKSPACE_CONFIGURATION_MAINTENANCE": "Workspace configuration is under maintenance",
+        "CONFIRMATION_REQUIRED": "Onboarding operation requires confirmation",
+        "REGISTRATION_CONFLICT": "Resource registration conflicts with existing state",
+        "SOURCE_CHANGED": "Approved resource source changed; reload and retry",
+        "TARGET_CHANGED": "The selected resource changed; reload and retry",
+        "ACTOR_NOT_AUTHORIZED": "Administrator permission is required",
+        "CREDENTIAL_INPUT_CONFLICT": "Operation input conflicts with the original request",
+        "PROTOCOL_INVALID": "Onboarding service returned an invalid response",
+    }
+    return AppError(code, messages.get(code, "Onboarding operation failed"), status_code)
+
+
+def _require_safe_text(value: str, *, maximum: int, field: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > maximum:
+        raise AppError("INVALID_INPUT", f"Invalid {field}", 422)
+    if any(ord(character) < 0x20 for character in value):
+        raise AppError("INVALID_INPUT", f"Invalid {field}", 422)
+    return value
+
+
+def _require_node(value: str) -> str:
+    if not isinstance(value, str) or not _NODE_RE.fullmatch(value):
+        raise AppError("INVALID_INPUT", "Invalid Proxmox node", 422)
+    return value
+
+
+def _require_marker(value: str) -> str:
+    if not isinstance(value, str) or not _MARKER_RE.fullmatch(value):
+        raise AppError("INVALID_INPUT", "Invalid resource selection marker", 422)
+    return value
+
+
+def _require_uuid_text(value: str, *, field: str) -> str:
+    try:
+        parsed = UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise AppError("INVALID_INPUT", f"Invalid {field}", 422) from None
+    if str(parsed) != value:
+        raise AppError("INVALID_INPUT", f"Invalid {field}", 422)
+    return value
+
+
+def _operation_projection(operation: ResourceOnboardingOperation) -> dict[str, Any]:
+    """Return only the public, non-secret operation projection."""
+
+    return {
+        "id": operation.id,
+        "operation_key": operation.operation_key,
+        "mode": _enum_value(operation.mode),
+        "status": _enum_value(operation.status),
+        "stage": _enum_value(operation.stage),
+        "reason_code": operation.reason_code,
+        "credentials_received": bool(operation.credentials_received),
+        "proxmox_node": operation.proxmox_node,
+        "proxmox_vm_id": operation.proxmox_vm_id,
+        "pool_id": operation.pool_id,
+        "dedicated_environment_id": operation.dedicated_environment_id,
+        "instance_id": operation.instance_id,
+        "result_instance_id": operation.result_instance_id,
+        "retry_of": operation.retry_of,
+        "last_host_sequence": operation.last_host_sequence,
+        "created_at": operation.created_at,
+        "updated_at": operation.updated_at,
+    }
+
+
+def operation_projection(operation: ResourceOnboardingOperation) -> dict[str, Any]:
+    """Public wrapper used by API and CLI serializers."""
+
+    return _operation_projection(operation)
+
+
+def lock_maintenance_fence(session: Session) -> GuacamoleMaintenanceFence:
+    """Lock the singleton fence, creating it for isolated local fixtures."""
+
+    fence = session.scalar(
+        select(GuacamoleMaintenanceFence)
+        .where(GuacamoleMaintenanceFence.scope == FENCE_SCOPE)
+        .with_for_update()
+    )
+    if fence is not None:
+        return fence
+    if session.get_bind().dialect.name != "sqlite":
+        # Production MySQL must receive this singleton from the additive
+        # migration.  Recreating it here could silently release an orphaned
+        # maintenance operation after a partial schema loss.
+        raise _app_error("HOST_UNAVAILABLE", 503)
+    fence = GuacamoleMaintenanceFence(scope=FENCE_SCOPE, generation=0, phase=FENCE_IDLE)
+    session.add(fence)
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        raise _app_error("HOST_UNAVAILABLE", 503) from exc
+    return fence
+
+
+def maintenance_fence_projection(fence: GuacamoleMaintenanceFence) -> dict[str, Any]:
+    return {
+        "scope": fence.scope,
+        "holder_operation_id": fence.holder_operation_id,
+        "generation": int(fence.generation),
+        "phase": fence.phase,
+        "acquired_at": fence.acquired_at,
+        "released_at": fence.released_at,
+    }
+
+
+def assert_new_activity_allowed(session: Session, *, operation_id: UUID | None = None) -> None:
+    """Lock the fence and reject a new activity while maintenance owns it."""
+
+    fence = lock_maintenance_fence(session)
+    if fence.phase != FENCE_IDLE and fence.holder_operation_id != operation_id:
+        raise _app_error("WORKSPACE_CONFIGURATION_MAINTENANCE")
+
+
+def _lock_operation(session: Session, operation_id: UUID) -> ResourceOnboardingOperation:
+    operation = session.scalar(
+        select(ResourceOnboardingOperation)
+        .where(ResourceOnboardingOperation.id == operation_id)
+        .with_for_update()
+    )
+    if operation is None:
+        raise _app_error("OPERATION_NOT_FOUND", 404)
+    return operation
+
+
+def _require_effect_actor(
+    session: Session, operation: ResourceOnboardingOperation
+) -> None:
+    actor = session.get(User, operation.actor_user_id)
+    if actor is None or actor.role != UserRole.ADMIN or actor.status != UserStatus.ACTIVE:
+        raise _app_error("ACTOR_NOT_AUTHORIZED", 403)
+
+
+def _lock_fence_and_operation(
+    session: Session, operation_id: UUID
+) -> tuple[GuacamoleMaintenanceFence, ResourceOnboardingOperation]:
+    # All maintenance transitions use fence -> operation order.  New activity
+    # uses the fence before taking lease/instance locks, avoiding a COUNT-after-
+    # lock race and keeping the high-level order stable.
+    fence = lock_maintenance_fence(session)
+    operation = _lock_operation(session, operation_id)
+    return fence, operation
+
+
+def _active_facts_for_instance(session: Session, instance_id: UUID) -> bool:
+    lease_ids = select(WorkspaceLease.id).where(
+        WorkspaceLease.workspace_instance_id == instance_id,
+        WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES),
+    )
+    if session.scalar(select(exists(lease_ids))):
+        return True
+    if session.scalar(
+        select(
+            exists(
+                select(RemoteSession.id)
+                .join(WorkspaceLease, WorkspaceLease.id == RemoteSession.lease_id)
+                .where(
+                    WorkspaceLease.workspace_instance_id == instance_id,
+                    RemoteSession.disconnected_at.is_(None),
+                )
+            )
+        )
+    ):
+        return True
+    if session.scalar(
+        select(
+            exists(
+                select(GuacamoleLaunchIntent.id)
+                .join(WorkspaceLease, WorkspaceLease.id == GuacamoleLaunchIntent.lease_id)
+                .where(
+                    WorkspaceLease.workspace_instance_id == instance_id,
+                    GuacamoleLaunchIntent.status.in_(
+                        (
+                            GuacamoleLaunchIntentStatus.PENDING,
+                            GuacamoleLaunchIntentStatus.CONNECTED,
+                        )
+                    ),
+                )
+            )
+        )
+    ):
+        return True
+    return bool(
+        session.scalar(
+            select(
+                exists(
+                    select(GuacamoleLaunchClaim.id)
+                    .join(WorkspaceLease, WorkspaceLease.id == GuacamoleLaunchClaim.lease_id)
+                    .where(
+                        WorkspaceLease.workspace_instance_id == instance_id,
+                        GuacamoleLaunchClaim.state.in_(("AUTHORIZED", "COMMITTED")),
+                    )
+                )
+            )
+        )
+    )
+
+
+def _maintenance_has_active_facts(session: Session) -> bool:
+    """Check all current activity after the singleton fence is locked."""
+
+    if session.scalar(
+        select(WorkspaceLease.id)
+        .where(WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES))
+        .limit(1)
+    ) is not None:
+        return True
+    if session.scalar(
+        select(RemoteSession.id)
+        .where(RemoteSession.disconnected_at.is_(None))
+        .limit(1)
+    ) is not None:
+        return True
+    if session.scalar(
+        select(GuacamoleLaunchIntent.id)
+        .where(
+            GuacamoleLaunchIntent.status.in_(
+                (GuacamoleLaunchIntentStatus.PENDING, GuacamoleLaunchIntentStatus.CONNECTED)
+            )
+        )
+        .limit(1)
+    ) is not None:
+        return True
+    return (
+        session.scalar(
+            select(GuacamoleLaunchClaim.id)
+            .where(GuacamoleLaunchClaim.state.in_(("AUTHORIZED", "COMMITTED")))
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _assignment_check(
+    session: Session,
+    *,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    compatibility_key: str | None,
+) -> str | None:
+    if (pool_id is None) == (dedicated_environment_id is None):
+        raise _app_error("INVALID_INPUT", 422)
+    if pool_id is not None:
+        pool = session.get(WorkspacePool, pool_id)
+        if pool is None or not pool.compatibility_key:
+            raise AppError("WORKSPACE_COMPATIBILITY_UNAVAILABLE", "Workspace assignment is unavailable", 422)
+        if compatibility_key is not None and compatibility_key != pool.compatibility_key:
+            raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 422)
+        return pool.compatibility_key
+    else:
+        environment = session.get(RemoteEnvironment, dedicated_environment_id)
+        if environment is None:
+            raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
+        if environment.workspace_policy != WorkspacePolicy.DEDICATED:
+            raise _app_error("INVALID_INPUT", 422)
+    return compatibility_key
+
+
+def _metadata_fingerprint(
+    *,
+    mode: OnboardingMode,
+    proxmox_node: str | None,
+    proxmox_vm_id: int | None,
+    pve_selection_marker: str | None,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    compatibility_key: str | None,
+    instance_id: UUID | None,
+    retry_of: UUID | None,
+) -> str:
+    value = {
+        "mode": mode.value,
+        "proxmox_node": proxmox_node,
+        "proxmox_vm_id": proxmox_vm_id,
+        "pve_selection_marker": pve_selection_marker,
+        "pool_id": str(pool_id) if pool_id else None,
+        "dedicated_environment_id": str(dedicated_environment_id)
+        if dedicated_environment_id
+        else None,
+        "compatibility_key": compatibility_key,
+        "instance_id": str(instance_id) if instance_id else None,
+        "retry_of": str(retry_of) if retry_of else None,
+    }
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def create_operation(
+    session: Session,
+    *,
+    actor_user_id: UUID,
+    operation_key: UUID,
+    mode: OnboardingMode,
+    proxmox_node: str | None,
+    proxmox_vm_id: int | None,
+    pve_selection_marker: str | None,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    compatibility_key: str | None,
+    instance_id: UUID | None,
+    retry_of: UUID | None,
+) -> ResourceOnboardingOperation:
+    """Reserve one target and create/replay its secret-free operation row."""
+
+    if not isinstance(mode, OnboardingMode):
+        mode = OnboardingMode(str(mode))
+    key_text = str(operation_key)
+    _require_uuid_text(key_text, field="operation_key")
+    instance: WorkspaceInstance | None = None
+    if mode == OnboardingMode.CREATE:
+        if proxmox_node is None or proxmox_vm_id is None or pve_selection_marker is None:
+            raise _app_error("INVALID_INPUT", 422)
+        proxmox_node = _require_node(proxmox_node)
+        if type(proxmox_vm_id) is not int or proxmox_vm_id < 0 or proxmox_vm_id > 2**31 - 1:
+            raise _app_error("INVALID_INPUT", 422)
+        pve_selection_marker = _require_marker(pve_selection_marker)
+        if instance_id is not None:
+            raise _app_error("INVALID_INPUT", 422)
+        compatibility_key = _assignment_check(
+            session,
+            pool_id=pool_id,
+            dedicated_environment_id=dedicated_environment_id,
+            compatibility_key=compatibility_key,
+        )
+    else:
+        if instance_id is None:
+            raise _app_error("INVALID_INPUT", 422)
+        instance = session.scalar(
+            select(WorkspaceInstance)
+            .where(WorkspaceInstance.id == instance_id)
+            .with_for_update()
+        )
+        if instance is None:
+            raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+        proxmox_node = instance.proxmox_node
+        proxmox_vm_id = instance.proxmox_vm_id
+        if pve_selection_marker is None:
+            # UPDATE does not let the caller move the target.  The marker is
+            # carried only as immutable metadata for host-side drift checks.
+            pve_selection_marker = selection_marker(
+                instance.proxmox_node,
+                instance.proxmox_vm_id,
+                instance.vm_name,
+                instance.status.value,
+            )
+        _require_marker(pve_selection_marker)
+        pool_id = None
+        dedicated_environment_id = None
+        compatibility_key = None
+
+    fingerprint = _metadata_fingerprint(
+        mode=mode,
+        proxmox_node=proxmox_node,
+        proxmox_vm_id=proxmox_vm_id,
+        pve_selection_marker=pve_selection_marker,
+        pool_id=pool_id,
+        dedicated_environment_id=dedicated_environment_id,
+        compatibility_key=compatibility_key,
+        instance_id=instance_id,
+        retry_of=retry_of,
+    )
+    existing = session.scalar(
+        select(ResourceOnboardingOperation)
+        .where(
+            ResourceOnboardingOperation.actor_user_id == actor_user_id,
+            ResourceOnboardingOperation.operation_key == key_text,
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        if existing.metadata_fingerprint != fingerprint:
+            raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+        return existing
+
+    if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
+        if instance.status != WorkspaceInstanceStatus.MAINTENANCE or _active_facts_for_instance(
+            session, instance.id
+        ):
+            raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
+        prior = session.scalar(
+            select(ResourceOnboardingOperation.id)
+            .where(
+                ResourceOnboardingOperation.result_instance_id == instance.id,
+                ResourceOnboardingOperation.mode == ResourceOnboardingMode.CREATE,
+                ResourceOnboardingOperation.status == ResourceOnboardingStatus.COMPLETED,
+            )
+            .limit(1)
+        )
+        if prior is None:
+            raise _app_error("TARGET_RESERVATION_CONFLICT")
+
+    if mode == OnboardingMode.CREATE and session.scalar(
+        select(WorkspaceInstance.id)
+        .where(
+            WorkspaceInstance.proxmox_node == proxmox_node,
+            WorkspaceInstance.proxmox_vm_id == proxmox_vm_id,
+        )
+        .with_for_update()
+    ) is not None:
+        raise _app_error("TARGET_RESERVATION_CONFLICT")
+
+    source_version_marker = None
+    connection_id = None
+    if mode == OnboardingMode.CREDENTIAL_UPDATE and instance_id is not None:
+        target = session.get(WorkspaceInstance, instance_id)
+        source_version_marker = target.registration_source_marker if target else None
+        connection_id = target.guacamole_connection_id if target else None
+    elif mode == OnboardingMode.CREATE:
+        # The CID is a new, non-secret durable identity.  Host authorization
+        # may only publish this reserved identity for a VM absent from the
+        # approved source; an existing declaration is a fail-closed conflict.
+        connection_id = f"onboarding-{uuid4()}"
+    operation = ResourceOnboardingOperation(
+        actor_user_id=actor_user_id,
+        operation_key=key_text,
+        mode=ResourceOnboardingMode(mode.value),
+        proxmox_node=proxmox_node or "",
+        proxmox_vm_id=int(proxmox_vm_id or 0),
+        pve_selection_marker=pve_selection_marker or ("0" * 64),
+        source_version_marker=source_version_marker,
+        pool_id=pool_id,
+        dedicated_environment_id=dedicated_environment_id,
+        compatibility_key=compatibility_key,
+        instance_id=instance_id,
+        active_reservation=True,
+        connection_id=connection_id,
+        metadata_fingerprint=fingerprint,
+        retry_of=retry_of,
+        status=ResourceOnboardingStatus.AWAITING_INPUT,
+        stage=ResourceOnboardingStage.AWAITING_INPUT,
+        reason_code="INPUT_REQUIRED",
+    )
+    session.add(operation)
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        existing = session.scalar(
+            select(ResourceOnboardingOperation).where(
+                ResourceOnboardingOperation.actor_user_id == actor_user_id,
+                ResourceOnboardingOperation.operation_key == key_text,
+            )
+        )
+        if existing is not None and existing.metadata_fingerprint == fingerprint:
+            return existing
+        raise _app_error("TARGET_RESERVATION_CONFLICT") from exc
+    _append_audit(
+        session,
+        actor_user_id=actor_user_id,
+        action="RESOURCE_ONBOARDING_RESERVED",
+        operation=operation,
+        result="SUCCESS",
+    )
+    session.commit()
+    return operation
+
+
+def _append_audit(
+    session: Session,
+    *,
+    actor_user_id: UUID | None,
+    action: str,
+    operation: ResourceOnboardingOperation,
+    result: str = "SUCCESS",
+    reason_code: str | None = None,
+) -> None:
+    summary: dict[str, Any] = {"mode": _enum_value(operation.mode)}
+    if reason_code:
+        summary["reason_code"] = reason_code
+    session.add(
+        AuditLog(
+            actor_user_id=actor_user_id,
+            action=action,
+            object_type="RESOURCE_ONBOARDING_OPERATION",
+            object_id=operation.id,
+            result=result,
+            change_summary=summary,
+        )
+    )
+
+
+def _validate_host_reason(reason_code: str | None) -> str:
+    code = reason_code or "NONE"
+    if code not in REASON_CODES:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    return code
+
+
+def _validate_reply_operation_id(reply: Mapping[str, Any], operation_id: UUID) -> None:
+    value = reply.get("operation_id")
+    if value is not None and value != str(operation_id):
+        raise _app_error("PROTOCOL_INVALID", 503)
+
+
+def apply_host_projection(
+    session: Session,
+    *,
+    operation_id: UUID,
+    sequence: int | None = None,
+    status: str | None = None,
+    stage: str | None = None,
+    reason_code: str | None = None,
+    credentials_received: bool | None = None,
+) -> ResourceOnboardingOperation:
+    """Apply a bounded host projection, rejecting stale sequence regression."""
+
+    fence = (
+        lock_maintenance_fence(session)
+        if status == ResourceOnboardingStatus.FAILED.value
+        else None
+    )
+    operation = _lock_operation(session, operation_id)
+    if sequence is not None:
+        if type(sequence) is not int or sequence < 0:
+            raise _app_error("PROTOCOL_INVALID", 503)
+        if sequence <= operation.last_host_sequence:
+            return operation
+        operation.last_host_sequence = sequence
+    if status is not None:
+        if status not in PUBLIC_STATUSES:
+            raise _app_error("PROTOCOL_INVALID", 503)
+        current = _enum_value(operation.status)
+        if current == ResourceOnboardingStatus.COMPLETED.value:
+            if status != ResourceOnboardingStatus.COMPLETED.value:
+                raise _app_error("PROTOCOL_INVALID", 503)
+            if stage is not None and stage != ResourceOnboardingStage.COMPLETED.value:
+                raise _app_error("PROTOCOL_INVALID", 503)
+            if reason_code is not None:
+                _validate_host_reason(reason_code)
+            # A later host sequence may be the final transition after the
+            # backend end-maintenance commit.  Preserve the committed result
+            # and fence projection while acknowledging the idempotent poll.
+            return operation
+        if current == ResourceOnboardingStatus.FAILED.value:
+            if status != ResourceOnboardingStatus.FAILED.value:
+                raise _app_error("PROTOCOL_INVALID", 503)
+            if stage is not None and stage != ResourceOnboardingStage.FAILED.value:
+                raise _app_error("PROTOCOL_INVALID", 503)
+            if reason_code is not None:
+                _validate_host_reason(reason_code)
+            return operation
+        recoverable = {
+            ResourceOnboardingStatus.QUEUED.value,
+            ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
+            ResourceOnboardingStatus.APPLYING.value,
+            ResourceOnboardingStatus.REGISTERING.value,
+        }
+        if current == ResourceOnboardingStatus.NEEDS_ATTENTION.value:
+            if status not in recoverable and status not in TERMINAL_STATUSES:
+                raise _app_error("PROTOCOL_INVALID", 503)
+        elif _STATUS_ORDER[status] < _STATUS_ORDER[current]:
+            raise _app_error("PROTOCOL_INVALID", 503)
+        if status in TERMINAL_STATUSES:
+            # COMPLETED is legal only through end-maintenance.  A FAILED
+            # report may become terminal only before any effect/maintenance;
+            # otherwise both reservation and a held fence remain attention
+            # state for confirmation.
+            pre_effect_failure = (
+                status == ResourceOnboardingStatus.FAILED.value
+                and fence is not None
+                and fence.phase == FENCE_IDLE
+                and current
+                in {
+                    ResourceOnboardingStatus.AWAITING_INPUT.value,
+                    ResourceOnboardingStatus.QUEUED.value,
+                    ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
+                }
+            )
+            if pre_effect_failure:
+                operation.status = ResourceOnboardingStatus.FAILED
+                operation.stage = ResourceOnboardingStage.FAILED
+                operation.active_reservation = None
+                if reason_code in (None, "NONE"):
+                    reason_code = "CONFIG_FAILED"
+            else:
+                operation.status = ResourceOnboardingStatus.NEEDS_ATTENTION
+                operation.stage = ResourceOnboardingStage.NEEDS_ATTENTION
+                if reason_code in (None, "NONE"):
+                    reason_code = (
+                        "CONFIRMATION_REQUIRED"
+                        if status == ResourceOnboardingStatus.COMPLETED.value
+                        else "CONFIG_EFFECT_UNKNOWN"
+                    )
+        else:
+            operation.status = ResourceOnboardingStatus(status)
+    if stage is not None:
+        if stage not in {item.value for item in OnboardingStage}:
+            raise _app_error("PROTOCOL_INVALID", 503)
+        if status not in TERMINAL_STATUSES:
+            operation.stage = ResourceOnboardingStage(stage)
+    if reason_code is not None:
+        operation.reason_code = _validate_host_reason(reason_code)
+    if credentials_received is not None:
+        operation.credentials_received = bool(credentials_received)
+    return operation
+
+
+def submit_credentials(
+    session: Session,
+    *,
+    operation_id: UUID,
+    credentials: Mapping[str, Any],
+    rpc: OnboardingRpcClient,
+) -> ResourceOnboardingOperation:
+    """Send credentials over one bounded RPC and persist only safe ACK state."""
+
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise _app_error("OPERATION_NOT_FOUND", 404)
+    if _enum_value(operation.status) in TERMINAL_STATUSES:
+        # A terminal replay still goes to the root peer for private HMAC
+        # comparison; the API cannot decide whether a replacement password is
+        # the same and must never persist it.
+        pass
+    try:
+        reply = rpc.submit(operation_id, credentials)
+    except OnboardingRpcError as error:
+        operation = _lock_operation(session, operation_id)
+        if _enum_value(operation.status) in TERMINAL_STATUSES:
+            session.commit()
+            if error.code in {"CREDENTIAL_INPUT_CONFLICT", "TARGET_CHANGED", "SOURCE_CHANGED"}:
+                raise _app_error(error.code, 409) from None
+            return operation
+        operation.reason_code = _validate_host_reason(error.code)
+        if error.code in {"CREDENTIAL_INPUT_CONFLICT", "TARGET_CHANGED", "SOURCE_CHANGED"}:
+            operation.status = ResourceOnboardingStatus.NEEDS_ATTENTION
+            operation.stage = ResourceOnboardingStage.NEEDS_ATTENTION
+        session.commit()
+        if error.code == "PROTOCOL_INVALID":
+            raise _app_error(error.code, 503) from None
+        return operation
+    _validate_reply_operation_id(reply, operation_id)
+    operation = apply_host_projection(
+        session,
+        operation_id=operation_id,
+        sequence=reply.get("sequence"),
+        status=reply.get("status") or OnboardingStatus.QUEUED.value,
+        stage=reply.get("stage") or OnboardingStage.ACCEPTED.value,
+        reason_code=reply.get("reason_code") or "NONE",
+        credentials_received=True,
+    )
+    session.commit()
+    return operation
+
+
+def confirm_operation(
+    session: Session, *, operation_id: UUID, rpc: OnboardingRpcClient
+) -> ResourceOnboardingOperation:
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise _app_error("OPERATION_NOT_FOUND", 404)
+    try:
+        reply = rpc.confirm(operation_id)
+    except OnboardingRpcError as error:
+        operation = _lock_operation(session, operation_id)
+        operation.reason_code = _validate_host_reason(error.code)
+        session.commit()
+        return operation
+    _validate_reply_operation_id(reply, operation_id)
+    operation = apply_host_projection(
+        session,
+        operation_id=operation_id,
+        sequence=reply.get("sequence"),
+        status=reply.get("status"),
+        stage=reply.get("stage"),
+        reason_code=reply.get("reason_code"),
+        credentials_received=reply.get("credentials_received"),
+    )
+    session.commit()
+    return operation
+
+
+def begin_maintenance(
+    session: Session, *, operation_id: UUID
+) -> tuple[ResourceOnboardingOperation, GuacamoleMaintenanceFence]:
+    fence, operation = _lock_fence_and_operation(session, operation_id)
+    _require_effect_actor(session, operation)
+    if _enum_value(operation.status) in TERMINAL_STATUSES:
+        return operation, fence
+    if not operation.credentials_received:
+        operation.reason_code = "CONFIRMATION_REQUIRED"
+        session.commit()
+        raise _app_error("CONFIRMATION_REQUIRED")
+    if fence.phase != FENCE_IDLE and fence.holder_operation_id != operation.id:
+        operation.status = ResourceOnboardingStatus.WAITING_FOR_IDLE
+        operation.stage = ResourceOnboardingStage.WAITING_FOR_IDLE
+        operation.reason_code = "WAITING_FOR_IDLE"
+        session.commit()
+        return operation, fence
+    if fence.holder_operation_id == operation.id and fence.phase != FENCE_IDLE:
+        session.commit()
+        return operation, fence
+    if _maintenance_has_active_facts(session):
+        operation.status = ResourceOnboardingStatus.WAITING_FOR_IDLE
+        operation.stage = ResourceOnboardingStage.WAITING_FOR_IDLE
+        operation.reason_code = "WAITING_FOR_IDLE"
+        # The fence is deliberately left idle while a worker waits.  No
+        # active business fact is disrupted or hidden by the wait state.
+        session.commit()
+        return operation, fence
+    fence.generation += 1
+    fence.holder_operation_id = operation.id
+    fence.phase = "APPLYING"
+    fence.acquired_at = _now()
+    fence.released_at = None
+    operation.status = ResourceOnboardingStatus.APPLYING
+    operation.stage = ResourceOnboardingStage.PREPARING
+    operation.reason_code = "NONE"
+    _append_audit(
+        session,
+        actor_user_id=operation.actor_user_id,
+        action="RESOURCE_ONBOARDING_MAINTENANCE_STARTED",
+        operation=operation,
+    )
+    session.commit()
+    return operation, fence
+
+
+def report_operation(
+    session: Session,
+    *,
+    operation_id: UUID,
+    sequence: int,
+    status: str,
+    stage: str,
+    reason_code: str = "NONE",
+    credentials_received: bool | None = None,
+) -> ResourceOnboardingOperation:
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise _app_error("OPERATION_NOT_FOUND", 404)
+    _require_effect_actor(session, operation)
+    operation = apply_host_projection(
+        session,
+        operation_id=operation_id,
+        sequence=sequence,
+        status=status,
+        stage=stage,
+        reason_code=reason_code,
+        credentials_received=credentials_received,
+    )
+    session.commit()
+    return operation
+
+
+def _require_holder(
+    fence: GuacamoleMaintenanceFence,
+    operation: ResourceOnboardingOperation,
+    generation: int,
+) -> None:
+    if (
+        fence.phase == FENCE_IDLE
+        or fence.holder_operation_id != operation.id
+        or type(generation) is not int
+        or generation != fence.generation
+    ):
+        raise _app_error("CONFIRMATION_REQUIRED")
+
+
+def complete_registration(
+    session: Session,
+    *,
+    operation_id: UUID,
+    generation: int,
+    result: Mapping[str, Any],
+) -> tuple[ResourceOnboardingOperation, GuacamoleMaintenanceFence]:
+    """Atomically record registration result, instance and audit."""
+
+    fence, operation = _lock_fence_and_operation(session, operation_id)
+    _require_effect_actor(session, operation)
+    _require_holder(fence, operation, generation)
+    connection_id = result.get("connection_id")
+    if (
+        not isinstance(connection_id, str)
+        or not _SAFE_ID_RE.fullmatch(connection_id)
+        or not isinstance(operation.connection_id, str)
+        or connection_id != operation.connection_id
+    ):
+        raise _app_error("TARGET_CHANGED")
+    if operation.result_instance_id is not None and _enum_value(operation.status) in {
+        ResourceOnboardingStatus.REGISTERING.value,
+        ResourceOnboardingStatus.COMPLETED.value,
+    }:
+        session.commit()
+        return operation, fence
+    proof_marker = result.get("pve_selection_marker")
+    if proof_marker is not None and proof_marker != operation.pve_selection_marker:
+        raise _app_error("TARGET_CHANGED")
+    source_marker = result.get("source_version_marker") or operation.source_version_marker
+    if not isinstance(source_marker, str):
+        raise _app_error("SOURCE_CHANGED")
+    try:
+        source_marker = _require_uuid_text(source_marker, field="source_version_marker")
+    except AppError:
+        raise _app_error("SOURCE_CHANGED") from None
+    operation.source_version_marker = source_marker
+    if operation.mode == ResourceOnboardingMode.CREATE:
+        if session.scalar(
+            select(WorkspaceInstance.id)
+            .where(
+                WorkspaceInstance.proxmox_node == operation.proxmox_node,
+                WorkspaceInstance.proxmox_vm_id == operation.proxmox_vm_id,
+            )
+            .with_for_update()
+        ) is not None:
+            raise _app_error("REGISTRATION_CONFLICT")
+        vm_name = result.get("vm_name")
+        if not isinstance(vm_name, str) or not vm_name or len(vm_name) > 255:
+            raise _app_error("REGISTRATION_CONFLICT")
+        instance = register_workspace_instance_in_transaction(
+            session,
+            actor_user_id=operation.actor_user_id,
+            proxmox_node=operation.proxmox_node,
+            proxmox_vm_id=operation.proxmox_vm_id,
+            vm_name=vm_name,
+            pool_id=operation.pool_id,
+            dedicated_environment_id=operation.dedicated_environment_id,
+            compatibility_key=operation.compatibility_key,
+            vm_ip=None,
+            connection_id=connection_id,
+            registration_source_marker=source_marker,
+            audit_action="WORKSPACE_INSTANCE_CREATED",
+            audit_fields=["RESOURCE_ONBOARDING", "MAINTENANCE"],
+            pve_selection_marker=operation.pve_selection_marker,
+            onboarding_operation=operation,
+        )
+        operation.result_instance_id = instance.id
+    else:
+        if operation.instance_id is None:
+            raise _app_error("REGISTRATION_CONFLICT")
+        instance = session.scalar(
+            select(WorkspaceInstance)
+            .where(WorkspaceInstance.id == operation.instance_id)
+            .with_for_update()
+        )
+        if instance is None or instance.status != WorkspaceInstanceStatus.MAINTENANCE:
+            raise _app_error("TARGET_CHANGED")
+        if _active_facts_for_instance(session, instance.id):
+            raise _app_error("WORKSPACE_CONFIGURATION_MAINTENANCE")
+        if instance.guacamole_connection_id != operation.connection_id:
+            raise _app_error("TARGET_CHANGED")
+        operation.result_instance_id = instance.id
+        _append_audit(
+            session,
+            actor_user_id=operation.actor_user_id,
+            action="RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED",
+            operation=operation,
+        )
+        operation.status = ResourceOnboardingStatus.REGISTERING
+        operation.stage = ResourceOnboardingStage.REGISTERED
+    fence.phase = "REGISTERING"
+    operation.status = ResourceOnboardingStatus.REGISTERING
+    operation.stage = ResourceOnboardingStage.REGISTERED
+    operation.reason_code = "NONE"
+    _append_audit(
+        session,
+        actor_user_id=operation.actor_user_id,
+        action="RESOURCE_ONBOARDING_REGISTERED",
+        operation=operation,
+    )
+    session.commit()
+    return operation, fence
+
+
+def end_maintenance(
+    session: Session, *, operation_id: UUID, generation: int
+) -> tuple[ResourceOnboardingOperation, GuacamoleMaintenanceFence]:
+    fence, operation = _lock_fence_and_operation(session, operation_id)
+    _require_effect_actor(session, operation)
+    if _enum_value(operation.status) == ResourceOnboardingStatus.COMPLETED.value:
+        session.commit()
+        return operation, fence
+    _require_holder(fence, operation, generation)
+    if _enum_value(operation.stage) != ResourceOnboardingStage.REGISTERED.value:
+        raise _app_error("CONFIRMATION_REQUIRED")
+    if operation.result_instance_id is None:
+        raise _app_error("REGISTRATION_CONFLICT")
+    fence.phase = "ENDING_MAINTENANCE"
+    operation.stage = ResourceOnboardingStage.ENDING_MAINTENANCE
+    operation.reason_code = "NONE"
+    # Clear the reservation only after the result and the maintenance holder
+    # are proven in this same transaction.
+    fence.phase = FENCE_IDLE
+    fence.holder_operation_id = None
+    fence.released_at = _now()
+    operation.status = ResourceOnboardingStatus.COMPLETED
+    operation.stage = ResourceOnboardingStage.COMPLETED
+    operation.active_reservation = None
+    _append_audit(
+        session,
+        actor_user_id=operation.actor_user_id,
+        action="RESOURCE_ONBOARDING_MAINTENANCE_ENDED",
+        operation=operation,
+    )
+    session.commit()
+    return operation, fence
+
+
+def inspect_operation(
+    session: Session, *, operation_id: UUID
+) -> tuple[ResourceOnboardingOperation, GuacamoleMaintenanceFence]:
+    operation = session.get(ResourceOnboardingOperation, operation_id)
+    if operation is None:
+        raise _app_error("OPERATION_NOT_FOUND", 404)
+    fence = session.get(GuacamoleMaintenanceFence, FENCE_SCOPE)
+    if fence is None:
+        fence = lock_maintenance_fence(session)
+        session.commit()
+    return operation, fence
+
+
+def safe_cli_result(
+    operation: ResourceOnboardingOperation,
+    *,
+    fence: GuacamoleMaintenanceFence | None = None,
+    generation: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "operation": _operation_projection(operation),
+    }
+    if fence is not None:
+        payload["fence"] = maintenance_fence_projection(fence)
+    if generation is not None:
+        payload["generation"] = generation
+    return payload
+
+
+def inspect_evidence_projection(
+    operation: ResourceOnboardingOperation,
+    fence: GuacamoleMaintenanceFence,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate a root supplied inspect proof without fabricating evidence.
+
+    The API/container has no access to the root job or config journal.  The
+    trusted host caller may pass a bounded projection read from that journal;
+    the projection is returned only when every identity, generation, boolean
+    witness and declaration set is present and structurally valid.  Missing
+    evidence deliberately yields an empty projection so host confirmation
+    remains fail-closed.
+    """
+
+    present = set(payload) & _INSPECT_EVIDENCE_KEYS
+    if not present:
+        return {}
+    if present != _INSPECT_EVIDENCE_KEYS:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if payload.get("evidence_source") != "ROOT_CONFIG_JOURNAL_V1":
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if payload.get("evidence_operation_id") != str(operation.id):
+        raise _app_error("TARGET_CHANGED", 503)
+    generation = payload.get("evidence_generation")
+    if type(generation) is not int or generation != fence.generation:
+        raise _app_error("TARGET_CHANGED", 503)
+    witnesses = {
+        key: payload.get(key)
+        for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+    }
+    if any(type(value) is not bool for value in witnesses.values()):
+        raise _app_error("PROTOCOL_INVALID", 503)
+
+    def declaration_set(value: object) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or len(value) > 128:
+            raise _app_error("PROTOCOL_INVALID", 503)
+        result: list[dict[str, Any]] = []
+        seen_vm: set[tuple[str, int]] = set()
+        seen_cid: set[str] = set()
+        for item in value:
+            if not isinstance(item, dict) or set(item) != _DECLARATION_KEYS:
+                raise _app_error("PROTOCOL_INVALID", 503)
+            node = item.get("proxmox_node")
+            vm_id = item.get("proxmox_vm_id")
+            connection_id = item.get("connection_id")
+            if (
+                item.get("provider") != "primary"
+                or not isinstance(node, str)
+                or not _NODE_RE.fullmatch(node)
+                or type(vm_id) is not int
+                or not 0 <= vm_id <= 2**31 - 1
+                or not isinstance(connection_id, str)
+                or not _SAFE_ID_RE.fullmatch(connection_id)
+                or item.get("certificate_policy") not in _CERTIFICATE_POLICIES
+                or (node, vm_id) in seen_vm
+                or connection_id in seen_cid
+            ):
+                raise _app_error("PROTOCOL_INVALID", 503)
+            seen_vm.add((node, vm_id))
+            seen_cid.add(connection_id)
+            result.append(dict(item))
+        return result
+
+    declarations = {
+        key: declaration_set(payload.get(key))
+        for key in (
+            "old_declarations",
+            "new_declarations",
+            "shadow_declarations",
+            "active_declarations",
+        )
+    }
+    if operation.connection_id is not None:
+        target = (operation.proxmox_node, operation.proxmox_vm_id, operation.connection_id)
+        for key in ("new_declarations", "shadow_declarations", "active_declarations"):
+            if not any(
+                (
+                    item["proxmox_node"],
+                    item["proxmox_vm_id"],
+                    item["connection_id"],
+                )
+                == target
+                for item in declarations[key]
+            ):
+                raise _app_error("TARGET_CHANGED", 503)
+    return {**witnesses, **declarations}
+
+
+__all__ = [
+    "ACTIVE_LEASE_STATUSES",
+    "assert_new_activity_allowed",
+    "begin_maintenance",
+    "complete_registration",
+    "confirm_operation",
+    "create_operation",
+    "end_maintenance",
+    "inspect_operation",
+    "lock_maintenance_fence",
+    "maintenance_fence_projection",
+    "operation_projection",
+    "report_operation",
+    "safe_cli_result",
+    "submit_credentials",
+]

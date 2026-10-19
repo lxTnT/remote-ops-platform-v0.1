@@ -32,6 +32,117 @@ describe('administrator environment options API', () => {
   })
 })
 
+describe('administrator resource onboarding API', () => {
+  const operation = {
+    id: 'operation-redacted',
+    operation_key: '11111111-1111-4111-8111-111111111111',
+    mode: 'CREATE',
+    proxmox_node: 'synthetic-node',
+    proxmox_vm_id: 901,
+    pve_selection_marker: 'a'.repeat(64),
+    pool_id: 'pool-redacted',
+    dedicated_environment_id: null,
+    instance_id: null,
+    retry_of: null,
+    status: 'QUEUED',
+    stage: 'ACCEPTED',
+    reason_code: 'NONE',
+    credentials_received: true,
+    result_instance_id: null,
+  }
+
+  it('uses the frozen capability and operation endpoints without putting secrets in the URL', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+          reason_code: null,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        json: async () => operation,
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const capabilities = await platformApi.getResourceOnboardingCapabilities!()
+    const created = await platformApi.createResourceOnboardingOperation!({
+      operation_key: operation.operation_key,
+      mode: 'CREATE',
+      proxmox_node: operation.proxmox_node,
+      proxmox_vm_id: operation.proxmox_vm_id,
+      pve_selection_marker: operation.pve_selection_marker,
+      pool_id: operation.pool_id,
+      dedicated_environment_id: null,
+      credentials: {
+        hostname: '192.0.2.10',
+        port: 3389,
+        username: 'admin',
+        password: 'secret-not-rendered',
+        domain: null,
+      },
+    })
+
+    expect(capabilities.available).toBe(true)
+    expect(created.status).toBe('QUEUED')
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/v1/admin/resource-onboarding/capabilities',
+    )
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      '/api/v1/admin/resource-onboarding/operations',
+    )
+    expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain(
+      'secret-not-rendered',
+    )
+    const request = fetchMock.mock.calls[1]?.[1] as RequestInit
+    expect(request.method).toBe('POST')
+    expect(JSON.parse(String(request.body))).toMatchObject({
+      mode: 'CREATE',
+      credentials: { password: 'secret-not-rendered' },
+    })
+  })
+
+  it('confirms the original operation through the confirm endpoint and exposes fixed API errors', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ...operation, status: 'COMPLETED' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: async () => ({
+          error: {
+            code: 'OPERATION_NOT_FOUND',
+            message: 'secret-not-rendered must never be shown',
+          },
+        }),
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const confirmed = await platformApi.confirmResourceOnboardingOperation!(
+      operation.id,
+    )
+    expect(confirmed.status).toBe('COMPLETED')
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      `/api/v1/admin/resource-onboarding/operations/${operation.id}/confirm`,
+    )
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)),
+    ).toEqual({})
+    await expect(
+      platformApi.getResourceOnboardingOperation!(operation.id),
+    ).rejects.toMatchObject({ status: 404, code: 'OPERATION_NOT_FOUND' })
+  })
+})
+
 describe('administrator PVE refresh status API', () => {
   const response = {
     schema_version: 1,

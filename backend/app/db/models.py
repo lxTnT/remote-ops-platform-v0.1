@@ -36,6 +36,11 @@ from sqlalchemy.sql.functions import FunctionElement
 
 from app.db.base import Base
 from app.db.types import UUIDBinary
+from app.onboarding_contract import (
+    OnboardingMode as ResourceOnboardingMode,
+    OnboardingStage as ResourceOnboardingStage,
+    OnboardingStatus as ResourceOnboardingStatus,
+)
 
 
 def utcnow() -> datetime:
@@ -232,6 +237,9 @@ class User(TimestampMixin, Base):
     )
     local_credentials: Mapped[LocalCredential | None] = relationship(
         back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+    onboarding_operations: Mapped[list[ResourceOnboardingOperation]] = relationship(
+        back_populates="actor_user"
     )
 
 
@@ -604,6 +612,171 @@ class WorkspaceInstance(TimestampMixin, Base):
     lease_slot: Mapped[WorkspaceLeaseSlot | None] = relationship(
         back_populates="workspace_instance", uselist=False
     )
+
+
+class ResourceOnboardingOperation(TimestampMixin, Base):
+    """Secret-free durable state for one administrator onboarding attempt.
+
+    The host worker owns the short-lived credential material.  This row keeps
+    only the immutable actor/target selection, lifecycle state and the final
+    instance identity needed to resume or inspect a bounded operation.
+    ``active_reservation`` is true only while the operation is non-terminal;
+    its target and instance unique constraints serialize competing jobs.
+    """
+
+    __tablename__ = "resource_onboarding_operations"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "actor_user_id",
+            "operation_key",
+            name="uq_resource_onboarding_operations_actor_key",
+        ),
+        UniqueConstraint(
+            "proxmox_node",
+            "proxmox_vm_id",
+            "active_reservation",
+            name="uq_resource_onboarding_operations_vm_active_reservation",
+        ),
+        UniqueConstraint(
+            "instance_id",
+            "active_reservation",
+            name="uq_resource_onboarding_operations_instance_active_reservation",
+        ),
+        Index(
+            "ix_resource_onboarding_operations_target",
+            "proxmox_node",
+            "proxmox_vm_id",
+            "status",
+        ),
+        Index("ix_resource_onboarding_operations_status_created", "status", "created_at"),
+        Index("ix_resource_onboarding_operations_result_instance", "result_instance_id"),
+        Index("ix_resource_onboarding_operations_instance", "instance_id", "status"),
+    )
+
+    id = uuid_column()
+    actor_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_resource_onboarding_operations_actor", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    operation_key: Mapped[str] = mapped_column(String(36), nullable=False)
+    mode: Mapped[ResourceOnboardingMode] = mapped_column(
+        SAEnum(
+            ResourceOnboardingMode,
+            name="resource_onboarding_mode",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+    )
+    proxmox_node: Mapped[str] = mapped_column(String(128), nullable=False)
+    proxmox_vm_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    pve_selection_marker: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    source_version_marker: Mapped[str | None] = mapped_column(CHAR(36))
+    pool_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("workspace_pools.id", name="fk_resource_onboarding_operations_pool", ondelete="RESTRICT"),
+    )
+    dedicated_environment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "remote_environments.id",
+            name="fk_resource_onboarding_operations_dedicated_environment",
+            ondelete="RESTRICT",
+        ),
+    )
+    compatibility_key: Mapped[str | None] = mapped_column(String(255))
+    instance_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_resource_onboarding_operations_instance",
+            ondelete="RESTRICT",
+        ),
+    )
+    active_reservation: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=True, server_default="1"
+    )
+    connection_id: Mapped[str | None] = mapped_column(String(255))
+    result_instance_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_resource_onboarding_operations_result_instance",
+            ondelete="RESTRICT",
+        ),
+    )
+    metadata_fingerprint: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    retry_of: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "resource_onboarding_operations.id",
+            name="fk_resource_onboarding_operations_retry_of",
+            ondelete="RESTRICT",
+        ),
+    )
+    status: Mapped[ResourceOnboardingStatus] = mapped_column(
+        SAEnum(
+            ResourceOnboardingStatus,
+            name="resource_onboarding_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=ResourceOnboardingStatus.AWAITING_INPUT,
+        server_default=ResourceOnboardingStatus.AWAITING_INPUT.value,
+    )
+    stage: Mapped[ResourceOnboardingStage] = mapped_column(
+        SAEnum(
+            ResourceOnboardingStage,
+            name="resource_onboarding_stage",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=ResourceOnboardingStage.AWAITING_INPUT,
+        server_default=ResourceOnboardingStage.AWAITING_INPUT.value,
+    )
+    reason_code: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="NONE", server_default="NONE"
+    )
+    last_host_sequence: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    credentials_received: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+
+    actor_user: Mapped[User] = relationship(back_populates="onboarding_operations")
+
+
+class GuacamoleMaintenanceFence(Base):
+    """Durable singleton fence for all new Guacamole activity."""
+
+    __tablename__ = "guacamole_maintenance_fence"
+    __table_args__ = table_args(
+        CheckConstraint("generation >= 0", name="ck_guacamole_maintenance_fence_generation"),
+        CheckConstraint(
+            "phase IN ('IDLE', 'APPLYING', 'REGISTERING', 'ENDING_MAINTENANCE')",
+            name="ck_guacamole_maintenance_fence_phase",
+        ),
+    )
+
+    scope: Mapped[str] = mapped_column(String(32), primary_key=True, default="GLOBAL")
+    holder_operation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "resource_onboarding_operations.id",
+            name="fk_guacamole_maintenance_fence_holder",
+            ondelete="RESTRICT",
+        ),
+    )
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    phase: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="IDLE", server_default="IDLE"
+    )
+    acquired_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
 
 class ProxmoxRefreshControl(Base):
@@ -1369,6 +1542,7 @@ class AuthSession(Base):
 __all__ = [
     "AuditLog",
     "AuthSession",
+    "GuacamoleMaintenanceFence",
     "FileTransferOutbox",
     "FileTransferRecord",
     "FileTransferSetting",
@@ -1383,6 +1557,10 @@ __all__ = [
     "RemoteEnvironment",
     "RemoteEnvironmentStatus",
     "RemoteSession",
+    "ResourceOnboardingMode",
+    "ResourceOnboardingOperation",
+    "ResourceOnboardingStage",
+    "ResourceOnboardingStatus",
     "SyncError",
     "SyncRun",
     "SyncRunStatus",

@@ -328,6 +328,7 @@ _LEGACY_REVISION = "20260814_0016"
 _TRANSFER_REVISION = "20260901_0021"
 _REFRESH_REVISION = "20260912_0022"
 _EVENT_CONTRACT_REVISION = "20260913_0023"
+_BACKEND_HEAD = "20261019_0026"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -582,10 +583,24 @@ def _seed_terminal_migration_evidence(engine: Engine) -> None:
             release_generation=9,
             rearmed_count=0,
         )
-        # Explicit ordering matters on MySQL, even for objects linked only by IDs.
+        # This fixture intentionally seeds the historical 0022 schema.  The
+        # current ORM contains additive 0025/0026 columns, so insert only the
+        # columns physically present in the selected historical revision.
+        # That preserves the old-binary migration proof without backfilling a
+        # future registration marker into source-25/24 schemas.
         for row in (user, hospital, environment, instance, lease, transfer, outbox, audit, retry):
-            session.add(row)
-            session.flush()
+            table = Table(row.__tablename__, MetaData(), autoload_with=engine)
+            values = {}
+            for column in table.c:
+                if column.name not in row.__dict__ or row.__dict__[column.name] is None:
+                    continue
+                value = row.__dict__[column.name]
+                if isinstance(value, uuid.UUID):
+                    value = value.bytes
+                else:
+                    value = getattr(value, "value", value)
+                values[column.name] = value
+            session.execute(table.insert().values(values))
         setting = session.get(models.FileTransferSetting, "global")
         assert setting is not None
         setting.kill_switch_enabled = False
@@ -742,7 +757,7 @@ def _exercise_fe01221_interval(
     rollback_empty_identity: bool,
 ) -> None:
     """M4: verify 0022→0023 evidence and only the separately bounded empty-identity rollback."""
-    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
+    assert ScriptDirectory.from_config(config).get_revision(_EVENT_CONTRACT_REVISION) is not None
     _assert_migration_revision(engine, _REFRESH_REVISION)
     snapshot = _migration_evidence_snapshot(engine)
     _assert_transfer_admission(engine, enabled=False)
@@ -853,7 +868,7 @@ def test_fe01221_created_at_default_compiles_with_mysql_datetime_precision() -> 
 
 def _exercise_modern_interval(engine: Engine, config: Config, monkeypatch) -> None:
     """M2 protected 0022; M3 terminal evidence retention over two compatibility cycles."""
-    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
+    assert ScriptDirectory.from_config(config).get_revision(_EVENT_CONTRACT_REVISION) is not None
     _assert_migration_revision(engine, _REFRESH_REVISION)
     _assert_refresh_schema(engine, present=True)
     with engine.connect() as connection:
@@ -889,7 +904,7 @@ def _exercise_modern_interval(engine: Engine, config: Config, monkeypatch) -> No
         _assert_refresh_schema(engine, present=True)
         assert _migration_evidence_snapshot(engine) == snapshot
         _assert_transfer_admission(engine, enabled=False)
-        assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
+        assert ScriptDirectory.from_config(config).get_revision(_EVENT_CONTRACT_REVISION) is not None
 
 
 def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monkeypatch) -> None:
@@ -899,7 +914,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
     get_settings.cache_clear()
     config = _alembic_config(database_url)
 
-    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
+    assert ScriptDirectory.from_config(config).get_heads() == [_BACKEND_HEAD]
 
     engine = create_engine(database_url)
 

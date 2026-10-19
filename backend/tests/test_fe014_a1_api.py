@@ -20,7 +20,7 @@ def login(client):
 def setup(session):
     session.add(ProxmoxRefreshControl(id=1, enabled=False))
     session.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
-    session.execute(text("INSERT INTO alembic_version VALUES ('20261016_0025')"))
+    session.execute(text("INSERT INTO alembic_version VALUES ('20261019_0026')"))
     session.commit()
 
 

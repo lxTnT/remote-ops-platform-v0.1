@@ -1,0 +1,154 @@
+"""Bounded stdlib Unix-socket client for the FE-013D host service.
+
+The API process may hold credentials only for the short request.  This client
+does not persist, log, or include them in exceptions.  The host owns peer
+identity, private job storage and the long-running worker.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+from collections.abc import Mapping
+from typing import Any
+from uuid import UUID
+
+from app.core.config import Settings
+from app.onboarding_contract import (
+    MAX_REQUEST_BYTES,
+    PROTOCOL_VERSION,
+    RPC_ACTIONS,
+    RPC_REQUEST_FIELDS,
+)
+
+
+class OnboardingRpcError(Exception):
+    """A stable, secret-free reason from the bounded RPC boundary."""
+
+    def __init__(self, code: str = "HOST_UNAVAILABLE") -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object member")
+        result[key] = value
+    return result
+
+
+def _safe_operation_id(operation_id: UUID | None) -> str | None:
+    if operation_id is None:
+        return None
+    text = str(operation_id)
+    if str(UUID(text)) != text:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    return text
+
+
+def _safe_json(raw: bytes) -> dict[str, Any]:
+    if not raw or len(raw) > MAX_REQUEST_BYTES:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeError, ValueError, TypeError):
+        raise OnboardingRpcError("PROTOCOL_INVALID") from None
+    if not isinstance(value, dict):
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    # A host response is deliberately a projection.  Secret-bearing fields
+    # are never accepted even if a faulty peer sends them.
+    if any(key in value for key in ("password", "credentials", "secret", "token")):
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    return value
+
+
+class OnboardingRpcClient:
+    """One short request to the verified host Unix socket."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._enabled = bool(
+            settings.resource_onboarding_enabled and settings.resource_onboarding_socket_path
+        )
+        self._socket_path = settings.resource_onboarding_socket_path
+        self._timeout = settings.resource_onboarding_rpc_timeout_seconds
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def capabilities(self) -> dict[str, Any]:
+        if not self._enabled:
+            return {"available": False, "reason_code": "FEATURE_DISABLED"}
+        return self._request("status", None)
+
+    def submit(self, operation_id: UUID, credentials: Mapping[str, Any]) -> dict[str, Any]:
+        return self._request("submit", operation_id, credentials=dict(credentials))
+
+    def status(self, operation_id: UUID) -> dict[str, Any]:
+        return self._request("status", operation_id)
+
+    def confirm(self, operation_id: UUID) -> dict[str, Any]:
+        return self._request("confirm", operation_id)
+
+    def _request(
+        self,
+        action: str,
+        operation_id: UUID | None,
+        *,
+        credentials: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if action not in RPC_ACTIONS:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        if not self._enabled or not self._socket_path:
+            raise OnboardingRpcError("HOST_UNAVAILABLE")
+        payload: dict[str, Any] = {
+            "version": PROTOCOL_VERSION,
+            "action": action,
+            "operation_id": _safe_operation_id(operation_id),
+        }
+        if action == "submit":
+            if credentials is None:
+                raise OnboardingRpcError("PROTOCOL_INVALID")
+            payload["credentials"] = dict(credentials)
+        expected = RPC_REQUEST_FIELDS[action]
+        if set(payload) != set(expected):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        try:
+            encoded = json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8") + b"\n"
+        except (TypeError, ValueError, UnicodeError):
+            raise OnboardingRpcError("PROTOCOL_INVALID") from None
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.settimeout(self._timeout)
+                channel.connect(self._socket_path)
+                channel.sendall(encoded)
+                received = bytearray()
+                while len(received) <= MAX_REQUEST_BYTES:
+                    chunk = channel.recv(min(4096, MAX_REQUEST_BYTES + 1 - len(received)))
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+        except (OSError, TimeoutError, socket.timeout):
+            raise OnboardingRpcError("HOST_UNAVAILABLE") from None
+        if b"\n" not in received:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        frame, trailing = bytes(received).split(b"\n", 1)
+        if trailing.strip():
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        return _safe_json(frame)
+
+
+__all__ = ["OnboardingRpcClient", "OnboardingRpcError"]

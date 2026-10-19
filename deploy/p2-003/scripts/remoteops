@@ -41,14 +41,16 @@ try:
         path=Path(name)
         if path.is_absolute() or '..' in path.parts or name in manifest:reject()
         manifest[name]=digest
-    dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh']
+    dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh',
+                  'scripts/p2-003e-generate-catalog.py']
     # Fixed closure, including lazy command consumers and the shared parsers.
     # Keep aligned with material._RUNTIME_RELEASE_FILES and the receiver.
     runtime_modules=(
         '__init__','core','layout','material','config','config_continuation',
         'locks','owner','operations','application','legacy','cli',
-        'c2_shared','c2_config','c2_producer','schema_native','schema_transition',
-        'source_material','registration_source','catalog_inventory',
+        'c2_shared','c2_config','c2_producer','schema_native','schema_versions','schema_transition',
+        'source_material','registration_source','catalog_inventory','onboarding_contract',
+        'onboarding','onboarding_service',
     )
     dependencies += ['scripts/runtime_release/'+name+'.py' for name in runtime_modules]
     sources={}
@@ -73,6 +75,9 @@ class VerifiedFinder(importlib.abc.MetaPathFinder):
             if fullname not in sources:raise ImportError('unregistered runtime dependency')
             return importlib.util.spec_from_loader(fullname,VerifiedLoader(),is_package=fullname=='runtime_release')
 sys.meta_path.insert(0,VerifiedFinder())
+if len(sys.argv) > 1 and sys.argv[1] == 'resource-onboarding-host':
+    from runtime_release.onboarding_service import main as onboarding_main
+    raise SystemExit(onboarding_main(sys.argv[2:]))
 from runtime_release.cli import main
 raise SystemExit(main())
 PY

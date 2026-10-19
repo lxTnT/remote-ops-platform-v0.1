@@ -35,6 +35,7 @@ import type { ApiFreshness } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
+import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -1806,6 +1807,12 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="page-actions">
+        <ResourceOnboardingWizard
+          :api="props.api"
+          :user="props.user"
+          :instances="instances"
+          @completed="load(true)"
+        />
         <button
           class="secondary-button"
           type="button"
@@ -3017,8 +3024,8 @@ onBeforeUnmount(() => {
             ><label for="instance-guacamole-id"
               >Guacamole 连接标识（可选）<input
                 id="instance-guacamole-id"
-                readonly
                 v-model="instanceForm.guacamole_connection_id"
+                readonly
                 :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&

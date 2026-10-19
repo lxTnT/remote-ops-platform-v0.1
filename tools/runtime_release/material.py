@@ -70,13 +70,18 @@ _RUNTIME_RELEASE_FILES = tuple(
         "c2_shared",
         "c2_config",
         "c2_producer",
+        "onboarding",
+        "onboarding_service",
         "schema_native",
+        "schema_versions",
         "schema_transition",
         "source_material",
     )
-) + ("backend/app/registration_source.py", "backend/app/catalog_inventory.py")
+) + ("backend/app/registration_source.py", "backend/app/catalog_inventory.py", "backend/app/onboarding_contract.py")
 _DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
+    "deploy/p2-003/scripts/resource-onboarding-install.sh",
+    "deploy/p2-003/scripts/p2-003e-generate-catalog.py",
     "deploy/p2-003/scripts/runtime-layout.py",
     "deploy/p2-003/scripts/layout_common.sh",
     "deploy/p2-003/scripts/app-entrypoint.sh",
@@ -102,6 +107,7 @@ _DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/validate-egress-evidence.sh",
 )
 _DEPLOY_STATIC_FILES = (
+    "deploy/p2-003/systemd/remote-ops-resource-onboarding.service",
     "deploy/p2-003/docker-compose.yml",
     "deploy/p2-003/.env.example",
     "deploy/p2-003/Dockerfile.app",
@@ -117,6 +123,7 @@ _FIXED_STATIC_MATERIALS = tuple(
         *(f"scripts/runtime_release/{Path(relative).name}" for relative in _RUNTIME_RELEASE_FILES),
         "templates/docker-compose.yml",
         "templates/.env.example",
+        "systemd/remote-ops-resource-onboarding.service",
         "Dockerfile.app",
         "Dockerfile.gateway",
         "nginx/README.md",
@@ -779,6 +786,8 @@ def _static_sources(
             target = Path("templates/.env.example")
         elif relative_path.name in {"Dockerfile.app", "Dockerfile.gateway"}:
             target = Path(relative_path.name)
+        elif relative_path.parent.name == "systemd":
+            target = Path("systemd") / relative_path.name
         else:
             target = Path("nginx") / relative_path.relative_to("deploy/p2-003/nginx")
         result[target.as_posix()] = (path, None, False)
@@ -1437,7 +1446,7 @@ def verify_release(
     for contract in schema_contract:
         graph = contract.get("revisions")
         if graph is None:
-            if contract["heads"] == ["20261016_0025"]:
+            if contract["heads"] in (["20261016_0025"], ["20261019_0026"]):
                 _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
             continue
         if not isinstance(graph, dict) or not graph or any(

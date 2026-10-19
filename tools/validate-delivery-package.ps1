@@ -271,6 +271,25 @@ function Assert-FlatV2Package {
         'nginx/remote-ops-p2-003-http.conf.template',
         'nginx/remote-ops-p2-003.conf.template'
     ) | Sort-Object
+    # Preserve the exact received 0025 freezes. New feature materials use a
+    # separately enumerated closure; neither branch trusts the supplied list.
+    $backendSchemas = @($version.required_db_schemas | Where-Object { $_.service -ceq 'backend' })
+    $legacy25 = ([string]$version.source_commit -cin @(
+        '717538c9295cf525e7b9d0d679accbbc199860a7',
+        '0d7fa3399c70799ebfd35daea284826e55264d05'
+    )) -and $backendSchemas.Count -eq 1 -and @($backendSchemas[0].heads).Count -eq 1 -and
+        [string]$backendSchemas[0].heads[0] -ceq '20261016_0025'
+    if (-not $legacy25) {
+        $expectedMaterials = @($expectedMaterials + @(
+            'scripts/resource-onboarding-install.sh',
+            'scripts/p2-003e-generate-catalog.py',
+            'scripts/runtime_release/onboarding.py',
+            'scripts/runtime_release/onboarding_service.py',
+            'scripts/runtime_release/onboarding_contract.py',
+            'scripts/runtime_release/schema_versions.py',
+            'systemd/remote-ops-resource-onboarding.service'
+        ) | Sort-Object)
+    }
     $actualMaterials = @($version.static_materials | ForEach-Object { [string]$_ } | Sort-Object)
     $actualRoles = @($version.static_material_roles | ForEach-Object { [string]$_ } | Sort-Object)
     if (($actualMaterials -join "`n") -cne ($expectedMaterials -join "`n") -or

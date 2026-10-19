@@ -59,6 +59,7 @@ from app.workspaces.file_transfer import (
     policy_path_for_lease,
 )
 from app.workspaces.resource_evaluator import instance_has_active_facts
+from app.workspaces.onboarding import assert_new_activity_allowed
 from app.workspaces.service import (
     acquire_lease_with_on_demand_refresh,
     disconnect_lease,
@@ -1452,11 +1453,15 @@ def create_workspace_instance(
     admin: AdminUser,
     provider: ProxmoxProviderDependency,
 ) -> WorkspaceInstanceAdminResponse:
-    from app.workspaces.registration import validate_new_selection
+    from app.workspaces.registration import (
+        register_workspace_instance_in_transaction,
+        validate_new_selection,
+    )
 
     # Authentication has completed before any provider call. Both old/raw and
     # browser POSTs pass this same service policy.
     vm, source = validate_new_selection(session, payload, provider)
+    assert_new_activity_allowed(session)
     _validate_assignment(
         session,
         pool_id=payload.pool_id,
@@ -1464,34 +1469,24 @@ def create_workspace_instance(
         compatibility_key=payload.compatibility_key,
         allow_disabled_pool=True,
     )
-    instance_values = payload.model_dump(
-        exclude={"pve_selection_marker", "rdp_source_version_marker"}
-    )
-    instance_values.update(
+    instance = register_workspace_instance_in_transaction(
+        session,
+        actor_user_id=admin.id,
+        proxmox_node=payload.proxmox_node,
+        proxmox_vm_id=payload.proxmox_vm_id,
         vm_name=vm.name,
+        pool_id=payload.pool_id,
+        dedicated_environment_id=payload.dedicated_environment_id,
+        compatibility_key=payload.compatibility_key,
         vm_ip=None,
+        connection_id=payload.guacamole_connection_id,
         registration_source_marker=source.marker,
-        status=WorkspaceInstanceStatus.MAINTENANCE,
+        source_ip=_source_ip(request),
+        audit_fields=list(payload.model_fields_set),
+        pve_selection_marker=payload.pve_selection_marker,
+        source_version_marker=str(payload.rdp_source_version_marker),
     )
-    if payload.pool_id is not None:
-        instance_values["reuse_status"] = WorkspaceReuseStatus.CLEANUP_REQUIRED
-        instance_values["status"] = WorkspaceInstanceStatus.MAINTENANCE
-    instance = WorkspaceInstance(**instance_values)
-    session.add(instance)
     try:
-        session.flush()
-        _audit_instance(
-            session,
-            actor=admin,
-            action="WORKSPACE_INSTANCE_CREATED",
-            instance_id=instance.id,
-            fields=list(payload.model_fields_set),
-            source_ip=_source_ip(request),
-            registration_markers={
-                "rdp_source_version_marker": source.marker,
-                "pve_selection_marker": payload.pve_selection_marker,
-            },
-        )
         session.commit()
     except IntegrityError as exc:
         session.rollback()
@@ -1512,6 +1507,7 @@ def update_workspace_instance(
     admin: AdminUser,
 ) -> WorkspaceInstanceAdminResponse:
     # Serialize maintenance with acquisition/release before checking the slot.
+    assert_new_activity_allowed(session)
     instance = session.scalar(
         select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
     )
