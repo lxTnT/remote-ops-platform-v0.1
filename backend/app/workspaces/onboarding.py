@@ -646,6 +646,7 @@ def apply_host_projection(
         else None
     )
     operation = _lock_operation(session, operation_id)
+    preserve_registered_stage = False
     if sequence is not None:
         if type(sequence) is not int or sequence < 0:
             raise _app_error("PROTOCOL_INVALID", 503)
@@ -675,18 +676,57 @@ def apply_host_projection(
             if reason_code is not None:
                 _validate_host_reason(reason_code)
             return operation
-        recoverable = {
-            ResourceOnboardingStatus.QUEUED.value,
-            ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
-            ResourceOnboardingStatus.APPLYING.value,
-            ResourceOnboardingStatus.REGISTERING.value,
-        }
-        if current == ResourceOnboardingStatus.NEEDS_ATTENTION.value:
+        registered_witness = (
+            operation.result_instance_id is not None
+            and _enum_value(operation.stage) == ResourceOnboardingStage.REGISTERED.value
+            and current
+            in {
+                ResourceOnboardingStatus.REGISTERING.value,
+                ResourceOnboardingStatus.NEEDS_ATTENTION.value,
+            }
+        )
+        if registered_witness:
+            # The DB registration transaction is the domain witness.  Root
+            # polls may move through ENDING_MAINTENANCE or report an effect
+            # failure while the final DB end transaction is still pending;
+            # retain REGISTERED so a lawful confirmation can finish it.
+            preserve_registered_stage = True
+            if status in {
+                ResourceOnboardingStatus.FAILED.value,
+                ResourceOnboardingStatus.COMPLETED.value,
+                ResourceOnboardingStatus.NEEDS_ATTENTION.value,
+            }:
+                operation.status = ResourceOnboardingStatus.NEEDS_ATTENTION
+                if reason_code in (None, "NONE"):
+                    reason_code = (
+                        "CONFIRMATION_REQUIRED"
+                        if status == ResourceOnboardingStatus.COMPLETED.value
+                        else "CONFIG_EFFECT_UNKNOWN"
+                    )
+            elif status in {
+                ResourceOnboardingStatus.QUEUED.value,
+                ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
+                ResourceOnboardingStatus.APPLYING.value,
+                ResourceOnboardingStatus.REGISTERING.value,
+            }:
+                if current == ResourceOnboardingStatus.NEEDS_ATTENTION.value:
+                    operation.status = ResourceOnboardingStatus.REGISTERING
+                    if reason_code in (None, "NONE"):
+                        reason_code = "NONE"
+            else:
+                raise _app_error("PROTOCOL_INVALID", 503)
+        elif current == ResourceOnboardingStatus.NEEDS_ATTENTION.value:
+            recoverable = {
+                ResourceOnboardingStatus.QUEUED.value,
+                ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
+                ResourceOnboardingStatus.APPLYING.value,
+                ResourceOnboardingStatus.REGISTERING.value,
+            }
             if status not in recoverable and status not in TERMINAL_STATUSES:
                 raise _app_error("PROTOCOL_INVALID", 503)
         elif _STATUS_ORDER[status] < _STATUS_ORDER[current]:
             raise _app_error("PROTOCOL_INVALID", 503)
-        if status in TERMINAL_STATUSES:
+        if not registered_witness and status in TERMINAL_STATUSES:
             # COMPLETED is legal only through end-maintenance.  A FAILED
             # report may become terminal only before any effect/maintenance;
             # otherwise both reservation and a held fence remain attention
@@ -717,12 +757,12 @@ def apply_host_projection(
                         if status == ResourceOnboardingStatus.COMPLETED.value
                         else "CONFIG_EFFECT_UNKNOWN"
                     )
-        else:
+        elif not registered_witness:
             operation.status = ResourceOnboardingStatus(status)
     if stage is not None:
         if stage not in {item.value for item in OnboardingStage}:
             raise _app_error("PROTOCOL_INVALID", 503)
-        if status not in TERMINAL_STATUSES:
+        if status not in TERMINAL_STATUSES and not preserve_registered_stage:
             operation.stage = ResourceOnboardingStage(stage)
     if reason_code is not None:
         operation.reason_code = _validate_host_reason(reason_code)
@@ -1014,6 +1054,8 @@ def end_maintenance(
         session.commit()
         return operation, fence
     _require_holder(fence, operation, generation)
+    if _enum_value(operation.status) != ResourceOnboardingStatus.REGISTERING.value:
+        raise _app_error("CONFIRMATION_REQUIRED")
     if _enum_value(operation.stage) != ResourceOnboardingStage.REGISTERED.value:
         raise _app_error("CONFIRMATION_REQUIRED")
     if operation.result_instance_id is None:

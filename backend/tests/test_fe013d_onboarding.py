@@ -450,6 +450,107 @@ def test_end_commit_accepts_later_completed_host_poll_idempotently(onboarding_db
         assert fence.phase == "IDLE"
 
 
+def test_registered_witness_survives_ending_poll_until_atomic_end(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1236)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": str(uuid.uuid4()),
+                "vm_name": "Ending poll VM",
+            },
+        )
+        projected = apply_host_projection(
+            session,
+            operation_id=operation.id,
+            sequence=1,
+            status="APPLYING",
+            stage="ENDING_MAINTENANCE",
+            reason_code="NONE",
+        )
+        assert projected.status == ResourceOnboardingStatus.REGISTERING
+        assert projected.stage.value == "REGISTERED"
+        assert projected.result_instance_id is not None
+        completed, fence = end_maintenance(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+        )
+        assert completed.status == ResourceOnboardingStatus.COMPLETED
+        assert fence.phase == "IDLE"
+
+
+def test_registered_root_failure_requires_confirmation_before_end(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1237)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": str(uuid.uuid4()),
+                "vm_name": "Registered failure VM",
+            },
+        )
+        failed = apply_host_projection(
+            session,
+            operation_id=operation.id,
+            sequence=1,
+            status="FAILED",
+            stage="FAILED",
+            reason_code="CONFIG_EFFECT_UNKNOWN",
+        )
+        assert failed.status == ResourceOnboardingStatus.NEEDS_ATTENTION
+        assert failed.stage.value == "REGISTERED"
+        assert failed.result_instance_id is not None
+        with pytest.raises(AppError) as before_confirm:
+            end_maintenance(
+                session,
+                operation_id=operation.id,
+                generation=fence.generation,
+            )
+        assert before_confirm.value.code == "CONFIRMATION_REQUIRED"
+        session.rollback()
+
+        class ConfirmRpc:
+            def confirm(self, _operation_id):
+                return {
+                    "operation_id": str(_operation_id),
+                    "status": "QUEUED",
+                    "stage": "ACCEPTED",
+                    "reason_code": "NONE",
+                    "sequence": 2,
+                    "credentials_received": True,
+                }
+
+        recovered = confirm_operation(
+            session,
+            operation_id=operation.id,
+            rpc=ConfirmRpc(),
+        )
+        assert recovered.status == ResourceOnboardingStatus.REGISTERING
+        assert recovered.stage.value == "REGISTERED"
+        completed, fence = end_maintenance(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+        )
+        assert completed.status == ResourceOnboardingStatus.COMPLETED
+        assert fence.phase == "IDLE"
+
+
 def test_pre_effect_failed_releases_reservation_but_held_failed_stays_attention(onboarding_db):
     engine, user_id, pool_id = onboarding_db
     with Session(engine) as session:

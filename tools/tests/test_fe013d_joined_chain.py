@@ -268,7 +268,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                 time.sleep(0.1)
             root_job = service.store.load_job(operation_id)
             root_progress = {key: root_job.get(key) for key in ("status", "stage", "reason_code", "host_phase", "sequence")}
-            assert final.json().get("status") == "COMPLETED", {"api": final.json(), "root": root_progress, "actions": [item[9] for item in observed_argv]}
+            assert final.json().get("status") == "COMPLETED", json.dumps({"api": final.json(), "root": root_progress, "actions": [item[9] for item in observed_argv]}, sort_keys=True)
             assert final.json().get("result_instance_id") is not None
             assert "Joined-New-Password-123!" not in final.text
             replay = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
@@ -325,9 +325,9 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             service.stop()
         try:
             with SessionLocal() as session:
+                session.query(GuacamoleMaintenanceFence).delete(synchronize_session=False)
                 session.query(ResourceOnboardingOperation).filter(ResourceOnboardingOperation.actor_user_id == admin_id).delete(synchronize_session=False)
                 session.query(AuditLog).filter(AuditLog.actor_user_id == admin_id).delete(synchronize_session=False)
-                session.query(GuacamoleMaintenanceFence).delete(synchronize_session=False)
                 # The test owns the pool and every instance assigned to it.
                 # The bound row is deliberately retained during the joined
                 # workflow, so clean both it and the new row first.
