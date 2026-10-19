@@ -24,6 +24,7 @@ for entry in (str(TOOLS), str(TESTS)):
         sys.path.insert(0, entry)
 
 from runtime_release.application import RuntimeApplication  # noqa: E402
+from runtime_release.config import CONTROLLED_CAPABILITY_KEY, parse_env  # noqa: E402
 from runtime_release.c2_config import validate_proof  # noqa: E402
 from runtime_release.c2_producer import produce  # noqa: E402
 from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
@@ -91,11 +92,26 @@ def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
 
     env_path = package.root / ".env"
     raw = env_path.read_bytes()
+    actual_values = parse_env(raw.decode("utf-8"), schema=None, allow_unknown=True)
+    actual_raw_value = actual_values.get(CONTROLLED_CAPABILITY_KEY)
+    assert actual_raw_value in {"true", "false"}
+    actual_enabled = actual_raw_value == "true"
     current = application.store.current()
     assert current is not None
     revision = application.store.read_revision(current.revision)
+    # The bootstrap fixture is intentionally seeded from the actual private
+    # .env.  Align the disposable action adapter with that observed fact
+    # before OwnerController takes its read-only observation; the helper must
+    # never manufacture an ON proof for an OFF source (or vice versa).
+    owner_adapter = application.adapter
+    if not isinstance(owner_adapter, FakeActionAdapter):
+        raise AssertionError("vertical owner fixture requires the bounded action adapter")
+    owner_adapter.env_enabled = actual_enabled
+    owner_adapter.db_enabled = actual_enabled
+    owner_adapter.worker_state = "RUNNING" if actual_enabled else "STOPPED"
+    owner_adapter.admission = actual_enabled
     baseline = OwnedCapabilitySnapshot(
-        value=True,
+        value=actual_enabled,
         raw=raw,
         version_root=str(package.root),
         source_commit=revision.source.source_commit,
@@ -106,7 +122,6 @@ def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
         accepted=True,
         owner_uid=0,
     )
-    owner_adapter = application.adapter
     observed = owner_adapter.observe()
     controller = OwnerController(
         adapter=owner_adapter,
