@@ -118,12 +118,13 @@ class DbReader:
 
 def _write_pve_bootstrap(path: Path) -> None:
     path.write_text(
-        """import app.cli
-def _fresh(session, operation_id, result):
-    operation, _fence = app.cli.inspect_operation(session, operation_id=operation_id)
-    session.rollback()
-    return {**result, 'pve_selection_marker': operation.pve_selection_marker, 'vm_name': 'joined-vm'}
-app.cli._fresh_onboarding_pve_proof = _fresh
+        """from datetime import datetime
+from app.proxmox.provider import HttpProxmoxProvider, ProxmoxVmSnapshot, ProxmoxStatus
+def _discover(self):
+    return (ProxmoxVmSnapshot(node='synthetic-node', vm_id=901, name='joined-vm',
+        status=ProxmoxStatus.STOPPED, uptime_seconds=0, cpu_usage=0.0,
+        memory_used_bytes=0, memory_max_bytes=1073741824, collected_at=datetime.utcnow()),)
+HttpProxmoxProvider.discover_vms = _discover
 """,
         encoding="utf-8",
     )
@@ -162,6 +163,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         UserRole, UserStatus, WorkspaceInstance, WorkspaceInstanceStatus, WorkspacePool,
     )
     from app.main import create_app
+    from app.registration_source import selection_marker
     from runtime_release.application import RuntimeApplication
     from runtime_release.c2_producer import produce
     from runtime_release.core import canonical_bytes
@@ -251,7 +253,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         from fastapi.testclient import TestClient
         with TestClient(api) as client:
             assert client.post("/api/v1/auth/local/login", json={"username": "joined-admin", "password": "Joined-Admin-123!"}).status_code == 200
-            payload = {"operation_key": str(uuid4()), "mode": "CREATE", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "pve_selection_marker": "a" * 64, "pool_id": str(pool_id), "credentials": {"hostname": "joined-target", "port": 3389, "username": "joined-user", "password": "Joined-New-Password-123!", "domain": None}}
+            payload = {"operation_key": str(uuid4()), "mode": "CREATE", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "pve_selection_marker": selection_marker("synthetic-node", 901, "joined-vm", "STOPPED"), "pool_id": str(pool_id), "credentials": {"hostname": "joined-target", "port": 3389, "username": "joined-user", "password": "Joined-New-Password-123!", "domain": None}}
             assert client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "https://evil.invalid"}).status_code == 403
             response = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
             assert response.status_code == 202, response.text
@@ -261,8 +263,12 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                 final = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation_id}")
                 if final.json().get("status") == "COMPLETED":
                     break
+                if service.store.load_job(operation_id).get("status") in {"FAILED", "NEEDS_ATTENTION"}:
+                    break
                 time.sleep(0.1)
-            assert final.json().get("status") == "COMPLETED", final.text
+            root_job = service.store.load_job(operation_id)
+            root_progress = {key: root_job.get(key) for key in ("status", "stage", "reason_code", "host_phase", "sequence")}
+            assert final.json().get("status") == "COMPLETED", {"api": final.json(), "root": root_progress, "actions": [item[9] for item in observed_argv]}
             assert final.json().get("result_instance_id") is not None
             assert "Joined-New-Password-123!" not in final.text
             replay = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})

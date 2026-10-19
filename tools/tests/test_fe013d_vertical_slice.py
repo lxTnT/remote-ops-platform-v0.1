@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -24,7 +25,12 @@ for entry in (str(TOOLS), str(TESTS)):
         sys.path.insert(0, entry)
 
 from runtime_release.application import RuntimeApplication  # noqa: E402
-from runtime_release.config import CONTROLLED_CAPABILITY_KEY, parse_env  # noqa: E402
+from runtime_release.config import (  # noqa: E402
+    CONTROLLED_CAPABILITY_KEY,
+    ConfigRevision,
+    SecretReference,
+    parse_env,
+)
 from runtime_release.c2_config import validate_proof  # noqa: E402
 from runtime_release.c2_producer import produce  # noqa: E402
 from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
@@ -52,6 +58,7 @@ def prepared_package(tmp_path: Path, monkeypatch):
     except StopIteration:
         return
     try:
+        _enrich_catalog_secret(value)
         value.test_monkeypatch = monkeypatch
         yield value
     finally:
@@ -59,6 +66,46 @@ def prepared_package(tmp_path: Path, monkeypatch):
             next(generator)
         except StopIteration:
             pass
+
+
+def _enrich_catalog_secret(package) -> None:
+    """Import the real fixture revision with the Guacamole catalog Secret."""
+
+    revision = package.revision
+    guacamole = revision.role_values.get("guacamole")
+    if guacamole is None:
+        raise AssertionError("prepared runtime is missing the guacamole role")
+    catalog = SecretReference.from_value("guacamole", "guac_connection_catalog")
+    if any(item.compose_name == catalog.compose_name for item in guacamole.secret_refs):
+        return
+    guacamole = replace(
+        guacamole,
+        secret_refs=(*guacamole.secret_refs, catalog),
+        allowed_secrets=tuple(sorted({*guacamole.allowed_secrets, catalog.compose_name})),
+    )
+    roles = dict(revision.role_values)
+    roles["guacamole"] = guacamole
+    enriched = ConfigRevision.from_values(
+        "base-fe013d-catalog",
+        revision.environment,
+        revision.source,
+        revision.values,
+        parent_revision=revision.revision,
+        role_values=roles,
+        capability_rules=revision.capability_rules,
+        pve_host_mapping=revision.pve_host_mapping,
+    )
+    package.store.bootstrap(enriched)
+    package.revision = enriched
+    configured_path = package.root / "config" / "CONFIGURED.json"
+    if configured_path.is_file():
+        configured = json.loads(configured_path.read_text(encoding="utf-8"))
+        configured.update(
+            target_revision=enriched.revision,
+            revision_fingerprint=enriched.fingerprint,
+        )
+        configured_path.write_bytes(canonical_bytes(configured))
+        configured_path.chmod(0o600)
 
 
 def _declaration(connection_id: str, vm_id: int, *, node: str = "synthetic-node") -> dict[str, object]:
@@ -203,6 +250,16 @@ class _OnboardingRenderer(FakeRenderer):
             ):
                 if key in env:
                     environment[key] = env[key]
+        catalog_path = env.get("GUACAMOLE_CONNECTION_CATALOG_HOST_PATH")
+        if catalog_path is not None:
+            guacamole = rendered["services"].setdefault("guacamole", {})
+            secrets = guacamole.setdefault("secrets", [])
+            if "guac_connection_catalog" not in {
+                item if isinstance(item, str) else item.get("source")
+                for item in secrets
+            }:
+                secrets.append("guac_connection_catalog")
+            rendered.setdefault("secrets", {})["guac_connection_catalog"] = {"file": catalog_path}
         return rendered
 
 
@@ -477,16 +534,17 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
         del kwargs
         raise ReleaseError("CURRENT_CONFIG_PUBLISH_UNKNOWN")
 
-    monkeypatch.setattr(application.store, "publish", fail_publish)
-    applied = workflow.apply(
-        operation_id=operation_id,
-        generation=1,
-        source_values=Path(produced["output_path"]),
-        candidate_catalog=old_catalog,
-        mode="CREATE",
-        phase="staged-off",
-        catalog_path=old_catalog,
-    )
+    with monkeypatch.context() as publish_patch:
+        publish_patch.setattr(application.store, "publish", fail_publish)
+        applied = workflow.apply(
+            operation_id=operation_id,
+            generation=1,
+            source_values=Path(produced["output_path"]),
+            candidate_catalog=old_catalog,
+            mode="CREATE",
+            phase="staged-off",
+            catalog_path=old_catalog,
+        )
     assert applied["status"] in {"FINALIZATION_PENDING", "UNKNOWN"}
     assert applied.get("reason_code") in {"CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN", "NONE"}
     formal_id = applied["formal_operation_id"]
@@ -510,7 +568,6 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
         journal = application.engine._read_journal(journal_path)
         journal.update(status="FINALIZATION_PENDING", phase="FINALIZATION_PENDING", external_effects_confirmed=True, effect_completed=True)
         application.engine._write_journal(journal)
-    monkeypatch.undo()
     confirmed = workflow.confirm(operation_id=formal_id, generation=1)
     assert confirmed["status"] in {"COMMITTED", "COMPLETE"}
     assert application.store.current().revision == plan["target_revision"]
@@ -546,8 +603,6 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
     new_declarations = [_declaration("new", 901)]
     shadow_declarations = old_declarations + new_declarations
     operation_id = str(uuid4())
-    job_dir = package.inputs / f"resume-{resume_phase}"
-    job_dir.mkdir(mode=0o700)
     adapter = ProductionOnboardingAdapter(
         runtime_root=package.root,
         environment="synthetic",
@@ -565,6 +620,11 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         "password": "synthetic-password",
         "domain": None,
     }
+    store = __import__("runtime_release.onboarding", fromlist=["JobStore"]).JobStore(
+        package.inputs / f"resume-jobs-{resume_phase}", require_root=False
+    )
+    store.create_or_replay(operation_id, credentials)
+    job_dir = store._job_dir(operation_id)
     authorized = {
         "mode": "CREATE",
         "target": new_declarations[0],
@@ -659,8 +719,6 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
 
     cli = Cli()
     adapter.cli = cli
-    store = __import__("runtime_release.onboarding", fromlist=["JobStore"]).JobStore(package.inputs / f"resume-jobs-{resume_phase}", require_root=False)
-    store.create_or_replay(operation_id, credentials)
     formal_id = phase_ids[resume_phase]
     plan_path = package.registry / "synthetic" / "onboarding" / operation_id / f"plan-{resume_phase}.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))["operation_plan"]
