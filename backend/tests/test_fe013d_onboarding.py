@@ -453,6 +453,45 @@ def test_final_registration_preserves_disabled_assignment_semantics(onboarding_d
         ) is None
 
 
+@pytest.mark.parametrize("drift", ["inactive", "marker", "pair", "exception-policy"])
+def test_complete_rejects_final_source_drift_without_registration(onboarding_db, monkeypatch, drift):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation_id, generation = operation.id, fence.generation
+        declaration = dict(_TEST_SOURCE_DECLARATION)
+        if drift == "pair":
+            declaration["proxmox_vm_id"] += 1
+        if drift == "exception-policy":
+            declaration["certificate_policy"] = "TEST_DEDICATED_EXCEPTION"
+        source = RegistrationSource(
+            state="STAGED" if drift == "inactive" else "ACTIVE",
+            marker=str(uuid.uuid4()) if drift == "marker" else "11111111-2222-4333-8444-555555555555",
+            declared=(declaration,),
+        )
+        monkeypatch.setattr("app.workspaces.registration.current_source", lambda: source)
+        before = len(session.scalars(select(AuditLog)).all())
+        with pytest.raises(AppError) as rejected:
+            complete_registration(
+                session,
+                operation_id=operation_id,
+                generation=generation,
+                result={
+                    "connection_id": operation.connection_id,
+                    "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                    "vm_name": "Final source drift VM",
+                },
+            )
+        assert rejected.value.code == ("TARGET_CHANGED" if drift == "exception-policy" else "SOURCE_CHANGED")
+        session.rollback()
+        assert session.get(ResourceOnboardingOperation, operation_id).result_instance_id is None
+        assert session.scalar(select(WorkspaceInstance.id)) is None
+        assert len(session.scalars(select(AuditLog)).all()) == before
+
+
 def test_complete_rechecks_current_assignment_before_registration(onboarding_db):
     engine, user_id, pool_id = onboarding_db
     with Session(engine) as session:
