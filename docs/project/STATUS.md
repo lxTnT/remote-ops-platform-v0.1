@@ -1,5 +1,9 @@
 # 项目状态
 
+## 2026-10-19 当前：FE-013D部署、启用和入口已接受
+
+COMPANY_DEPLOYMENT_ENTRY_ACCEPTED / TARGET_PENDING。实际[v0.13.0-rc.1](../releases/v0.13.0-rc.1.md)/SOURCE792，物料/配置/部署/受限服务启用/真实ADMIN入口五层由独立fc4c70df接受，必须修正0；Backend26/Gateway0003、12running、原ON与原8自然SUCCESS恢复，原九/catalog/D1/精确例外和四DATA保持。新target登记及Windows/NLA仍PENDING，operations0/fence IDLE0，未发新目标认证。默认STRICT，新的测试证书草案未批准。见[本次接收](../reports/FE-013D-公司部署与入口接收-20261019.md)与[矩阵](../reports/FE-013D-验收矩阵-20261019.md)；以下为历史时点。
+
 ## 2026-10-19 当前：FE-013D源码接收，候选准备中
 
 [管理员资源接入向导](../tasks/FE-013D-管理员资源接入向导-20261019.md)累计实现5f690095c5848986989144b1a35df44c151372d4已获独立Spec/Standards PASS，最后R1/R2/R3全部关闭；冻结设计8211保持。当前SOURCE_ACCEPTED / COMPANY_PENDING，拟用[v0.13.0-rc.1](../releases/v0.13.0-rc.1.md)。正在接续主线/公司源码同步与一次原生候选准备；新服务安装、025→026升级及真实网页接入尚未执行，见[源码接收](../reports/FE-013D-源码接收-20261019.md)和[矩阵](../reports/FE-013D-验收矩阵-20261019.md)。

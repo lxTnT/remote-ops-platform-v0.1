@@ -1,5 +1,9 @@
 # 版本与部署索引
 
+## 2026-10-19 v0.13.0-rc.1已部署启用
+
+实际[v0.13.0-rc.1](v0.13.0-rc.1.md)/SOURCE792已完成25→26升级、受限服务/typed开关和真实ADMIN入口，五层独立接受；12running、原ON/自然8SUCCESS、原九/catalog/D1及四DATA保持。新目标登记/Windows仍PENDING，未创建正式Release/tag。见[公司接收](../reports/FE-013D-公司部署与入口接收-20261019.md)；后续非执行凭证不改变实际792制品来源，以下为历史。
+
 ## 2026-10-19 v0.13.0-rc.1源码接收
 
 [管理员资源接入向导v0.13.0-rc.1](v0.13.0-rc.1.md)累计5f690已独立Spec/Standards PASS，SOURCE_ACCEPTED / CANDIDATE_SOURCE_PREPARATION / COMPANY_PENDING。最终SOURCE、八镜像/JAR身份由本次实际freeze/build回执绑定，尚无新部署、tag或正式Release。实际仍717/v0.12.0-rc.4与独立host0d，C2原范围已接受；见[源码接收](../reports/FE-013D-源码接收-20261019.md)。以下为历史。

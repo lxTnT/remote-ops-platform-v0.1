@@ -1,5 +1,9 @@
 # 项目决策记录
 
+## 2026-10-19 FE-013D部署与入口范围接收（非执行凭证）
+
+独立fc4c70df接受实际物料/配置/部署/启用/入口五层，PM据固定51份执行及6份独立封存文件接收同范围，COMPANY_DEPLOYMENT_ENTRY_ACCEPTED / TARGET_PENDING。运行来源792/v0.13.0-rc.1、Backend26；原0d仅SOURCE25前置工具来源，不混标业务或移植特殊恢复代码。正式八load准确在目标26升级成功后、启用前，raw/先验daemon身份分别记录。原失败、首只读SQL stderr缺口及独立未亲自现场读取的边界保留，不扩成产品失败或未采事实。新目标/Windows、证书草案、正式Release未通过或扩大，STRICT/NLA及原精确例外保持。详见[接收](../reports/FE-013D-公司部署与入口接收-20261019.md)；无架构或范围变更，不反标792或重构建。
+
 ## 2026-10-19 FE-013D源码接收与候选边界
 
 用户批准以管理员网页一次输入完成资源接入。冻结设计8211采用专用Unix socket/root worker、无Secret业务状态/预留、全Guac维护闩、正式producer/config/Java及原子MAINTENANCE登记；后台生成CID/catalog/批准映射，原C2连接选择路径保留。累计5f690经独立0f84684f Spec/Standards PASS，PM接收源码；首实现与中间失败记录保留。
