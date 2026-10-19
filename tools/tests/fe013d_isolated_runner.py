@@ -278,6 +278,7 @@ def main():
                 "backend/tests/test_fe013d_mysql.py",
                 "backend/tests/test_fe013d_onboarding.py",
                 "backend/tests/test_fe013d_body_limit.py",
+                "backend/tests/test_fe013d_cli_correction.py",
                 "tools/tests/test_fe013d_joined_chain.py",
             ]
         result = docker(

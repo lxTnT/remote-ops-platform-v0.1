@@ -866,11 +866,17 @@ class ExecutionContext:
         call_id = call_id or self._last_call_id
         if not isinstance(call_id, str) or not _UUID_RE.fullmatch(call_id):
             raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
-        if len(stdout) > 1024 * 1024 or len(stderr) > 1024 * 1024:
+        if type(stdout) is not bytes or type(stderr) is not bytes:
             raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
         directory = self.store._job_dir(self.operation_id)
-        raw_dir = directory / "raw" / call_id
-        raw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        raw_root = directory / "raw"
+        raw_root.mkdir(mode=0o700, exist_ok=True)
+        if raw_root.is_symlink():
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        raw_dir = raw_root / call_id
+        # One result owns one immutable directory. A duplicate result cannot
+        # replace original bytes, including after a partial writer crash.
+        raw_dir.mkdir(mode=0o700)
         raw_files: dict[str, dict[str, Any]] = {}
         for name, data in (("out", stdout), ("err", stderr)):
             path = raw_dir / f"{name}.bin"
@@ -1611,6 +1617,7 @@ class ProductionOnboardingAdapter:
         state: str,
     ) -> Path:
         field = f"{phase}_output_path"
+        expected_directory = Path(str(job["job_dir"])) / ("producer-" + phase.replace("_", "-"))
         output = self._job_file(job, job.get(field))
         if output is None:
             stage = OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.STAGING.value
@@ -1619,13 +1626,14 @@ class ProductionOnboardingAdapter:
                     continue
                 result = row.get("result")
                 if isinstance(result, Mapping):
-                    output = self._job_file(job, result.get("output_path"))
-                    if output is not None:
+                    candidate_output = self._job_file(job, result.get("output_path"))
+                    if candidate_output is not None and candidate_output.parent == expected_directory:
+                        output = candidate_output
                         break
         if output is not None:
             context.store.update_job(str(job["operation_id"]), **{field: str(output)})
             return output
-        output = Path(str(job["job_dir"])) / f"producer-{phase}"
+        output = expected_directory
         context.intent(
             stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.STAGING.value,
             argv=["registration-source", "produce", state, phase],
@@ -1864,7 +1872,11 @@ class ProductionOnboardingAdapter:
             return self._continue_active(fresh, generation, context, run_config=True)
         if not self._verify_loaded_catalog(self._resume_candidate(fresh)):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
-        return self._finish_registration(fresh, generation, context)
+        if fresh.get("registered_generation") == generation and isinstance(fresh.get("result_instance_id"), str):
+            return self._finish_registration(fresh, generation, context)
+        # The ACTIVE child is proven complete; recover its immutable producer
+        # output/marker and publish domain progress, without issuing config.
+        return self._continue_active(fresh, generation, context, run_config=False)
     def _authorized(self, operation_id: str, context: ExecutionContext) -> dict[str, Any]:
         response = self._cli("authorize", operation_id, {}, context, OnboardingStage.PREPARING.value)
         self._check_reply(response, operation_id)
@@ -2344,6 +2356,7 @@ class ProductionOnboardingAdapter:
         staged_off_path = staged_off.get("output_path")
         if not isinstance(staged_off_path, str) or not Path(staged_off_path).is_file():
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "CONFIG_FAILED")
+        context.store.update_job(operation_id, staged_off_output_path=staged_off_path, staged_off_approval_path=str(old_approval))
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="staged-off")
         context.intent(
             stage=OnboardingStage.APPLYING_CATALOG.value,
@@ -2379,6 +2392,7 @@ class ProductionOnboardingAdapter:
         shadow_path = shadow.get("output_path")
         if not isinstance(shadow_path, str) or not Path(shadow_path).is_file():
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "CONFIG_FAILED")
+        context.store.update_job(operation_id, shadow_output_path=shadow_path, shadow_approval_path=str(shadow_approval))
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
         context.intent(
             stage=OnboardingStage.APPLYING_CATALOG.value,
@@ -2422,6 +2436,7 @@ class ProductionOnboardingAdapter:
         activate = getattr(self.config_workflow, "activate", None)
         if not callable(activate) or not isinstance(active_path, str) or not Path(active_path).is_file():
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, "CONFIG_FAILED")
+        context.store.update_job(operation_id, active_output_path=active_path, active_approval_path=str(active_approval))
         context.intent(
             stage=OnboardingStage.ACTIVATING.value,
             argv=["config", "import-plan-apply", "active"],

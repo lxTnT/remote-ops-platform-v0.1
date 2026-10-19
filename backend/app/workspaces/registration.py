@@ -20,7 +20,6 @@ from app.db.models import (
     WorkspacePool,
     WorkspacePolicy,
     RemoteEnvironment,
-    RemoteEnvironmentStatus,
     WorkspaceReuseStatus,
 )
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
@@ -189,7 +188,6 @@ def validate_final_registration_policy(
         )
         if (
             pool is None
-            or not pool.enabled
             or not pool.compatibility_key
             or compatibility_key != pool.compatibility_key
         ):
@@ -205,7 +203,6 @@ def validate_final_registration_policy(
             environment is None
             or environment.workspace_policy != WorkspacePolicy.DEDICATED
             or environment.workspace_pool_id is not None
-            or environment.status != RemoteEnvironmentStatus.ENABLED
         ):
             raise AppError("TARGET_CHANGED", "Workspace assignment changed", 409)
     else:

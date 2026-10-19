@@ -911,10 +911,19 @@ def submit_credentials(
         # only acknowledge the valid, HMAC-checked replay projection.
         session.commit()
         return operation
+    initial_durable_ack = (
+        reply.get("accepted") is True
+        and reply["sequence"] == 0
+        and operation.last_host_sequence == 0
+        and _enum_value(operation.status) == ResourceOnboardingStatus.AWAITING_INPUT.value
+        and operation.credentials_received is False
+        and reply["status"] == OnboardingStatus.QUEUED.value
+        and reply["stage"] == OnboardingStage.ACCEPTED.value
+    )
     operation = apply_host_projection(
         session,
         operation_id=operation_id,
-        sequence=reply["sequence"],
+        sequence=None if initial_durable_ack else reply["sequence"],
         status=reply["status"],
         stage=reply["stage"],
         reason_code=reply.get("reason_code") or "NONE",

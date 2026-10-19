@@ -153,6 +153,13 @@ def _journal(engine: OperationEngine, operation_id: str) -> dict[str, object]:
 
 def test_real_gated_runner_persists_complete_untruncated_receipt(tmp_path: Path):
     docker, marker = _standin(tmp_path / "docker-standin")
+    docker.write_text(
+        "#!" + str(Path(sys.executable).resolve()) + "\nimport sys\nfrom pathlib import Path\n"
+        + "Path(" + repr(str(marker)) + ").write_text('call'+chr(10))\n"
+        + "sys.stdout.buffer.write(b'A' * (2 * 1024 * 1024 + 13))\n"
+        + "sys.stderr.buffer.write(b'B' * (2 * 1024 * 1024 + 17))\n",
+        encoding="utf-8",
+    )
     engine = _engine(tmp_path, docker=docker)
     plan = _plan(engine)
     result = engine.apply(plan)
@@ -169,8 +176,8 @@ def test_real_gated_runner_persists_complete_untruncated_receipt(tmp_path: Path)
     assert receipt["status"] == "PASS"
     assert receipt["exit"] == 0
     assert receipt["pid_starttime"] and receipt["boot_id"]
-    assert Path(receipt["stdout_path"]).read_bytes() == b"synthetic-stdout\n"
-    assert Path(receipt["stderr_path"]).read_bytes() == b"synthetic-stderr\n"
+    assert Path(receipt["stdout_path"]).read_bytes() == b"A" * (2 * 1024 * 1024 + 13)
+    assert Path(receipt["stderr_path"]).read_bytes() == b"B" * (2 * 1024 * 1024 + 17)
     assert marker.read_text(encoding="utf-8").splitlines() == ["call"]
 
 

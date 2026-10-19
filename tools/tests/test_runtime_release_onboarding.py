@@ -122,10 +122,14 @@ def test_execution_context_same_stage_keeps_independent_raw_receipts(tmp_path: P
     context.intent(stage=OnboardingStage.ACTIVATING.value, argv=["bounded", "child"], effect="child")
     context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "FIRST", "formal_operation_id": formal_id}, stdout=b"first")
     context.intent(stage=OnboardingStage.ACTIVATING.value, argv=["bounded", "child"], effect="child")
-    context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "SECOND", "formal_operation_id": formal_id}, stdout=b"second")
+    complete_second = b"second" + b"x" * (2 * 1024 * 1024)
+    context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "SECOND", "formal_operation_id": formal_id}, stdout=complete_second)
 
     raw_files = sorted((tmp_path / "jobs" / operation_id / "raw").glob("*/out.bin"))
-    assert sorted(path.read_bytes() for path in raw_files) == [b"first", b"second"]
+    assert sorted(path.read_bytes() for path in raw_files) == [b"first", complete_second]
+    with pytest.raises(FileExistsError):
+        context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "REPLACEMENT"}, stdout=b"replacement")
+    assert sorted(path.read_bytes() for path in raw_files) == [b"first", complete_second]
     assert len([item for item in store.journal(operation_id) if item.get("event") == "RESULT"]) == 2
     owner = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
     owner.config_workflow = object()

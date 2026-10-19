@@ -572,6 +572,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
         formal_plan_sha256=plan_hash,
         catalog_base_path=str(old_catalog),
         catalog_base_sha256=sha256(old_catalog.read_bytes()),
+        staged_off_output_path=str(produced["output_path"]),
         candidate_catalog=str(old_catalog),
     )
     root_context = ExecutionContext(root_store, operation_id)
@@ -767,6 +768,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         generation=1,
         host_phase=resume_phase,
         mode="CREATE",
+        staged_off_output_path=str(staged["output_path"]),
         candidate_catalog=str(candidate),
         catalog_base_path=str(old_catalog),
         catalog_base_sha256=sha256(old_catalog.read_bytes()),
@@ -777,6 +779,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         active_declarations=shadow_declarations,
         **({"active_formal_operation_id": formal_id} if resume_phase == "active" else {"formal_operation_id": formal_id}),
         **({"active_output_path": active_output_path} if resume_phase == "active" else {}),
+        **({"shadow_output_path": str(shadow["output_path"])} if resume_phase in {"shadow-reload", "active"} else {}),
         formal_plan_sha256=sha256(canonical_bytes(plan)),
     )
     context = ExecutionContext(store, operation_id)

@@ -94,6 +94,21 @@ def test_forced_password_change_rejected_by_actual_cli_before_pve(onboarding_db,
     monkeypatch.setattr("app.cli._fresh_onboarding_pve_proof", unexpected_pve)
     assert resource_onboarding_command("authorize", str(operation_id)) != 0
     assert json.loads(capsys.readouterr().out)["reason_code"] == "ACTOR_NOT_AUTHORIZED"
+
+
+def test_initial_durable_zero_sequence_ack_is_accepted_without_regressing_later_report(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=3243)
+        class DurableAck:
+            def submit(self, operation_id, credentials):
+                return {"operation_id": str(operation_id), "accepted": True, "credentials_received": True, "sequence": 0, "status": "QUEUED", "stage": "ACCEPTED", "reason_code": "NONE"}
+        result = submit_credentials(session, operation_id=operation.id, credentials={"password": "synthetic"}, rpc=DurableAck())
+        assert result.status == ResourceOnboardingStatus.QUEUED
+        assert result.credentials_received is True and result.last_host_sequence == 0
+        report_operation(session, operation_id=operation.id, sequence=1, status="APPLYING", stage="STAGING")
+        repeated = submit_credentials(session, operation_id=operation.id, credentials={"password": "synthetic"}, rpc=DurableAck())
+        assert repeated.status == ResourceOnboardingStatus.APPLYING and repeated.last_host_sequence == 1
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 
 _TEST_SOURCE_DECLARATION: dict[str, object] | None = None
@@ -400,6 +415,42 @@ def test_credential_update_without_pve_marker_fails_closed_in_domain(onboarding_
                 retry_of=None,
             )
         assert missing_marker.value.code == "TARGET_CHANGED"
+
+
+@pytest.mark.parametrize("assignment", ["pool", "dedicated"])
+def test_final_registration_preserves_disabled_assignment_semantics(onboarding_db, assignment):
+    from app.workspaces.registration import validate_final_registration_policy
+
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id)
+        environment_id = None
+        if assignment == "pool":
+            pool = session.get(WorkspacePool, pool_id)
+            pool.enabled = False
+        else:
+            hospital = session.scalar(select(Hospital))
+            environment = RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name="Disabled dedicated registration target",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.DISABLED,
+            )
+            session.add(environment)
+            environment_id = environment.id
+        session.commit()
+        assert validate_final_registration_policy(
+            session,
+            proxmox_node=operation.proxmox_node,
+            proxmox_vm_id=operation.proxmox_vm_id,
+            connection_id=operation.connection_id,
+            source_version_marker="11111111-2222-4333-8444-555555555555",
+            pool_id=pool_id if assignment == "pool" else None,
+            dedicated_environment_id=environment_id,
+            compatibility_key="rdp-default" if assignment == "pool" else None,
+        ) is None
 
 
 def test_complete_rechecks_current_assignment_before_registration(onboarding_db):
