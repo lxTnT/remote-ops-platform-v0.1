@@ -98,7 +98,7 @@ def main():
         if args.host_scope == "vertical":
             names = ["test_fe013d_vertical_slice.py"]
         elif args.host_scope == "correction":
-            names = ["test_runtime_release_onboarding.py", "test_fe013d_vertical_slice.py"]
+            names = ["test_runtime_release_onboarding.py", "test_runtime_release_operations.py", "test_fe013d_vertical_slice.py"]
             names.extend(path.name for path in sorted((source / "tools/tests").glob("test_fe013d_correction*.py")))
         result = run(
             [

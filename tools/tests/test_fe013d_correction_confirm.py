@@ -159,7 +159,8 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
             time.sleep(0.02)
         assert status.get("status") == "COMPLETED"
         assert workflow.confirmed == [formal_id]
-        assert cli.actions[:2] == ["inspect", "report"]
+        assert cli.actions[:2] == ["inspect", "inspect"]
+        assert cli.actions.count("complete") == cli.actions.count("end-maintenance") == 1
         assert "authorize" not in cli.actions and "begin-maintenance" not in cli.actions
     finally:
         service.stop()
@@ -251,4 +252,4 @@ def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
     context.result(stage=OnboardingStage.VERIFYING_JAVA.value, result={"formal_operation_id": formal_id})
     result = adapter.confirm(store.load_job(operation_id), {}, context)
     assert result.status == "PASS"
-    assert adapter.cli.actions == ["inspect", "end-maintenance"]
+    assert adapter.cli.actions == ["inspect", "inspect", "end-maintenance"]

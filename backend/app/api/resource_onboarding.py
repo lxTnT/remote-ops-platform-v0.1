@@ -314,13 +314,18 @@ def _credential_mapping(credentials: CreateCredentials | UpdateCredentials) -> d
             "password": credentials.password.get_secret_value(),
             "domain": credentials.domain,
         }
-    return {
+    result = {
         "password": credentials.password.get_secret_value(),
         "username_action": credentials.username_action,
-        "username": credentials.username,
         "domain_action": credentials.domain_action,
-        "domain": credentials.domain,
     }
+    if credentials.username_action == "SET":
+        result["username"] = credentials.username
+    if credentials.domain_action == "SET":
+        result["domain"] = credentials.domain
+    elif credentials.domain_action == "CLEAR":
+        result["domain"] = None
+    return result
 
 
 @router.get("/capabilities", response_model=ResourceOnboardingCapabilitiesResponse)

@@ -326,9 +326,9 @@ def _validate_onboarding_actor_target(
 ) -> str:
     """Recheck durable actor, target and reservation facts at the CLI seam."""
 
-    actor = session.get(User, operation.actor_user_id)
-    if actor is None or actor.role != UserRole.ADMIN or actor.status != UserStatus.ACTIVE:
-        raise AppError("ACTOR_NOT_AUTHORIZED", "Administrator permission is required", 403)
+    from app.workspaces.onboarding import _require_effect_actor
+
+    _require_effect_actor(session, operation)
     mode = _onboarding_mode(operation)
     if operation.active_reservation is not True:
         raise AppError("TARGET_CHANGED", "The onboarding reservation changed", 409)

@@ -280,6 +280,7 @@ def _lock_operation(session: Session, operation_id: UUID) -> ResourceOnboardingO
         select(ResourceOnboardingOperation)
         .where(ResourceOnboardingOperation.id == operation_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if operation is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)

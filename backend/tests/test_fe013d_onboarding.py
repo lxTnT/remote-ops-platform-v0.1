@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.errors import AppError
 from app.cli import resource_onboarding_command
-from app.api.resource_onboarding import CreateCredentials, ResourceOnboardingCreateRequest
+from app.api.resource_onboarding import CreateCredentials, ResourceOnboardingCreateRequest, UpdateCredentials, _credential_mapping
 from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.models import (
@@ -58,6 +58,42 @@ from app.workspaces.onboarding import (
     report_operation,
     submit_credentials,
 )
+
+
+@pytest.mark.parametrize("username_action,domain_action", [("KEEP", "KEEP"), ("KEEP", "CLEAR"), ("SET", "SET")])
+def test_update_public_credentials_roundtrip_through_strict_root_validator(username_action, domain_action):
+    from pathlib import Path
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    from runtime_release.onboarding import validate_credentials
+
+    payload = {"password": "Synthetic-correction-123!", "username_action": username_action, "domain_action": domain_action}
+    if username_action == "SET":
+        payload["username"] = "synthetic-corrected-user"
+    if domain_action == "SET":
+        payload["domain"] = "SYNTHETIC"
+    wire = _credential_mapping(UpdateCredentials.model_validate(payload))
+    normalized = validate_credentials(wire)
+    assert normalized["username_action"] == username_action and normalized["domain_action"] == domain_action
+    assert ("username" in normalized) == (username_action == "SET")
+    assert ("domain" in normalized) == (domain_action in {"SET", "CLEAR"})
+
+
+def test_forced_password_change_rejected_by_actual_cli_before_pve(onboarding_db, monkeypatch, capsys):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=2243)
+        operation_id = operation.id
+        session.add(LocalCredential(user_id=user_id, username="forced-cli-admin", password_hash="unused", password_must_change=True))
+        session.commit()
+    monkeypatch.setattr("app.cli._session_local", lambda: sessionmaker(bind=engine, expire_on_commit=False))
+    monkeypatch.setattr("app.cli._read_onboarding_stdin", lambda: {"preflight": True})
+    def unexpected_pve(*args):
+        raise AssertionError("forced-change actor must be rejected before external PVE I/O")
+    monkeypatch.setattr("app.cli._fresh_onboarding_pve_proof", unexpected_pve)
+    assert resource_onboarding_command("authorize", str(operation_id)) != 0
+    assert json.loads(capsys.readouterr().out)["reason_code"] == "ACTOR_NOT_AUTHORIZED"
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 
 _TEST_SOURCE_DECLARATION: dict[str, object] | None = None

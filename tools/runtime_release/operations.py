@@ -2143,9 +2143,20 @@ class OperationEngine:
             plan = OperationPlan.from_value(context["plan"])
             if plan.operation_id != operation_id or plan.kind != "config":
                 _raise("CONFIRMATION_REQUIRED")
+            if not self.service_receipt_evidence(operation_id):
+                context["detail"] = "CONFIRMATION_REQUIRED"
+                self._write_journal(context)
+                return self._result(context)
             if not context.get("effect_completed"):
                 if not self._complete_effects(context, plan):
                     return self._result(context)
+            # The original action outcome remains in its immutable receipts.
+            # Only its now-proven metadata/CAS tail leaves UNKNOWN here.
+            context["confirmed_from"] = {"status": status, "detail": context.get("detail", "")}
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            context["detail"] = ""
+            self._write_journal(context)
             self._publish_revision(context, allow_retry=True)
             return self._result(context)
 
@@ -2165,6 +2176,8 @@ class OperationEngine:
                 or context.get("kind") != "config"
                 or context.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING"}
             ):
+                _raise("CONFIRMATION_REQUIRED")
+            if not self.service_receipt_evidence(operation_id):
                 _raise("CONFIRMATION_REQUIRED")
             context["external_effects_confirmed"] = True
             context["effect_evidence"] = {key: True for key in required}

@@ -405,6 +405,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             def wait_for_job(payload):
                 accepted = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
                 assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["credentials_received"] is True, accepted.text
                 oid = accepted.json()["id"]
                 all_operation_ids.add(oid)
                 deadline = time.monotonic() + 45

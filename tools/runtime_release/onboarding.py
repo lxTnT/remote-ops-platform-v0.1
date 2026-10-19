@@ -1964,7 +1964,7 @@ class ProductionOnboardingAdapter:
         if callable(projection):
             try:
                 native = projection(formal)
-                if native.get("valid") is True and native.get("caller_ended") is True:
+                if native.get("valid") is True and native.get("caller_ended") is True and isinstance(native.get("receipts"), list) and native["receipts"]:
                     return True
             except (OSError, TypeError, ValueError, ReleaseError):
                 pass
@@ -2697,7 +2697,14 @@ class OnboardingHostService:
                         if code == "ACTOR_NOT_AUTHORIZED"
                         else OnboardingStatus.NEEDS_ATTENTION.value
                     )
-                    self.store.update_job(operation_id, status=status, stage=OnboardingStage.FAILED.value if status == "FAILED" else OnboardingStage.NEEDS_ATTENTION.value, reason_code=code)
+                    self.store.update_job(
+                        operation_id,
+                        status=status,
+                        stage=OnboardingStage.FAILED.value if status == "FAILED" else OnboardingStage.NEEDS_ATTENTION.value,
+                        reason_code=code,
+                        interrupted_stage=job.get("stage"),
+                        interrupted_phase=job.get("host_phase"),
+                    )
                     self.store.append_journal(operation_id, {"event": "WORKER_EXCEPTION", "status": status, "reason_code": code})
                 except ReleaseError:
                     pass
@@ -2791,6 +2798,12 @@ class OnboardingHostService:
             return {"version": PROTOCOL_VERSION, "ok": True, "action": "status", **_public_projection(job), "backend_reachable": True}
         job = self.store.load_job(operation_id)
         resume_stage = job.get("stage")
+        if (
+            resume_stage == OnboardingStage.NEEDS_ATTENTION.value
+            and job.get("interrupted_phase") == job.get("host_phase")
+            and isinstance(job.get("interrupted_stage"), str)
+        ):
+            resume_stage = job["interrupted_stage"]
         resume_status = job.get("status")
         if (
             action == "confirm"
