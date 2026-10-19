@@ -3303,7 +3303,10 @@ def _validate_onboarding_render(rendered, values):
             if (len(socket_mounts) != 1 or socket_mounts[0].get("type") != "bind"
                     or socket_mounts[0].get("source") != host
                     or socket_mounts[0].get("read_only") is not True
-                    or socket_mounts[0].get("bind", {}).get("create_host_path") is not False
+                    # Compose omits the false boolean in its canonical JSON;
+                    # short-syntax auto-create is emitted explicitly as true.
+                    or not isinstance(socket_mounts[0].get("bind"), Mapping)
+                    or socket_mounts[0]["bind"].get("create_host_path", False) is not False
                     or env.get(_ONBOARDING_ENV[1]) != _ONBOARDING_TARGET + "/control.sock"
                     or gid not in _numeric_groups(service.get("group_add", ()))):
                 raise _error("CONFIG_ONBOARDING_INVALID")

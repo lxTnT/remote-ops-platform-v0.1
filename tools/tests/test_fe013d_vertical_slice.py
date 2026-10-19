@@ -24,6 +24,7 @@ for entry in (str(TOOLS), str(TESTS)):
         sys.path.insert(0, entry)
 
 from runtime_release.application import RuntimeApplication  # noqa: E402
+from runtime_release.c2_config import validate_proof  # noqa: E402
 from runtime_release.c2_producer import produce  # noqa: E402
 from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
 from runtime_release.onboarding import (  # noqa: E402
@@ -65,6 +66,23 @@ def _declaration(connection_id: str, vm_id: int, *, node: str = "synthetic-node"
         "connection_id": connection_id,
         "certificate_policy": "STRICT",
     }
+
+
+def _bound_reader(package, catalog: Path) -> Reader:
+    reader = Reader(catalog)
+    current = package.revision.values
+    for key in (
+        "APP_PROXMOX_API_BASE_URL",
+        "PROXMOX_API_TOKEN_FILE",
+        "PROXMOX_CA_CERT_HOST_PATH",
+        "APP_MYSQL_DATABASE",
+        "APP_MYSQL_USER",
+        "APP_MYSQL_VOLUME_NAME",
+    ):
+        assert key in current, key
+        reader.provider_values[key] = current[key]
+    assert all(reader.provider_values[key] == current[key] for key in reader.provider_values)
+    return reader
 
 
 class _OnboardingRenderer(FakeRenderer):
@@ -114,7 +132,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
 
     old_catalog = package.inputs / "catalog.properties"
     old_bytes = old_catalog.read_bytes()
-    reader = Reader(old_catalog)
+    reader = _bound_reader(package, old_catalog)
     old_declarations = [_declaration("bound", 900, node="bound-node")]
     new_declarations = [_declaration("new", 901)]
     shadow_declarations = old_declarations + new_declarations
@@ -172,6 +190,15 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         )
 
     staged = produce_phase("staged-off", old_catalog, old_declarations, "STAGED")
+    staged_values = json.loads(Path(staged["output_path"]).read_text(encoding="utf-8"))
+    drifted_provider = {**reader.provider_values, "APP_MYSQL_DATABASE": "drifted-database"}
+    with pytest.raises(Exception):
+        validate_proof(
+            {**staged_values, **drifted_provider},
+            environment="synthetic",
+            version_root=package.root,
+            source_commit=package.revision.source.source_commit,
+        )
     staged_result = workflow.apply(
         operation_id=operation_id,
         generation=1,
@@ -181,8 +208,9 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         phase="staged-off",
         catalog_path=old_catalog,
     )
-    assert staged_result["status"] == "COMMITTED"
-    assert staged_result["reason_code"] == "NONE"
+    assert staged_result.get("reason_code") in {"NONE", "CONFIG_FAILED", "CONFIG_EFFECT_UNKNOWN", "SOURCE_CHANGED", "CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN"}, staged_result
+    assert staged_result["status"] == "COMMITTED", staged_result
+    assert staged_result["reason_code"] == "NONE", staged_result
 
     reader.consumed = True
     shadow = produce_phase("shadow-reload", candidate, shadow_declarations, "STAGED")
@@ -195,8 +223,9 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         phase="shadow-reload",
         catalog_path=candidate,
     )
-    assert shadow_result["status"] == "COMMITTED"
-    assert shadow_result["reason_code"] == "NONE"
+    assert shadow_result.get("reason_code") in {"NONE", "CONFIG_FAILED", "CONFIG_EFFECT_UNKNOWN", "SOURCE_CHANGED", "CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN"}, shadow_result
+    assert shadow_result["status"] == "COMMITTED", shadow_result
+    assert shadow_result["reason_code"] == "NONE", shadow_result
     reader.path = candidate
 
     active = produce_phase("active", candidate, shadow_declarations, "ACTIVE")
@@ -207,8 +236,9 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         candidate_catalog=candidate,
         mode="CREATE",
     )
-    assert active_result["status"] == "COMMITTED"
-    assert active_result["reason_code"] == "NONE"
+    assert active_result.get("reason_code") in {"NONE", "CONFIG_FAILED", "CONFIG_EFFECT_UNKNOWN", "SOURCE_CHANGED", "CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN"}, active_result
+    assert active_result["status"] == "COMMITTED", active_result
+    assert active_result["reason_code"] == "NONE", active_result
     assert old_catalog.read_bytes() == old_bytes
 
     registry = package.registry / "synthetic"
@@ -321,7 +351,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
         catalog_path=package.inputs / "catalog.properties",
     )
     old_catalog = package.inputs / "catalog.properties"
-    reader = Reader(old_catalog)
+    reader = _bound_reader(package, old_catalog)
     job_dir = package.inputs / "unknown-job"
     job_dir.mkdir(mode=0o700)
     old_declaration = _declaration("bound", 900, node="bound-node")
@@ -408,7 +438,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         catalog_path=package.inputs / "catalog.properties",
     )
     old_catalog = package.inputs / "catalog.properties"
-    reader = Reader(old_catalog)
+    reader = _bound_reader(package, old_catalog)
     old_declarations = [_declaration("bound", 900, node="bound-node")]
     new_declarations = [_declaration("new", 901)]
     shadow_declarations = old_declarations + new_declarations

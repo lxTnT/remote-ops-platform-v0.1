@@ -174,6 +174,12 @@ def test_legacy_role_snapshot_serialization_is_byte_stable_without_group_add():
     assert with_groups.to_mapping()["group_add"] == ["1001"]
 
 
+def test_canonical_compose_omits_false_create_host_path():
+    rendered = _rendered_onboarding()
+    rendered["services"]["api"]["volumes"][0]["bind"] = {}
+    config._validate_onboarding_render(rendered, ONBOARDING_ENV)
+
+
 def test_role_projection_changes_only_api_and_preserves_previous_groups():
     base = role_snapshots()
     projected = config._onboarding_roles(base, {}, ONBOARDING_ENV)

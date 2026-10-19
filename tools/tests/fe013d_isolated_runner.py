@@ -191,8 +191,17 @@ def main():
             raise RuntimeError("isolated MySQL start failed")
         deadline = time.monotonic() + 90
         while True:
+            # The temporary initialization server has no TCP listener.
+            # Wait for the final server used by the sibling test container.
             ping = docker(
-                "exec", mysql, "mysqladmin", "ping", "-uroot", "-p" + password
+                "exec",
+                mysql,
+                "mysqladmin",
+                "ping",
+                "--protocol=TCP",
+                "--host=127.0.0.1",
+                "-uroot",
+                "-p" + password,
             )
             if ping.returncode == 0:
                 break

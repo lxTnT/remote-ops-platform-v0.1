@@ -125,6 +125,32 @@ def build_service(profile_path: Path) -> OnboardingHostService:
     from .application import RuntimeApplication
 
     application = RuntimeApplication(registry_root, environment, runtime_root)
+    current = application.store.current()
+    if current is None:
+        raise ReleaseError("HOST_SOURCE_MISMATCH")
+    revision = application.store.read_revision(current.revision)
+    if (
+        Path(revision.source.version_root).resolve() != runtime_root.resolve()
+        or revision.source.source_commit != source_commit
+    ):
+        raise ReleaseError("HOST_SOURCE_MISMATCH")
+    provider_keys = (
+        "APP_PROXMOX_API_BASE_URL",
+        "PROXMOX_API_TOKEN_FILE",
+        "PROXMOX_CA_CERT_HOST_PATH",
+        "APP_MYSQL_DATABASE",
+        "APP_MYSQL_USER",
+        "APP_MYSQL_VOLUME_NAME",
+    )
+    profile_provider_values = profile["provider_values"]
+    if not isinstance(profile_provider_values, dict) or set(profile_provider_values) != set(provider_keys):
+        raise ReleaseError("HOST_SOURCE_MISMATCH")
+    bound_provider_values = {key: revision.values.get(key) for key in provider_keys}
+    if any(not isinstance(value, str) for value in bound_provider_values.values()) or profile_provider_values != bound_provider_values:
+        raise ReleaseError("HOST_SOURCE_MISMATCH")
+    bound_mapping = dict(revision.pve_host_mapping or {})
+    if profile["pve_host_mapping"] != bound_mapping:
+        raise ReleaseError("HOST_SOURCE_MISMATCH")
     adapter = ProductionOnboardingAdapter(
         runtime_root=runtime_root,
         environment=environment,
@@ -132,8 +158,8 @@ def build_service(profile_path: Path) -> OnboardingHostService:
         catalog_path=catalog_path,
         cli=cli,
         reader=DockerSourceReader(runtime_root, project),
-        provider_values=profile["provider_values"],
-        pve_host_mapping=profile["pve_host_mapping"],
+        provider_values=bound_provider_values,
+        pve_host_mapping=bound_mapping,
         application=application,
     )
     return OnboardingHostService(
