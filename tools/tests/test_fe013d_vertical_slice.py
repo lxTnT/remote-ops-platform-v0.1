@@ -106,7 +106,8 @@ def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
         accepted=True,
         owner_uid=0,
     )
-    owner_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True, worker_state="STOPPED", admission=False)
+    owner_adapter = application.adapter
+    observed = owner_adapter.observe()
     controller = OwnerController(
         adapter=owner_adapter,
         journal_dir=application.registry_root / "journal",
@@ -121,15 +122,15 @@ def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
         version_root=str(package.root),
         source_commit=baseline.source_commit,
         config_revision=current.revision,
-        db_enabled=False,
-        worker_state="STOPPED",
-        admission=False,
+        db_enabled=observed.db_enabled,
+        worker_state=observed.worker_state,
+        admission=observed.admission,
         env_path=env_path,
         environment="synthetic",
         project="synthetic",
         source_manifest_sha256=sha256((package.root / "MANIFEST-SHA256.txt").read_bytes()),
     )
-    result = controller.restore_preserve(state, operation_id=str(uuid4()))
+    result = controller.restore(state, final_state="preserve", operation_id=str(uuid4()))
     assert result.status == "COMMITTED", result
 
 
@@ -162,8 +163,8 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
 
     package = prepared_package
     renderer = _OnboardingRenderer()
-    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
-    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
+    action_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+    assert action_adapter.db_enabled is True and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -384,8 +385,8 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
     """A completed external effect may finalize its original child CAS once."""
 
     package = prepared_package
-    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
-    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
+    action_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+    assert action_adapter.db_enabled is True and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -472,8 +473,8 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
 @pytest.mark.skipif(os.name != "posix", reason="real three-phase restart seam is Linux-only")
 def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package, resume_phase):
     package = prepared_package
-    action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
-    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
+    action_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+    assert action_adapter.db_enabled is True and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",

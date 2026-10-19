@@ -20,6 +20,8 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("host", "mysql"))
+    parser.add_argument("--host-scope", choices=("full", "vertical"), default="full")
+    parser.add_argument("--mysql-scope", choices=("full", "joined"), default="full")
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
@@ -93,6 +95,8 @@ def main():
             "test_schema_source_scope.py",
             "test_runtime_release_bootstrap.py::test_fixed_bootstrap_material_and_receiver_closures_agree",
         ]
+        if args.host_scope == "vertical":
+            names = ["test_fe013d_vertical_slice.py"]
         result = run(
             [
                 sys.executable,
@@ -127,7 +131,14 @@ def main():
             },
         )
         print(
-            json.dumps({"stage": "host", "source_sha": sha, "exit": result.returncode})
+            json.dumps(
+                {
+                    "stage": "host",
+                    "scope": args.host_scope,
+                    "source_sha": sha,
+                    "exit": result.returncode,
+                }
+            )
         )
         return result.returncode
 
@@ -250,6 +261,15 @@ def main():
         )
         if docker("start", test).returncode:
             raise RuntimeError("isolated backend runtime start failed")
+        test_nodes = [
+            "backend/tests/test_fe013d_mysql.py",
+            "backend/tests/test_fe013d_onboarding.py",
+            "backend/tests/test_fe013d_schema_consumers.py",
+            "tools/tests/test_fe013d_joined_chain.py",
+            "tools/tests/test_fe013d_vertical_slice.py::test_backend_projection_keeps_status_monotonic_for_three_phases",
+        ]
+        if args.mysql_scope == "joined":
+            test_nodes = ["tools/tests/test_fe013d_joined_chain.py"]
         result = docker(
             "exec",
             test,
@@ -268,11 +288,7 @@ def main():
             "--basetemp",
             "/results/backend-temp",
             "--junitxml=/results/mysql-junit.xml",
-            "backend/tests/test_fe013d_mysql.py",
-            "backend/tests/test_fe013d_onboarding.py",
-            "backend/tests/test_fe013d_schema_consumers.py",
-            "tools/tests/test_fe013d_joined_chain.py",
-            "tools/tests/test_fe013d_vertical_slice.py::test_backend_projection_keeps_status_monotonic_for_three_phases",
+            *test_nodes,
             timeout=600,
             name="mysql",
         )
