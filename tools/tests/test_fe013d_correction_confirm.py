@@ -34,8 +34,6 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
     operation_id = str(uuid4())
     formal_id = str(uuid4())
     candidate = tmp_path / "jobs" / operation_id / "candidate" / "connection_catalog"
-    candidate.parent.mkdir(mode=0o700, parents=True)
-    candidate.write_bytes(b"candidate\n")
     store_root = tmp_path / "jobs"
 
     from runtime_release.onboarding import JobStore
@@ -49,6 +47,8 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
         "domain": None,
     }
     store.create_or_replay(operation_id, credentials)
+    candidate.parent.mkdir(mode=0o700, parents=True)
+    candidate.write_bytes(b"candidate\n")
     store.update_job(
         operation_id,
         status="NEEDS_ATTENTION",
@@ -168,8 +168,6 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
 def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
     operation_id = str(uuid4())
     formal_id = str(uuid4())
-    candidate = tmp_path / "candidate.properties"
-    candidate.write_bytes(b"candidate\n")
     from runtime_release.onboarding import JobStore
 
     store = JobStore(tmp_path / "jobs", require_root=False)
@@ -177,6 +175,8 @@ def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
         operation_id,
         {"hostname": "synthetic.invalid", "port": 3389, "username": "synthetic", "password": "synthetic-secret", "domain": None},
     )
+    candidate = tmp_path / "jobs" / operation_id / "candidate.properties"
+    candidate.write_bytes(b"candidate\n")
     store.update_job(
         operation_id,
         status="NEEDS_ATTENTION",

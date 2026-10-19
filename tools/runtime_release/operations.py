@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import uuid
 import time
 from contextlib import contextmanager
@@ -816,7 +817,7 @@ class SubprocessActionAdapter:
     def _run_service_action(self, argv: Sequence[str]) -> Any:
         """Run one fixed Compose action behind a durable release gate.
 
-        The child starts as a tiny shell gate, which gives the host a stable
+        The child starts as a tiny stdlib Python gate, which gives the host a stable
         PID/starttime/boot identity before the gate releases ``exec`` of the
         immutable Compose argv.  Tests may inject ``service_runner``; the
         runner must call the supplied intent callback before it performs its
@@ -921,8 +922,13 @@ class SubprocessActionAdapter:
             return subprocess.CompletedProcess(target_argv, None, b"", b"")
 
         read_fd, release_fd = os.pipe()
-        gate_command = f'IFS= read -r _ <&{read_fd} && exec "$@"'
-        gate_argv = ["/bin/sh", "-c", gate_command, "remoteops-service-gate", *target_argv]
+        gate_source = (
+            "import os,sys; "
+            "fd=int(sys.argv[1]); "
+            "token=os.read(fd,1); "
+            "raise SystemExit(125) if not token else os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
+        )
+        gate_argv = [sys.executable, "-c", gate_source, str(read_fd), *target_argv]
         process = None
         try:
             process = subprocess.Popen(

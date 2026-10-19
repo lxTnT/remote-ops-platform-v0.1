@@ -223,8 +223,9 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         _attach_source_reader(package, reader)
         applied_service_calls = []
         unknown_up_marker = tmp_path / "emit-unknown-up-once"
+        compose_effect_marker = tmp_path / "compose-effects-observed"
         compose_boundary = tmp_path / "compose-boundary"
-        compose_boundary.write_text("#!" + str(Path(sys.executable).resolve()) + "\nfrom pathlib import Path\nimport sys\nprint('synthetic-external-compose-effect-completed')\np=Path(" + repr(str(unknown_up_marker)) + ")\nif p.exists():\n p.unlink()\n print('external-return-unknown-after-effect',file=sys.stderr)\n raise SystemExit(29)\n", encoding="utf-8")
+        compose_boundary.write_text("#!" + str(Path(sys.executable).resolve()) + "\nfrom pathlib import Path\nimport sys\nwith Path(" + repr(str(compose_effect_marker)) + ").open('a') as stream:stream.write('effect-applied\\n')\nprint('synthetic-external-compose-effect-completed')\np=Path(" + repr(str(unknown_up_marker)) + ")\nif p.exists():\n p.unlink()\n print('external-return-unknown-after-effect',file=sys.stderr)\n raise SystemExit(29)\n", encoding="utf-8")
         compose_boundary.chmod(0o700)
         service_producer = SubprocessActionAdapter(root=package.root, project="synthetic", control_script=tmp_path / "unused-control", docker=str(compose_boundary))
 
@@ -236,9 +237,11 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                 import hashlib
                 applied_service_calls.append((hashlib.sha256((root / ".env").read_bytes()).hexdigest(), tuple(services), force_recreate))
                 super().up(services, root=root, project=project, force_recreate=force_recreate)
+                before = compose_effect_marker.read_bytes() if compose_effect_marker.exists() else b""
                 # Only Docker's external effect is synthetic. The real
                 # gated producer persists native intent/lifecycle/raw/exit.
                 result = service_producer.up(services, root=root, project=project, force_recreate=force_recreate)
+                assert compose_effect_marker.read_bytes() != before, "synthetic Docker observation may reload only after its real effect program executed"
                 if "api" in services:
                     # This is the Docker API-recreation seam: the real API
                     # consumer reloads only the actually published env.

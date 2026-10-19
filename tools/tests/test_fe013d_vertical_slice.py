@@ -743,7 +743,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
                     proof = adapter._root_inspect_payload(
                         store.load_job(received_id),
                         1,
-                        effect_phase=resume_phase,
+                        effect_phase=store.load_job(received_id).get("host_phase", resume_phase),
                     )
                     response.update({key: proof[key] for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")})
                 return response

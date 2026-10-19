@@ -1241,8 +1241,10 @@ class RuntimeApplicationConfigWorkflow:
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
             if journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}:
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+            required = ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+            if effect_proof is not None and any(effect_proof.get(key) is not True for key in required):
+                return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
             if journal.get("status") in {"UNKNOWN", "FINALIZATION_PENDING"} and journal.get("external_effects_confirmed") is not True:
-                required = ("caller_ended", "roles_verified", "current_verified", "effects_verified")
                 if effect_proof is None or any(effect_proof.get(key) is not True for key in required):
                     return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
                 adopter = getattr(application.engine, "adopt_config_effect_evidence", None)
