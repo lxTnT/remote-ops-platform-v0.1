@@ -730,6 +730,7 @@ def test_mysql_confirm_relocks_fresh_authority_after_api_row_lock(
                 locked.status = ResourceOnboardingStatus.NEEDS_ATTENTION
                 locked.stage = "NEEDS_ATTENTION"
                 locked.reason_code = "CONFIRMATION_REQUIRED"
+                locked.last_host_sequence = 20
                 rpc_session.commit()
             return {
                 "operation_id": str(operation_id),
@@ -754,8 +755,9 @@ def test_mysql_confirm_relocks_fresh_authority_after_api_row_lock(
             operation_id=operation.id,
             rpc=ConfirmProbeRpc(),
         )
-        assert confirmed.status == ResourceOnboardingStatus.QUEUED
-        assert confirmed.credentials_received is True
+        assert confirmed.status == ResourceOnboardingStatus.NEEDS_ATTENTION
+        assert confirmed.last_host_sequence == 20
+        assert confirmed.reason_code == "CONFIRMATION_REQUIRED"
     assert observed == {"api_transaction_open": False}
 
 
@@ -801,7 +803,7 @@ def test_mysql_default_update_marker_retry_reuses_db_reservation_without_pve_rep
             },
         )
         end_maintenance(session, operation_id=create.id, generation=fence.generation)
-        instance_id = create.result_instance_id
+        instance_id = session.get(ResourceOnboardingOperation, create.id).result_instance_id
         assert instance_id is not None
 
     marker = selection_marker(

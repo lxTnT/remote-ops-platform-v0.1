@@ -21,7 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("host", "mysql"))
     parser.add_argument("--host-scope", choices=("full", "vertical", "correction", "lifecycle"), default="full")
-    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction", "policy-cli", "lifecycle"), default="full")
+    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction", "policy-cli", "lifecycle", "rpc-retry"), default="full")
     parser.add_argument("--joined-case", action="append", choices=("None", "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration", "registered-ack-lost-revoked", "registered-ack-lost-password"))
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
@@ -295,6 +295,11 @@ def main():
             ]
         elif args.mysql_scope == "policy-cli":
             test_nodes = ["backend/tests/test_fe013d_onboarding.py::test_complete_rejects_final_source_drift_without_registration"]
+        elif args.mysql_scope == "rpc-retry":
+            test_nodes = [
+                "backend/tests/test_fe013d_mysql.py::test_mysql_default_update_marker_retry_reuses_db_reservation_without_pve_replay",
+                "backend/tests/test_fe013d_mysql.py::test_mysql_confirm_relocks_fresh_authority_after_api_row_lock",
+            ]
         elif args.mysql_scope == "lifecycle":
             test_nodes = [
                 "backend/tests/test_fe013d_mysql.py::test_mysql_submit_rpc_relocks_after_api_transaction_is_closed",
