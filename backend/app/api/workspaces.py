@@ -1455,13 +1455,19 @@ def create_workspace_instance(
 ) -> WorkspaceInstanceAdminResponse:
     from app.workspaces.registration import (
         register_workspace_instance_in_transaction,
+        validate_final_registration_policy,
         validate_new_selection,
     )
 
     # Authentication has completed before any provider call. Both old/raw and
     # browser POSTs pass this same service policy.
     vm, source = validate_new_selection(session, payload, provider)
-    assert_new_activity_allowed(session)
+    assert_new_activity_allowed(
+        session,
+        proxmox_node=payload.proxmox_node,
+        proxmox_vm_id=payload.proxmox_vm_id,
+        connection_id=payload.guacamole_connection_id,
+    )
     _validate_assignment(
         session,
         pool_id=payload.pool_id,
@@ -1469,24 +1475,34 @@ def create_workspace_instance(
         compatibility_key=payload.compatibility_key,
         allow_disabled_pool=True,
     )
-    instance = register_workspace_instance_in_transaction(
+    validate_final_registration_policy(
         session,
-        actor_user_id=admin.id,
         proxmox_node=payload.proxmox_node,
         proxmox_vm_id=payload.proxmox_vm_id,
-        vm_name=vm.name,
+        connection_id=payload.guacamole_connection_id,
+        source_version_marker=source.marker,
         pool_id=payload.pool_id,
         dedicated_environment_id=payload.dedicated_environment_id,
         compatibility_key=payload.compatibility_key,
-        vm_ip=None,
-        connection_id=payload.guacamole_connection_id,
-        registration_source_marker=source.marker,
-        source_ip=_source_ip(request),
-        audit_fields=list(payload.model_fields_set),
-        pve_selection_marker=payload.pve_selection_marker,
-        source_version_marker=str(payload.rdp_source_version_marker),
     )
     try:
+        instance = register_workspace_instance_in_transaction(
+            session,
+            actor_user_id=admin.id,
+            proxmox_node=payload.proxmox_node,
+            proxmox_vm_id=payload.proxmox_vm_id,
+            vm_name=vm.name,
+            pool_id=payload.pool_id,
+            dedicated_environment_id=payload.dedicated_environment_id,
+            compatibility_key=payload.compatibility_key,
+            vm_ip=None,
+            connection_id=payload.guacamole_connection_id,
+            registration_source_marker=source.marker,
+            source_ip=_source_ip(request),
+            audit_fields=list(payload.model_fields_set),
+            pve_selection_marker=payload.pve_selection_marker,
+            source_version_marker=str(payload.rdp_source_version_marker),
+        )
         session.commit()
     except IntegrityError as exc:
         session.rollback()
@@ -1506,8 +1522,19 @@ def update_workspace_instance(
     session: DBSession,
     admin: AdminUser,
 ) -> WorkspaceInstanceAdminResponse:
-    # Serialize maintenance with acquisition/release before checking the slot.
-    assert_new_activity_allowed(session)
+    # Read the target identity without a lock, then take the GLOBAL fence
+    # before the authoritative row lock.  The identity predicates close the
+    # gap where a CREATE reservation has the same VM/CID but no instance_id.
+    target_snapshot = session.get(WorkspaceInstance, instance_id)
+    if target_snapshot is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    assert_new_activity_allowed(
+        session,
+        target_instance_id=instance_id,
+        proxmox_node=target_snapshot.proxmox_node,
+        proxmox_vm_id=target_snapshot.proxmox_vm_id,
+        connection_id=target_snapshot.guacamole_connection_id,
+    )
     instance = session.scalar(
         select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
     )

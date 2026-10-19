@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
+    EnvironmentType,
     ResourceOnboardingOperation,
     ResourceOnboardingStage,
     ResourceOnboardingStatus,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
+    WorkspacePool,
+    WorkspacePolicy,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
     WorkspaceReuseStatus,
 )
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
@@ -140,6 +145,114 @@ def validate_new_selection(
     if payload.guacamole_connection_id in bound_connection_ids(session):
         raise AppError("WORKSPACE_INSTANCE_CONFLICT", "Resource is already registered", 409)
     return vm, source
+
+
+def validate_final_registration_policy(
+    session: Session,
+    *,
+    proxmox_node: str,
+    proxmox_vm_id: int,
+    connection_id: str,
+    source_version_marker: str,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    compatibility_key: str | None,
+    instance_id: UUID | None = None,
+) -> WorkspaceInstance | None:
+    """Lock and recheck the current source, assignment and policy at commit time."""
+
+    source = current_source()
+    if source.state != "ACTIVE" or source.marker != source_version_marker:
+        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+    declaration = next(
+        (
+            item
+            for item in source.declared
+            if item["proxmox_node"] == proxmox_node
+            and item["proxmox_vm_id"] == proxmox_vm_id
+            and item["connection_id"] == connection_id
+        ),
+        None,
+    )
+    if declaration is None:
+        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+    certificate_policy = declaration["certificate_policy"] if declaration else "STRICT"
+
+    pool = None
+    environment = None
+    if pool_id is not None:
+        pool = session.scalar(
+            select(WorkspacePool)
+            .where(WorkspacePool.id == pool_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            pool is None
+            or not pool.enabled
+            or not pool.compatibility_key
+            or compatibility_key != pool.compatibility_key
+        ):
+            raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 409)
+    elif dedicated_environment_id is not None:
+        environment = session.scalar(
+            select(RemoteEnvironment)
+            .where(RemoteEnvironment.id == dedicated_environment_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            environment is None
+            or environment.workspace_policy != WorkspacePolicy.DEDICATED
+            or environment.workspace_pool_id is not None
+            or environment.status != RemoteEnvironmentStatus.ENABLED
+        ):
+            raise AppError("TARGET_CHANGED", "Workspace assignment changed", 409)
+    else:
+        raise AppError("TARGET_CHANGED", "Workspace assignment changed", 409)
+
+    if certificate_policy == "TEST_DEDICATED_EXCEPTION":
+        if (
+            environment is None
+            or environment.environment_type != EnvironmentType.TEST
+            or environment.workspace_policy != WorkspacePolicy.DEDICATED
+        ):
+            raise AppError("TARGET_CHANGED", "Resource policy changed", 409)
+
+    if instance_id is not None:
+        instance = session.scalar(
+            select(WorkspaceInstance)
+            .where(WorkspaceInstance.id == instance_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            instance is None
+            or instance.status != WorkspaceInstanceStatus.MAINTENANCE
+            or instance.proxmox_node != proxmox_node
+            or instance.proxmox_vm_id != proxmox_vm_id
+            or instance.guacamole_connection_id != connection_id
+            or instance.pool_id != pool_id
+            or instance.dedicated_environment_id != dedicated_environment_id
+            or instance.compatibility_key != compatibility_key
+        ):
+            raise AppError("TARGET_CHANGED", "Workspace target changed", 409)
+        return instance
+
+    existing = session.scalar(
+        select(WorkspaceInstance)
+        .where(
+            or_(
+                (WorkspaceInstance.proxmox_node == proxmox_node)
+                & (WorkspaceInstance.proxmox_vm_id == proxmox_vm_id),
+                WorkspaceInstance.guacamole_connection_id == connection_id,
+            )
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        raise AppError("WORKSPACE_INSTANCE_CONFLICT", "Resource is already registered", 409)
+    return None
 
 
 def register_workspace_instance_in_transaction(

@@ -110,6 +110,82 @@ def test_job_store_journal_roundtrip_has_one_frame_per_event(tmp_path: Path):
     assert events == ["ACCEPTED", "FIRST", "SECOND"]
 
 
+def test_execution_context_same_stage_keeps_independent_raw_receipts(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs", require_root=False)
+    operation_id = str(uuid4())
+    formal_id = str(uuid4())
+    store.create_or_replay(operation_id, create_credentials())
+    store.update_job(operation_id, formal_operation_id=formal_id)
+    from runtime_release.onboarding import ExecutionContext
+
+    context = ExecutionContext(store, operation_id)
+    context.intent(stage=OnboardingStage.ACTIVATING.value, argv=["bounded", "child"], effect="child")
+    context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "FIRST", "formal_operation_id": formal_id}, stdout=b"first")
+    context.intent(stage=OnboardingStage.ACTIVATING.value, argv=["bounded", "child"], effect="child")
+    context.result(stage=OnboardingStage.ACTIVATING.value, result={"status": "SECOND", "formal_operation_id": formal_id}, stdout=b"second")
+
+    raw_files = sorted((tmp_path / "jobs" / operation_id / "raw").glob("*/out.bin"))
+    assert sorted(path.read_bytes() for path in raw_files) == [b"first", b"second"]
+    assert len([item for item in store.journal(operation_id) if item.get("event") == "RESULT"]) == 2
+    owner = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
+    owner.config_workflow = object()
+    ended = owner._caller_ended(store.load_job(operation_id), "active")
+    assert ended is (os.name == "posix")
+
+
+def test_production_adapter_binds_each_new_job_to_current_catalog(tmp_path: Path):
+    from types import SimpleNamespace
+
+    first = tmp_path / "first.catalog"
+    second = tmp_path / "second.catalog"
+    first.write_bytes(b"first\n")
+    second.write_bytes(b"second\n")
+    old = [{"connection_id": "old"}]
+    current = {"revision": "r1", "declarations": old}
+    revisions = {
+        "r1": SimpleNamespace(values={"GUACAMOLE_CONNECTION_CATALOG_HOST_PATH": str(first)}, source=SimpleNamespace(version_root=str(tmp_path))),
+        "r2": SimpleNamespace(values={"GUACAMOLE_CONNECTION_CATALOG_HOST_PATH": str(second)}, source=SimpleNamespace(version_root=str(tmp_path))),
+    }
+
+    class Store:
+        def current(self):
+            return SimpleNamespace(revision=current["revision"])
+
+        def read_revision(self, revision):
+            return revisions[revision]
+
+    class Workflow:
+        application = SimpleNamespace(store=Store())
+
+        def current_declarations(self):
+            return current.get("declarations", [])
+
+    store = JobStore(tmp_path / "jobs", require_root=False)
+    adapter = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
+    adapter.config_workflow = Workflow()
+    adapter.catalog_path = tmp_path / "startup.catalog"
+    first_id = str(uuid4())
+    store.create_or_replay(first_id, create_credentials())
+    context = __import__("runtime_release.onboarding", fromlist=["ExecutionContext"]).ExecutionContext(store, first_id)
+    path, _digest = adapter._bind_job_catalog(
+        store.load_job(first_id),
+        {"old_declarations": old, "new_declarations": [{"connection_id": "first"}]},
+        context,
+    )
+    assert path == first
+    current["revision"] = "r2"
+    current["declarations"] = [*old, {"connection_id": "first"}]
+    second_id = str(uuid4())
+    store.create_or_replay(second_id, create_credentials())
+    context = __import__("runtime_release.onboarding", fromlist=["ExecutionContext"]).ExecutionContext(store, second_id)
+    path, _digest = adapter._bind_job_catalog(
+        store.load_job(second_id),
+        {"old_declarations": current["declarations"], "new_declarations": [{"connection_id": "second"}]},
+        context,
+    )
+    assert path == second
+
+
 class PassAdapter:
     def __init__(self):
         self.execute_calls = 0
@@ -604,15 +680,16 @@ def test_resume_confirmation_submits_typed_root_proof_before_config_cas(tmp_path
 
         def invoke(self, action, operation_id, payload):
             self.payloads.append((action, payload))
-            return {
+            response = {
                 "operation": {"id": operation_id, "status": "REGISTERING"},
                 "generation": 1,
                 "fence": {"generation": 1},
-                "caller_ended": True,
-                "roles_verified": True,
-                "current_verified": True,
-                "effects_verified": True,
             }
+            response.update({
+                key: payload.get(key)
+                for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+            })
+            return response
 
     cli = Cli()
     adapter = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
@@ -620,6 +697,8 @@ def test_resume_confirmation_submits_typed_root_proof_before_config_cas(tmp_path
     adapter.reader = Reader()
     adapter.config_workflow = Workflow()
     context = __import__("runtime_release.onboarding", fromlist=["ExecutionContext"]).ExecutionContext(store, operation_id)
+    context.intent(stage=OnboardingStage.VERIFYING_JAVA.value, argv=["bounded", "resume"], effect="resume-observation")
+    context.result(stage=OnboardingStage.VERIFYING_JAVA.value, result={"status": "COMPLETED"})
     result = adapter._resume_tail(store.load_job(operation_id), context)
     assert result.status == "NEEDS_ATTENTION"
     assert cli.payloads[0][0] == "inspect"

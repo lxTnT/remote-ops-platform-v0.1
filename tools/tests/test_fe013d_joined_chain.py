@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -121,17 +121,21 @@ def _write_pve_bootstrap(path: Path) -> None:
         """from datetime import datetime
 from app.proxmox.provider import HttpProxmoxProvider, ProxmoxVmSnapshot, ProxmoxStatus
 def _discover(self):
-    return (ProxmoxVmSnapshot(node='synthetic-node', vm_id=901, name='joined-vm',
+    return tuple(ProxmoxVmSnapshot(node='synthetic-node', vm_id=vm_id, name='joined-vm' if vm_id == 901 else 'joined-vm-b',
         status=ProxmoxStatus.STOPPED, uptime_seconds=0, cpu_usage=0.0,
-        memory_used_bytes=0, memory_max_bytes=1073741824, collected_at=datetime.utcnow()),)
+        memory_used_bytes=0, memory_max_bytes=1073741824, collected_at=datetime.utcnow()) for vm_id in (901, 902))
+def _status(self, node, vm_id, **kwargs):
+    return next(item for item in _discover(self) if item.node == node and item.vm_id == vm_id)
 HttpProxmoxProvider.discover_vms = _discover
+HttpProxmoxProvider.get_vm_status = _status
 """,
         encoding="utf-8",
     )
     path.chmod(0o600)
 
 
-def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_return_phase", [None, "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration"])
+def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, monkeypatch, lost_return_phase):
     mysql_url = _guarded_url()
     assert mysql_url is not None
     monkeypatch.setenv("APP_DATABASE_URL", mysql_url)
@@ -164,6 +168,8 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
     )
     from app.main import create_app
     from app.registration_source import selection_marker
+    from app.proxmox.provider import HttpProxmoxProvider, ProxmoxVmSnapshot, ProxmoxStatus
+    from datetime import datetime
     from runtime_release.application import RuntimeApplication
     from runtime_release.c2_producer import produce
     from runtime_release.core import canonical_bytes
@@ -171,7 +177,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         FixedDomainCli, OnboardingHostService, ProcPeerIdentityVerifier,
         ProductionOnboardingAdapter, _proc_identity,
     )
-    from runtime_release.operations import FakeActionAdapter
+    from runtime_release.operations import FakeActionAdapter, SubprocessActionAdapter
     from runtime_release.onboarding import RuntimeApplicationConfigWorkflow
     from test_fe013d_vertical_slice import _OnboardingRenderer, _ensure_owner_snapshot, _attach_source_reader
 
@@ -188,18 +194,22 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         assert guard.scalar(select(func.count(AuditLog.id))) == 0
 
     admin_id, pool_id, hospital_id = uuid4(), uuid4(), uuid4()
+    relay_admin_id = uuid4()
     bound_instance_id = uuid4()
     service = None
     try:
         with SessionLocal() as session:
             session.add_all([
                 User(id=admin_id, name="joined-admin", role=UserRole.ADMIN, status=UserStatus.ACTIVE),
+                User(id=relay_admin_id, name="joined-cleanup-admin", role=UserRole.ADMIN, status=UserStatus.ACTIVE),
                 Hospital(id=hospital_id, external_hospital_id="joined-hospital", name="joined"),
                 WorkspacePool(id=pool_id, name="joined-pool", compatibility_key="rdp-default", enabled=True),
             ])
             session.flush()
             session.add(UserIdentity(user_id=admin_id, provider=UserIdentityProvider.LOCAL, external_id="joined-admin"))
             session.add(LocalCredential(user_id=admin_id, username="joined-admin", password_hash=hash_password("Joined-Admin-123!"), password_must_change=False))
+            session.add(UserIdentity(user_id=relay_admin_id, provider=UserIdentityProvider.LOCAL, external_id="joined-cleanup-admin"))
+            session.add(LocalCredential(user_id=relay_admin_id, username="joined-cleanup-admin", password_hash=hash_password("Joined-Cleanup-123!"), password_must_change=False))
             session.add(WorkspaceInstance(id=bound_instance_id, pool_id=pool_id, proxmox_node="bound-node", proxmox_vm_id=900, vm_name="bound-vm", compatibility_key="rdp-default", guacamole_connection_id="bound", registration_source_marker=str(uuid4()), status=WorkspaceInstanceStatus.AVAILABLE))
             session.commit()
 
@@ -211,12 +221,54 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         )}
         reader = DbReader(SessionLocal, old_catalog, job_root, package.root, provider_values)
         _attach_source_reader(package, reader)
-        action_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+        applied_service_calls = []
+        unknown_up_marker = tmp_path / "emit-unknown-up-once"
+        compose_boundary = tmp_path / "compose-boundary"
+        compose_boundary.write_text("#!" + str(Path(sys.executable).resolve()) + "\nfrom pathlib import Path\nimport sys\nprint('synthetic-external-compose-effect-completed')\np=Path(" + repr(str(unknown_up_marker)) + ")\nif p.exists():\n p.unlink()\n print('external-return-unknown-after-effect',file=sys.stderr)\n raise SystemExit(29)\n", encoding="utf-8")
+        compose_boundary.chmod(0o700)
+        service_producer = SubprocessActionAdapter(root=package.root, project="synthetic", control_script=tmp_path / "unused-control", docker=str(compose_boundary))
+
+        class PublishedApiAdapter(FakeActionAdapter):
+            requires_service_receipt = True
+            service_receipt_adapter = service_producer
+
+            def up(self, services, *, root, project, force_recreate=False):
+                import hashlib
+                applied_service_calls.append((hashlib.sha256((root / ".env").read_bytes()).hexdigest(), tuple(services), force_recreate))
+                super().up(services, root=root, project=project, force_recreate=force_recreate)
+                # Only Docker's external effect is synthetic. The real
+                # gated producer persists native intent/lifecycle/raw/exit.
+                result = service_producer.up(services, root=root, project=project, force_recreate=force_recreate)
+                if "api" in services:
+                    # This is the Docker API-recreation seam: the real API
+                    # consumer reloads only the actually published env.
+                    from runtime_release.config import parse_env
+                    current = parse_env((root / ".env").read_text(encoding="utf-8"), schema=None, allow_unknown=True)
+                    for key in ("APP_REGISTRATION_ENABLED", "APP_REGISTRATION_SOURCE_JSON"):
+                        if key in current:
+                            monkeypatch.setenv(key, current[key])
+                    get_settings.cache_clear()
+                return result
+
+        action_adapter = PublishedApiAdapter(db_enabled=True, env_enabled=True)
         application = RuntimeApplication(package.registry, "synthetic", package.root, renderer=_OnboardingRenderer(), adapter=action_adapter)
         application.engine.high_lock_path = tmp_path / "high.lock"
         application.engine.control_lock_path = tmp_path / "control.lock"
         _ensure_owner_snapshot(application, package)
-        workflow = RuntimeApplicationConfigWorkflow(application=application, catalog_path=old_catalog)
+        fault = {"armed": False, "raised": False}
+
+        class LostReturnWorkflow(RuntimeApplicationConfigWorkflow):
+            def apply(self, **kwargs):
+                result = super().apply(**kwargs)
+                if fault["armed"] and not fault["raised"] and kwargs.get("phase", "staged-off") == lost_return_phase and result.get("status") == "COMMITTED":
+                    fault["raised"] = True
+                    from runtime_release.onboarding import OnboardingEffectUnknown
+                    # The actual config journal/CAS/child receipts already
+                    # committed. Only its outer return is lost here.
+                    raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN")
+                return result
+
+        workflow = LostReturnWorkflow(application=application, catalog_path=old_catalog)
         old_declaration = {"provider": "primary", "proxmox_node": "bound-node", "proxmox_vm_id": 900, "connection_id": "bound", "certificate_policy": "STRICT"}
         baseline_approval = tmp_path / "baseline-approval.json"
         baseline_approval.write_bytes(canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": [old_declaration]}))
@@ -237,12 +289,24 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             from runtime_release.config import parse_env
             current = parse_env((package.root / ".env").read_text(encoding="utf-8"), schema=None, allow_unknown=True)
             runtime_env = {**child_env, "APP_REGISTRATION_ENABLED": current.get("APP_REGISTRATION_ENABLED", "false"), "APP_REGISTRATION_SOURCE_JSON": current.get("APP_REGISTRATION_SOURCE_JSON", "")}
-            return subprocess.run([sys.executable, "-m", "app.cli", *argv[8:]], input=input, stdout=stdout, stderr=stderr, timeout=timeout, check=False, env=runtime_env)
+            completed = subprocess.run([sys.executable, "-m", "app.cli", *argv[8:]], input=input, stdout=stdout, stderr=stderr, timeout=timeout, check=False, env=runtime_env)
+            if lost_return_phase == "revoked-after-registration" and not fault["raised"] and argv[9] == "complete" and completed.returncode == 0:
+                with SessionLocal() as session:
+                    operation = session.get(ResourceOnboardingOperation, UUID(argv[11]))
+                    assert operation is not None and operation.result_instance_id is not None
+                    actor = session.get(User, admin_id)
+                    actor.role = UserRole.OPERATOR
+                    session.commit()
+                fault.update(raised=True, revoked_action_start=len(observed_argv), up_count_at_revoke=len(applied_service_calls))
+            return completed
 
         cli = FixedDomainCli(container_id="a" * 64, runner=runner)
         adapter = ProductionOnboardingAdapter(runtime_root=package.root, environment="synthetic", source_commit=package.revision.source.source_commit, catalog_path=old_catalog, cli=cli, reader=reader, provider_values=provider_values, config_workflow=workflow)
         service = OnboardingHostService(socket_path=socket_path, job_root=job_root, adapter=adapter, peer_verifier=ProcPeerIdentityVerifier(lambda: _proc_identity(os.getpid())), require_root=False, poll_interval=0.05)
         service.start()
+        fault["armed"] = lost_return_phase is not None
+        if lost_return_phase == "up-unknown-staged":
+            unknown_up_marker.write_text("one external return failure", encoding="ascii")
         get_settings.cache_clear()
         api = create_app()
         def override_db():
@@ -250,6 +314,13 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                 yield session
 
         api.dependency_overrides[get_db] = override_db
+        api_vm_status = {"value": ProxmoxStatus.STOPPED}
+
+        def observed_vm(self, node, vm_id, **kwargs):
+            assert node == "synthetic-node" and vm_id in {901, 902}
+            return ProxmoxVmSnapshot(node=node, vm_id=vm_id, name="joined-vm" if vm_id == 901 else "joined-vm-b", status=api_vm_status["value"], uptime_seconds=0, cpu_usage=0.0, memory_used_bytes=0, memory_max_bytes=1073741824, collected_at=datetime.utcnow())
+
+        monkeypatch.setattr(HttpProxmoxProvider, "get_vm_status", observed_vm)
         from fastapi.testclient import TestClient
         with TestClient(api) as client:
             assert client.post("/api/v1/auth/local/login", json={"username": "joined-admin", "password": "Joined-Admin-123!"}).status_code == 200
@@ -258,17 +329,54 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             response = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
             assert response.status_code == 202, response.text
             operation_id = response.json()["id"]
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 60
+            confirmed_after_loss = False
             while time.monotonic() < deadline:
                 final = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation_id}")
+                if lost_return_phase == "revoked-after-registration" and service.store.load_job(operation_id).get("status") == "COMPLETED":
+                    assert client.post("/api/v1/auth/local/login", json={"username": "joined-cleanup-admin", "password": "Joined-Cleanup-123!"}).status_code == 200
+                    final = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation_id}")
+                    break
                 if final.json().get("status") == "COMPLETED":
                     break
                 if service.store.load_job(operation_id).get("status") in {"FAILED", "NEEDS_ATTENTION"}:
+                    if lost_return_phase == "up-unknown-staged" and not confirmed_after_loss:
+                        root_job = service.store.load_job(operation_id)
+                        formal = root_job["formal_operation_id"]
+                        original = application.engine._read_journal(application.engine._journal_path(formal))
+                        assert original["status"] == "UNKNOWN"
+                        assert original["external_effects_confirmed"] is False
+                        assert original["effect_completed"] is False
+                        projection = application.engine.service_receipt_projection(formal)
+                        assert projection["valid"] and projection["caller_ended"]
+                        assert any(item.get("exit") == 29 for item in projection["receipts"])
+                        fault["raised"] = True
+                    if fault["raised"] and not confirmed_after_loss:
+                        if lost_return_phase == "revoked-after-registration":
+                            assert client.post("/api/v1/auth/local/login", json={"username": "joined-cleanup-admin", "password": "Joined-Cleanup-123!"}).status_code == 200
+                        confirmed = client.post(f"/api/v1/admin/resource-onboarding/operations/{operation_id}/confirm", headers={"Origin": "http://testserver"})
+                        assert confirmed.status_code == 200, confirmed.text
+                        confirmed_after_loss = True
+                        continue
                     break
                 time.sleep(0.1)
             root_job = service.store.load_job(operation_id)
             root_progress = {key: root_job.get(key) for key in ("status", "stage", "reason_code", "host_phase", "sequence")}
             assert final.json().get("status") == "COMPLETED", json.dumps({"api": final.json(), "root": root_progress, "actions": [item[9] for item in observed_argv]}, sort_keys=True)
+            assert fault["raised"] == (lost_return_phase is not None)
+            if lost_return_phase in {"staged-off", "shadow-reload", "active", "up-unknown-staged"}:
+                assert confirmed_after_loss
+            if lost_return_phase == "revoked-after-registration":
+                assert len(applied_service_calls) == fault["up_count_at_revoke"]
+                assert all(item[9] in {"report", "inspect", "end-maintenance"} for item in observed_argv[fault["revoked_action_start"]:])
+                with SessionLocal() as session:
+                    actor = session.get(User, admin_id)
+                    assert actor.role == UserRole.OPERATOR, "safe closure must finish while the actor is revoked"
+                    # Independent replay/B/update controls run after external
+                    # test identity authority explicitly restores the actor.
+                    actor.role = UserRole.ADMIN
+                    session.commit()
+                assert client.post("/api/v1/auth/local/login", json={"username": "joined-admin", "password": "Joined-Admin-123!"}).status_code == 200
             assert final.json().get("result_instance_id") is not None
             assert "Joined-New-Password-123!" not in final.text
             replay = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
@@ -288,23 +396,80 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             assert completed_replay.status_code == 202, completed_replay.text
             assert completed_replay.json()["status"] == "COMPLETED"
             assert len(observed_argv) == effect_count
+            assert len(applied_service_calls) == len(set(applied_service_calls)), "confirm must never repeat a previously issued service effect"
+            all_operation_ids = {operation_id}
+
+            def wait_for_job(payload):
+                accepted = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
+                assert accepted.status_code == 202, accepted.text
+                oid = accepted.json()["id"]
+                all_operation_ids.add(oid)
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    response = client.get(f"/api/v1/admin/resource-onboarding/operations/{oid}")
+                    progress = service.store.load_job(oid)
+                    if response.json().get("status") == "COMPLETED" and progress.get("status") == "COMPLETED":
+                        return response.json()
+                    if progress.get("status") in {"FAILED", "NEEDS_ATTENTION"}:
+                        break
+                    time.sleep(0.1)
+                raise AssertionError(json.dumps({"api": response.json(), "root": {key: progress.get(key) for key in ("status", "stage", "reason_code", "host_phase", "sequence")}}, sort_keys=True))
+
+            def actual_catalog():
+                from runtime_release.config import parse_env
+                values = parse_env((package.root / ".env").read_text(encoding="utf-8"), schema=None, allow_unknown=True)
+                return Path(values["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"]).read_bytes()
+
+            a_instance_id = completed_replay.json()["result_instance_id"]
+            after_a = actual_catalog()
+            second_payload = {**payload, "operation_key": str(uuid4()), "proxmox_vm_id": 902, "pve_selection_marker": selection_marker("synthetic-node", 902, "joined-vm-b", "STOPPED"), "credentials": {**payload["credentials"], "hostname": "joined-target-b", "password": "Joined-B-Password-123!"}}
+            second = wait_for_job(second_payload)
+            after_b = actual_catalog()
+            assert after_b.startswith(after_a), "second job must preserve the actually published first catalog"
+            correction_payload = {"operation_key": str(uuid4()), "mode": "CREDENTIAL_UPDATE", "instance_id": a_instance_id, "credentials": {"password": "Joined-Corrected-Password-123!", "username_action": "KEEP", "domain_action": "KEEP"}}
+            assert "pve_selection_marker" not in correction_payload
+            correction = wait_for_job(correction_payload)
+            assert correction["result_instance_id"] == a_instance_id
+            final_catalog = actual_catalog()
+            with SessionLocal() as session:
+                a = session.get(WorkspaceInstance, UUID(a_instance_id))
+                b = session.get(WorkspaceInstance, UUID(second["result_instance_id"]))
+                a_cid, b_cid = a.guacamole_connection_id, b.guacamole_connection_id
+                assert a_cid != b_cid
+                assert a.status == b.status == WorkspaceInstanceStatus.MAINTENANCE
+                corrected = session.get(ResourceOnboardingOperation, UUID(correction["id"]))
+                assert corrected.pve_selection_marker == selection_marker("synthetic-node", 901, "joined-vm", "STOPPED")
+            assert f"connection.{a_cid}.parameter.password=Joined-Corrected-Password-123!".encode() in final_catalog
+            assert f"connection.{b_cid}.parameter.password=Joined-B-Password-123!".encode() in final_catalog
+            for cid in ("bound", b_cid):
+                prefix = f"connection.{cid}.".encode()
+                assert [line for line in after_b.splitlines(keepends=True) if line.startswith(prefix)] == [line for line in final_catalog.splitlines(keepends=True) if line.startswith(prefix)]
+            assert adapter.catalog_path == old_catalog, "startup profile stays old; fresh base must be job-bound"
+            api_vm_status["value"] = ProxmoxStatus.RUNNING
+            effect_count = len(observed_argv)
+            correction_replay = client.post("/api/v1/admin/resource-onboarding/operations", json=correction_payload, headers={"Origin": "http://testserver"})
+            assert correction_replay.status_code == 202, correction_replay.text
+            assert correction_replay.json()["id"] == correction["id"]
+            assert len(observed_argv) == effect_count
         assert observed_argv and all(
             item[:4] == ("docker", "exec", "-i", "a" * 64)
             and item[4:8] == ("/usr/local/bin/remote-ops-runtime-env", "python", "-m", "app.cli")
             and len(item) == 12
             and item[8] == "resource-onboarding"
             and item[10] == "--operation-id"
-            and item[11] == operation_id
+            and item[11] in all_operation_ids
             for item in observed_argv
         )
         with SessionLocal() as session:
             row = session.scalar(select(ResourceOnboardingOperation).where(ResourceOnboardingOperation.operation_key == payload["operation_key"]))
             assert row is not None and row.status == ResourceOnboardingStatus.COMPLETED and row.result_instance_id is not None
+            assert session.scalar(select(func.count(ResourceOnboardingOperation.id))) == 3
+            assert session.scalar(select(func.count(WorkspaceInstance.id))) == 3
             assert session.scalar(select(func.count(ResourceOnboardingOperation.id)).where(ResourceOnboardingOperation.operation_key == payload["operation_key"])) == 1
             result_instance = session.get(WorkspaceInstance, row.result_instance_id)
             assert result_instance is not None and result_instance.status == WorkspaceInstanceStatus.MAINTENANCE
             assert session.scalar(select(func.count(WorkspaceInstance.id)).where(WorkspaceInstance.proxmox_node == "synthetic-node", WorkspaceInstance.proxmox_vm_id == 901)) == 1
-            audit_rows = session.scalars(select(AuditLog).where(AuditLog.actor_user_id == admin_id)).all()
+            audit_rows = session.scalars(select(AuditLog).where(AuditLog.actor_user_id.in_((admin_id, relay_admin_id)))).all()
             actions = {item.action for item in audit_rows}
             assert {"RESOURCE_ONBOARDING_RESERVED", "WORKSPACE_INSTANCE_CREATED", "RESOURCE_ONBOARDING_REGISTERED", "RESOURCE_ONBOARDING_MAINTENANCE_ENDED"} <= actions
             created = next(item for item in audit_rows if item.action == "WORKSPACE_INSTANCE_CREATED")
@@ -312,11 +477,13 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             secret = b"Joined-New-Password-123!"
             assert secret.decode() not in json.dumps(row.__dict__, default=str)
             assert all(secret.decode() not in json.dumps(item.__dict__, default=str) for item in audit_rows)
+            assert sum(item.action == "WORKSPACE_INSTANCE_CREATED" for item in audit_rows) == 2
+            assert sum(item.action == "RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED" for item in audit_rows) == 1
         for path in job_root.rglob("*"):
             if path.is_file():
                 assert path.stat().st_mode & 0o777 == 0o600
                 if path.name not in {"credentials.json", "connection_catalog"}:
-                    assert secret not in path.read_bytes()
+                    assert all(value not in path.read_bytes() for value in (secret, b"Joined-B-Password-123!", b"Joined-Corrected-Password-123!"))
             elif path.is_dir():
                 assert path.stat().st_mode & 0o777 == 0o700
         assert job_root.stat().st_mode & 0o777 == 0o700
@@ -326,15 +493,15 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         try:
             with SessionLocal() as session:
                 session.query(GuacamoleMaintenanceFence).delete(synchronize_session=False)
-                session.query(ResourceOnboardingOperation).filter(ResourceOnboardingOperation.actor_user_id == admin_id).delete(synchronize_session=False)
-                session.query(AuditLog).filter(AuditLog.actor_user_id == admin_id).delete(synchronize_session=False)
+                session.query(ResourceOnboardingOperation).filter(ResourceOnboardingOperation.actor_user_id.in_((admin_id, relay_admin_id))).delete(synchronize_session=False)
+                session.query(AuditLog).filter(AuditLog.actor_user_id.in_((admin_id, relay_admin_id))).delete(synchronize_session=False)
                 # The test owns the pool and every instance assigned to it.
                 # The bound row is deliberately retained during the joined
                 # workflow, so clean both it and the new row first.
                 session.query(WorkspaceInstance).filter(WorkspaceInstance.pool_id == pool_id).delete(synchronize_session=False)
-                session.query(UserIdentity).filter(UserIdentity.user_id == admin_id).delete(synchronize_session=False)
-                session.query(LocalCredential).filter(LocalCredential.user_id == admin_id).delete(synchronize_session=False)
-                session.query(User).filter(User.id == admin_id).delete(synchronize_session=False)
+                session.query(UserIdentity).filter(UserIdentity.user_id.in_((admin_id, relay_admin_id))).delete(synchronize_session=False)
+                session.query(LocalCredential).filter(LocalCredential.user_id.in_((admin_id, relay_admin_id))).delete(synchronize_session=False)
+                session.query(User).filter(User.id.in_((admin_id, relay_admin_id))).delete(synchronize_session=False)
                 session.query(WorkspacePool).filter(WorkspacePool.id == pool_id).delete(synchronize_session=False)
                 session.query(Hospital).filter(Hospital.id == hospital_id).delete(synchronize_session=False)
                 session.commit()

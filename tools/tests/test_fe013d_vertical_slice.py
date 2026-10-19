@@ -33,13 +33,14 @@ from runtime_release.config import (  # noqa: E402
 )
 from runtime_release.c2_config import validate_proof  # noqa: E402
 from runtime_release.c2_producer import produce  # noqa: E402
-from runtime_release.core import ReleaseError, canonical_bytes, sha256  # noqa: E402
+from runtime_release.core import canonical_bytes, sha256  # noqa: E402
 from runtime_release.onboarding import (  # noqa: E402
     ExecutionContext,
+    OnboardingStage,
     ProductionOnboardingAdapter,
     RuntimeApplicationConfigWorkflow,
 )
-from runtime_release.operations import FakeActionAdapter  # noqa: E402
+from runtime_release.operations import ActionOutcome, FakeActionAdapter  # noqa: E402
 from runtime_release.owner import CapabilityState, OwnedCapabilitySnapshot, OwnerController  # noqa: E402
 
 from test_c2_sources import Reader  # noqa: E402
@@ -530,12 +531,11 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
     )
     operation_id = str(uuid4())
 
-    def fail_publish(**kwargs):
-        del kwargs
-        raise ReleaseError("CURRENT_CONFIG_PUBLISH_UNKNOWN")
+    def unknown_completion(_plan):
+        return ActionOutcome("UNKNOWN", "EFFECT_COMPLETION_UNKNOWN")
 
-    with monkeypatch.context() as publish_patch:
-        publish_patch.setattr(application.store, "publish", fail_publish)
+    with monkeypatch.context() as effect_patch:
+        effect_patch.setattr(application.engine, "completion_publisher", unknown_completion)
         applied = workflow.apply(
             operation_id=operation_id,
             generation=1,
@@ -546,7 +546,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
             catalog_path=old_catalog,
         )
     assert applied["status"] in {"FINALIZATION_PENDING", "UNKNOWN"}
-    assert applied.get("reason_code") in {"CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN", "NONE"}
+    assert applied.get("reason_code") in {"EFFECT_COMPLETION_UNKNOWN", "NONE"}
     formal_id = applied["formal_operation_id"]
     plan_path = package.registry / "synthetic" / "onboarding" / operation_id / "plan-staged-off.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))["operation_plan"]
@@ -554,21 +554,54 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
     assert workflow.current_config_evidence(operation_id, formal_operation_id=formal_id, formal_plan_sha256=plan_hash)
     before_mutations = [call for call in action_adapter.calls if call in {"disable", "enable", "up"}]
 
-    journal_path = application.engine._journal_path(formal_id)
-    with application.engine._operation_lock() as high:
-        high.assert_valid()
-        journal = application.engine._read_journal(journal_path)
-        journal.update(status="UNKNOWN", phase="UNKNOWN", external_effects_confirmed=False)
-        application.engine._write_journal(journal)
-    rejected = workflow.confirm(operation_id=formal_id, generation=1)
+    root_store = __import__("runtime_release.onboarding", fromlist=["JobStore"]).JobStore(
+        package.inputs / "unknown-root-job", require_root=False
+    )
+    root_store.create_or_replay(
+        operation_id,
+        {"hostname": "synthetic.invalid", "port": 3389, "username": "synthetic", "password": "synthetic-password", "domain": None},
+    )
+    root_store.update_job(
+        operation_id,
+        status="NEEDS_ATTENTION",
+        stage="APPLYING_CATALOG",
+        host_phase="staged-off",
+        generation=1,
+        mode="CREATE",
+        formal_operation_id=formal_id,
+        formal_plan_sha256=plan_hash,
+        catalog_base_path=str(old_catalog),
+        catalog_base_sha256=sha256(old_catalog.read_bytes()),
+        candidate_catalog=str(old_catalog),
+    )
+    root_context = ExecutionContext(root_store, operation_id)
+    root_context.intent(
+        stage=OnboardingStage.APPLYING_CATALOG.value,
+        argv=["config", "import-plan-apply", "staged-off"],
+        effect="normal-config-import-plan-apply",
+    )
+    root_context.result(
+        stage=OnboardingStage.APPLYING_CATALOG.value,
+        result={"formal_operation_id": formal_id},
+    )
+    root_adapter = ProductionOnboardingAdapter(
+        runtime_root=package.root,
+        environment="synthetic",
+        source_commit=package.revision.source.source_commit,
+        catalog_path=old_catalog,
+        cli=SimpleNamespace(),
+        reader=reader,
+        provider_values=reader.provider_values,
+        config_workflow=workflow,
+    )
+    proof = root_adapter._root_inspect_payload(root_store.load_job(operation_id), 1, effect_phase="staged-off")
+    assert all(proof[key] is True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified"))
+    missing = dict(proof)
+    missing.pop("effects_verified")
+    rejected = workflow.confirm(operation_id=formal_id, generation=1, effect_proof=missing)
     assert rejected["status"] in {"UNKNOWN", "NEEDS_ATTENTION"}
 
-    with application.engine._operation_lock() as high:
-        high.assert_valid()
-        journal = application.engine._read_journal(journal_path)
-        journal.update(status="FINALIZATION_PENDING", phase="FINALIZATION_PENDING", external_effects_confirmed=True, effect_completed=True)
-        application.engine._write_journal(journal)
-    confirmed = workflow.confirm(operation_id=formal_id, generation=1)
+    confirmed = workflow.confirm(operation_id=formal_id, generation=1, effect_proof=proof)
     assert confirmed["status"] in {"COMMITTED", "COMPLETE"}
     assert application.store.current().revision == plan["target_revision"]
     after_mutations = [call for call in action_adapter.calls if call in {"disable", "enable", "up"}]
@@ -707,7 +740,12 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
                     reader.path = candidate
                 response = {"operation": {"id": received_id, "status": "REGISTERING"}, "generation": 1, "fence": {"generation": 1}}
                 if payload.get("evidence_source") is not None:
-                    response.update({key: True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")})
+                    proof = adapter._root_inspect_payload(
+                        store.load_job(received_id),
+                        1,
+                        effect_phase=resume_phase,
+                    )
+                    response.update({key: proof[key] for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")})
                 return response
             if action == "complete":
                 return {"operation": {"id": received_id, "status": "REGISTERING", "result_instance_id": "synthetic-instance"}, "generation": 1, "fence": {"generation": 1}}
@@ -730,6 +768,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         host_phase=resume_phase,
         mode="CREATE",
         candidate_catalog=str(candidate),
+        catalog_base_path=str(old_catalog),
         catalog_base_sha256=sha256(old_catalog.read_bytes()),
         connection_id="new",
         old_declarations=old_declarations,
@@ -741,6 +780,20 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         formal_plan_sha256=sha256(canonical_bytes(plan)),
     )
     context = ExecutionContext(store, operation_id)
+    evidence_stage = {
+        "staged-off": "APPLYING_CATALOG",
+        "shadow-reload": "VERIFYING_JAVA",
+        "active": "ACTIVATING",
+    }[resume_phase]
+    context.intent(
+        stage=evidence_stage,
+        argv=["test", "bounded-resume-observation"],
+        effect="bounded-resume-observation",
+    )
+    context.result(
+        stage=evidence_stage,
+        result={"status": "COMPLETED", "formal_operation_id": formal_id},
+    )
     result = adapter._resume_tail(store.load_job(operation_id), context)
     assert result is not None and result.status == "PASS"
     assert result.reason_code == "NONE"

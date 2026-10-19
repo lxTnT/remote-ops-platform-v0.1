@@ -20,8 +20,8 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("host", "mysql"))
-    parser.add_argument("--host-scope", choices=("full", "vertical"), default="full")
-    parser.add_argument("--mysql-scope", choices=("full", "joined"), default="full")
+    parser.add_argument("--host-scope", choices=("full", "vertical", "correction"), default="full")
+    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction"), default="full")
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
@@ -97,6 +97,9 @@ def main():
         ]
         if args.host_scope == "vertical":
             names = ["test_fe013d_vertical_slice.py"]
+        elif args.host_scope == "correction":
+            names = ["test_runtime_release_onboarding.py", "test_fe013d_vertical_slice.py"]
+            names.extend(path.name for path in sorted((source / "tools/tests").glob("test_fe013d_correction*.py")))
         result = run(
             [
                 sys.executable,
@@ -270,6 +273,13 @@ def main():
         ]
         if args.mysql_scope == "joined":
             test_nodes = ["tools/tests/test_fe013d_joined_chain.py"]
+        elif args.mysql_scope == "correction":
+            test_nodes = [
+                "backend/tests/test_fe013d_mysql.py",
+                "backend/tests/test_fe013d_onboarding.py",
+                "backend/tests/test_fe013d_body_limit.py",
+                "tools/tests/test_fe013d_joined_chain.py",
+            ]
         result = docker(
             "exec",
             test,
@@ -347,7 +357,8 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
             )
             try:
                 cli.invoke("end-maintenance", op, {"generation": generation})
-            except OnboardingEffectUnknown:
+            except OnboardingEffectUnknown as error:
+                assert error.code == "CONFIRMATION_REQUIRED", "premature end must fail at the actual domain precondition"
                 blocked = True
             else:
                 blocked = False
@@ -361,6 +372,7 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
                     "report": {key: value for key, value in reported.items() if not key.startswith("_")},
                     "begin": {key: value for key, value in begun.items() if not key.startswith("_")},
                     "premature_end_rejected": blocked,
+                    "premature_end_reason": "CONFIRMATION_REQUIRED",
                     "exit": 0,
                 },
             )
@@ -388,6 +400,7 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
         )
         if any(item.get("absent") is not True for item in cleanup):
             exit_code = 1
+    record("mysql-stage", {"source_sha": sha, "exit": exit_code, "scope": args.mysql_scope})
     print(json.dumps({"stage": "mysql", "source_sha": sha, "exit": exit_code}))
     return exit_code
 

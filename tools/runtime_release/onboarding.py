@@ -817,6 +817,7 @@ class JobStore:
 class ExecutionContext:
     store: JobStore
     operation_id: str
+    _last_call_id: str | None = field(default=None, init=False, repr=False)
 
     def transition(self, *, status: str, stage: str, reason_code: str = "NONE", **fields: Any) -> dict[str, Any]:
         if status not in PUBLIC_STATUSES or stage not in {item.value for item in OnboardingStage}:
@@ -826,37 +827,69 @@ class ExecutionContext:
         self.store.append_journal(self.operation_id, {"event": "STATE", "status": status, "stage": stage, "reason_code": reason_code, **safe})
         return job
 
-    def intent(self, *, stage: str, argv: Sequence[str], effect: str) -> None:
+    def intent(self, *, stage: str, argv: Sequence[str], effect: str) -> str:
         if stage not in {item.value for item in OnboardingStage}:
             raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
         if any(not isinstance(item, str) or not item or len(item) > 256 or "\x00" in item for item in argv):
             raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        call_id = str(uuid.uuid4())
+        try:
+            pid_starttime = _proc_starttime(os.getpid()) if os.name == "posix" else None
+        except (OSError, ValueError):
+            pid_starttime = None
         self.store.append_journal(
             self.operation_id,
             {
                 "event": "INTENT",
+                "call_id": call_id,
                 "stage": stage,
                 "effect": effect,
                 "argv": list(argv),
+                "pid": os.getpid(),
+                "pid_starttime": pid_starttime,
+                "boot_id": self.store.service_boot_id,
                 "start_monotonic_ns": time.monotonic_ns(),
             },
         )
+        self._last_call_id = call_id
+        return call_id
 
-    def result(self, *, stage: str, result: Mapping[str, Any], stdout: bytes = b"", stderr: bytes = b"") -> None:
+    def result(
+        self,
+        *,
+        stage: str,
+        result: Mapping[str, Any],
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        call_id: str | None = None,
+    ) -> None:
+        call_id = call_id or self._last_call_id
+        if not isinstance(call_id, str) or not _UUID_RE.fullmatch(call_id):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        if len(stdout) > 1024 * 1024 or len(stderr) > 1024 * 1024:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
         directory = self.store._job_dir(self.operation_id)
-        raw_dir = directory / "raw"
-        raw_dir.mkdir(mode=0o700, exist_ok=True)
-        for name, data in (("stdout", stdout), ("stderr", stderr)):
-            if len(data) > 1024 * 1024:
-                data = data[: 1024 * 1024]
-            JobStore._atomic_write(raw_dir / f"{stage.lower()}-{name}.bin", data)
+        raw_dir = directory / "raw" / call_id
+        raw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        raw_files: dict[str, dict[str, Any]] = {}
+        for name, data in (("out", stdout), ("err", stderr)):
+            path = raw_dir / f"{name}.bin"
+            JobStore._atomic_write(path, data)
+            raw_files[name] = {
+                "path": str(path),
+                "length": len(data),
+                "sha256": sha256(data),
+            }
         safe = _journal_safe(dict(result))
         self.store.append_journal(
             self.operation_id,
             {
                 "event": "RESULT",
+                "call_id": call_id,
                 "stage": stage,
                 "result": safe,
+                "raw_files": raw_files,
+                "completed_monotonic_ns": time.monotonic_ns(),
                 "stdout_sha256": sha256(stdout),
                 "stderr_sha256": sha256(stderr),
             },
@@ -911,7 +944,7 @@ class FixedDomainCli:
 
     def invoke(self, action: str, operation_id: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         argv = self.argv(action, operation_id)
-        raw_input = canonical_bytes(dict(payload or {})) + b"\n"
+        raw_input = canonical_bytes(dict(payload or {}))
         if len(raw_input) > MAX_REQUEST_BYTES:
             raise _error("PROTOCOL_INVALID")
         try:
@@ -930,7 +963,15 @@ class FixedDomainCli:
         try:
             response = parse_json_frame(stdout if stdout.endswith(b"\n") else stdout + b"\n")
         except ReleaseError:
-            raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN") from None
+            error = OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN")
+            error._stdout = stdout
+            error._stderr = stderr
+            error._exit_code = completed.returncode
+            raise error from None
+        response["_exit_code"] = completed.returncode
+        response["_caller_pid"] = os.getpid()
+        response["_caller_pid_starttime"] = _proc_starttime(os.getpid()) if os.name == "posix" else None
+        response["_caller_boot_id"] = JobStore._read_service_boot_id()
         if completed.returncode != 0:
             # The API CLI owns the fixed reason.  Preserve only a reason from
             # the shared finite vocabulary; never expose stderr or arbitrary
@@ -940,7 +981,11 @@ class FixedDomainCli:
                 reason = response.get("code")
             if not isinstance(reason, str) or reason not in REASON_CODES:
                 reason = "CONFIG_EFFECT_UNKNOWN"
-            raise OnboardingEffectUnknown(reason)
+            error = OnboardingEffectUnknown(reason)
+            error._stdout = stdout
+            error._stderr = stderr
+            error._exit_code = completed.returncode
+            raise error
         if response.get("operation_id") not in (None, operation_id):
             raise OnboardingEffectUnknown("TARGET_CHANGED")
         response["_stdout"] = stdout
@@ -1004,8 +1049,6 @@ class RuntimeApplicationConfigWorkflow:
                 journal.get("operation_id") != formal
                 or journal.get("kind") != "config"
                 or journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}
-                or journal.get("external_effects_confirmed") is not True
-                or journal.get("effect_completed") is not True
                 or not isinstance(plan, Mapping)
             ):
                 return False
@@ -1045,7 +1088,7 @@ class RuntimeApplicationConfigWorkflow:
             if not hasattr(result, "status") or result.status != "PASS":
                 return False
             fields = getattr(result, "fields", {})
-            return all(
+            valid = all(
                 fields.get(key) is True
                 for key in (
                     "source_verified",
@@ -1055,6 +1098,8 @@ class RuntimeApplicationConfigWorkflow:
                     "healthy",
                 )
             )
+            receipt = getattr(self.application.engine, "service_receipt_evidence", None)
+            return valid and (not callable(receipt) or receipt(formal_operation_id))
         except (OSError, KeyError, TypeError, ValueError, ReleaseError):
             return False
 
@@ -1180,7 +1225,13 @@ class RuntimeApplicationConfigWorkflow:
             before_apply=before_apply,
         )
 
-    def confirm(self, *, operation_id: str, generation: int) -> Mapping[str, Any]:
+    def confirm(
+        self,
+        *,
+        operation_id: str,
+        generation: int,
+        effect_proof: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         del generation
         application = self.application
         try:
@@ -1190,6 +1241,14 @@ class RuntimeApplicationConfigWorkflow:
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
             if journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}:
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+            if journal.get("status") in {"UNKNOWN", "FINALIZATION_PENDING"} and journal.get("external_effects_confirmed") is not True:
+                required = ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+                if effect_proof is None or any(effect_proof.get(key) is not True for key in required):
+                    return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+                adopter = getattr(application.engine, "adopt_config_effect_evidence", None)
+                if not callable(adopter):
+                    return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
+                adopter(operation_id, effect_proof)
             # The bounded seam performs only completion/CAS publication; it
             # never replays control or service actions.
             confirmer = getattr(application.engine, "confirm_config", None)
@@ -1241,6 +1300,102 @@ class ProductionOnboardingAdapter:
             else None
         )
 
+    def _current_catalog_path(self) -> tuple[Path, str, str]:
+        """Read the catalog from the current committed config revision."""
+
+        workflow = self.config_workflow
+        application = getattr(workflow, "application", None)
+        store = getattr(application, "store", None)
+        current = store.current() if store is not None and callable(getattr(store, "current", None)) else None
+        if current is None:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        revision = store.read_revision(current.revision)
+        raw_path = revision.values.get("GUACAMOLE_CONNECTION_CATALOG_HOST_PATH")
+        if not isinstance(raw_path, str) or not raw_path:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        path = Path(raw_path)
+        if not path.is_absolute():
+            path = Path(str(revision.source.version_root)) / path
+        try:
+            item = path.lstat()
+            if path.is_symlink() or not path.is_file() or not stat.S_ISREG(item.st_mode):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            digest = sha256(path.read_bytes())
+        except OSError:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+        return path, digest, current.revision
+
+    def _bind_job_catalog(
+        self,
+        job: Mapping[str, Any],
+        authorized: Mapping[str, Any],
+        context: ExecutionContext,
+    ) -> tuple[Path, str]:
+        """Bind a new job to the fresh current catalog after the fence."""
+
+        operation_id = str(job["operation_id"])
+        existing_path = job.get("catalog_base_path")
+        if existing_path is not None:
+            if not isinstance(existing_path, str):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            path = Path(existing_path)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    raise OnboardingEffectUnknown("SOURCE_CHANGED")
+                digest = sha256(path.read_bytes())
+            except OSError:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+            if digest != job.get("catalog_base_sha256"):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            return path, digest
+        path, digest, revision = self._current_catalog_path()
+        current_reader = getattr(self.config_workflow, "current_declarations", None)
+        if callable(current_reader):
+            fresh = current_reader()
+            if not isinstance(fresh, list):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            new = authorized.get("new_declarations")
+            if not isinstance(new, list):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            merged = {
+                item.get("connection_id"): dict(item)
+                for item in [*fresh, *new]
+                if isinstance(item, Mapping) and item.get("connection_id")
+            }
+            authorized["old_declarations"] = fresh
+            authorized["shadow_declarations"] = list(merged.values())
+            authorized["active_declarations"] = list(merged.values())
+            context.store.update_job(
+                operation_id,
+                old_declarations=fresh,
+                shadow_declarations=list(merged.values()),
+                active_declarations=list(merged.values()),
+            )
+        context.store.update_job(
+            operation_id,
+            catalog_base_path=str(path),
+            catalog_base_sha256=digest,
+            catalog_base_revision=revision,
+            catalog_base_declarations_sha256=sha256(
+                canonical_bytes(list(authorized.get("old_declarations", [])))
+            ),
+        )
+        return path, digest
+
+    def _job_catalog_path(self, job: Mapping[str, Any]) -> Path:
+        value = job.get("catalog_base_path")
+        if not isinstance(value, str):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        path = Path(value)
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            if sha256(path.read_bytes()) != job.get("catalog_base_sha256"):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        except OSError:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+        return path
+
     @staticmethod
     def _response_bytes(response: Mapping[str, Any], key: str) -> bytes:
         value = response.get(key, b"")
@@ -1275,8 +1430,26 @@ class ProductionOnboardingAdapter:
     def _cli(self, action: str, operation_id: str, payload: Mapping[str, Any], context: ExecutionContext, stage: str) -> dict[str, Any]:
         argv = self.cli.argv(action, operation_id)
         context.intent(stage=stage, argv=argv, effect=f"api-cli:{action}")
-        response = self.cli.invoke(action, operation_id, payload)
-        context.result(stage=stage, result=response, stdout=self._response_bytes(response, "_stdout"), stderr=self._response_bytes(response, "_stderr"))
+        try:
+            response = self.cli.invoke(action, operation_id, payload)
+        except OnboardingEffectUnknown as error:
+            context.result(
+                stage=stage,
+                result={"reason_code": error.code, "caller_exit_code": getattr(error, "_exit_code", None)},
+                stdout=getattr(error, "_stdout", b""),
+                stderr=getattr(error, "_stderr", b""),
+            )
+            raise
+        journal_result = dict(response)
+        for key in ("_exit_code", "_caller_pid", "_caller_pid_starttime", "_caller_boot_id"):
+            if key in response:
+                journal_result[key[1:]] = response[key]
+        context.result(
+            stage=stage,
+            result=journal_result,
+            stdout=self._response_bytes(response, "_stdout"),
+            stderr=self._response_bytes(response, "_stderr"),
+        )
         return response
 
     def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> None:
@@ -1403,9 +1576,7 @@ class ProductionOnboardingAdapter:
         candidate = self._job_file(job, job.get("candidate_catalog"))
         if candidate is None:
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
-        base_digest = job.get("catalog_base_sha256")
-        if not isinstance(base_digest, str) or not self.catalog_path.is_file() or sha256(self.catalog_path.read_bytes()) != base_digest:
-            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        self._job_catalog_path(job)
         return candidate
 
     def _approval_for_resume(
@@ -1498,6 +1669,12 @@ class ProductionOnboardingAdapter:
 
     def _finish_registration(self, job: Mapping[str, Any], generation: int, context: ExecutionContext) -> AdapterResult:
         operation_id = str(job["operation_id"])
+        if (
+            type(job.get("registered_generation")) is int
+            and job.get("registered_generation") == generation
+            and isinstance(job.get("result_instance_id"), str)
+        ):
+            return self._finish_registered_cleanup(job, generation, context)
         inspect = self._cli("inspect", operation_id, self._root_inspect_payload(job, generation, effect_phase="active"), context, OnboardingStage.VERIFYING_JAVA.value)
         self._check_reply(inspect, operation_id, generation)
         if any(self._response_value(inspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
@@ -1513,12 +1690,61 @@ class ProductionOnboardingAdapter:
         self._check_reply(complete, operation_id, generation)
         if self._response_status(complete) not in {"REGISTERING", "COMPLETED", "PASS", "REGISTERED"}:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.REGISTERED.value, "REGISTRATION_CONFLICT")
+        result_instance_id = self._response_value(complete, "result_instance_id")
+        if not isinstance(result_instance_id, str) or not result_instance_id:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.REGISTERED.value, "REGISTRATION_CONFLICT")
+        context.store.update_job(
+            operation_id,
+            result_instance_id=result_instance_id,
+            registered_generation=generation,
+        )
         self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.REGISTERED.value, reason_code="NONE", context=context)
         ending = self._cli("end-maintenance", operation_id, {"generation": generation}, context, OnboardingStage.ENDING_MAINTENANCE.value)
         self._check_reply(ending, operation_id, generation)
         if self._response_status(ending) not in {"COMPLETED", "PASS", "REGISTERED"}:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIG_EFFECT_UNKNOWN")
         return AdapterResult("PASS", OnboardingStage.COMPLETED.value, fields={"generation": generation, "result_instance_id": self._response_value(complete, "result_instance_id")}, clear_credentials=self._response_value(ending, "credentials_released") is True)
+
+    def _finish_registered_cleanup(
+        self, job: Mapping[str, Any], generation: int, context: ExecutionContext
+    ) -> AdapterResult:
+        """Release an already registered result without report/complete replay."""
+
+        operation_id = str(job["operation_id"])
+        inspect = self._cli(
+            "inspect",
+            operation_id,
+            self._root_inspect_payload(job, generation, effect_phase="active"),
+            context,
+            OnboardingStage.ENDING_MAINTENANCE.value,
+        )
+        self._check_reply(inspect, operation_id, generation)
+        if any(
+            self._response_value(inspect, key) is not True
+            for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+        ):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        if self._response_status(inspect) not in {"REGISTERING", "COMPLETED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIRMATION_REQUIRED")
+        observed_result = self._response_value(inspect, "result_instance_id")
+        if observed_result != job.get("result_instance_id"):
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "REGISTRATION_CONFLICT")
+        ending = self._cli(
+            "end-maintenance",
+            operation_id,
+            {"generation": generation},
+            context,
+            OnboardingStage.ENDING_MAINTENANCE.value,
+        )
+        self._check_reply(ending, operation_id, generation)
+        if self._response_status(ending) not in {"COMPLETED", "PASS", "REGISTERED"}:
+            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIG_EFFECT_UNKNOWN")
+        return AdapterResult(
+            "PASS",
+            OnboardingStage.COMPLETED.value,
+            fields={"generation": generation, "result_instance_id": job["result_instance_id"]},
+            clear_credentials=self._response_value(ending, "credentials_released") is True,
+        )
 
     def _continue_active(self, job: Mapping[str, Any], generation: int, context: ExecutionContext, *, run_config: bool) -> AdapterResult:
         candidate = self._resume_candidate(job)
@@ -1574,12 +1800,13 @@ class ProductionOnboardingAdapter:
         if not isinstance(declarations, list):
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
         approval = self._approval_for_resume(job, context, "staged_off", declarations)
-        output = self._phase_output(job, context, "staged_off", self.catalog_path, approval, authorized, "STAGED")
+        base_catalog = self._job_catalog_path(job)
+        output = self._phase_output(job, context, "staged_off", base_catalog, approval, authorized, "STAGED")
         operation_id = str(job["operation_id"])
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="staged-off")
         self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", context=context)
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="staged-off")
-        applied = self._apply_resume_phase(job, context, generation, "staged-off", output, self.catalog_path, str(authorized.get("mode")))
+        applied = self._apply_resume_phase(job, context, generation, "staged-off", output, base_catalog, str(authorized.get("mode")))
         if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_EFFECT_UNKNOWN")
         return self._continue_shadow(context.store.load_job(operation_id), generation, context, run_config=True)
@@ -1618,7 +1845,11 @@ class ProductionOnboardingAdapter:
         if any(self._response_value(preinspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
         context.intent(stage=stage, argv=["config", "confirm", "<original-operation>"], effect="confirm-only")
-        confirmed = self.config_workflow.confirm(operation_id=formal_operation_id, generation=generation)
+        confirmed = self.config_workflow.confirm(
+            operation_id=formal_operation_id,
+            generation=generation,
+            effect_proof=preinspect,
+        )
         context.result(stage=stage, result=confirmed if isinstance(confirmed, Mapping) else {})
         if not isinstance(confirmed, Mapping) or confirmed.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIG_EFFECT_UNKNOWN")
@@ -1678,13 +1909,17 @@ class ProductionOnboardingAdapter:
         )
         role_reader = getattr(self.config_workflow, "root_role_evidence", None)
         roles_verified = bool(callable(role_reader) and formal and role_reader(formal))
-        expected_catalog = self.catalog_path if effect_phase == "staged-off" else Path(str(job.get("candidate_catalog", "")))
+        expected_catalog = (
+            Path(str(job.get("catalog_base_path", "")))
+            if effect_phase == "staged-off"
+            else Path(str(job.get("candidate_catalog", "")))
+        )
         effects_verified = self._verify_loaded_catalog(expected_catalog)
         return {
             "evidence_source": "ROOT_CONFIG_JOURNAL_V1",
             "evidence_operation_id": str(job["operation_id"]),
             "evidence_generation": generation,
-            "caller_ended": True,
+            "caller_ended": self._caller_ended(job, effect_phase),
             "roles_verified": roles_verified,
             "current_verified": current_verified,
             "effects_verified": effects_verified,
@@ -1712,6 +1947,106 @@ class ProductionOnboardingAdapter:
         self._check_reply(response, operation_id)
         if response.get("accepted") is False or self._response_status(response) in {"FAILED", "NEEDS_ATTENTION"}:
             raise OnboardingEffectUnknown(reason_code if reason_code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
+
+    def _caller_ended(self, job: Mapping[str, Any], effect_phase: str) -> bool:
+        """Prove a bounded call returned from its own durable raw receipt."""
+
+        formal = job.get("active_formal_operation_id") or job.get("formal_operation_id")
+        if not isinstance(formal, str) or not _UUID_RE.fullmatch(formal):
+            return False
+        # A config child may have COMMITTED before the outer worker lost its
+        # return frame. The native engine receipt is then authoritative.
+        application = getattr(self.config_workflow, "application", None)
+        engine = getattr(application, "engine", None)
+        projection = getattr(engine, "service_receipt_projection", None)
+        if callable(projection):
+            try:
+                native = projection(formal)
+                if native.get("valid") is True and native.get("caller_ended") is True:
+                    return True
+            except (OSError, TypeError, ValueError, ReleaseError):
+                pass
+        job_dir = Path(str(job.get("job_dir", "")))
+        journal_path = job_dir / "journal.jsonl"
+        try:
+            rows = [
+                parse_json_frame(line)
+                for line in journal_path.read_bytes().splitlines(keepends=True)
+            ]
+        except (OSError, ReleaseError):
+            return False
+        intents = {
+            row.get("call_id"): row
+            for row in rows
+            if row.get("event") == "INTENT" and isinstance(row.get("call_id"), str)
+        }
+        stages = {
+            "staged-off": {OnboardingStage.STAGING.value, OnboardingStage.APPLYING_CATALOG.value},
+            "shadow-reload": {
+                OnboardingStage.STAGING.value,
+                OnboardingStage.APPLYING_CATALOG.value,
+                OnboardingStage.VERIFYING_JAVA.value,
+            },
+            "active": {
+                OnboardingStage.ACTIVATING.value,
+                OnboardingStage.VERIFYING_JAVA.value,
+                OnboardingStage.REGISTERED.value,
+                OnboardingStage.ENDING_MAINTENANCE.value,
+            },
+        }.get(effect_phase, set())
+        for row in reversed(rows):
+            if (
+                row.get("event") != "RESULT"
+                or row.get("stage") not in stages
+                or row.get("call_id") not in intents
+                or type(row.get("completed_monotonic_ns")) is not int
+                or row.get("completed_monotonic_ns") <= intents[row.get("call_id")].get("start_monotonic_ns", -1)
+            ):
+                continue
+            intent = intents[row.get("call_id")]
+            if (
+                intent.get("pid_starttime") is None
+                or not isinstance(intent.get("boot_id"), str)
+                or not _UUID_RE.fullmatch(intent.get("boot_id", ""))
+            ):
+                continue
+            if (
+                row.get("caller_pid") is not None
+                and row.get("caller_pid") != intent.get("pid")
+            ):
+                continue
+            result_value = row.get("result")
+            if not isinstance(result_value, Mapping) or result_value.get("formal_operation_id") != formal:
+                continue
+            if (
+                row.get("caller_pid_starttime") is not None
+                and intent.get("pid_starttime") is not None
+                and row.get("caller_pid_starttime") != intent.get("pid_starttime")
+            ):
+                continue
+            raw_files = row.get("raw_files")
+            if not isinstance(raw_files, Mapping) or set(raw_files) != {"out", "err"}:
+                continue
+            valid = True
+            for item in raw_files.values():
+                if not isinstance(item, Mapping):
+                    valid = False
+                    break
+                path = Path(str(item.get("path", "")))
+                try:
+                    if path.is_symlink() or job_dir.resolve() not in path.resolve().parents:
+                        valid = False
+                        break
+                    raw = path.read_bytes()
+                except OSError:
+                    valid = False
+                    break
+                if len(raw) != item.get("length") or sha256(raw) != item.get("sha256"):
+                    valid = False
+                    break
+            if valid:
+                return True
+        return False
 
     def _write_declarations(self, job: Mapping[str, Any], authorized: Mapping[str, Any], declarations: Any | None = None, *, name: str = "approval.json") -> Path:
         if declarations is None:
@@ -1767,9 +2102,17 @@ class ProductionOnboardingAdapter:
             raise OnboardingEffectUnknown("TARGET_CHANGED")
         candidate = Path(job["job_dir"]) / "candidate" / "connection_catalog"
         candidate.parent.mkdir(mode=0o700, exist_ok=True)
-        if not self.catalog_path.is_file() or self.catalog_path.is_symlink():
+        # The worker binds ``catalog_base_path`` before calling this method.
+        # Keep the private generator seam usable for existing unit fixtures
+        # that exercise candidate encoding without a durable JobStore job.
+        base_catalog = (
+            self._job_catalog_path(job)
+            if job.get("catalog_base_path") is not None
+            else self.catalog_path
+        )
+        if not base_catalog.is_file() or base_catalog.is_symlink():
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
-        shutil.copyfile(self.catalog_path, candidate)
+        shutil.copyfile(base_catalog, candidate)
         candidate.chmod(0o600)
         policy = target.get("certificate_policy", "STRICT")
         if policy not in {"STRICT", "TEST_DEDICATED_EXCEPTION"}:
@@ -1955,6 +2298,8 @@ class ProductionOnboardingAdapter:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.WAITING_FOR_IDLE.value, "WORKSPACE_CONFIGURATION_MAINTENANCE")
         if self.config_workflow is None:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_FAILED")
+        base_catalog, base_catalog_digest = self._bind_job_catalog(job, authorized, context)
+        job = context.store.load_job(operation_id)
         target = authorized.get("target") if isinstance(authorized.get("target"), Mapping) else authorized
         old_declarations = self._declarations(authorized, "old_declarations", "oldD")
         new_declarations = self._declarations(authorized, "new_declarations", "declarations")
@@ -1969,7 +2314,6 @@ class ProductionOnboardingAdapter:
             effect="catalog-candidate-write",
         )
         candidate, connection_id = self._write_candidate(job, credentials, authorized)
-        base_catalog_digest = sha256(self.catalog_path.read_bytes())
         context.store.update_job(
             operation_id,
             candidate_catalog=str(candidate),
@@ -1993,7 +2337,7 @@ class ProductionOnboardingAdapter:
             argv=["registration-source", "produce", "STAGED", "old"],
             effect="official-c2-producer",
         )
-        staged_off = self._produce_state(job=job, candidate=self.catalog_path, approval=old_approval, output=old_output, authorized=authorized, state="STAGED")
+        staged_off = self._produce_state(job=job, candidate=base_catalog, approval=old_approval, output=old_output, authorized=authorized, state="STAGED")
         context.result(stage=OnboardingStage.STAGING.value, result=staged_off)
         staged_off_path = staged_off.get("output_path")
         if not isinstance(staged_off_path, str) or not Path(staged_off_path).is_file():
@@ -2004,7 +2348,7 @@ class ProductionOnboardingAdapter:
             argv=["config", "import-plan-apply", "staged-off"],
             effect="normal-config-import-plan-apply",
         )
-        staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=self.catalog_path, mode=authorized["mode"], phase="staged-off", catalog_path=self.catalog_path, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan))
+        staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=base_catalog, mode=authorized["mode"], phase="staged-off", catalog_path=base_catalog, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan))
         context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=staged_applied if isinstance(staged_applied, Mapping) else {})
         if not isinstance(staged_applied, Mapping) or staged_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(staged_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(staged_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
@@ -2013,7 +2357,7 @@ class ProductionOnboardingAdapter:
             context.store.update_job(operation_id, formal_operation_id=staged_applied["formal_operation_id"])
         # 2. Publish the shadow catalog path via normal config planning; the
         # existing publisher changes only .env/Compose and recreates Guac.
-        if sha256(self.catalog_path.read_bytes()) != context.store.load_job(operation_id).get("catalog_base_sha256"):
+        if sha256(base_catalog.read_bytes()) != context.store.load_job(operation_id).get("catalog_base_sha256"):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.STAGING.value, "SOURCE_CHANGED")
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.STAGING.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
         context.intent(
@@ -2091,27 +2435,7 @@ class ProductionOnboardingAdapter:
             active_changes["active_formal_operation_id"] = active_applied["formal_operation_id"]
         context.store.update_job(operation_id, **active_changes)
         context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="active")
-        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
-        inspect = self._cli("inspect", operation_id, self._root_inspect_payload(context.store.load_job(operation_id), generation), context, OnboardingStage.VERIFYING_JAVA.value)
-        self._check_reply(inspect, operation_id, generation)
-        if self._response_status(inspect) not in {"APPLYING", "REGISTERING", "COMPLETED"} or not self._verify_java_active(context.store.load_job(operation_id)):
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
-        complete_payload = {"generation": generation, "connection_id": connection_id}
-        for key in ("source_version_marker", "vm_name"):
-            value = context.store.load_job(operation_id).get(key)
-            if value is not None:
-                complete_payload[key] = value
-        complete = self._cli("complete", operation_id, complete_payload, context, OnboardingStage.REGISTERED.value)
-        self._check_reply(complete, operation_id, generation)
-        if self._response_status(complete) not in {"REGISTERING", "COMPLETED", "PASS", "REGISTERED"}:
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.REGISTERED.value, "REGISTRATION_CONFLICT")
-        self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.REGISTERED.value, reason_code="NONE", context=context)
-        context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.ENDING_MAINTENANCE.value, reason_code="NONE", generation=generation, result_instance_id=self._response_value(complete, "result_instance_id"), host_phase="active")
-        ending = self._cli("end-maintenance", operation_id, {"generation": generation}, context, OnboardingStage.ENDING_MAINTENANCE.value)
-        self._check_reply(ending, operation_id, generation)
-        if self._response_status(ending) not in {"COMPLETED", "PASS", "REGISTERED"}:
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIG_EFFECT_UNKNOWN")
-        return AdapterResult("PASS", OnboardingStage.COMPLETED.value, "NONE", fields={"generation": generation, "result_instance_id": self._response_value(complete, "result_instance_id")}, clear_credentials=self._response_value(ending, "credentials_released") is True)
+        return self._finish_registration(context.store.load_job(operation_id), generation, context)
 
     def confirm(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: ExecutionContext) -> AdapterResult:
         # Confirm never replays up/stop/disable.  The config workflow must
@@ -2119,8 +2443,12 @@ class ProductionOnboardingAdapter:
         # tail/CAS when it can prove the exact target and generation.
         if self.config_workflow is None:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
-        if job.get("host_phase") in {"staged-off", "shadow-reload"}:
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        resume_job = dict(job)
+        if isinstance(job.get("confirm_resume_stage"), str):
+            resume_job["stage"] = job["confirm_resume_stage"]
+        resumed = self._resume_tail(resume_job, context)
+        if resumed is not None:
+            return resumed
         if job.get("stage") == OnboardingStage.ACTIVATING.value and not job.get("active_formal_operation_id"):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
         generation = job.get("generation")
@@ -2138,7 +2466,11 @@ class ProductionOnboardingAdapter:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
         context.intent(stage=OnboardingStage.NEEDS_ATTENTION.value, argv=["config", "confirm", "<original-operation>"], effect="confirm-only")
         formal_operation_id = str(job.get("active_formal_operation_id") or job.get("formal_operation_id") or job["operation_id"])
-        result = self.config_workflow.confirm(operation_id=formal_operation_id, generation=generation)
+        result = self.config_workflow.confirm(
+            operation_id=formal_operation_id,
+            generation=generation,
+            effect_proof=inspect,
+        )
         context.result(stage=OnboardingStage.NEEDS_ATTENTION.value, result=result if isinstance(result, Mapping) else {})
         if not isinstance(result, Mapping) or result.get("status") not in {"PASS", "COMMITTED", "REGISTERED"}:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
@@ -2343,7 +2675,26 @@ class OnboardingHostService:
                     code = getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN")
                     if code not in REASON_CODES:
                         code = "CONFIG_EFFECT_UNKNOWN"
-                    status = OnboardingStatus.FAILED.value if code == "ACTOR_NOT_AUTHORIZED" else OnboardingStatus.NEEDS_ATTENTION.value
+                    job = self.store.load_job(operation_id)
+                    effect_started = (
+                        type(job.get("generation")) is int
+                        or job.get("host_phase") in {"staged-off", "shadow-reload", "active"}
+                        or job.get("stage")
+                        in {
+                            OnboardingStage.APPLYING_CATALOG.value,
+                            OnboardingStage.VERIFYING_JAVA.value,
+                            OnboardingStage.ACTIVATING.value,
+                            OnboardingStage.REGISTERING.value,
+                            OnboardingStage.ENDING_MAINTENANCE.value,
+                        }
+                    )
+                    status = (
+                        OnboardingStatus.NEEDS_ATTENTION.value
+                        if code == "ACTOR_NOT_AUTHORIZED" and effect_started
+                        else OnboardingStatus.FAILED.value
+                        if code == "ACTOR_NOT_AUTHORIZED"
+                        else OnboardingStatus.NEEDS_ATTENTION.value
+                    )
                     self.store.update_job(operation_id, status=status, stage=OnboardingStage.FAILED.value if status == "FAILED" else OnboardingStage.NEEDS_ATTENTION.value, reason_code=code)
                     self.store.append_journal(operation_id, {"event": "WORKER_EXCEPTION", "status": status, "reason_code": code})
                 except ReleaseError:
@@ -2437,6 +2788,23 @@ class OnboardingHostService:
             job = self.store.load_job(operation_id)
             return {"version": PROTOCOL_VERSION, "ok": True, "action": "status", **_public_projection(job), "backend_reachable": True}
         job = self.store.load_job(operation_id)
+        resume_stage = job.get("stage")
+        resume_status = job.get("status")
+        if (
+            action == "confirm"
+            and job.get("status") == OnboardingStatus.FAILED.value
+            and job.get("reason_code") == "ACTOR_NOT_AUTHORIZED"
+            and (
+                type(job.get("generation")) is int
+                or job.get("host_phase") in {"staged-off", "shadow-reload", "active"}
+            )
+        ):
+            job = self.store.update_job(
+                operation_id,
+                status=OnboardingStatus.NEEDS_ATTENTION.value,
+                stage=OnboardingStage.NEEDS_ATTENTION.value,
+                reason_code="ACTOR_NOT_AUTHORIZED",
+            )
         if job.get("status") != OnboardingStatus.NEEDS_ATTENTION.value:
             return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm", "operation_id": operation_id, "status": job.get("status"), "stage": job.get("stage"), "reason_code": job.get("reason_code", "NONE"), "sequence": job.get("sequence", 0)}
         # Confirmation is deliberately synchronous only for the short durable
@@ -2444,7 +2812,15 @@ class OnboardingHostService:
         with self._condition:
             # Mark as queued only after the original job remains immutable and
             # the worker owns the continuation.  No effects are replayed here.
-            job = self.store.update_job(operation_id, status=OnboardingStatus.QUEUED.value, stage=OnboardingStage.ACCEPTED.value, reason_code="CONFIRMATION_REQUIRED", confirm_requested=True)
+            job = self.store.update_job(
+                operation_id,
+                status=OnboardingStatus.QUEUED.value,
+                stage=OnboardingStage.ACCEPTED.value,
+                reason_code="CONFIRMATION_REQUIRED",
+                confirm_requested=True,
+                confirm_resume_stage=resume_stage,
+                confirm_resume_status=resume_status,
+            )
             self.store.append_journal(operation_id, {"event": "CONFIRM_QUEUED", "status": "QUEUED", "stage": "ACCEPTED"})
             self._schedule(operation_id)
         return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm", "operation_id": operation_id, "status": job["status"], "stage": job["stage"], "reason_code": "NONE", "sequence": job["sequence"]}

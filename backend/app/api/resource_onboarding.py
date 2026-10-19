@@ -38,11 +38,23 @@ from app.workspaces.onboarding import (
     submit_credentials,
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient
+from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
 
 router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
 DBSession = Annotated[Session, Depends(get_db)]
 AdminUser = Annotated[User, Depends(require_admin)]
 SettingsDependency = Annotated[Settings, Depends(get_settings)]
+
+
+def get_onboarding_proxmox_provider() -> ProxmoxProvider:
+    from app.proxmox.provider import HttpProxmoxProvider
+
+    return HttpProxmoxProvider(get_settings())
+
+
+ProxmoxProviderDependency = Annotated[
+    ProxmoxProvider, Depends(get_onboarding_proxmox_provider)
+]
 
 
 def _reject_control_chars(value: str, *, field: str, allow_empty: bool = False) -> str:
@@ -360,9 +372,53 @@ def create_onboarding_operation(
     session: DBSession,
     admin: AdminUser,
     settings: SettingsDependency,
+    provider: ProxmoxProviderDependency,
 ) -> ResourceOnboardingOperationResponse:
     del request
     _ensure_feature(settings)
+    pve_selection_marker = payload.pve_selection_marker
+    if payload.mode == OnboardingMode.CREDENTIAL_UPDATE and pve_selection_marker is None:
+        existing = session.scalar(
+            select(ResourceOnboardingOperation)
+            .where(
+                ResourceOnboardingOperation.actor_user_id == admin.id,
+                ResourceOnboardingOperation.operation_key == str(payload.operation_key),
+            )
+            .with_for_update()
+        )
+        if existing is not None:
+            # Same public idempotency input reuses the server-frozen marker;
+            # a terminal HMAC replay must not perform fresh PVE I/O or change
+            # its metadata fingerprint because the VM status moved later.
+            pve_selection_marker = existing.pve_selection_marker
+        else:
+            # The browser does not carry a PVE marker for a credential
+            # correction. Read the current VM before create_operation takes
+            # its target lock; completion obtains a second fresh proof.
+            from app.db.models import WorkspaceInstance
+            from app.registration_source import selection_marker
+
+            instance = session.get(WorkspaceInstance, payload.instance_id)
+            if instance is None:
+                raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+            node = instance.proxmox_node
+            vm_id = instance.proxmox_vm_id
+            session.rollback()
+            try:
+                snapshot = provider.get_vm_status(node, vm_id)
+            except (ProxmoxProviderError, OSError, ValueError):
+                raise AppError("TARGET_CHANGED", "Selected resource changed", 409) from None
+            if (
+                snapshot.node != node
+                or snapshot.vm_id != vm_id
+                or not isinstance(snapshot.name, str)
+                or not snapshot.name
+                or not hasattr(snapshot.status, "value")
+            ):
+                raise AppError("TARGET_CHANGED", "Selected resource changed", 409)
+            pve_selection_marker = selection_marker(
+                snapshot.node, snapshot.vm_id, snapshot.name, snapshot.status.value
+            )
     operation = create_operation(
         session,
         actor_user_id=admin.id,
@@ -370,7 +426,7 @@ def create_onboarding_operation(
         mode=payload.mode,
         proxmox_node=payload.proxmox_node,
         proxmox_vm_id=payload.proxmox_vm_id,
-        pve_selection_marker=payload.pve_selection_marker,
+        pve_selection_marker=pve_selection_marker,
         pool_id=payload.pool_id,
         dedicated_environment_id=payload.dedicated_environment_id,
         compatibility_key=payload.compatibility_key,

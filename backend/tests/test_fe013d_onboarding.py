@@ -19,16 +19,28 @@ from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
+    EnvironmentType,
+    FileTransferRecord,
     GuacamoleMaintenanceFence,
+    GuacamoleRevokeOutbox,
     Hospital,
+    LocalCredential,
     ResourceOnboardingOperation,
     ResourceOnboardingStatus,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    WorkspaceLease,
+    WorkspaceLeaseSlot,
+    WorkspaceLeaseStatus,
     User,
     UserRole,
     UserStatus,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspacePool,
+    WorkspacePolicy,
+    TransferStatus,
+    utcnow,
 )
 from app.onboarding_contract import OnboardingMode
 from app.registration_source import RegistrationSource
@@ -47,6 +59,8 @@ from app.workspaces.onboarding import (
     submit_credentials,
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
+
+_TEST_SOURCE_DECLARATION: dict[str, object] | None = None
 
 
 class FakeRpc:
@@ -141,7 +155,19 @@ def test_framed_rpc_errors_and_protocol_drift_are_finite(
 
 
 @pytest.fixture
-def onboarding_db():
+def onboarding_db(monkeypatch):
+    global _TEST_SOURCE_DECLARATION
+    _TEST_SOURCE_DECLARATION = None
+
+    def synthetic_source():
+        declaration = _TEST_SOURCE_DECLARATION
+        return RegistrationSource(
+            state="ACTIVE",
+            marker="11111111-2222-4333-8444-555555555555",
+            declared=(declaration,) if declaration is not None else (),
+        )
+
+    monkeypatch.setattr("app.workspaces.registration.current_source", synthetic_source)
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -169,6 +195,7 @@ def onboarding_db():
         yield engine, user.id, pool.id
     Base.metadata.drop_all(engine)
     engine.dispose()
+    _TEST_SOURCE_DECLARATION = None
 
 
 def _create(
@@ -181,7 +208,7 @@ def _create(
     node="synthetic-node",
     vm_id=1234,
 ):
-    return create_operation(
+    operation = create_operation(
         session,
         actor_user_id=user_id,
         operation_key=key or uuid.uuid4(),
@@ -195,6 +222,15 @@ def _create(
         instance_id=None,
         retry_of=None,
     )
+    global _TEST_SOURCE_DECLARATION
+    _TEST_SOURCE_DECLARATION = {
+        "provider": "primary",
+        "proxmox_node": operation.proxmox_node,
+        "proxmox_vm_id": operation.proxmox_vm_id,
+        "connection_id": operation.connection_id,
+        "certificate_policy": "STRICT",
+    }
+    return operation
 
 
 def test_operation_reservation_and_atomic_registration(onboarding_db):
@@ -225,7 +261,7 @@ def test_operation_reservation_and_atomic_registration(onboarding_db):
                 generation=generation,
                 result={
                     "connection_id": "wrong-cid",
-                    "source_version_marker": str(uuid.uuid4()),
+                    "source_version_marker": "11111111-2222-4333-8444-555555555555",
                     "vm_name": "Synthetic VM",
                 },
             )
@@ -237,7 +273,7 @@ def test_operation_reservation_and_atomic_registration(onboarding_db):
             generation=generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Synthetic VM",
             },
         )
@@ -291,6 +327,129 @@ def test_pool_compatibility_is_derived_when_omitted(onboarding_db):
     with Session(engine) as session:
         operation = _create(session, user_id, pool_id, compatibility_key=None)
         assert operation.compatibility_key == "rdp-default"
+
+
+def test_credential_update_without_pve_marker_fails_closed_in_domain(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1238)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                "vm_name": "Correction marker VM",
+            },
+        )
+        end_maintenance(session, operation_id=operation.id, generation=fence.generation)
+        instance_id = operation.result_instance_id
+        with pytest.raises(AppError) as missing_marker:
+            create_operation(
+                session,
+                actor_user_id=user_id,
+                operation_key=uuid.uuid4(),
+                mode=OnboardingMode.CREDENTIAL_UPDATE,
+                proxmox_node=None,
+                proxmox_vm_id=None,
+                pve_selection_marker=None,
+                pool_id=None,
+                dedicated_environment_id=None,
+                compatibility_key=None,
+                instance_id=instance_id,
+                retry_of=None,
+            )
+        assert missing_marker.value.code == "TARGET_CHANGED"
+
+
+def test_complete_rechecks_current_assignment_before_registration(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1245)
+        operation.credentials_received = True
+        pool = session.get(WorkspacePool, pool_id)
+        assert pool is not None
+        pool.compatibility_key = "drifted-compatibility"
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        with pytest.raises(AppError) as drifted:
+            complete_registration(
+                session,
+                operation_id=operation.id,
+                generation=fence.generation,
+                result={
+                    "connection_id": operation.connection_id,
+                    "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                    "vm_name": "Drifted assignment VM",
+                },
+            )
+        assert drifted.value.code == "WORKSPACE_COMPATIBILITY_INVALID"
+
+
+def test_credential_update_persists_original_assignment_and_rejects_drift(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1246)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                "vm_name": "Update assignment VM",
+            },
+        )
+        end_maintenance(session, operation_id=operation.id, generation=fence.generation)
+        instance = session.get(WorkspaceInstance, operation.result_instance_id)
+        assert instance is not None
+        update = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=uuid.uuid4(),
+            mode=OnboardingMode.CREDENTIAL_UPDATE,
+            proxmox_node=None,
+            proxmox_vm_id=None,
+            pve_selection_marker="a" * 64,
+            pool_id=None,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=instance.id,
+            retry_of=None,
+        )
+        assert update.pool_id == pool_id
+        assert update.compatibility_key == "rdp-default"
+        second_pool = WorkspacePool(
+            id=uuid.uuid4(),
+            name="Drifted update pool",
+            compatibility_key="drifted-update",
+            enabled=True,
+        )
+        session.add(second_pool)
+        instance.pool_id = second_pool.id
+        instance.compatibility_key = second_pool.compatibility_key
+        update.credentials_received = True
+        session.commit()
+        update, fence = begin_maintenance(session, operation_id=update.id)
+        with pytest.raises(AppError) as drifted:
+            complete_registration(
+                session,
+                operation_id=update.id,
+                generation=fence.generation,
+                result={
+                    "connection_id": update.connection_id,
+                    "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                    "vm_name": "Update assignment VM",
+                },
+            )
+        assert drifted.value.code in {"TARGET_CHANGED", "WORKSPACE_COMPATIBILITY_INVALID"}
 
 
 def test_inspect_evidence_is_root_typed_and_never_defaults_to_true(onboarding_db):
@@ -398,7 +557,7 @@ def test_confirm_recovery_reaches_registering_then_closes_fence_atomically(onboa
             generation=generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Recovered VM",
             },
         )
@@ -426,7 +585,7 @@ def test_end_commit_accepts_later_completed_host_poll_idempotently(onboarding_db
             generation=fence.generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Poll VM",
             },
         )
@@ -450,6 +609,37 @@ def test_end_commit_accepts_later_completed_host_poll_idempotently(onboarding_db
         assert fence.phase == "IDLE"
 
 
+def test_confirm_lagging_root_ack_preserves_domain_progress(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1247)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        assert operation.status == ResourceOnboardingStatus.APPLYING
+
+        class LaggingConfirm:
+            def confirm(self, operation_id):
+                return {
+                    "operation_id": str(operation_id),
+                    "status": "QUEUED",
+                    "stage": "ACCEPTED",
+                    "reason_code": "NONE",
+                    "sequence": operation.last_host_sequence + 10,
+                    "credentials_received": True,
+                }
+
+        confirmed = confirm_operation(
+            session,
+            operation_id=operation.id,
+            rpc=LaggingConfirm(),
+        )
+        assert confirmed.status == ResourceOnboardingStatus.APPLYING
+        assert confirmed.stage.value == "PREPARING"
+        assert confirmed.last_host_sequence == 10
+        assert session.get(GuacamoleMaintenanceFence, "GLOBAL").generation == fence.generation
+
+
 def test_registered_witness_survives_ending_poll_until_atomic_end(onboarding_db):
     engine, user_id, pool_id = onboarding_db
     with Session(engine) as session:
@@ -463,7 +653,7 @@ def test_registered_witness_survives_ending_poll_until_atomic_end(onboarding_db)
             generation=fence.generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Ending poll VM",
             },
         )
@@ -500,7 +690,7 @@ def test_registered_root_failure_requires_confirmation_before_end(onboarding_db)
             generation=fence.generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Registered failure VM",
             },
         )
@@ -604,7 +794,7 @@ def test_terminal_credential_hmac_conflict_preserves_completed_state(onboarding_
             generation=fence.generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "HMAC conflict VM",
             },
         )
@@ -644,6 +834,51 @@ def test_terminal_credential_hmac_conflict_preserves_completed_state(onboarding_
         assert fence.holder_operation_id is None
 
 
+def test_terminal_credential_submit_unreachable_is503_but_state_stays_completed(
+    onboarding_db,
+):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1239)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                "vm_name": "Unreachable replay VM",
+            },
+        )
+        operation, fence = end_maintenance(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+        )
+
+        class UnavailableRpc:
+            def submit(self, _operation_id, _credentials):
+                raise OnboardingRpcError("HOST_UNAVAILABLE")
+
+        with pytest.raises(AppError) as unavailable:
+            submit_credentials(
+                session,
+                operation_id=operation.id,
+                credentials={"password": "different-secret"},
+                rpc=UnavailableRpc(),
+            )
+        assert unavailable.value.code == "HOST_UNAVAILABLE"
+        assert unavailable.value.status_code == 503
+        session.refresh(operation)
+        assert operation.status == ResourceOnboardingStatus.COMPLETED
+        assert operation.active_reservation is None
+        session.refresh(fence)
+        assert fence.phase == "IDLE"
+
+
 def test_completed_db_replay_accepts_valid_lagging_framed_root_ack(
     onboarding_db, tmp_path
 ):
@@ -659,7 +894,7 @@ def test_completed_db_replay_accepts_valid_lagging_framed_root_ack(
             generation=fence.generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid.uuid4()),
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
                 "vm_name": "Lagging ACK VM",
             },
         )
@@ -1095,6 +1330,281 @@ def test_maintenance_fence_blocks_new_activity_and_exact_reservation(onboarding_
         with pytest.raises(AppError) as conflict:
             _create(session, user_id, pool_id)
         assert conflict.value.code == "TARGET_RESERVATION_CONFLICT"
+
+
+def test_idle_fence_still_blocks_reserved_patch_and_raw_target(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1241)
+        with pytest.raises(AppError) as patch_blocked:
+            assert_new_activity_allowed(
+                session,
+                target_instance_id=operation.instance_id,
+                proxmox_node=operation.proxmox_node,
+                proxmox_vm_id=operation.proxmox_vm_id,
+                connection_id=operation.connection_id,
+            )
+        # CREATE reservations are keyed by VM/CID; an external PATCH with no
+        # instance_id still has the same target identity and must be blocked.
+        assert patch_blocked.value.code == "RESOURCE_ONBOARDING_IN_PROGRESS"
+        assert_new_activity_allowed(
+            session,
+            proxmox_node="different-node",
+            proxmox_vm_id=1242,
+            connection_id="different-cid",
+        )
+
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool_id=pool_id,
+            proxmox_node=operation.proxmox_node,
+            proxmox_vm_id=operation.proxmox_vm_id,
+            vm_name="Reserved patch target",
+            compatibility_key="rdp-default",
+            guacamole_connection_id=operation.connection_id,
+            status=WorkspaceInstanceStatus.MAINTENANCE,
+        )
+        session.add(instance)
+        session.commit()
+        from types import SimpleNamespace
+        from app.api.workspaces import WorkspaceInstancePatch, update_workspace_instance
+
+        with pytest.raises(AppError) as patch_blocked:
+            update_workspace_instance(
+                WorkspaceInstancePatch(vm_name="must-not-change"),
+                instance_id=instance.id,
+                request=SimpleNamespace(client=SimpleNamespace(host="testclient")),
+                session=session,
+                admin=session.get(User, user_id),
+            )
+        assert patch_blocked.value.code == "RESOURCE_ONBOARDING_IN_PROGRESS"
+        session.rollback()
+        assert session.get(WorkspaceInstance, instance.id).vm_name == "Reserved patch target"
+
+
+def test_forced_password_change_cannot_start_effect(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1243)
+        session.add(
+            LocalCredential(
+                user_id=user_id,
+                username="synthetic-admin",
+                password_hash="synthetic-unused-hash",
+                password_must_change=True,
+            )
+        )
+        operation.credentials_received = True
+        session.commit()
+        with pytest.raises(AppError) as denied:
+            begin_maintenance(session, operation_id=operation.id)
+        assert denied.value.code == "ACTOR_NOT_AUTHORIZED"
+
+
+@pytest.mark.parametrize("fact", ("slot", "transfer", "revoke"))
+def test_maintenance_blocks_residual_slot_transfer_and_revoke(onboarding_db, fact):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=session.scalar(select(Hospital.id)),
+            name=f"Residual fact {fact}",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool_id=pool_id,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool_id=pool_id,
+            proxmox_node=f"residual-{fact}",
+            proxmox_vm_id=12_500 + (0 if fact == "slot" else 1),
+            vm_name=f"Residual {fact}",
+            compatibility_key="rdp-default",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            guacamole_connection_id=f"residual-{fact}-cid",
+        )
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=user_id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=utcnow(),
+            expected_end_at=utcnow(),
+            released_at=utcnow(),
+        )
+        session.add_all([environment, instance, lease])
+        session.flush()
+        if fact == "slot":
+            session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        elif fact == "transfer":
+            session.add(
+                FileTransferRecord(
+                    transfer_id=str(uuid.uuid4()),
+                    lease_id=lease.id,
+                    operator_id=user_id,
+                    direction="UPLOAD",
+                    extension="txt",
+                    file_name_digest="a" * 64,
+                    reason_code="NONE",
+                    status=TransferStatus.STARTED,
+                )
+            )
+        else:
+            session.add(
+                GuacamoleRevokeOutbox(
+                    lease_id=lease.id,
+                    launch_reference=f"residual-{fact}",
+                    reason="LEASE_RELEASED",
+                    status="RETRYABLE",
+                    required_for_release=True,
+                    release_generation=1,
+                )
+            )
+        session.commit()
+        operation = _create(session, user_id, pool_id, vm_id=12_600)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        assert operation.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
+        assert fence.phase == "IDLE"
+
+
+def test_terminal_historical_required_revoke_does_not_block_new_maintenance(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=session.scalar(select(Hospital.id)),
+            name="Historical revoke environment",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool_id=pool_id,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool_id=pool_id,
+            proxmox_node="historical-revoke-node",
+            proxmox_vm_id=12_701,
+            vm_name="Historical revoke VM",
+            compatibility_key="rdp-default",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            guacamole_connection_id="historical-revoke-cid",
+        )
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=user_id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=utcnow(),
+            expected_end_at=utcnow(),
+            released_at=utcnow(),
+            release_generation=2,
+        )
+        session.add_all([environment, instance, lease])
+        session.flush()
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference="historical-revoke-terminal",
+                reason="LEASE_RELEASED",
+                status="SUCCEEDED",
+                required_for_release=True,
+                release_generation=1,
+            )
+        )
+        session.commit()
+        operation = _create(session, user_id, pool_id, vm_id=12_702)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        assert operation.status == ResourceOnboardingStatus.APPLYING
+        assert fence.holder_operation_id == operation.id
+
+
+def test_unknown_activity_enum_fails_closed_as_waiting_not_lookup_error(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=session.scalar(select(Hospital.id)),
+            name="Unknown activity environment",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool_id=pool_id,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool_id=pool_id,
+            proxmox_node="unknown-activity-node",
+            proxmox_vm_id=12_703,
+            vm_name="Unknown activity VM",
+            compatibility_key="rdp-default",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            guacamole_connection_id="unknown-activity-cid",
+        )
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=user_id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=utcnow(),
+            expected_end_at=utcnow(),
+            released_at=utcnow(),
+        )
+        session.add_all([environment, instance, lease])
+        session.commit()
+        # SQLite's generated Enum CHECK is disabled only for this malformed
+        # import simulation.  Production MySQL importer/legacy rows can carry
+        # an unknown value; the domain must return a bounded wait state.
+        session.connection().exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+        session.connection().exec_driver_sql(
+            "UPDATE workspace_leases SET status='IMPORTED_UNKNOWN' WHERE id=?",
+            (lease.id.bytes,),
+        )
+        session.commit()
+        operation = _create(session, user_id, pool_id, vm_id=12_704)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        assert operation.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
+        assert operation.reason_code == "WAITING_FOR_IDLE"
+        assert fence.phase == "IDLE"
+
+
+def test_revoked_actor_can_only_finish_registered_effect(onboarding_db):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1244)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": "11111111-2222-4333-8444-555555555555",
+                "vm_name": "Revoked actor VM",
+            },
+        )
+        actor = session.get(User, user_id)
+        assert actor is not None
+        actor.role = UserRole.OPERATOR
+        session.commit()
+        completed, fence = end_maintenance(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+        )
+        assert completed.status == ResourceOnboardingStatus.COMPLETED
+        assert fence.phase == "IDLE"
 
 
 def test_host_sequence_is_monotonic_and_replay_safe(onboarding_db):

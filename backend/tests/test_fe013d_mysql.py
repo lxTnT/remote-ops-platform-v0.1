@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -30,6 +31,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 TOOLS_ROOT = Path(__file__).resolve().parents[2] / "tools"
@@ -63,7 +65,10 @@ from app.db.models import (
     utcnow,
 )
 from app.onboarding_contract import OnboardingMode
+from app.proxmox.provider import ProxmoxStatus, ProxmoxVmSnapshot
 from app.proxmox.schema_contract import require_backend_control_schema
+from app.registration_source import RegistrationSource, selection_marker
+from app.api.workspaces import WorkspaceInstanceCreate, create_workspace_instance
 from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     begin_maintenance,
@@ -72,6 +77,7 @@ from app.workspaces.onboarding import (
     end_maintenance,
     inspect_operation,
 )
+from app.workspaces.registration import register_workspace_instance_in_transaction
 from app.workspaces.service import acquire_lease
 from runtime_release.schema_native import NativeSchemaTransition
 from runtime_release.schema_versions import BACKEND_0025, BACKEND_0026
@@ -887,8 +893,300 @@ def test_mysql_maintenance_held_rejects_legacy_acquire_and_patch_without_new_fac
         assert held.generation == generation
 
 
-def test_mysql_registration_result_audit_and_completion_are_atomic_and_reinspectable(
+def test_mysql_raw_registration_reads_pve_before_fence_and_one_commits(
+    mysql_factory: sessionmaker[Session], monkeypatch,
+) -> None:
+    """Both raw requests finish external validation before one DB winner commits."""
+
+    seed = _seed(mysql_factory)
+    node = f"fe013d-raw-race-{uuid4().hex[:10]}"
+    vm_id = 62_001 + int(uuid4().hex[:5], 16)
+    connection_id = f"raw-race-cid-{uuid4().hex[:10]}"
+    source_marker = str(uuid4())
+    vm_name = "FE013D raw race VM"
+    marker = selection_marker(node, vm_id, vm_name, ProxmoxStatus.STOPPED.value)
+    source = RegistrationSource(
+        state="ACTIVE",
+        marker=source_marker,
+        declared=(
+            {
+                "provider": "primary",
+                "proxmox_node": node,
+                "proxmox_vm_id": vm_id,
+                "connection_id": connection_id,
+                "certificate_policy": "STRICT",
+            },
+        ),
+    )
+    monkeypatch.setattr("app.workspaces.registration.current_source", lambda: source)
+    discovery_gate = threading.Barrier(2, timeout=15)
+
+    class BarrierProvider:
+        def discover_vms(self):
+            discovery_gate.wait()
+            return (
+                ProxmoxVmSnapshot(
+                    node=node,
+                    vm_id=vm_id,
+                    name=vm_name,
+                    status=ProxmoxStatus.STOPPED,
+                    uptime_seconds=None,
+                    cpu_usage=None,
+                    memory_used_bytes=None,
+                    memory_max_bytes=None,
+                    collected_at=utcnow(),
+                ),
+            )
+
+    payload = WorkspaceInstanceCreate(
+        pool_id=seed.pool_id,
+        proxmox_node=node,
+        proxmox_vm_id=vm_id,
+        compatibility_key="synthetic-compatibility",
+        guacamole_connection_id=connection_id,
+        pve_selection_marker=marker,
+        rdp_source_version_marker=source_marker,
+    )
+
+    def invoke():
+        with mysql_factory() as session:
+            admin = session.get(User, seed.user_id)
+            assert admin is not None
+            try:
+                instance = create_workspace_instance(
+                    payload,
+                    request=SimpleNamespace(client=SimpleNamespace(host="testclient")),
+                    session=session,
+                    admin=admin,
+                    provider=BarrierProvider(),
+                )
+                return "OK", instance.id
+            except AppError as exc:
+                session.rollback()
+                return exc.code, None
+
+    results = _bounded_parallel([invoke, invoke])
+    assert sum(item[0] == "OK" for item in results) == 1
+    assert sum(item[0] == "WORKSPACE_INSTANCE_CONFLICT" for item in results) == 1
+    with mysql_factory() as session:
+        instances = session.scalars(
+            select(WorkspaceInstance).where(
+                WorkspaceInstance.proxmox_node == node,
+                WorkspaceInstance.proxmox_vm_id == vm_id,
+            )
+        ).all()
+        assert len(instances) == 1
+        assert (
+            session.scalar(
+                select(AuditLog.id).where(
+                    AuditLog.object_type == "WORKSPACE_INSTANCE",
+                    AuditLog.object_id == instances[0].id,
+                    AuditLog.action == "WORKSPACE_INSTANCE_CREATED",
+                )
+            )
+            is not None
+        )
+
+
+def test_mysql_prevalidated_registration_unique_flush_rolls_back_loser(
     mysql_factory: sessionmaker[Session],
+) -> None:
+    """A real second flush maps the target unique race without an audit orphan."""
+
+    seed = _seed(mysql_factory)
+    node = f"fe013d-flush-race-{uuid4().hex[:10]}"
+    vm_id = 63_001 + int(uuid4().hex[:5], 16)
+    connection_id = f"flush-race-cid-{uuid4().hex[:10]}"
+    source_marker = str(uuid4())
+    external_gate = threading.Barrier(2, timeout=15)
+    first_committed = threading.Event()
+
+    def insert_prevalidated(first: bool):
+        # Both callers have completed the same read-only source/PVE checks;
+        # this gate is the boundary before the final registration transaction.
+        external_gate.wait()
+        with mysql_factory() as session:
+            try:
+                if not first:
+                    assert first_committed.wait(15)
+                register_workspace_instance_in_transaction(
+                    session,
+                    actor_user_id=seed.user_id,
+                    proxmox_node=node,
+                    proxmox_vm_id=vm_id,
+                    vm_name="FE013D flush race VM",
+                    pool_id=seed.pool_id,
+                    dedicated_environment_id=None,
+                    compatibility_key="synthetic-compatibility",
+                    vm_ip=None,
+                    connection_id=connection_id,
+                    registration_source_marker=source_marker,
+                    audit_action="WORKSPACE_INSTANCE_CREATED",
+                )
+                session.commit()
+                if first:
+                    first_committed.set()
+                return "OK"
+            except IntegrityError:
+                session.rollback()
+                return "WORKSPACE_INSTANCE_CONFLICT"
+
+    results = _bounded_parallel(
+        [lambda: insert_prevalidated(True), lambda: insert_prevalidated(False)]
+    )
+    assert results == ["OK", "WORKSPACE_INSTANCE_CONFLICT"] or results == [
+        "WORKSPACE_INSTANCE_CONFLICT",
+        "OK",
+    ]
+    with mysql_factory() as session:
+        instances = session.scalars(
+            select(WorkspaceInstance).where(
+                WorkspaceInstance.proxmox_node == node,
+                WorkspaceInstance.proxmox_vm_id == vm_id,
+            )
+        ).all()
+        assert len(instances) == 1
+        assert (
+            session.scalar(
+                select(AuditLog.id).where(
+                    AuditLog.object_type == "WORKSPACE_INSTANCE",
+                    AuditLog.object_id == instances[0].id,
+                    AuditLog.action == "WORKSPACE_INSTANCE_CREATED",
+                )
+            )
+            is not None
+        )
+
+
+def test_mysql_idle_reservation_blocks_raw_registration_and_patch(
+    mysql_factory: sessionmaker[Session], monkeypatch,
+) -> None:
+    seed = _seed(mysql_factory)
+    node = f"fe013d-idle-reserved-{uuid4().hex[:10]}"
+    vm_id = 64_001 + int(uuid4().hex[:5], 16)
+    connection_id = f"idle-reserved-cid-{uuid4().hex[:10]}"
+    source_marker = str(uuid4())
+    vm_name = "FE013D idle reservation VM"
+    marker = selection_marker(node, vm_id, vm_name, ProxmoxStatus.STOPPED.value)
+    declaration = {
+        "provider": "primary",
+        "proxmox_node": node,
+        "proxmox_vm_id": vm_id,
+        "connection_id": connection_id,
+        "certificate_policy": "STRICT",
+    }
+    source = RegistrationSource(
+        state="ACTIVE", marker=source_marker, declared=(declaration,)
+    )
+    monkeypatch.setattr("app.workspaces.registration.current_source", lambda: source)
+
+    class Provider:
+        def discover_vms(self):
+            return (
+                ProxmoxVmSnapshot(
+                    node=node,
+                    vm_id=vm_id,
+                    name=vm_name,
+                    status=ProxmoxStatus.STOPPED,
+                    uptime_seconds=None,
+                    cpu_usage=None,
+                    memory_used_bytes=None,
+                    memory_max_bytes=None,
+                    collected_at=utcnow(),
+                ),
+            )
+
+    operation = _create_operation(mysql_factory, seed, node=node, vm_id=vm_id)
+    # CREATE reserves a server-owned CID.  Align the approved declaration with
+    # that exact identity to prove the idle-fence reservation check runs after
+    # external validation but before any row is inserted.
+    declaration["connection_id"] = operation.connection_id
+    payload = WorkspaceInstanceCreate(
+        pool_id=seed.pool_id,
+        proxmox_node=node,
+        proxmox_vm_id=vm_id,
+        compatibility_key="synthetic-compatibility",
+        guacamole_connection_id=operation.connection_id,
+        pve_selection_marker=marker,
+        rdp_source_version_marker=source_marker,
+    )
+    with mysql_factory() as session:
+        with pytest.raises(AppError) as raw_blocked:
+            create_workspace_instance(
+                payload,
+                request=SimpleNamespace(client=SimpleNamespace(host="testclient")),
+                session=session,
+                admin=session.get(User, seed.user_id),
+                provider=Provider(),
+            )
+        assert raw_blocked.value.code == "RESOURCE_ONBOARDING_IN_PROGRESS"
+        session.rollback()
+        assert session.scalar(
+            select(WorkspaceInstance.id).where(
+                WorkspaceInstance.proxmox_node == node,
+                WorkspaceInstance.proxmox_vm_id == vm_id,
+            )
+        ) is None
+
+    patch_node = f"fe013d-idle-patch-{uuid4().hex[:10]}"
+    patch_vm_id = vm_id + 1
+    patch_instance_id = uuid4()
+    with mysql_factory() as session:
+        instance = WorkspaceInstance(
+            id=patch_instance_id,
+            pool_id=seed.pool_id,
+            proxmox_node=patch_node,
+            proxmox_vm_id=patch_vm_id,
+            vm_name="FE013D patch target",
+            compatibility_key="synthetic-compatibility",
+            guacamole_connection_id=f"patch-cid-{uuid4().hex[:10]}",
+            status=WorkspaceInstanceStatus.MAINTENANCE,
+        )
+        session.add(instance)
+        session.flush()
+        session.add(
+            ResourceOnboardingOperation(
+                actor_user_id=seed.user_id,
+                operation_key=str(uuid4()),
+                mode="CREATE",
+                proxmox_node=patch_node,
+                proxmox_vm_id=patch_vm_id,
+                pve_selection_marker=_MARKER,
+                source_version_marker=source_marker,
+                pool_id=seed.pool_id,
+                dedicated_environment_id=None,
+                compatibility_key="synthetic-compatibility",
+                instance_id=None,
+                active_reservation=True,
+                connection_id=instance.guacamole_connection_id,
+                metadata_fingerprint="b" * 64,
+                status="AWAITING_INPUT",
+                stage="AWAITING_INPUT",
+                reason_code="INPUT_REQUIRED",
+            )
+        )
+        session.commit()
+
+    from app.api.workspaces import WorkspaceInstancePatch, update_workspace_instance
+
+    with mysql_factory() as session:
+        admin = session.get(User, seed.user_id)
+        with pytest.raises(AppError) as patch_blocked:
+            update_workspace_instance(
+                WorkspaceInstancePatch(vm_name="must-not-change"),
+                instance_id=patch_instance_id,
+                request=SimpleNamespace(client=SimpleNamespace(host="testclient")),
+                session=session,
+                admin=admin,
+            )
+        assert patch_blocked.value.code == "RESOURCE_ONBOARDING_IN_PROGRESS"
+        session.rollback()
+        target = session.get(WorkspaceInstance, patch_instance_id)
+        assert target is not None and target.vm_name == "FE013D patch target"
+
+
+def test_mysql_registration_result_audit_and_completion_are_atomic_and_reinspectable(
+    mysql_factory: sessionmaker[Session], monkeypatch,
 ) -> None:
     seed = _seed(mysql_factory)
     operation = _create_operation(mysql_factory, seed, vm_id=50_001)
@@ -898,13 +1196,32 @@ def test_mysql_registration_result_audit_and_completion_are_atomic_and_reinspect
         registered, fence = begin_maintenance(session, operation_id=operation.id)
         generation = fence.generation
         assert registered.status == ResourceOnboardingStatus.APPLYING
+        import app.workspaces.registration as registration_domain
+
+        monkeypatch.setattr(
+            registration_domain,
+            "current_source",
+            lambda: RegistrationSource(
+                state="ACTIVE",
+                marker=_SOURCE25_MARKER,
+                declared=(
+                    {
+                        "provider": "primary",
+                        "proxmox_node": operation.proxmox_node,
+                        "proxmox_vm_id": operation.proxmox_vm_id,
+                        "connection_id": operation.connection_id,
+                        "certificate_policy": "STRICT",
+                    },
+                ),
+            ),
+        )
         complete_registration(
             session,
             operation_id=operation.id,
             generation=generation,
             result={
                 "connection_id": operation.connection_id,
-                "source_version_marker": str(uuid4()),
+                "source_version_marker": _SOURCE25_MARKER,
                 "vm_name": "FE013D synthetic VM",
             },
         )

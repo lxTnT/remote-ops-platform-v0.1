@@ -49,6 +49,25 @@ class OperationError(ReleaseError):
     pass
 
 
+def _child_starttime(pid: int) -> str | None:
+    if os.name != "posix":
+        return None
+    try:
+        tail = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        return tail[19] if len(tail) > 19 else None
+    except (OSError, UnicodeError, ValueError, IndexError):
+        return None
+
+
+def _boot_id() -> str | None:
+    if os.name != "posix":
+        return None
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+
+
 _HEALTH_FIELDS = ('Interval', 'Timeout', 'StartPeriod', 'StartInterval', 'Retries')
 
 
@@ -755,6 +774,7 @@ class SubprocessActionAdapter:
     """Production adapter with fixed argv and no inherited operator PATH."""
 
     child_acquires_control_lock = True
+    requires_service_receipt = True
 
     def __init__(
         self,
@@ -766,6 +786,8 @@ class SubprocessActionAdapter:
         host_path: Sequence[str] | None = None,
         scoped_on_observer: Callable[[Any], ControlObservation | None] | None = None,
         host_runtime_descriptor: Path | None = None,
+        service_runner: Callable[..., Any] | None = None,
+        runner: Callable[..., Any] | None = None,
     ):
         self.root = Path(root).resolve()
         self.project = project
@@ -773,6 +795,9 @@ class SubprocessActionAdapter:
         self.docker = docker
         self.scoped_on_observer = scoped_on_observer
         self.host_runtime_descriptor = host_runtime_descriptor
+        if service_runner is not None and runner is not None:
+            raise ValueError("service_runner and runner are mutually exclusive")
+        self.service_runner = service_runner or runner
         self.host_path = tuple(
             host_path
             or (
@@ -785,6 +810,178 @@ class SubprocessActionAdapter:
             )
         )
         self.last_argv: list[str] = []
+        self.last_service_receipt: dict[str, Any] | None = None
+        self.service_intent_hook: Callable[[Mapping[str, Any]], Any] | None = None
+
+    def _run_service_action(self, argv: Sequence[str]) -> Any:
+        """Run one fixed Compose action behind a durable release gate.
+
+        The child starts as a tiny shell gate, which gives the host a stable
+        PID/starttime/boot identity before the gate releases ``exec`` of the
+        immutable Compose argv.  Tests may inject ``service_runner``; the
+        runner must call the supplied intent callback before it performs its
+        external action and return a CompletedProcess-like value.
+        """
+
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": self._env(),
+            "text": False,
+        }
+        self.last_service_receipt = None
+        call_id = str(uuid.uuid4())
+        target_argv = tuple(str(item) for item in argv)
+        intent_committed = False
+        identity_metadata: dict[str, Any] = {}
+
+        def commit_intent(identity: Mapping[str, Any]) -> None:
+            nonlocal intent_committed
+            if intent_committed:
+                raise OperationError("SERVICE_INTENT_DUPLICATE")
+            intent = dict(identity)
+            intent.update(
+                {
+                    "call_id": call_id,
+                    "argv": list(target_argv),
+                    "started_monotonic_ns": intent.get("started_monotonic_ns", time.monotonic_ns()),
+                }
+            )
+            if (
+                type(intent.get("pid")) is not int
+                or intent["pid"] <= 0
+                or not isinstance(intent.get("pid_starttime"), str)
+                or not intent["pid_starttime"]
+                or not isinstance(intent.get("boot_id"), str)
+                or not intent["boot_id"]
+            ):
+                raise OperationError("SERVICE_INTENT_IDENTITY_UNKNOWN")
+            hook = self.service_intent_hook
+            if not callable(hook):
+                raise OperationError("SERVICE_INTENT_REQUIRED")
+            hook(intent)
+            identity_metadata.update(intent)
+            intent_committed = True
+
+        def receipt_from(completed: Any, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            values = {**identity_metadata, **dict(metadata or {})}
+            stdout = getattr(completed, "stdout", b"") or b""
+            stderr = getattr(completed, "stderr", b"") or b""
+            if isinstance(stdout, str):
+                stdout = stdout.encode()
+            if isinstance(stderr, str):
+                stderr = stderr.encode()
+            return {
+                "call_id": call_id,
+                "argv": list(target_argv),
+                "pid": values.get("pid"),
+                "pid_starttime": values.get("pid_starttime"),
+                "boot_id": values.get("boot_id"),
+                "exit": getattr(completed, "returncode", None),
+                "timeout": values.get("timeout") is True,
+                "status": "PASS" if getattr(completed, "returncode", None) == 0 else "UNKNOWN",
+                "started_monotonic_ns": values.get("started_monotonic_ns"),
+                "completed_monotonic_ns": values.get("completed_monotonic_ns", time.monotonic_ns()),
+                "stdout": bytes(stdout),
+                "stderr": bytes(stderr),
+            }
+
+        injected_runner = self.service_runner
+        if injected_runner is not None:
+            try:
+                if self.service_intent_hook is None:
+                    # Direct adapter tests may inject a bounded CompletedProcess
+                    # seam. The production OperationEngine always installs the
+                    # durable intent hook before reaching this branch.
+                    result = injected_runner(
+                        target_argv,
+                        check=False,
+                        **kwargs,
+                    )
+                else:
+                    result = injected_runner(
+                        target_argv,
+                        intent_callback=commit_intent,
+                        check=False,
+                        **kwargs,
+                    )
+                metadata: Mapping[str, Any] | None = None
+                completed = result
+                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], Mapping):
+                    completed, metadata = result
+                if self.service_intent_hook is not None and not intent_committed:
+                    raise OperationError("SERVICE_INTENT_REQUIRED")
+                self.last_service_receipt = receipt_from(completed, metadata)
+                return completed
+            except (OSError, OperationError, TypeError, ValueError):
+                return subprocess.CompletedProcess(target_argv, None, b"", b"")
+
+        if os.name != "posix":
+            return subprocess.CompletedProcess(target_argv, None, b"", b"")
+
+        read_fd, release_fd = os.pipe()
+        gate_command = f'IFS= read -r _ <&{read_fd} && exec "$@"'
+        gate_argv = ["/bin/sh", "-c", gate_command, "remoteops-service-gate", *target_argv]
+        process = None
+        try:
+            process = subprocess.Popen(
+                gate_argv,
+                **kwargs,
+                close_fds=True,
+                pass_fds=(read_fd,),
+            )
+            os.close(read_fd)
+            read_fd = -1
+            pid = int(process.pid)
+            commit_intent(
+                {
+                    "pid": pid,
+                    "pid_starttime": _child_starttime(pid),
+                    "boot_id": _boot_id(),
+                }
+            )
+            os.write(release_fd, b"release\n")
+            os.close(release_fd)
+            release_fd = -1
+            try:
+                stdout, stderr = process.communicate(timeout=240)
+                completed = subprocess.CompletedProcess(target_argv, process.returncode, stdout or b"", stderr or b"")
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+                completed = subprocess.CompletedProcess(target_argv, None, stdout or b"", stderr or b"")
+                self.last_service_receipt = receipt_from(
+                    completed,
+                    {
+                        "pid": pid,
+                        "pid_starttime": identity_metadata.get("pid_starttime"),
+                        "boot_id": identity_metadata.get("boot_id"),
+                        "started_monotonic_ns": identity_metadata.get("started_monotonic_ns"),
+                        "timeout": True,
+                    },
+                )
+                return completed
+            self.last_service_receipt = receipt_from(
+                completed,
+                {
+                    "pid": pid,
+                    "pid_starttime": identity_metadata.get("pid_starttime"),
+                    "boot_id": identity_metadata.get("boot_id"),
+                    "started_monotonic_ns": identity_metadata.get("started_monotonic_ns"),
+                },
+            )
+            return completed
+        except (OSError, OperationError, ValueError):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+            return subprocess.CompletedProcess(target_argv, None, b"", b"")
+        finally:
+            if read_fd >= 0:
+                os.close(read_fd)
+            if release_fd >= 0:
+                os.close(release_fd)
 
     def _env(self) -> dict[str, str]:
         return {
@@ -1074,21 +1271,34 @@ class SubprocessActionAdapter:
         ]
         self.last_argv = argv
         try:
-            completed = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self._env(),
-                check=False,
-                text=True,
-            )
+            completed = self._run_service_action(argv)
         except OSError:
             return ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
+        receipt = self.last_service_receipt
+        fields = {}
+        if isinstance(receipt, Mapping):
+            fields = {
+                "service_call_id": receipt.get("call_id"),
+                "service_pid": receipt.get("pid"),
+                "service_pid_starttime": receipt.get("pid_starttime"),
+                "service_boot_id": receipt.get("boot_id"),
+                "service_exit": receipt.get("exit"),
+                "service_timeout": receipt.get("timeout") is True,
+                "service_status": receipt.get("status"),
+                "service_started_monotonic_ns": receipt.get("started_monotonic_ns"),
+                "service_completed_monotonic_ns": receipt.get("completed_monotonic_ns"),
+                "service_argv_sha256": sha256(canonical_bytes(receipt.get("argv", [])))
+                if isinstance(receipt.get("argv"), list)
+                else None,
+                "service_stdout_length": len(receipt.get("stdout", b"")),
+                "service_stderr_length": len(receipt.get("stderr", b"")),
+                "service_stdout_sha256": sha256(receipt.get("stdout", b"")),
+                "service_stderr_sha256": sha256(receipt.get("stderr", b"")),
+            }
         return (
-            ActionOutcome("PASS", "SERVICES_APPLIED")
+            ActionOutcome("PASS", "SERVICES_APPLIED", fields=fields)
             if completed.returncode == 0
-            else ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
+            else ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN", fields=fields)
         )
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> list[str]:
@@ -1933,6 +2143,28 @@ class OperationEngine:
             self._publish_revision(context, allow_retry=True)
             return self._result(context)
 
+    def adopt_config_effect_evidence(
+        self, operation_id: str, evidence: Mapping[str, Any]
+    ) -> OperationResult:
+        """Persist root-owned proof before the confirm-only CAS tail."""
+
+        required = ("caller_ended", "roles_verified", "current_verified", "effects_verified")
+        if any(evidence.get(key) is not True for key in required):
+            _raise("CONFIRMATION_REQUIRED")
+        with self._operation_lock() as high:
+            high.assert_valid()
+            context = self._read_journal(self._journal_path(operation_id))
+            if (
+                context.get("operation_id") != operation_id
+                or context.get("kind") != "config"
+                or context.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING"}
+            ):
+                _raise("CONFIRMATION_REQUIRED")
+            context["external_effects_confirmed"] = True
+            context["effect_evidence"] = {key: True for key in required}
+            self._write_journal(context)
+            return self._result(context)
+
     def status(self) -> dict[str, Any]:
         journal = self._latest_journal()
         observed = self._with_admission(_observe(self.adapter.observe()))
@@ -2169,13 +2401,11 @@ class OperationEngine:
             if not targets:
                 continue
             with high.control(self.control_lock_path):
-                result = _outcome(
-                    self.adapter.up(
-                        targets,
-                        root=Path(plan.version_root),
-                        project=plan.project,
-                        **({"force_recreate": True} if force else {}),
-                    )
+                result = self._service_up(
+                    context,
+                    plan,
+                    targets,
+                    force_recreate=force,
                 )
             if result.status not in {"PASS", "SUCCESS", "OK"}:
                 return self._record_outcome(
@@ -2281,13 +2511,7 @@ class OperationEngine:
         services = self._services_for_state(plan.services, admission_before)
         if services:
             with high.control(self.control_lock_path):
-                result = _outcome(
-                    self.adapter.up(
-                        services,
-                        root=Path(plan.version_root),
-                        project=plan.project,
-                    )
-                )
+                result = self._service_up(context, plan, services)
             if result.status not in {"PASS", "SUCCESS", "OK"}:
                 return self._record_outcome(
                     context,
@@ -2491,6 +2715,102 @@ class OperationEngine:
             context["phase"] = "FINALIZATION_PENDING"
             self._write_journal(context)
 
+    def _service_up(
+        self,
+        context: dict[str, Any],
+        plan: OperationPlan,
+        services: Sequence[str],
+        *,
+        force_recreate: bool = False,
+    ) -> ActionOutcome:
+        """Run one Compose up with a durable intent/receipt callback."""
+
+        adapter = self.adapter
+        receipt_adapter = getattr(adapter, "service_receipt_adapter", adapter)
+        hook = getattr(receipt_adapter, "service_intent_hook", None)
+        required = bool(getattr(adapter, "requires_service_receipt", False)) or isinstance(
+            receipt_adapter, SubprocessActionAdapter
+        )
+        if required:
+            context["service_action_evidence_required"] = True
+            self._write_journal(context)
+            receipt_adapter.service_intent_hook = lambda intent: self._persist_service_intent(
+                context, plan, intent
+            )
+        try:
+            result = _outcome(
+                adapter.up(
+                    services,
+                    root=Path(plan.version_root),
+                    project=plan.project,
+                    **({"force_recreate": True} if force_recreate else {}),
+                )
+            )
+        finally:
+            if required:
+                receipt_adapter.service_intent_hook = hook
+        self._persist_service_receipt(context, adapter=receipt_adapter)
+        return result
+
+    def _persist_service_intent(
+        self,
+        context: dict[str, Any],
+        plan: OperationPlan,
+        intent: Mapping[str, Any],
+    ) -> None:
+        self._assert_operation_lock()
+        if intent.get("call_id") in {
+            item.get("call_id")
+            for item in context.get("service_action_intents", [])
+            if isinstance(item, Mapping)
+        }:
+            _raise("SERVICE_INTENT_DUPLICATE")
+        argv = intent.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or any(not isinstance(item, str) or not item for item in argv)
+            or intent.get("pid") is None
+            or intent.get("pid_starttime") is None
+            or intent.get("boot_id") is None
+        ):
+            _raise("SERVICE_INTENT_INVALID")
+        entry = {
+            "call_id": str(intent.get("call_id")),
+            "operation_id": str(context["operation_id"]),
+            "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+            "argv": list(argv),
+            "pid": intent.get("pid"),
+            "pid_starttime": intent.get("pid_starttime"),
+            "boot_id": intent.get("boot_id"),
+            "started_monotonic_ns": intent.get("started_monotonic_ns"),
+        }
+        try:
+            uuid.UUID(entry["call_id"])
+        except (ValueError, TypeError):
+            _raise("SERVICE_INTENT_INVALID")
+        context.setdefault("service_action_intents", []).append(entry)
+        self._write_journal(context)
+
+    @staticmethod
+    def _service_process_ended(receipt: Mapping[str, Any]) -> bool:
+        if receipt.get("timeout") is True or receipt.get("exit") is None:
+            return False
+        if type(receipt.get("completed_monotonic_ns")) is not int:
+            return False
+        pid = receipt.get("pid")
+        starttime = receipt.get("pid_starttime")
+        boot_id = receipt.get("boot_id")
+        if type(pid) is not int or pid <= 0 or not isinstance(starttime, str) or not starttime:
+            return False
+        if os.name != "posix":
+            return True
+        current_boot = _boot_id()
+        if not isinstance(boot_id, str) or not boot_id or current_boot != boot_id:
+            return False
+        current_start = _child_starttime(pid)
+        return current_start is None or current_start != starttime
+
     def _control_call(self, action: str, high: HeldLock, journal_path: Path) -> Any:
         high.assert_valid()
         kwargs = {"parent_lock": high, "journal_path": journal_path}
@@ -2506,6 +2826,163 @@ class OperationEngine:
         context["phase"] = status
         context["detail"] = outcome.code or outcome.detail
         self._write_journal(context)
+
+    def _persist_service_receipt(
+        self,
+        context: dict[str, Any],
+        *,
+        adapter: Any | None = None,
+    ) -> None:
+        receipt = getattr(adapter or self.adapter, "last_service_receipt", None)
+        if not isinstance(receipt, Mapping):
+            return
+        call_id = receipt.get("call_id")
+        if not isinstance(call_id, str):
+            return
+        try:
+            uuid.UUID(call_id)
+        except (ValueError, TypeError):
+            return
+        root = self.journal_dir / str(context["operation_id"]) / "service-calls" / call_id
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stdout = receipt.get("stdout", b"")
+        stderr = receipt.get("stderr", b"")
+        if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+            return
+        intents = context.get("service_action_intents", [])
+        intent = next(
+            (
+                item
+                for item in intents
+                if isinstance(item, Mapping) and item.get("call_id") == call_id
+            ),
+            None,
+        )
+        if not isinstance(intent, Mapping):
+            return
+        if (
+            intent.get("operation_id") != context.get("operation_id")
+            or receipt.get("pid") != intent.get("pid")
+            or receipt.get("pid_starttime") != intent.get("pid_starttime")
+            or receipt.get("boot_id") != intent.get("boot_id")
+            or receipt.get("argv") != intent.get("argv")
+        ):
+            return
+        stdout_path = root / "stdout.bin"
+        stderr_path = root / "stderr.bin"
+        atomic_write(stdout_path, stdout, mode=0o600, replace=False)
+        atomic_write(stderr_path, stderr, mode=0o600, replace=False)
+        entry = {
+            "call_id": call_id,
+            "operation_id": str(context["operation_id"]),
+            "plan_sha256": intent.get("plan_sha256"),
+            "argv": list(intent.get("argv", [])),
+            "pid": receipt.get("pid"),
+            "pid_starttime": receipt.get("pid_starttime"),
+            "boot_id": receipt.get("boot_id"),
+            "exit": receipt.get("exit"),
+            "timeout": receipt.get("timeout") is True,
+            "status": receipt.get("status"),
+            "started_monotonic_ns": receipt.get("started_monotonic_ns"),
+            "completed_monotonic_ns": receipt.get("completed_monotonic_ns"),
+            "stdout_path": str(stdout_path),
+            "stderr_path": str(stderr_path),
+            "stdout_length": len(stdout),
+            "stderr_length": len(stderr),
+            "stdout_sha256": sha256(stdout),
+            "stderr_sha256": sha256(stderr),
+        }
+        context.setdefault("service_action_receipts", []).append(entry)
+        context["service_action_receipt"] = dict(entry)
+        self._write_journal(context)
+
+    def service_receipt_evidence(self, operation_id: str) -> bool:
+        """Return structural/lifecycle validity, independent of action status."""
+
+        return bool(self.service_receipt_projection(operation_id).get("valid"))
+
+    def service_receipt_projection(self, operation_id: str) -> dict[str, Any]:
+        try:
+            context = self._read_journal(self._journal_path(operation_id))
+            if context.get("operation_id") != operation_id:
+                return {"valid": False, "caller_ended": False, "receipts": []}
+            intents = context.get("service_action_intents", [])
+            receipts = context.get("service_action_receipts", [])
+            if not isinstance(intents, list) or not isinstance(receipts, list):
+                return {"valid": False, "caller_ended": False, "receipts": []}
+            if not intents:
+                valid = context.get("service_action_evidence_required") is not True
+                return {"valid": valid, "caller_ended": valid, "receipts": []}
+            plan = context.get("plan")
+            plan_sha = sha256(canonical_bytes(plan)) if isinstance(plan, Mapping) else None
+            root = self.journal_dir / operation_id
+            by_call: dict[str, Mapping[str, Any]] = {}
+            for item in receipts:
+                if not isinstance(item, Mapping) or not isinstance(item.get("call_id"), str):
+                    return {"valid": False, "caller_ended": False, "receipts": []}
+                if item["call_id"] in by_call:
+                    return {"valid": False, "caller_ended": False, "receipts": []}
+                by_call[item["call_id"]] = item
+            projections: list[dict[str, Any]] = []
+            all_valid = len(by_call) == len(intents)
+            all_ended = True
+            for intent in intents:
+                if not isinstance(intent, Mapping):
+                    all_valid = False
+                    all_ended = False
+                    continue
+                call_id = intent.get("call_id")
+                receipt = by_call.get(call_id) if isinstance(call_id, str) else None
+                valid = isinstance(receipt, Mapping)
+                if valid:
+                    exit_code = receipt.get("exit")
+                    known_exit = type(exit_code) is int
+                    status_matches_exit = (
+                        receipt.get("status") == "PASS"
+                        if exit_code == 0
+                        else receipt.get("status") == "UNKNOWN"
+                    )
+                    valid = (
+                        receipt.get("operation_id") == operation_id
+                        and receipt.get("plan_sha256") == plan_sha
+                        and receipt.get("plan_sha256") == intent.get("plan_sha256")
+                        and receipt.get("argv") == intent.get("argv")
+                        and receipt.get("pid") == intent.get("pid")
+                        and receipt.get("pid_starttime") == intent.get("pid_starttime")
+                        and receipt.get("boot_id") == intent.get("boot_id")
+                        and known_exit
+                        and status_matches_exit
+                        and receipt.get("timeout") is False
+                        and self._service_process_ended(receipt)
+                    )
+                    if valid:
+                        for path_key, length_key, digest_key in (
+                            ("stdout_path", "stdout_length", "stdout_sha256"),
+                            ("stderr_path", "stderr_length", "stderr_sha256"),
+                        ):
+                            path = Path(str(receipt.get(path_key, "")))
+                            if path.is_symlink() or root.resolve() not in path.resolve().parents:
+                                valid = False
+                                break
+                            raw = path.read_bytes()
+                            if len(raw) != receipt.get(length_key) or sha256(raw) != receipt.get(digest_key):
+                                valid = False
+                                break
+                ended = bool(isinstance(receipt, Mapping) and self._service_process_ended(receipt))
+                all_valid = all_valid and valid
+                all_ended = all_ended and ended
+                projections.append(
+                    {
+                        "call_id": call_id,
+                        "valid": valid,
+                        "caller_ended": ended,
+                        "action_status": receipt.get("status") if isinstance(receipt, Mapping) else None,
+                        "exit": receipt.get("exit") if isinstance(receipt, Mapping) else None,
+                    }
+                )
+            return {"valid": all_valid and all_ended, "caller_ended": all_ended, "receipts": projections}
+        except (OSError, TypeError, ValueError, OperationError):
+            return {"valid": False, "caller_ended": False, "receipts": []}
 
     def _unknown(self, context: dict[str, Any], detail: str) -> None:
         context["status"] = "UNKNOWN"

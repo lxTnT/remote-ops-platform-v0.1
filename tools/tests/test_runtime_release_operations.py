@@ -630,10 +630,20 @@ class OperationTests(unittest.TestCase):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            adapter = SubprocessActionAdapter(root=root, project="synthetic", control_script=root / "unused")
+            calls = []
+
+            def runner(argv, **_kwargs):
+                calls.append(tuple(argv))
+                return SimpleNamespace(returncode=0)
+
+            adapter = SubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=root / "unused",
+                service_runner=runner,
+            )
             for force in (False, True):
-                with self.subTest(force=force), patch("runtime_release.operations.subprocess.run",
-                        return_value=SimpleNamespace(returncode=0)) as run:
+                with self.subTest(force=force):
                     self.assertEqual(adapter.up(("guacamole",), root=root, project="synthetic",
                                                 force_recreate=force).status, "PASS")
                     expected = ["docker", "compose", "--project-name", "synthetic",
@@ -642,7 +652,7 @@ class OperationTests(unittest.TestCase):
                         "--wait-timeout", "30", "--pull", "never", "--no-build", "--no-deps"]
                     if force:
                         expected.append("--force-recreate")
-                    self.assertEqual(run.call_args.args[0], expected + ["guacamole"])
+                    self.assertEqual(list(calls[-1]), expected + ["guacamole"])
 
     def test_deployment_switches_control_to_target_adapter_after_active_selection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -769,18 +779,21 @@ class SubprocessAdapterTests(unittest.TestCase):
     def test_up_uses_fixed_wait_readiness_and_unknown_on_nonzero(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            completed = type(
+                "Completed", (), {"returncode": 0, "stdout": "", "stderr": ""}
+            )()
+            current = [completed]
+
+            def runner(_argv, **_kwargs):
+                return current[0]
+
             adapter = SubprocessActionAdapter(
                 root=root,
                 project="synthetic",
                 control_script=root / "proxmox-refresh-control.sh",
+                service_runner=runner,
             )
-            completed = type(
-                "Completed", (), {"returncode": 0, "stdout": "", "stderr": ""}
-            )()
-            with patch(
-                "runtime_release.operations.subprocess.run", return_value=completed
-            ):
-                ready = adapter.up(("api",), root=root, project="synthetic")
+            ready = adapter.up(("api",), root=root, project="synthetic")
             self.assertEqual(ready.status, "PASS")
             self.assertIn("--wait", adapter.last_argv)
             self.assertEqual(
@@ -789,10 +802,8 @@ class SubprocessAdapterTests(unittest.TestCase):
             failed = type(
                 "Completed", (), {"returncode": 1, "stdout": "", "stderr": "unsafe"}
             )()
-            with patch(
-                "runtime_release.operations.subprocess.run", return_value=failed
-            ):
-                uncertain = adapter.up(("api",), root=root, project="synthetic")
+            current[0] = failed
+            uncertain = adapter.up(("api",), root=root, project="synthetic")
             self.assertEqual(uncertain.status, "UNKNOWN")
             self.assertEqual(uncertain.code, "SERVICE_ACTION_UNKNOWN")
 
