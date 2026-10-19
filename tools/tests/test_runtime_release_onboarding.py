@@ -94,6 +94,22 @@ def test_job_store_hmac_replay_and_secret_exclusion(tmp_path: Path):
         assert (tmp_path / "jobs" / operation_id / "credentials.json").stat().st_mode & 0o777 == 0o600
 
 
+def test_job_store_journal_roundtrip_has_one_frame_per_event(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs", require_root=False)
+    operation_id = str(uuid4())
+    store.create_or_replay(operation_id, create_credentials())
+    store.append_journal(operation_id, {"event": "FIRST"})
+    store.append_journal(operation_id, {"event": "SECOND"})
+
+    raw = (tmp_path / "jobs" / operation_id / "journal.jsonl").read_bytes()
+    frames = raw.splitlines(keepends=True)
+    assert len(frames) == 3
+    assert all(frame.endswith(b"\n") and frame != b"\n" for frame in frames)
+    assert b"\n\n" not in raw
+    events = [item["event"] for item in store.journal(operation_id)]
+    assert events == ["ACCEPTED", "FIRST", "SECOND"]
+
+
 class PassAdapter:
     def __init__(self):
         self.execute_calls = 0

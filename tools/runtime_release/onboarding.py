@@ -771,7 +771,10 @@ class JobStore:
                     if str(key).lower() not in _NO_SECRET_KEYS and not str(key).startswith("_")
                 },
             }
-            raw = canonical_bytes(item) + b"\n"
+            # canonical_bytes already emits exactly one terminal newline;
+            # appending another creates a blank frame that strict journal()
+            # parsing correctly rejects.
+            raw = canonical_bytes(item)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 os.write(fd, raw)

@@ -275,6 +275,19 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             assert replay.status_code == 202, replay.text
             assert replay.json()["id"] == operation_id
             assert "Joined-New-Password-123!" not in replay.text
+            conflict_payload = {**payload, "credentials": {**payload["credentials"], "password": "Joined-Changed-Password-123!"}}
+            conflict = client.post("/api/v1/admin/resource-onboarding/operations", json=conflict_payload, headers={"Origin": "http://testserver"})
+            assert conflict.status_code == 409, conflict.text
+            assert conflict.json()["error"]["code"] == "CREDENTIAL_INPUT_CONFLICT"
+            root_deadline = time.monotonic() + 5
+            while service.store.load_job(operation_id).get("status") != "COMPLETED" and time.monotonic() < root_deadline:
+                time.sleep(0.05)
+            assert service.store.load_job(operation_id)["status"] == "COMPLETED"
+            effect_count = len(observed_argv)
+            completed_replay = client.post("/api/v1/admin/resource-onboarding/operations", json=payload, headers={"Origin": "http://testserver"})
+            assert completed_replay.status_code == 202, completed_replay.text
+            assert completed_replay.json()["status"] == "COMPLETED"
+            assert len(observed_argv) == effect_count
         assert observed_argv and all(
             item[:4] == ("docker", "exec", "-i", "a" * 64)
             and item[4:8] == ("/usr/local/bin/remote-ops-runtime-env", "python", "-m", "app.cli")
