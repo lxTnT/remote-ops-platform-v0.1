@@ -1,5 +1,9 @@
 # 项目决策记录
 
+## 2026-10-19 C2公司开发验收裁定（非执行凭证）
+
+按冻结v2 SHA-256 7946d836a07641d2bca649afecad8b84f1f71a26e1701deb2897be9589f297da及原矩阵，继承此前已接受范围、接收独立3f685fa5的921成功增量，C2本次公司开发验收裁定COMPANY_ACCEPTED_WITH_EXCEPTION。两轮真实RDP/普通用户disconnect/v1/USER_DISCONNECT revoke/release/同singleton真实复用闭合；单目标管理员证书例外/NLA/撤销条件保持，R-045继续开放。原password错误、503/up UNKNOWN与helper停止原件保留，不重构建或修改SOURCE717/host0d。正式发布、医院/干净安装/文件方向/完整登记UI与旧FE012不扩签；后续C3和T2/维护工具整合按下一范围裁定。见[最终接收](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。
+
 ## 2026-10-19 FE013-C2-TEST-RDP-EXCEPTION-20261019（人类决定及实施凭证）
 
 用户明确批准仅公司内网既有C2私有选择绑定的唯一TEST/DEDICATED测试连接、原登记和同一既有管理员RDP账号ignore-cert=true，保持NLA；只替代本目标ADR-0046/D-054最小权限条件，不把管理员称为最小权限，不扩至原八/全局/医院/预生产/生产。接受目标身份校验与共享管理员凭据风险，受信任证书具备/用途变化/用户撤销时撤销。实际身份/配置仅公司私有。已按既有producer/统一config实施，独立b9586236接受新增367；1业务launch实际8个guacd client，认证失败不是功能PASS，真实桌面及桌面后断开/撤销/复用仍PENDING。见[接收凭证](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)，不改冻结程序/材料或重构建。

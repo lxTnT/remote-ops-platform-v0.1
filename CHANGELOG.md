@@ -2,6 +2,8 @@
 
 ## v0.12.0-rc.4（源码接受，2026-10-17）
 
+2026-10-19最终公司开发接收：最后两轮真实RDP/普通用户断开/v1/USER_DISCONNECT revoke/释放及同singleton重新申请连接由独立3f685fa5接受，C2原范围COMPANY_ACCEPTED_WITH_EXCEPTION；单目标管理员证书例外/NLA及撤销条件保持，最终安全关闭。SOURCE717与host0d不变，无新构建/rc/正式发布，见[最终接收](docs/reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。下方为较早时点。
+
 2026-10-17公司部分接收：部署/ON-CAS/ACTIVE/原8自然SUCCESS、限定双角色真实页面、新NO_FILE一次201及UI普通释放与安全关闭已接受；真实RDP与session断开/revoke仍待。实际材料SOURCE717不改标为独立维护0d或本凭证提交，见[接收记录](docs/reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。下方为原源码变更快照。
 
 - 修复全局传输开启时NO_FILE租约错误prepare(NULL)及默认reuse误要求目录；真实传输与其它安全门禁保持。

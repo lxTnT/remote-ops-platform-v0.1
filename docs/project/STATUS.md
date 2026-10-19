@@ -1,6 +1,10 @@
 # 项目状态
 
-更新：2026-10-17。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
+更新：2026-10-19。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
+
+## 2026-10-19 最终：C2公司开发验收完成
+
+COMPANY_ACCEPTED_WITH_EXCEPTION。独立3f685fa5接受921成功增量，最后真实RDP、普通用户断开/v1/对应USER_DISCONNECT revoke、release和同singleton真实重新申请连接均通过；此前发现/登记/部署/原八/限定UI等继承。实际业务717/rc.4与宿主0d保持，仅目标私有password修正。指定环境DISABLED/实例MAINTENANCE、活动0，原八/四DATA/Backend25/PVE ON/catalog9/登记历史保持。单目标管理员证书例外保持NLA及撤销条件、R-045开放；正式发布与其它独立验收分列。无需新增输入或认证窗口，后续C3/T2/维护工具整合另定范围。见[最终接收](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)，下方为历史时点。
 
 ## 2026-10-19 当前：认证停止窗口已接收，Windows原因待输入
 
