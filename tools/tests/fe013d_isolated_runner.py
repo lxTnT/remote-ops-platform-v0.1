@@ -271,6 +271,7 @@ def main():
             "backend/tests/test_fe013d_mysql.py",
             "backend/tests/test_fe013d_onboarding.py",
             "backend/tests/test_fe013d_schema_consumers.py",
+            "tools/tests/test_fe013d_joined_chain.py",
             "tools/tests/test_fe013d_vertical_slice.py::test_backend_projection_keeps_status_monotonic_for_three_phases",
             timeout=600,
             name="mysql",

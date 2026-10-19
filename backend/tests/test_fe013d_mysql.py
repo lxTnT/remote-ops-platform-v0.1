@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -537,7 +538,7 @@ def test_mysql_25_to_26_preserves_source_marker_and_native_digest(
 
     with engine.connect() as connection:
         require_backend_control_schema(inspect(connection), connection, BACKEND_0026)
-    database_url = str(engine.url)
+    database_url = engine.url.render_as_string(hide_password=False)
     _run_embedded_backend_preflight(
         "service", database_url, tmp_path / "service-schema.ready", monkeypatch
     )
@@ -679,7 +680,7 @@ def test_mysql_begin_maintenance_race_and_legacy_activity_fence(
 def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
     mysql_factory: sessionmaker[Session],
 ) -> None:
-    """A guard-held legacy transaction becomes busy before begin can proceed."""
+    """A real MySQL lock waiter is observed before legacy activity commits."""
 
     seed = _seed(mysql_factory)
     operation = _create_operation(mysql_factory, seed, vm_id=60_001)
@@ -688,28 +689,23 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
     engine = mysql_factory.kw["bind"]
     legacy_guard_acquired = threading.Event()
     legacy_effects_ready = threading.Event()
-    maintenance_lock_select_seen = threading.Event()
+    release_legacy = threading.Event()
+    legacy_connection_ready = threading.Event()
+    maintenance_connection_ready = threading.Event()
     legacy_errors: list[BaseException] = []
-
-    def observe_lock_select(connection, _cursor, statement, _params, _context, _many):
-        normalized = " ".join(str(statement).lower().split())
-        if (
-            connection.info.get("fe013d_probe_role") == "maintenance"
-            and normalized.startswith("select")
-            and "guacamole_maintenance_fence" in normalized
-            and "for update" in normalized
-        ):
-            maintenance_lock_select_seen.set()
+    connection_ids: dict[str, int] = {}
 
     def legacy_writer() -> str:
         try:
             with mysql_factory() as session:
                 session.connection().info["fe013d_probe_role"] = "legacy"
+                connection_ids["legacy"] = session.scalar(text("SELECT CONNECTION_ID()"))
+                legacy_connection_ready.set()
                 assert_new_activity_allowed(session)
                 legacy_guard_acquired.set()
                 _activate_legacy_activity(session, activity)
                 legacy_effects_ready.set()
-                assert maintenance_lock_select_seen.wait(15)
+                assert release_legacy.wait(15)
                 session.commit()
                 return "legacy-committed"
         except BaseException as error:
@@ -719,18 +715,56 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
 
     def maintenance_writer() -> str:
         assert legacy_guard_acquired.wait(15)
-        session = mysql_factory()()
+        session = mysql_factory()
         try:
             session.connection().info["fe013d_probe_role"] = "maintenance"
+            connection_ids["maintenance"] = session.scalar(text("SELECT CONNECTION_ID()"))
+            maintenance_connection_ready.set()
             operation_result, _fence = begin_maintenance(session, operation_id=operation.id)
             assert operation_result.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
             return operation_result.status.value
         finally:
             session.close()
 
-    from sqlalchemy import event
+    def wait_for_mysql_lock_wait() -> dict[str, Any]:
+        if not legacy_connection_ready.wait(15):
+            future_result(legacy_future, "legacy writer", timeout=20)
+            raise AssertionError("legacy connection id was not published")
+        if not maintenance_connection_ready.wait(15):
+            future_result(maintenance_future, "maintenance writer", timeout=20)
+            raise AssertionError("maintenance connection id was not published")
+        requesting = connection_ids["maintenance"]
+        blocking = connection_ids["legacy"]
+        query = text(
+            "SELECT req.PROCESSLIST_ID AS requesting_id, "
+            "block.PROCESSLIST_ID AS blocking_id "
+            "FROM performance_schema.data_lock_waits waits "
+            "JOIN performance_schema.threads req "
+            "ON req.THREAD_ID=waits.REQUESTING_THREAD_ID "
+            "JOIN performance_schema.threads block "
+            "ON block.THREAD_ID=waits.BLOCKING_THREAD_ID "
+            "WHERE req.PROCESSLIST_ID=:requesting "
+            "AND block.PROCESSLIST_ID=:blocking"
+        )
+        deadline = time.monotonic() + 15
+        with engine.connect() as observer:
+            while time.monotonic() < deadline:
+                rows = observer.execute(
+                    query, {"requesting": requesting, "blocking": blocking}
+                ).mappings().all()
+                if rows:
+                    return dict(rows[0])
+                if release_legacy.wait(0.1):
+                    break
+        raise AssertionError(
+            "performance_schema.data_lock_waits did not show maintenance waiting "
+            f"for legacy (requesting={requesting}, blocking={blocking})"
+        )
 
-    event.listen(engine, "before_cursor_execute", observe_lock_select)
+    executor = ThreadPoolExecutor(max_workers=2)
+    legacy_future = executor.submit(legacy_writer)
+    maintenance_future = executor.submit(maintenance_writer)
+    active_error: BaseException | None = None
     try:
         def future_result(future, label: str, timeout: float = 30):
             try:
@@ -738,32 +772,43 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
             except BaseException as error:
                 raise AssertionError(f"{label} failed: {error!r}") from error
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            legacy_future = executor.submit(legacy_writer)
-            maintenance_future = executor.submit(maintenance_writer)
-            if not legacy_effects_ready.wait(15):
-                future_result(legacy_future, "legacy writer", timeout=20)
-                future_result(maintenance_future, "maintenance writer", timeout=20)
-                raise AssertionError("legacy writer did not publish activity")
-            if legacy_errors:
-                future_result(maintenance_future, "maintenance writer", timeout=20)
-                raise AssertionError(
-                    f"legacy writer failed before publishing activity: {legacy_errors[0]!r}"
-                ) from legacy_errors[0]
-            if not maintenance_lock_select_seen.wait(15):
-                future_result(legacy_future, "legacy writer", timeout=20)
-                future_result(maintenance_future, "maintenance writer", timeout=20)
-                raise AssertionError("maintenance fence lock SELECT was not observed")
-            assert future_result(maintenance_future, "maintenance writer") == ResourceOnboardingStatus.WAITING_FOR_IDLE.value
-            assert future_result(legacy_future, "legacy writer") == "legacy-committed"
+        if not legacy_effects_ready.wait(15):
+            future_result(legacy_future, "legacy writer", timeout=20)
+            future_result(maintenance_future, "maintenance writer", timeout=20)
+            raise AssertionError("legacy writer did not publish activity")
+        if legacy_errors:
+            future_result(maintenance_future, "maintenance writer", timeout=20)
+            raise AssertionError(
+                f"legacy writer failed before publishing activity: {legacy_errors[0]!r}"
+            ) from legacy_errors[0]
+        lock_wait = wait_for_mysql_lock_wait()
+        assert lock_wait["requesting_id"] == connection_ids["maintenance"]
+        assert lock_wait["blocking_id"] == connection_ids["legacy"]
+        release_legacy.set()
+        assert future_result(legacy_future, "legacy writer") == "legacy-committed"
+        assert future_result(maintenance_future, "maintenance writer") == ResourceOnboardingStatus.WAITING_FOR_IDLE.value
         with mysql_factory() as session:
             assert session.scalar(select(WorkspaceLeaseSlot.workspace_instance_id)) == activity["instance_id"]
             assert session.scalar(select(GuacamoleLaunchIntent.id)) is not None
             inspected, fence = inspect_operation(session, operation_id=operation.id)
             assert inspected.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
             assert fence.phase == "IDLE" and fence.holder_operation_id is None
+    except BaseException as error:
+        active_error = error
+        raise
     finally:
-        event.remove(engine, "before_cursor_execute", observe_lock_select)
+        release_legacy.set()
+        for future, label in (
+            (legacy_future, "legacy writer"),
+            (maintenance_future, "maintenance writer"),
+        ):
+            try:
+                future.result(timeout=30)
+            except BaseException as error:
+                if active_error is None:
+                    raise AssertionError(f"{label} failed during cleanup: {error!r}") from error
+                active_error.add_note(f"{label} failed during cleanup: {error!r}")
+        executor.shutdown(wait=True)
         _cleanup_mysql_case(mysql_factory, operation.id, activity)
 
 

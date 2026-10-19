@@ -33,6 +33,7 @@ from runtime_release.onboarding import (  # noqa: E402
     RuntimeApplicationConfigWorkflow,
 )
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
+from runtime_release.owner import CapabilityState, OwnedCapabilitySnapshot, OwnerController  # noqa: E402
 
 from test_c2_sources import Reader  # noqa: E402
 from test_runtime_release_bootstrap import package as _bootstrap_package  # noqa: E402
@@ -85,6 +86,53 @@ def _bound_reader(package, catalog: Path) -> Reader:
     return reader
 
 
+def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
+    """Publish the owner fact through OwnerController's read/verify path."""
+
+    env_path = package.root / ".env"
+    raw = env_path.read_bytes()
+    current = application.store.current()
+    assert current is not None
+    revision = application.store.read_revision(current.revision)
+    baseline = OwnedCapabilitySnapshot(
+        value=True,
+        raw=raw,
+        version_root=str(package.root),
+        source_commit=revision.source.source_commit,
+        config_revision=current.revision,
+        trusted=True,
+        completed=True,
+        producer="initial_import",
+        accepted=True,
+        owner_uid=0,
+    )
+    owner_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True, worker_state="STOPPED", admission=False)
+    controller = OwnerController(
+        adapter=owner_adapter,
+        journal_dir=application.registry_root / "journal",
+        owner_dir=application.registry_root / "owner",
+        environment="synthetic",
+        project="synthetic",
+        source_verifier=application._verify_owner_source,
+    )
+    state = CapabilityState(
+        current_env=raw,
+        baseline=baseline,
+        version_root=str(package.root),
+        source_commit=baseline.source_commit,
+        config_revision=current.revision,
+        db_enabled=False,
+        worker_state="STOPPED",
+        admission=False,
+        env_path=env_path,
+        environment="synthetic",
+        project="synthetic",
+        source_manifest_sha256=sha256((package.root / "MANIFEST-SHA256.txt").read_bytes()),
+    )
+    result = controller.restore_preserve(state, operation_id=str(uuid4()))
+    assert result.status == "COMMITTED", result
+
+
 class _OnboardingRenderer(FakeRenderer):
     """Compose boundary seam that retains the real registration projections."""
 
@@ -94,15 +142,17 @@ class _OnboardingRenderer(FakeRenderer):
             env,
             project_directory=project_directory,
         )
-        for service in ("api", "guacamole"):
+        for service in ("api",):
             environment = rendered["services"].setdefault(service, {}).setdefault("environment", {})
             for key in (
                 "APP_REGISTRATION_SOURCE_JSON",
                 "APP_REGISTRATION_ENABLED",
-                "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
             ):
                 if key in env:
                     environment[key] = env[key]
+        guacamole = rendered["services"].setdefault("guacamole", {}).setdefault("environment", {})
+        if "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH" in env:
+            guacamole["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"] = env["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"]
         return rendered
 
 
@@ -125,6 +175,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
     lock_root.mkdir(mode=0o700)
     application.engine.high_lock_path = lock_root / "high.lock"
     application.engine.control_lock_path = lock_root / "control.lock"
+    _ensure_owner_snapshot(application, package)
     workflow = RuntimeApplicationConfigWorkflow(
         application=application,
         catalog_path=package.inputs / "catalog.properties",
@@ -346,6 +397,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
     lock_root.mkdir(mode=0o700)
     application.engine.high_lock_path = lock_root / "high.lock"
     application.engine.control_lock_path = lock_root / "control.lock"
+    _ensure_owner_snapshot(application, package)
     workflow = RuntimeApplicationConfigWorkflow(
         application=application,
         catalog_path=package.inputs / "catalog.properties",
@@ -433,6 +485,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
     lock_root.mkdir(mode=0o700)
     application.engine.high_lock_path = lock_root / "high.lock"
     application.engine.control_lock_path = lock_root / "control.lock"
+    _ensure_owner_snapshot(application, package)
     workflow = RuntimeApplicationConfigWorkflow(
         application=application,
         catalog_path=package.inputs / "catalog.properties",
