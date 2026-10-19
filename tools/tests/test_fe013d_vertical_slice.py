@@ -160,15 +160,15 @@ class _OnboardingRenderer(FakeRenderer):
         )
         for service in ("api",):
             environment = rendered["services"].setdefault(service, {}).setdefault("environment", {})
+            # The shared renderer adds an integration-only CORS field that
+            # is absent from this bootstrap fixture's observed role facts.
+            environment.pop("APP_CORS_ORIGINS", None)
             for key in (
                 "APP_REGISTRATION_SOURCE_JSON",
                 "APP_REGISTRATION_ENABLED",
             ):
                 if key in env:
                     environment[key] = env[key]
-        guacamole = rendered["services"].setdefault("guacamole", {}).setdefault("environment", {})
-        if "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH" in env:
-            guacamole["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"] = env["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"]
         return rendered
 
 
