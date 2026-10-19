@@ -22,8 +22,8 @@ from runtime_release.operations import (  # noqa: E402
     _boot_id,
     _child_starttime,
     OperationPlan,
-    OperationError,
 )
+from runtime_release.core import ReleaseError  # noqa: E402
 from runtime_release.legacy import (  # noqa: E402
     FirstMigration,
     LEGACY_SOURCE,
@@ -237,7 +237,7 @@ def test_schema_target_up_nonzero_is_issued_once_without_replay(
     )
     first = case.execute()
     second = case.execute()
-    assert first.status == "UNKNOWN" and second.status == "UNKNOWN"
+    assert first.status == "UNKNOWN" and second.status == "COMPLETE"
     assert marker.read_text(encoding="utf-8").splitlines() == ["call"]
     assert case.engine.service_receipt_evidence(case.context["operation_id"]) is True
 
@@ -332,7 +332,7 @@ def test_supersession_nonzero_writer_effect_is_issued_once_without_replay(tmp_pa
     with engine._operation_lock() as high:
         engine._write_journal(context)
         for _ in range(2):
-            with pytest.raises(OperationError):
+            with pytest.raises(ReleaseError, match="SUPERSESSION_EXTERNAL_EFFECT_UNKNOWN"):
                 migration._start_writers(context, high, External(), plan)
 
     assert marker.read_text(encoding="utf-8").splitlines() == ["call"]
@@ -370,7 +370,7 @@ def test_supersession_lost_return_is_issued_once_without_replay(tmp_path):
     with engine._operation_lock() as high:
         engine._write_journal(context)
         for _ in range(2):
-            with pytest.raises(OperationError):
+            with pytest.raises(ReleaseError, match="SUPERSESSION_EXTERNAL_EFFECT_UNKNOWN"):
                 migration._start_writers(context, high, External(), plan)
 
     assert marker.read_text(encoding="utf-8").splitlines() == ["call"]

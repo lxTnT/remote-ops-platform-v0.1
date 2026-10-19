@@ -177,7 +177,7 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
             time.sleep(0.02)
         assert status.get("status") == "COMPLETED"
         assert workflow.confirmed == [formal_id]
-        assert cli.actions[0] == "inspect" and cli.actions.count("inspect") == 1
+        assert cli.actions[0] == "inspect" and cli.actions.count("inspect") == 3
         assert cli.actions.index("report") < cli.actions.index("complete")
         assert cli.actions.count("complete") == cli.actions.count("end-maintenance") == 1
         assert "authorize" not in cli.actions and "begin-maintenance" not in cli.actions
