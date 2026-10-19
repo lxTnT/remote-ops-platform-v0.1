@@ -53,9 +53,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def joined_package(tmp_path: Path):
+def joined_package(tmp_path: Path, monkeypatch):
     factory = getattr(_vertical_prepared_package, "__wrapped__", _vertical_prepared_package)
-    generator = factory(tmp_path)
+    generator = factory(tmp_path, monkeypatch)
     try:
         value = next(generator)
     except StopIteration:
@@ -171,7 +171,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
     )
     from runtime_release.operations import FakeActionAdapter
     from runtime_release.onboarding import RuntimeApplicationConfigWorkflow
-    from test_fe013d_vertical_slice import _OnboardingRenderer, _ensure_owner_snapshot
+    from test_fe013d_vertical_slice import _OnboardingRenderer, _ensure_owner_snapshot, _attach_source_reader
 
     get_settings.cache_clear()
     engine = create_engine(mysql_url, pool_pre_ping=True)
@@ -208,6 +208,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             "APP_MYSQL_DATABASE", "APP_MYSQL_USER", "APP_MYSQL_VOLUME_NAME",
         )}
         reader = DbReader(SessionLocal, old_catalog, job_root, package.root, provider_values)
+        _attach_source_reader(package, reader)
         action_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
         application = RuntimeApplication(package.registry, "synthetic", package.root, renderer=_OnboardingRenderer(), adapter=action_adapter)
         application.engine.high_lock_path = tmp_path / "high.lock"

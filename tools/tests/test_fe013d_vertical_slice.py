@@ -42,7 +42,7 @@ from test_runtime_release_integration import FakeRenderer  # noqa: E402
 
 
 @pytest.fixture
-def prepared_package(tmp_path: Path):
+def prepared_package(tmp_path: Path, monkeypatch):
     """Reuse the bootstrap fixture's real material/registry setup in place."""
 
     factory = getattr(_bootstrap_package, "__wrapped__", _bootstrap_package)
@@ -52,6 +52,7 @@ def prepared_package(tmp_path: Path):
     except StopIteration:
         return
     try:
+        value.test_monkeypatch = monkeypatch
         yield value
     finally:
         try:
@@ -84,7 +85,40 @@ def _bound_reader(package, catalog: Path) -> Reader:
         assert key in current, key
         reader.provider_values[key] = current[key]
     assert all(reader.provider_values[key] == current[key] for key in reader.provider_values)
+    _attach_source_reader(package, reader)
     return reader
+
+
+def _attach_source_reader(package, reader):
+    """Replace only Docker observation; retain live proof/isolation validators."""
+    from runtime_release import c2_producer
+
+    reader.root = package.root
+
+    class ObservedDockerReader:
+        def bindings(self):
+            return reader.bindings()
+
+        def loaded_catalog(self):
+            return reader.loaded_catalog()
+
+        def service(self, role):
+            values = parse_env((package.root / ".env").read_text(), schema=None, allow_unknown=True)
+            environment = {
+                key: values[key]
+                for key in ("APP_REGISTRATION_SOURCE_JSON", "APP_REGISTRATION_ENABLED")
+                if role == "api" and key in values
+            }
+            return {"Config": {"Env": [key + "=" + value for key, value in environment.items()], "Labels": {
+                "com.docker.compose.project.working_dir": str(package.root),
+                "org.opencontainers.image.revision": package.revision.source.source_commit,
+            }}, "Mounts": []}
+
+    def factory(root, project, **kwargs):
+        assert Path(root) == package.root and project == "synthetic"
+        return ObservedDockerReader()
+
+    package.test_monkeypatch.setattr(c2_producer, "DockerSourceReader", factory)
 
 
 def _ensure_owner_snapshot(application: RuntimeApplication, package) -> None:
