@@ -21,7 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("host", "mysql"))
     parser.add_argument("--host-scope", choices=("full", "vertical", "correction"), default="full")
-    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction"), default="full")
+    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction", "policy-cli"), default="full")
     parser.add_argument("--joined-case", action="append", choices=("None", "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration"))
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
@@ -256,6 +256,11 @@ def main():
                 "--env",
                 "APP_RUNTIME_DB_PASSWORD_FILE=/results/synthetic-db-password",
                 "--env",
+                "APP_DATABASE_URL=mysql+pymysql://root:"
+                + password
+                + "@127.0.0.1:3306/"
+                + database,
+                "--env",
                 "FE013D_TEST_MYSQL_URL=mysql+pymysql://root:"
                 + password
                 + "@127.0.0.1:3306/"
@@ -286,6 +291,8 @@ def main():
                 "backend/tests/test_fe013d_cli_correction.py",
                 "tools/tests/test_fe013d_joined_chain.py",
             ]
+        elif args.mysql_scope == "policy-cli":
+            test_nodes = ["backend/tests/test_fe013d_onboarding.py::test_complete_rejects_final_source_drift_without_registration"]
         result = docker(
             "exec",
             test,
@@ -312,6 +319,7 @@ def main():
         if exit_code == 0:
             seed_code = """
 import json,os,sys
+os.environ['APP_DATABASE_URL']=os.environ['FE013D_TEST_MYSQL_URL']
 sys.path.insert(0,'/work/backend/tests')
 from alembic import command
 from alembic.config import Config
@@ -319,7 +327,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from app.core.config import get_settings
 from test_fe013d_mysql import _seed,_create_operation
-os.environ['APP_DATABASE_URL']=os.environ['FE013D_TEST_MYSQL_URL']
 get_settings.cache_clear()
 config=Config('/work/backend/alembic.ini')
 config.set_main_option('script_location','/work/backend/alembic')
@@ -382,6 +389,10 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
                     "exit": 0,
                 },
             )
+    except Exception as error:
+        exit_code = 1
+        record("mysql-error", {"source_sha": sha, "error_type": type(error).__name__})
+        raise
     finally:
         cleanup = []
         for cid, name in reversed(list(generated.items())):
@@ -406,7 +417,7 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
         )
         if any(item.get("absent") is not True for item in cleanup):
             exit_code = 1
-    record("mysql-stage", {"source_sha": sha, "exit": exit_code, "scope": args.mysql_scope, "joined_cases": args.joined_case})
+        record("mysql-stage", {"source_sha": sha, "exit": exit_code, "scope": args.mysql_scope, "joined_cases": args.joined_case})
     print(json.dumps({"stage": "mysql", "source_sha": sha, "exit": exit_code}))
     return exit_code
 
