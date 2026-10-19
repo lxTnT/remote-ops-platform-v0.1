@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 import time
 from pathlib import Path
@@ -49,6 +50,10 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
     store.create_or_replay(operation_id, credentials)
     candidate.parent.mkdir(mode=0o700, parents=True)
     candidate.write_bytes(b"candidate\n")
+    active_output = candidate.parent.parent / "active-values.json"
+    active_output.write_text(json.dumps({"APP_REGISTRATION_SOURCE_JSON": json.dumps({
+        "source_version_marker": "11111111-2222-4333-8444-555555555555",
+    })}), encoding="utf-8")
     store.update_job(
         operation_id,
         status="NEEDS_ATTENTION",
@@ -58,6 +63,7 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
         mode="CREATE",
         formal_operation_id=formal_id,
         active_formal_operation_id=formal_id,
+        active_output_path=str(active_output),
         formal_plan_sha256="a" * 64,
         catalog_base_path=str(candidate),
         catalog_base_sha256=sha256(candidate.read_bytes()),
