@@ -179,6 +179,7 @@ def _optional_plan_case(tmp_path, source_head, target_head, source_commit):
             "COMPOSE_PROJECT_NAME=synthetic\nAPI_IMAGE=synthetic-api:local\n"
             "APP_REGISTRATION_ENABLED=false\n"
         )
+        (root / ".env").chmod(0o600)
         (root / "docker-compose.yml").write_text("services: {}\n")
         (root / "scripts/fe012-21-contract-preflight.sh").write_text("synthetic\n")
         (root / "offline-images/MANIFEST.json").write_text(

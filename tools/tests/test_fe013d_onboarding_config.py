@@ -242,6 +242,7 @@ def test_real_compose_api_socket_projection(tmp_path):
     source = replace(SOURCE, version_root=str(tmp_path))
     actual = renderer.render_json(template, values, project_directory=str(tmp_path))
     roles = config.synthetic_role_snapshots_from_compose(actual, values)
+    values.pop(config.CONTROLLED_CAPABILITY_KEY, None)
     target = {**values, **ONBOARDING_ENV}
     expected = config.render_role_expectations(
         roles,

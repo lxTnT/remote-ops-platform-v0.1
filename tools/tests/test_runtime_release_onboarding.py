@@ -855,4 +855,3 @@ def test_config_workflow_binds_real_role_snapshot_to_normal_config_calls(tmp_pat
     )
     assert result["status"] == "COMMITTED"
     assert calls == ["config_import", "configplan", "apply"]
-

@@ -84,7 +84,9 @@ _LOOPBACK_NAMES = {"localhost", "localhost.localdomain"}
 _MARKER = "a" * 64
 _SOURCE25_NODE = "fe013d-source25-node"
 _SOURCE25_MARKER = "11111111-2222-4333-8444-555555555555"
+_SOURCE25_SCHEMA: dict[str, Any] | None = None
 _SOURCE25_DIGEST: dict[str, Any] | None = None
+_SOURCE25_QUERIES: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -245,12 +247,13 @@ def mysql_factory(tmp_path_factory) -> sessionmaker[Session]:
         _seed_source25_instance(engine)
         native_directory = tmp_path_factory.mktemp("fe013d-native-schema")
         with engine.connect() as connection:
-            probe, _queries = _native_mysql_probe(
+            probe, source_queries = _native_mysql_probe(
                 connection, BACKEND_0025, native_directory
             )
-            assert probe.schema()["head"] == BACKEND_0025
-            global _SOURCE25_DIGEST
+            global _SOURCE25_SCHEMA, _SOURCE25_DIGEST, _SOURCE25_QUERIES
+            _SOURCE25_SCHEMA = probe.schema()
             _SOURCE25_DIGEST = probe.data_digest()
+            _SOURCE25_QUERIES = tuple(source_queries)
         command.upgrade(config, "head")
         yield sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
     finally:
@@ -398,6 +401,45 @@ def _activate_legacy_activity(
     session.flush()
 
 
+def _cleanup_mysql_case(
+    factory: sessionmaker[Session],
+    operation_id: UUID,
+    activity: dict[str, UUID] | None = None,
+) -> None:
+    """Remove only rows created by one concurrency case."""
+
+    with factory() as session:
+        fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+        if fence is not None and fence.holder_operation_id == operation_id:
+            fence.phase = "IDLE"
+            fence.holder_operation_id = None
+            fence.released_at = utcnow()
+        if activity is not None:
+            lease_id = activity["lease_id"]
+            session.query(GuacamoleLaunchIntent).filter_by(lease_id=lease_id).delete(
+                synchronize_session=False
+            )
+            session.query(WorkspaceLeaseSlot).filter_by(lease_id=lease_id).delete(
+                synchronize_session=False
+            )
+            session.query(WorkspaceLease).filter_by(id=lease_id).delete(
+                synchronize_session=False
+            )
+            session.query(WorkspaceInstance).filter_by(
+                id=activity["instance_id"]
+            ).delete(synchronize_session=False)
+            session.query(RemoteEnvironment).filter_by(
+                id=activity["environment_id"]
+            ).delete(synchronize_session=False)
+        session.query(AuditLog).filter(AuditLog.object_id == operation_id).delete(
+            synchronize_session=False
+        )
+        session.query(ResourceOnboardingOperation).filter(
+            ResourceOnboardingOperation.id == operation_id
+        ).delete(synchronize_session=False)
+        session.commit()
+
+
 def _bounded_parallel(calls: list[Callable[[], Any]]) -> list[Any]:
     barrier = threading.Barrier(len(calls), timeout=15)
 
@@ -411,23 +453,21 @@ def _bounded_parallel(calls: list[Callable[[], Any]]) -> list[Any]:
 
 
 def test_mysql_25_to_26_preserves_source_marker_and_native_digest(
-    mysql_factory: sessionmaker[Session], tmp_path
+    mysql_factory: sessionmaker[Session],
 ) -> None:
+    assert _SOURCE25_SCHEMA == {
+        "head": BACKEND_0025,
+        "marker": "nullable-varchar36-default-null",
+    }
     assert _SOURCE25_DIGEST is not None
     engine = mysql_factory.kw["bind"]
-    with engine.connect() as connection:
-        probe, source_queries = _native_mysql_probe(
-            connection, BACKEND_0025, tmp_path / "source25"
+    assert all(
+        name not in "\n".join(_SOURCE25_QUERIES)
+        for name in (
+            "resource_onboarding_operations",
+            "guacamole_maintenance_fence",
         )
-        assert probe.schema()["head"] == BACKEND_0025
-        assert probe.data_digest() == _SOURCE25_DIGEST
-        assert all(
-            name not in "\n".join(source_queries)
-            for name in (
-                "resource_onboarding_operations",
-                "guacamole_maintenance_fence",
-            )
-        )
+    )
 
     with mysql_factory() as session:
         before_marker = session.scalar(
@@ -548,13 +588,15 @@ def test_mysql_same_vm_reservation_has_one_winner(
 
 
 def test_mysql_begin_maintenance_race_and_legacy_activity_fence(
-    mysql_factory: sessionmaker[Session],
+    mysql_factory: sessionmaker[Session], request,
 ) -> None:
     seed = _seed(mysql_factory)
     first = _create_operation(mysql_factory, seed, vm_id=40_001)
     second = _create_operation(mysql_factory, seed, vm_id=40_002)
     _set_credentials_received(mysql_factory, first.id)
     _set_credentials_received(mysql_factory, second.id)
+    request.addfinalizer(lambda: _cleanup_mysql_case(mysql_factory, second.id))
+    request.addfinalizer(lambda: _cleanup_mysql_case(mysql_factory, first.id))
 
     def begin(operation_id: UUID):
         with mysql_factory() as session:
@@ -596,6 +638,7 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
     legacy_guard_acquired = threading.Event()
     legacy_effects_ready = threading.Event()
     maintenance_lock_select_seen = threading.Event()
+    legacy_errors: list[BaseException] = []
     maintenance_thread_id: int | None = None
 
     def observe_lock_select(_connection, _cursor, statement, _params, _context, _many):
@@ -607,14 +650,19 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
             maintenance_lock_select_seen.set()
 
     def legacy_writer() -> str:
-        with mysql_factory() as session:
-            assert_new_activity_allowed(session)
-            legacy_guard_acquired.set()
-            _activate_legacy_activity(session, activity)
+        try:
+            with mysql_factory() as session:
+                assert_new_activity_allowed(session)
+                legacy_guard_acquired.set()
+                _activate_legacy_activity(session, activity)
+                legacy_effects_ready.set()
+                assert maintenance_lock_select_seen.wait(15)
+                session.commit()
+                return "legacy-committed"
+        except BaseException as error:
+            legacy_errors.append(error)
             legacy_effects_ready.set()
-            assert maintenance_lock_select_seen.wait(15)
-            session.commit()
-            return "legacy-committed"
+            raise
 
     def maintenance_writer() -> str:
         nonlocal maintenance_thread_id
@@ -635,28 +683,42 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
         with ThreadPoolExecutor(max_workers=2) as executor:
             legacy_future = executor.submit(legacy_writer)
             maintenance_future = executor.submit(maintenance_writer)
-            assert legacy_effects_ready.wait(15)
+            if not legacy_effects_ready.wait(15):
+                try:
+                    legacy_future.result(timeout=1)
+                except BaseException as error:
+                    raise AssertionError(
+                        f"legacy writer failed before publishing activity: {error!r}"
+                    ) from error
+                raise AssertionError("legacy writer did not publish activity")
+            if legacy_errors:
+                raise AssertionError(
+                    f"legacy writer failed before publishing activity: {legacy_errors[0]!r}"
+                ) from legacy_errors[0]
             assert maintenance_lock_select_seen.wait(15)
             assert maintenance_future.result(timeout=30) == ResourceOnboardingStatus.WAITING_FOR_IDLE.value
             assert legacy_future.result(timeout=30) == "legacy-committed"
+        with mysql_factory() as session:
+            assert session.scalar(select(WorkspaceLeaseSlot.workspace_instance_id)) == activity["instance_id"]
+            assert session.scalar(select(GuacamoleLaunchIntent.id)) is not None
+            inspected, fence = inspect_operation(session, operation_id=operation.id)
+            assert inspected.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
+            assert fence.phase == "IDLE" and fence.holder_operation_id is None
     finally:
         event.remove(engine, "before_cursor_execute", observe_lock_select)
-
-    with mysql_factory() as session:
-        assert session.scalar(select(WorkspaceLeaseSlot.workspace_instance_id)) == activity["instance_id"]
-        assert session.scalar(select(GuacamoleLaunchIntent.id)) is not None
-        inspected, fence = inspect_operation(session, operation_id=operation.id)
-        assert inspected.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
-        assert fence.phase == "IDLE" and fence.holder_operation_id is None
+        _cleanup_mysql_case(mysql_factory, operation.id, activity)
 
 
 def test_mysql_maintenance_held_rejects_legacy_acquire_and_patch_without_new_facts(
-    mysql_factory: sessionmaker[Session],
+    mysql_factory: sessionmaker[Session], request,
 ) -> None:
     seed = _seed(mysql_factory)
     operation = _create_operation(mysql_factory, seed, vm_id=61_001)
     _set_credentials_received(mysql_factory, operation.id)
     activity = _seed_legacy_activity(mysql_factory, seed)
+    request.addfinalizer(
+        lambda: _cleanup_mysql_case(mysql_factory, operation.id, activity)
+    )
 
     # The prepared lease graph is inactive, so maintenance can acquire the
     # singleton before the legacy entrypoints are attempted.
@@ -706,8 +768,7 @@ def test_mysql_maintenance_held_rejects_legacy_acquire_and_patch_without_new_fac
         session.rollback()
         assert session.get(WorkspaceInstance, instance.id).vm_name != "must-not-change"
 
-    # This test owns the held fence; clear it through the real end path after
-    # restoring the activity graph to its prepared inactive state.
+    # Restore the prepared graph before checking that no legacy fact changed.
     with mysql_factory() as session:
         lease = session.get(WorkspaceLease, activity["lease_id"])
         instance = session.get(WorkspaceInstance, activity["instance_id"])
@@ -718,8 +779,6 @@ def test_mysql_maintenance_held_rejects_legacy_acquire_and_patch_without_new_fac
         lease.released_at = utcnow()
         instance.status = WorkspaceInstanceStatus.AVAILABLE
         session.commit()
-        # Registration is not complete, so the safe cleanup proof remains a
-        # held fence and this test intentionally leaves it for fixture teardown.
         inspected, held = inspect_operation(session, operation_id=operation.id)
         assert inspected.status == ResourceOnboardingStatus.APPLYING
         assert held.generation == generation

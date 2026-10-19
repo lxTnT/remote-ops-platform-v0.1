@@ -2151,6 +2151,7 @@ class OnboardingHostService:
         self._worker_thread: threading.Thread | None = None
         self._server_thread: threading.Thread | None = None
         self._socket_identity: tuple[int, int] | None = None
+        self._socket_guard: socket.socket | None = None
         self._queue: list[tuple[float, str]] = []
         self._queued: set[str] = set()
         self._condition = threading.Condition()
@@ -2198,8 +2199,21 @@ class OnboardingHostService:
         except OSError:
             listener.close()
             raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
-        listener.listen(self.max_connections)
-        listener.setblocking(False)
+        try:
+            listener.listen(self.max_connections)
+            listener.setblocking(False)
+            # Keep an independent descriptor reference until every worker has
+            # stopped.  A slow worker may leave the path unlinked and rebound;
+            # retaining the original socket prevents inode reuse from making
+            # the replacement look like our socket during stop cleanup.
+            guard = listener.dup()
+            identity = os.fstat(guard.fileno())
+        except OSError:
+            listener.close()
+            self.socket_path.unlink(missing_ok=True)
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        self._socket_guard = guard
+        self._socket_identity = (identity.st_dev, identity.st_ino)
         self._listener = listener
 
     def start(self) -> None:
@@ -2250,6 +2264,7 @@ class OnboardingHostService:
             return
         self._server_thread = None
         self._worker_thread = None
+        guard = self._socket_guard
         try:
             if self._socket_identity is not None and self.socket_path.exists() and self.socket_path.is_socket():
                 info = self.socket_path.lstat()
@@ -2258,6 +2273,12 @@ class OnboardingHostService:
         except OSError:
             pass
         self._socket_identity = None
+        self._socket_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except OSError:
+                pass
         self.store.release_worker_lock()
 
     def _schedule(self, operation_id: str, *, delay: float = 0.0) -> None:

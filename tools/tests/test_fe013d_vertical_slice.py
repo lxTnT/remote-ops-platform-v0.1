@@ -57,10 +57,10 @@ def prepared_package(tmp_path: Path):
             pass
 
 
-def _declaration(connection_id: str, vm_id: int) -> dict[str, object]:
+def _declaration(connection_id: str, vm_id: int, *, node: str = "synthetic-node") -> dict[str, object]:
     return {
         "provider": "primary",
-        "proxmox_node": "synthetic-node",
+        "proxmox_node": node,
         "proxmox_vm_id": vm_id,
         "connection_id": connection_id,
         "certificate_policy": "STRICT",
@@ -114,7 +114,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
     old_catalog = package.inputs / "catalog.properties"
     old_bytes = old_catalog.read_bytes()
     reader = Reader(old_catalog)
-    old_declarations = [_declaration("bound", 900)]
+    old_declarations = [_declaration("bound", 900, node="bound-node")]
     new_declarations = [_declaration("new", 901)]
     shadow_declarations = old_declarations + new_declarations
     credentials = {
@@ -319,7 +319,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
     reader = Reader(old_catalog)
     job_dir = package.inputs / "unknown-job"
     job_dir.mkdir(mode=0o700)
-    old_declaration = _declaration("bound", 900)
+    old_declaration = _declaration("bound", 900, node="bound-node")
     approval = job_dir / "approval.json"
     approval.write_bytes(canonical_bytes({"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": [old_declaration]}))
     approval.chmod(0o600)
@@ -402,7 +402,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
     )
     old_catalog = package.inputs / "catalog.properties"
     reader = Reader(old_catalog)
-    old_declarations = [_declaration("bound", 900)]
+    old_declarations = [_declaration("bound", 900, node="bound-node")]
     new_declarations = [_declaration("new", 901)]
     shadow_declarations = old_declarations + new_declarations
     operation_id = str(uuid4())

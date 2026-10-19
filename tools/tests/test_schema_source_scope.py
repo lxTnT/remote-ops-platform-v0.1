@@ -15,7 +15,7 @@ sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
 from runtime_release.config import CapabilityRule, ConfigRevision, CurrentConfigStore, RoleSnapshot, SourceIdentity
 from runtime_release.core import ReleaseError, atomic_write, canonical_bytes, sha256
 from runtime_release.operations import OperationPlan
-from runtime_release.schema_native import LEGACY_API_IMAGE, LEGACY_COMMANDS, LEGACY_SOURCE, WRITERS, NativeSchemaTransition
+from runtime_release.schema_native import LEGACY_API_IMAGE, LEGACY_COMMANDS, LEGACY_SOURCE, WRITERS, NativeSchemaTransition, SOURCE_HEAD, TARGET_HEAD
 from test_runtime_release_config import role_snapshots, values
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="trusted root private registry")
@@ -68,9 +68,9 @@ def producer(tmp_path, monkeypatch):
     # Compose-created a60 objects are exercised by the isolated native evidence.
     monkeypatch.setattr("runtime_release.source_material.verify_bound_source", lambda *a: None)
     monkeypatch.setattr("runtime_release.config.SubprocessComposeRenderer.render_json", lambda *a, **k: copy.deepcopy(rendered))
-    spec = {"source": {"root": str(root), "source_commit": LEGACY_SOURCE, "image_id": LEGACY_API_IMAGE,
+    spec = {"source": {"head": SOURCE_HEAD, "root": str(root), "source_commit": LEGACY_SOURCE, "image_id": LEGACY_API_IMAGE,
                        "compose_sha256": sha256((root / "docker-compose.yml").read_bytes()),
-                       "semantic_env_sha256": sha256(canonical_bytes(env))}, "database": {}}
+                       "semantic_env_sha256": sha256(canonical_bytes(env))}, "target": {"head": TARGET_HEAD}, "database": {}}
     op = str(uuid4())
     plan = OperationPlan(op, "deploy", "synthetic", "synthetic", "target", base_revision=revision.revision,
                          metadata={"schema_transition": spec})

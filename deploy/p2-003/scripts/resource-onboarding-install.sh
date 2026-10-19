@@ -157,4 +157,3 @@ install -o root -g root -m 0644 "$unit_tmp" "$unit_path"
 rm -f -- "$unit_tmp"
 systemctl daemon-reload
 systemctl enable --now "$unit_name"
-

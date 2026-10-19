@@ -69,11 +69,20 @@ def main():
         return result
 
     if args.stage == "host":
-        env.update(FE013D_TEST_DOCKER="1", REMOTEOPS_TEST_COMPOSE="/usr/bin/docker")
+        env.update(
+            FE013D_TEST_DOCKER="1",
+            FE013D_TEST_INSTALL_NAMESPACE="1",
+            REMOTEOPS_TEST_COMPOSE="/usr/bin/docker",
+            C2_A60_CONTROL_SCRIPT_PATH=str(
+                root
+                / "historical-fixtures/deploy/p2-003/scripts/proxmox-refresh-control.sh"
+            ),
+        )
         names = [
             "test_runtime_release_onboarding.py",
             "test_runtime_release_onboarding_install.py",
             "test_fe013d_linux_socket.py",
+            "test_fe013d_linux_install.py",
             "test_fe013d_onboarding_config.py",
             "test_fe013d_schema_transition_consumers.py",
             "test_fe013d_vertical_slice.py",
