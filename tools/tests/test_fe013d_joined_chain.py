@@ -476,8 +476,12 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             audit_rows = session.scalars(select(AuditLog).where(AuditLog.actor_user_id.in_((admin_id, relay_admin_id)))).all()
             actions = {item.action for item in audit_rows}
             assert {"RESOURCE_ONBOARDING_RESERVED", "WORKSPACE_INSTANCE_CREATED", "RESOURCE_ONBOARDING_REGISTERED", "RESOURCE_ONBOARDING_MAINTENANCE_ENDED"} <= actions
-            created = next(item for item in audit_rows if item.action == "WORKSPACE_INSTANCE_CREATED")
-            assert created.object_type == "WORKSPACE_INSTANCE" and created.object_id == row.result_instance_id
+            created = [item for item in audit_rows if item.action == "WORKSPACE_INSTANCE_CREATED"]
+            assert len(created) == 2
+            assert all(item.object_type == "WORKSPACE_INSTANCE" for item in created)
+            assert {item.object_id for item in created} == {
+                row.result_instance_id, UUID(second["result_instance_id"]),
+            }
             secret = b"Joined-New-Password-123!"
             assert secret.decode() not in json.dumps(row.__dict__, default=str)
             assert all(secret.decode() not in json.dumps(item.__dict__, default=str) for item in audit_rows)

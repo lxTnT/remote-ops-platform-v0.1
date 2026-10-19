@@ -22,8 +22,11 @@ def main():
     parser.add_argument("stage", choices=("host", "mysql"))
     parser.add_argument("--host-scope", choices=("full", "vertical", "correction"), default="full")
     parser.add_argument("--mysql-scope", choices=("full", "joined", "correction"), default="full")
+    parser.add_argument("--joined-case", action="append", choices=("None", "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration"))
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
+    if args.joined_case and (args.stage != "mysql" or args.mysql_scope != "joined"):
+        parser.error("--joined-case requires mysql --mysql-scope joined")
     root = args.root.resolve(strict=True)
     if (
         os.geteuid() != 0
@@ -273,6 +276,8 @@ def main():
         ]
         if args.mysql_scope == "joined":
             test_nodes = ["tools/tests/test_fe013d_joined_chain.py"]
+            if args.joined_case:
+                test_nodes = ["tools/tests/test_fe013d_joined_chain.py::test_joined_api_rpc_host_producer_config_and_cli[" + case + "]" for case in args.joined_case]
         elif args.mysql_scope == "correction":
             test_nodes = [
                 "backend/tests/test_fe013d_mysql.py",
@@ -401,7 +406,7 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
         )
         if any(item.get("absent") is not True for item in cleanup):
             exit_code = 1
-    record("mysql-stage", {"source_sha": sha, "exit": exit_code, "scope": args.mysql_scope})
+    record("mysql-stage", {"source_sha": sha, "exit": exit_code, "scope": args.mysql_scope, "joined_cases": args.joined_case})
     print(json.dumps({"stage": "mysql", "source_sha": sha, "exit": exit_code}))
     return exit_code
 
