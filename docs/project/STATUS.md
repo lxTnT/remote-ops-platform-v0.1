@@ -2,6 +2,10 @@
 
 更新：2026-10-17。维护人：PM。[需求](BACKLOG.md)、[缺陷](DEFECTS.md)、[决策](DECISIONS.md)分别维护唯一条目。
 
+## 2026-10-19 当前：认证停止窗口已接收，Windows原因待输入
+
+独立b9586236接受新增367的三次正常配置、8个实际认证失败客户端记录和正常有session的release/revoke安全收尾；用户批准唯一测试连接原管理员账号忽略证书且NLA保持，无Windows变更/新构建。业务717/rc.4、宿主0d、原625/101及旧八/四DATA/Backend25/PVE ON保持。未取得桌面，用户disconnect和再次申请未执行，C2仍PENDING；现无可用日志管理路径，需Windows失败码或已有可信端点。指定环境DISABLED/实例MAINTENANCE、活动0。见[同一接收凭证](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)，以下为历史时点。
+
 ## 当前：rc.4公司部分验收已接受，真实RDP待输入
 
 实际业务717538c/v0.12.0-rc.4已部署，独立宿主0d7fa33已完成原25eb后段/严格ON/effects-current-active-owner；正常新包ACTIVE、Java9、原8自然新SUCCESS及四DATA/Backend25保持。独立报告cd8c50f7接受限定真实双角色页面、新NO_FILE一次201及UI普通释放/slot0/READY与安全关闭。原503原key仍失败、up UNKNOWN与缺失输出不补造；指定新环境DISABLED/实例MAINTENANCE、catalog9及登记保留。实际RDP/NLA、真实session v1断开/远程revoke尚未执行，Windows最小权限事实与证书处置待确认，完整C2仍未关闭。见[本轮接收](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)、[任务](../tasks/FE-013-C2-资源发现与显式登记-20261016.md)与[矩阵](../reports/FE-013-C2-验收矩阵-20261016.md)。本文为非执行凭证，不反标业务SOURCE或重构建；以下为历史时点。
