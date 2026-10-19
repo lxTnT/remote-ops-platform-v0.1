@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import uuid
+from contextlib import contextmanager
 
 import pytest
 from pydantic import SecretStr
@@ -43,7 +46,7 @@ from app.workspaces.onboarding import (
     report_operation,
     submit_credentials,
 )
-from app.workspaces.onboarding_rpc import OnboardingRpcError
+from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 
 
 class FakeRpc:
@@ -53,12 +56,88 @@ class FakeRpc:
         assert operation_id
         assert credentials["password"] == "Secret value with spaces"
         return {
+            "operation_id": str(operation_id),
             "status": "QUEUED",
             "stage": "ACCEPTED",
             "reason_code": "NONE",
             "sequence": 1,
             "credentials_received": True,
         }
+
+
+@contextmanager
+def _framed_rpc(tmp_path, response):
+    socket_path = tmp_path / "onboarding.sock"
+    ready = threading.Event()
+
+    def serve():
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(socket_path))
+            listener.listen(1)
+            ready.set()
+            connection, _ = listener.accept()
+            with connection:
+                raw = bytearray()
+                while not raw.endswith(b"\n"):
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                connection.sendall(
+                    json.dumps(response, separators=(",", ":")).encode() + b"\n"
+                )
+        finally:
+            listener.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(2)
+    settings = Settings(
+        database_url=SecretStr("sqlite://"),
+        resource_onboarding_enabled=True,
+        resource_onboarding_socket_path=str(socket_path),
+    )
+    try:
+        yield OnboardingRpcClient(settings)
+    finally:
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    (
+        (
+            {"version": 1, "ok": False, "code": "CREDENTIAL_INPUT_CONFLICT"},
+            "CREDENTIAL_INPUT_CONFLICT",
+        ),
+        ({"version": 1, "ok": False, "code": "HOST_UNAVAILABLE"}, "HOST_UNAVAILABLE"),
+        ({"version": 1, "ok": False, "code": "UNKNOWN_CODE"}, "PROTOCOL_INVALID"),
+        ({"version": 2, "ok": False, "code": "HOST_UNAVAILABLE"}, "PROTOCOL_INVALID"),
+        (
+            {"version": 1, "ok": True, "action": "status", "operation_id": None},
+            "PROTOCOL_INVALID",
+        ),
+    ),
+)
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix socket framing requires POSIX")
+def test_framed_rpc_errors_and_protocol_drift_are_finite(
+    tmp_path, response, expected
+):
+    operation_id = uuid.uuid4()
+    with _framed_rpc(tmp_path, response) as rpc:
+        with pytest.raises(OnboardingRpcError) as error:
+            rpc.submit(
+                operation_id,
+                {
+                    "hostname": "synthetic.example",
+                    "port": 3389,
+                    "username": "admin",
+                    "password": "synthetic-secret",
+                    "domain": None,
+                },
+            )
+    assert error.value.code == expected
 
 
 @pytest.fixture
@@ -462,6 +541,157 @@ def test_terminal_credential_hmac_conflict_preserves_completed_state(onboarding_
         assert operation.active_reservation is None
         assert fence.phase == "IDLE"
         assert fence.holder_operation_id is None
+
+
+def test_completed_db_replay_accepts_valid_lagging_framed_root_ack(
+    onboarding_db, tmp_path
+):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        operation = _create(session, user_id, pool_id, vm_id=1240)
+        operation.credentials_received = True
+        session.commit()
+        operation, fence = begin_maintenance(session, operation_id=operation.id)
+        operation, fence = complete_registration(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+            result={
+                "connection_id": operation.connection_id,
+                "source_version_marker": str(uuid.uuid4()),
+                "vm_name": "Lagging ACK VM",
+            },
+        )
+        operation, fence = end_maintenance(
+            session,
+            operation_id=operation.id,
+            generation=fence.generation,
+        )
+        result_instance_id = operation.result_instance_id
+        response = {
+            "version": 1,
+            "ok": True,
+            "action": "submit",
+            "accepted": True,
+            "operation_id": str(operation.id),
+            "status": "QUEUED",
+            "stage": "ACCEPTED",
+            "reason_code": "NONE",
+            "sequence": operation.last_host_sequence + 1,
+            "credentials_received": True,
+        }
+        if hasattr(socket, "AF_UNIX"):
+            with _framed_rpc(tmp_path, response) as rpc:
+                replayed = submit_credentials(
+                    session,
+                    operation_id=operation.id,
+                    credentials={
+                        "hostname": "synthetic.example",
+                        "port": 3389,
+                        "username": "admin",
+                        "password": "same-root-secret",
+                        "domain": None,
+                    },
+                    rpc=rpc,
+                )
+        else:
+            class LaggingRpc:
+                def submit(self, _operation_id, _credentials):
+                    return response
+
+            replayed = submit_credentials(
+                session,
+                operation_id=operation.id,
+                credentials={
+                    "hostname": "synthetic.example",
+                    "port": 3389,
+                    "username": "admin",
+                    "password": "same-root-secret",
+                    "domain": None,
+                },
+                rpc=LaggingRpc(),
+            )
+        assert replayed.status == ResourceOnboardingStatus.COMPLETED
+        assert replayed.result_instance_id == result_instance_id
+        assert replayed.active_reservation is None
+        session.refresh(fence)
+        assert fence.phase == "IDLE"
+        assert fence.holder_operation_id is None
+
+
+def test_api_get_reconciles_root_attention_and_preserves_state_on_bad_poll(
+    local_context, monkeypatch
+):
+    client, session, admin = local_context
+    settings = Settings(
+        database_url=SecretStr("sqlite://"),
+        resource_onboarding_enabled=True,
+        resource_onboarding_socket_path="/run/fe013d/onboarding.sock",
+    )
+    client.app.dependency_overrides[get_settings] = lambda: settings
+    login = client.post(
+        "/api/v1/auth/local/login",
+        json={"username": "admin", "password": "Admin-Password-123!"},
+    )
+    assert login.status_code == 200
+    pool = WorkspacePool(
+        id=uuid.uuid4(),
+        name="GET reconciliation pool",
+        compatibility_key="rdp-default",
+        enabled=True,
+    )
+    session.add(pool)
+    session.commit()
+    operation = _create(session, admin.id, pool.id, vm_id=1250)
+
+    class PollRpc:
+        enabled = True
+
+        def __init__(self):
+            self.reply = {
+                "version": 1,
+                "ok": True,
+                "action": "status",
+                "operation_id": str(operation.id),
+                "status": "NEEDS_ATTENTION",
+                "stage": "NEEDS_ATTENTION",
+                "reason_code": "CONFIG_EFFECT_UNKNOWN",
+                "sequence": 1,
+                "credentials_received": True,
+                "backend_reachable": True,
+            }
+
+        def status(self, _operation_id):
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+    rpc = PollRpc()
+    monkeypatch.setattr("app.api.resource_onboarding.OnboardingRpcClient", lambda _s: rpc)
+    first = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation.id}")
+    assert first.status_code == 200
+    assert first.json()["status"] == "NEEDS_ATTENTION"
+    assert first.json()["last_host_sequence"] == 1
+
+    rpc.reply = OnboardingRpcError("HOST_UNAVAILABLE")
+    unreachable = client.get(
+        f"/api/v1/admin/resource-onboarding/operations/{operation.id}"
+    )
+    assert unreachable.status_code == 200
+    assert unreachable.json()["backend_reachable"] is False
+    assert unreachable.json()["status"] == "NEEDS_ATTENTION"
+    assert unreachable.json()["last_host_sequence"] == 1
+
+    rpc.reply = {
+        **PollRpc().reply,
+        "status": "INVALID_STATUS",
+        "sequence": 2,
+    }
+    invalid = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation.id}")
+    assert invalid.status_code == 200
+    assert invalid.json()["backend_reachable"] is False
+    assert invalid.json()["status"] == "NEEDS_ATTENTION"
+    assert invalid.json()["last_host_sequence"] == 1
 
 
 def test_cli_authorize_rejects_existing_unbound_declaration_without_changing_cid(

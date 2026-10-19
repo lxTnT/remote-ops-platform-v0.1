@@ -606,8 +606,26 @@ def _validate_host_reason(reason_code: str | None) -> str:
 
 def _validate_reply_operation_id(reply: Mapping[str, Any], operation_id: UUID) -> None:
     value = reply.get("operation_id")
-    if value is not None and value != str(operation_id):
+    if value != str(operation_id):
         raise _app_error("PROTOCOL_INVALID", 503)
+
+
+def _validate_host_reply(reply: Mapping[str, Any], operation_id: UUID) -> None:
+    """Validate the finite projection before applying any DB state."""
+
+    _validate_reply_operation_id(reply, operation_id)
+    status = reply.get("status")
+    stage = reply.get("stage")
+    reason_code = reply.get("reason_code") or "NONE"
+    sequence = reply.get("sequence")
+    if (
+        status not in PUBLIC_STATUSES
+        or stage not in {item.value for item in OnboardingStage}
+        or type(sequence) is not int
+        or sequence < 0
+    ):
+        raise _app_error("PROTOCOL_INVALID", 503)
+    _validate_host_reason(reason_code)
 
 
 def apply_host_projection(
@@ -747,13 +765,20 @@ def submit_credentials(
         if error.code == "PROTOCOL_INVALID":
             raise _app_error(error.code, 503) from None
         return operation
-    _validate_reply_operation_id(reply, operation_id)
+    _validate_host_reply(reply, operation_id)
+    operation = _lock_operation(session, operation_id)
+    if _enum_value(operation.status) in TERMINAL_STATUSES:
+        # A trusted root ACK may race the final DB transaction.  Once the
+        # database has committed a terminal result, preserve that result and
+        # only acknowledge the valid, HMAC-checked replay projection.
+        session.commit()
+        return operation
     operation = apply_host_projection(
         session,
         operation_id=operation_id,
-        sequence=reply.get("sequence"),
-        status=reply.get("status") or OnboardingStatus.QUEUED.value,
-        stage=reply.get("stage") or OnboardingStage.ACCEPTED.value,
+        sequence=reply["sequence"],
+        status=reply["status"],
+        stage=reply["stage"],
         reason_code=reply.get("reason_code") or "NONE",
         credentials_received=True,
     )

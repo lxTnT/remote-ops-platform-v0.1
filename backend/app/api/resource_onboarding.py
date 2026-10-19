@@ -24,10 +24,14 @@ from app.core.config import Settings, get_settings
 from app.db.models import ResourceOnboardingOperation, User
 from app.onboarding_contract import (
     MAX_REQUEST_BYTES,
+    PUBLIC_STATUSES,
     PROTOCOL_VERSION,
+    REASON_CODES,
     OnboardingMode,
+    OnboardingStage,
 )
 from app.workspaces.onboarding import (
+    apply_host_projection,
     confirm_operation,
     create_operation,
     operation_projection,
@@ -422,11 +426,51 @@ def get_onboarding_operation(
     backend_reachable: bool | None = None
     if settings.resource_onboarding_enabled:
         rpc = OnboardingRpcClient(settings)
+        # End the read-only ORM transaction before the bounded socket call.
+        # The trusted projection is reconciled only after the network return,
+        # where apply_host_projection reacquires the operation lock.
+        session.rollback()
         try:
             probe = rpc.status(operation_id)
             backend_reachable = bool(probe.get("backend_reachable", True))
+            if (
+                probe.get("status") not in PUBLIC_STATUSES
+                or probe.get("stage") not in {item.value for item in OnboardingStage}
+                or probe.get("reason_code") not in REASON_CODES
+                or type(probe.get("sequence")) is not int
+                or probe["sequence"] < 0
+            ):
+                backend_reachable = False
+                session.rollback()
+                operation = session.get(ResourceOnboardingOperation, operation_id)
+                if operation is None:
+                    raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
+                response.headers["Cache-Control"] = "no-store"
+                return _response(operation, backend_reachable=backend_reachable)
+            try:
+                operation = apply_host_projection(
+                    session,
+                    operation_id=operation_id,
+                    sequence=probe.get("sequence"),
+                    status=probe.get("status"),
+                    stage=probe.get("stage"),
+                    reason_code=probe.get("reason_code"),
+                    credentials_received=probe.get("credentials_received"),
+                )
+                session.commit()
+            except AppError as error:
+                session.rollback()
+                if error.code != "PROTOCOL_INVALID":
+                    raise
+                # A valid root poll can lag a committed terminal DB result;
+                # malformed or stale projections never overwrite that result.
+                operation = session.get(ResourceOnboardingOperation, operation_id)
+                if operation is None:
+                    raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
         except Exception:
             backend_reachable = False
+            session.rollback()
+            operation = session.get(ResourceOnboardingOperation, operation_id)
     response.headers["Cache-Control"] = "no-store"
     return _response(operation, backend_reachable=backend_reachable)
 

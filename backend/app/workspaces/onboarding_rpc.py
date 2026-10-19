@@ -16,9 +16,12 @@ from uuid import UUID
 from app.core.config import Settings
 from app.onboarding_contract import (
     MAX_REQUEST_BYTES,
+    PUBLIC_STATUSES,
     PROTOCOL_VERSION,
+    REASON_CODES,
     RPC_ACTIONS,
     RPC_REQUEST_FIELDS,
+    OnboardingStage,
 )
 
 
@@ -62,6 +65,52 @@ def _safe_json(raw: bytes) -> dict[str, Any]:
     if any(key in value for key in ("password", "credentials", "secret", "token")):
         raise OnboardingRpcError("PROTOCOL_INVALID")
     return value
+
+
+def _validate_response(
+    action: str, operation_id: UUID | None, response: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate the finite v1 response before exposing it to domain code."""
+
+    if type(response.get("version")) is not int or response["version"] != PROTOCOL_VERSION:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    if type(response.get("ok")) is not bool:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    if not response["ok"]:
+        code = response.get("code")
+        if not isinstance(code, str) or code not in REASON_CODES:
+            code = "PROTOCOL_INVALID"
+        raise OnboardingRpcError(code)
+    if response.get("action") != action:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    expected_operation_id = str(operation_id) if operation_id is not None else None
+    if response.get("operation_id") != expected_operation_id:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "status" and operation_id is None:
+        if response.get("status") != "OK" or type(response.get("backend_reachable")) is not bool:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        return response
+    status = response.get("status")
+    stage = response.get("stage")
+    reason_code = response.get("reason_code")
+    sequence = response.get("sequence")
+    if (
+        status not in PUBLIC_STATUSES
+        or stage not in {item.value for item in OnboardingStage}
+        or not isinstance(reason_code, str)
+        or reason_code not in REASON_CODES
+        or type(sequence) is not int
+        or sequence < 0
+    ):
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "submit" and (
+        response.get("accepted") is not True
+        or response.get("credentials_received") is not True
+    ):
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "status" and type(response.get("backend_reachable")) is not bool:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    return response
 
 
 class OnboardingRpcClient:
@@ -148,7 +197,7 @@ class OnboardingRpcClient:
         frame, trailing = bytes(received).split(b"\n", 1)
         if trailing.strip():
             raise OnboardingRpcError("PROTOCOL_INVALID")
-        return _safe_json(frame)
+        return _validate_response(action, operation_id, _safe_json(frame))
 
 
 __all__ = ["OnboardingRpcClient", "OnboardingRpcError"]
