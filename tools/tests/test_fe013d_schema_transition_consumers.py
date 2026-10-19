@@ -181,6 +181,7 @@ def _optional_plan_case(tmp_path, source_head, target_head, source_commit):
         )
         (root / ".env").chmod(0o600)
         (root / "docker-compose.yml").write_text("services: {}\n")
+        (root / "docker-compose.yml").chmod(0o600)
         (root / "scripts/fe012-21-contract-preflight.sh").write_text("synthetic\n")
         (root / "offline-images/MANIFEST.json").write_text(
             json.dumps(

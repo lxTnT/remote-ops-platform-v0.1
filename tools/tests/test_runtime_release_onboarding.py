@@ -769,7 +769,7 @@ def test_production_adapter_uses_real_official_producer_for_staged_and_active(tm
 def test_config_workflow_binds_real_role_snapshot_to_normal_config_calls(tmp_path: Path):
     from types import SimpleNamespace
 
-    from runtime_release.config import ConfigRevision, SourceIdentity, import_actual
+    from runtime_release.config import ConfigRevision, SourceIdentity, _render_env_text, import_actual
     from test_runtime_release_config import actual_values, role_snapshots
 
     source = SourceIdentity(str(tmp_path), "a" * 40, "b" * 64)
@@ -789,6 +789,9 @@ def test_config_workflow_binds_real_role_snapshot_to_normal_config_calls(tmp_pat
     catalog.write_text("connection.old.protocol=rdp\n", encoding="ascii")
     source_values = tmp_path / "source-values.json"
     source_values.write_text("{}", encoding="ascii")
+    env_values = actual_values()
+    (tmp_path / ".env").write_text(_render_env_text(env_values), encoding="utf-8")
+    (tmp_path / ".env").chmod(0o600)
     calls: list[str] = []
 
     class Store:
@@ -806,6 +809,7 @@ def test_config_workflow_binds_real_role_snapshot_to_normal_config_calls(tmp_pat
     class App:
         registry_root = registry
         environment = "synthetic"
+        version_root = tmp_path
 
         def __init__(self):
             self.store = Store()

@@ -34,7 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from .core import ReleaseError, canonical_bytes, sha256
+from .core import ReleaseError, canonical_bytes, read_ordinary, sha256
+from .config import CONTROLLED_CAPABILITY_KEY, DEFAULT_SCHEMA, parse_env
 
 
 def _load_contract():
@@ -1084,7 +1085,7 @@ class RuntimeApplicationConfigWorkflow:
             snapshot = Path(application.registry_root) / "onboarding" / operation_id / f"snapshot-{phase}.json"
             snapshot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not snapshot.exists():
-                values = dict(base.values)
+                values = self._bound_actual_values(base)
                 values["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"] = str(catalog_path)
                 payload = {
                     "version": 1,
@@ -1133,6 +1134,27 @@ class RuntimeApplicationConfigWorkflow:
             return projected
         except (OSError, KeyError, TypeError, ValueError, ReleaseError) as exc:
             return {"status": "NEEDS_ATTENTION", "reason_code": getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN")}
+
+    def _bound_actual_values(self, base: Any) -> dict[str, str]:
+        """Capture the current typed .env, including the controlled fact."""
+
+        application = self.application
+        source_root = Path(str(base.source.version_root))
+        runtime_root = Path(application.version_root)
+        if source_root.resolve() != runtime_root.resolve():
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        env_path = source_root / ".env"
+        if env_path.is_symlink() or not env_path.is_file():
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        actual = parse_env(read_ordinary(env_path, private=True).decode("utf-8"), schema=DEFAULT_SCHEMA)
+        capability = actual.get(CONTROLLED_CAPABILITY_KEY)
+        if capability not in {"true", "false"}:
+            raise OnboardingEffectUnknown("CONFIG_FAILED")
+        non_controlled = dict(actual)
+        non_controlled.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if non_controlled != dict(base.values):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        return {**non_controlled, CONTROLLED_CAPABILITY_KEY: capability}
 
     def activate(
         self,

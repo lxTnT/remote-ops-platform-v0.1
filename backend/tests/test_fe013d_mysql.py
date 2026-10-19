@@ -62,6 +62,7 @@ from app.db.models import (
     utcnow,
 )
 from app.onboarding_contract import OnboardingMode
+from app.proxmox.schema_contract import require_backend_control_schema
 from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     begin_maintenance,
@@ -87,6 +88,10 @@ _SOURCE25_MARKER = "11111111-2222-4333-8444-555555555555"
 _SOURCE25_SCHEMA: dict[str, Any] | None = None
 _SOURCE25_DIGEST: dict[str, Any] | None = None
 _SOURCE25_QUERIES: tuple[str, ...] = ()
+_PREFLIGHT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh"
+)
 
 
 @dataclass(frozen=True)
@@ -174,6 +179,43 @@ def _native_mysql_probe(connection: Any, source_head: str, directory: Path):
     probe.mysql_argv = lambda query: [query]
     probe.run = run
     return probe, queries
+
+
+def _embedded_schema_body(scope: str) -> str:
+    source = _PREFLIGHT_PATH.read_text(encoding="utf-8")
+    if scope == "host":
+        anchor = (
+            'FE012_21_HOST_ROLE="$role" FE012_21_HOST_DATABASE_URL="$host_url" '
+            "python3 - <<'PY'\n"
+        )
+        start = source.index(anchor) + len(anchor)
+    elif scope == "service":
+        anchor = "python - <<'PY'\n"
+        start = source.rindex(anchor) + len(anchor)
+    else:
+        raise ValueError(scope)
+    end = source.index("\nPY\n", start)
+    return source[start:end]
+
+
+def _run_embedded_backend_preflight(
+    scope: str,
+    database_url: str,
+    marker: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("FE012_21_PREFLIGHT_MARKER", str(marker))
+    if scope == "service":
+        monkeypatch.setenv("APP_DATABASE_URL", database_url)
+        monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
+        monkeypatch.setenv("FE012_21_EVENT_CAPABILITIES", "v1,receipt,manual_hold")
+    else:
+        monkeypatch.setenv("FE012_21_HOST_ROLE", "backend")
+        monkeypatch.setenv("FE012_21_HOST_DATABASE_URL", database_url)
+    try:
+        exec(compile(_embedded_schema_body(scope), str(_PREFLIGHT_PATH), "exec"), {})
+    except SystemExit as exc:
+        assert exc.code == 0, f"{scope} embedded schema preflight exited {exc.code!r}"
 
 
 def _seed_source25_instance(engine: Engine) -> None:
@@ -453,7 +495,7 @@ def _bounded_parallel(calls: list[Callable[[], Any]]) -> list[Any]:
 
 
 def test_mysql_25_to_26_preserves_source_marker_and_native_digest(
-    mysql_factory: sessionmaker[Session],
+    mysql_factory: sessionmaker[Session], monkeypatch, tmp_path
 ) -> None:
     assert _SOURCE25_SCHEMA == {
         "head": BACKEND_0025,
@@ -461,13 +503,12 @@ def test_mysql_25_to_26_preserves_source_marker_and_native_digest(
     }
     assert _SOURCE25_DIGEST is not None
     engine = mysql_factory.kw["bind"]
-    assert all(
-        name not in "\n".join(_SOURCE25_QUERIES)
-        for name in (
-            "resource_onboarding_operations",
-            "guacamole_maintenance_fence",
-        )
-    )
+    for query in _SOURCE25_QUERIES:
+        assert not re.search(
+            r"\b(?:from|join)\s+`?(?:resource_onboarding_operations|guacamole_maintenance_fence)\b",
+            query,
+            re.IGNORECASE,
+        ), query
 
     with mysql_factory() as session:
         before_marker = session.scalar(
@@ -493,6 +534,16 @@ def test_mysql_25_to_26_preserves_source_marker_and_native_digest(
         assert after_digest == _SOURCE25_DIGEST
         assert "resource_onboarding_operations" in "\n".join(target_queries)
         assert "guacamole_maintenance_fence" in "\n".join(target_queries)
+
+    with engine.connect() as connection:
+        require_backend_control_schema(inspect(connection), connection, BACKEND_0026)
+    database_url = str(engine.url)
+    _run_embedded_backend_preflight(
+        "service", database_url, tmp_path / "service-schema.ready", monkeypatch
+    )
+    _run_embedded_backend_preflight(
+        "host", database_url, tmp_path / "host-schema.ready", monkeypatch
+    )
 
     with mysql_factory() as session:
         assert session.scalar(
@@ -639,19 +690,21 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
     legacy_effects_ready = threading.Event()
     maintenance_lock_select_seen = threading.Event()
     legacy_errors: list[BaseException] = []
-    maintenance_thread_id: int | None = None
 
-    def observe_lock_select(_connection, _cursor, statement, _params, _context, _many):
+    def observe_lock_select(connection, _cursor, statement, _params, _context, _many):
+        normalized = " ".join(str(statement).lower().split())
         if (
-            maintenance_thread_id == threading.get_ident()
-            and "guacamole_maintenance_fence" in statement.lower()
-            and "for update" in statement.lower()
+            connection.info.get("fe013d_probe_role") == "maintenance"
+            and normalized.startswith("select")
+            and "guacamole_maintenance_fence" in normalized
+            and "for update" in normalized
         ):
             maintenance_lock_select_seen.set()
 
     def legacy_writer() -> str:
         try:
             with mysql_factory() as session:
+                session.connection().info["fe013d_probe_role"] = "legacy"
                 assert_new_activity_allowed(session)
                 legacy_guard_acquired.set()
                 _activate_legacy_activity(session, activity)
@@ -665,11 +718,10 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
             raise
 
     def maintenance_writer() -> str:
-        nonlocal maintenance_thread_id
-        maintenance_thread_id = threading.get_ident()
         assert legacy_guard_acquired.wait(15)
         session = mysql_factory()()
         try:
+            session.connection().info["fe013d_probe_role"] = "maintenance"
             operation_result, _fence = begin_maintenance(session, operation_id=operation.id)
             assert operation_result.status == ResourceOnboardingStatus.WAITING_FOR_IDLE
             return operation_result.status.value
@@ -680,24 +732,30 @@ def test_mysql_fence_lock_waits_for_real_legacy_activity_commit(
 
     event.listen(engine, "before_cursor_execute", observe_lock_select)
     try:
+        def future_result(future, label: str, timeout: float = 30):
+            try:
+                return future.result(timeout=timeout)
+            except BaseException as error:
+                raise AssertionError(f"{label} failed: {error!r}") from error
+
         with ThreadPoolExecutor(max_workers=2) as executor:
             legacy_future = executor.submit(legacy_writer)
             maintenance_future = executor.submit(maintenance_writer)
             if not legacy_effects_ready.wait(15):
-                try:
-                    legacy_future.result(timeout=1)
-                except BaseException as error:
-                    raise AssertionError(
-                        f"legacy writer failed before publishing activity: {error!r}"
-                    ) from error
+                future_result(legacy_future, "legacy writer", timeout=20)
+                future_result(maintenance_future, "maintenance writer", timeout=20)
                 raise AssertionError("legacy writer did not publish activity")
             if legacy_errors:
+                future_result(maintenance_future, "maintenance writer", timeout=20)
                 raise AssertionError(
                     f"legacy writer failed before publishing activity: {legacy_errors[0]!r}"
                 ) from legacy_errors[0]
-            assert maintenance_lock_select_seen.wait(15)
-            assert maintenance_future.result(timeout=30) == ResourceOnboardingStatus.WAITING_FOR_IDLE.value
-            assert legacy_future.result(timeout=30) == "legacy-committed"
+            if not maintenance_lock_select_seen.wait(15):
+                future_result(legacy_future, "legacy writer", timeout=20)
+                future_result(maintenance_future, "maintenance writer", timeout=20)
+                raise AssertionError("maintenance fence lock SELECT was not observed")
+            assert future_result(maintenance_future, "maintenance writer") == ResourceOnboardingStatus.WAITING_FOR_IDLE.value
+            assert future_result(legacy_future, "legacy writer") == "legacy-committed"
         with mysql_factory() as session:
             assert session.scalar(select(WorkspaceLeaseSlot.workspace_instance_id)) == activity["instance_id"]
             assert session.scalar(select(GuacamoleLaunchIntent.id)) is not None

@@ -69,6 +69,8 @@ def main():
         return result
 
     if args.stage == "host":
+        (root / "tmp").mkdir(mode=0o700, exist_ok=True)
+        env["TMPDIR"] = str(root / "tmp")
         env.update(
             FE013D_TEST_DOCKER="1",
             FE013D_TEST_INSTALL_NAMESPACE="1",

@@ -95,6 +95,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
     package = prepared_package
     renderer = _OnboardingRenderer()
     action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -181,6 +182,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         catalog_path=old_catalog,
     )
     assert staged_result["status"] == "COMMITTED"
+    assert staged_result["reason_code"] == "NONE"
 
     reader.consumed = True
     shadow = produce_phase("shadow-reload", candidate, shadow_declarations, "STAGED")
@@ -194,6 +196,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         catalog_path=candidate,
     )
     assert shadow_result["status"] == "COMMITTED"
+    assert shadow_result["reason_code"] == "NONE"
     reader.path = candidate
 
     active = produce_phase("active", candidate, shadow_declarations, "ACTIVE")
@@ -205,6 +208,7 @@ def test_real_runtime_application_three_phase_config_chain(prepared_package):
         mode="CREATE",
     )
     assert active_result["status"] == "COMMITTED"
+    assert active_result["reason_code"] == "NONE"
     assert old_catalog.read_bytes() == old_bytes
 
     registry = package.registry / "synthetic"
@@ -300,6 +304,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
 
     package = prepared_package
     action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -351,6 +356,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
         catalog_path=old_catalog,
     )
     assert applied["status"] in {"FINALIZATION_PENDING", "UNKNOWN"}
+    assert applied.get("reason_code") in {"CURRENT_CONFIG_PUBLISH_UNKNOWN", "EFFECT_COMPLETION_UNKNOWN", "NONE"}
     formal_id = applied["formal_operation_id"]
     plan_path = package.registry / "synthetic" / "onboarding" / operation_id / "plan-staged-off.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))["operation_plan"]
@@ -385,6 +391,7 @@ def test_real_config_unknown_before_cas_confirms_once_without_control_replay(pre
 def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package, resume_phase):
     package = prepared_package
     action_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+    assert action_adapter.db_enabled is False and action_adapter.env_enabled is True
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -545,6 +552,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
     context = ExecutionContext(store, operation_id)
     result = adapter._resume_tail(store.load_job(operation_id), context)
     assert result is not None and result.status == "PASS"
+    assert result.reason_code == "NONE"
     assert not any(action in {"authorize", "begin-maintenance"} for action, _payload in cli.calls)
     assert candidate.read_bytes() != old_catalog.read_bytes()
     phase_dir = package.registry / "synthetic" / "onboarding" / operation_id

@@ -242,17 +242,19 @@ def test_real_compose_api_socket_projection(tmp_path):
     source = replace(SOURCE, version_root=str(tmp_path))
     actual = renderer.render_json(template, values, project_directory=str(tmp_path))
     roles = config.synthetic_role_snapshots_from_compose(actual, values)
-    values.pop(config.CONTROLLED_CAPABILITY_KEY, None)
-    target = {**values, **ONBOARDING_ENV}
+    draft = config.import_actual(
+        actual_env_text(), environment="synthetic", source=source, role_values=roles
+    )
+    target = {**draft.values, **ONBOARDING_ENV}
     expected = config.render_role_expectations(
         roles,
-        base_values=values,
+        base_values=draft.values,
         target_values=target,
         approved_fields=tuple(ONBOARDING_ENV),
     )
     rendered = config.build_compose_render(
         template,
-        target,
+        replace(draft, values=target, role_values=expected),
         renderer=renderer,
         source=source,
         capability_resolver=Resolver(),

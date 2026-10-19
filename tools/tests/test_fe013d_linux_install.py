@@ -19,8 +19,8 @@ from pathlib import Path
 
 import pytest
 
-pytest_plugins = ("test_runtime_release_bootstrap",)
 sys.path.insert(0, str(Path(__file__).parents[1]))
+from test_runtime_release_bootstrap import package as _bootstrap_package  # noqa: E402
 
 UNIT_NAME = "remote-ops-resource-onboarding.service"
 SOCKET_GID = 1001
@@ -34,6 +34,26 @@ pytestmark = pytest.mark.skipif(
     or os.environ.get("FE013D_TEST_INSTALL_NAMESPACE") != "1",
     reason="Linux root mount-namespace installer evidence requires FE013D_TEST_INSTALL_NAMESPACE=1",
 )
+
+
+@pytest.fixture
+def package(tmp_path: Path):
+    """Expose the bootstrap package generator as a local, visible fixture."""
+
+    generator = _bootstrap_package.__wrapped__(tmp_path)
+    try:
+        value = next(generator)
+    except StopIteration as exc:
+        raise AssertionError("bootstrap package fixture yielded no package") from exc
+    try:
+        yield value
+    finally:
+        try:
+            next(generator)
+        except StopIteration:
+            pass
+        else:
+            raise AssertionError("bootstrap package fixture yielded more than once")
 
 
 def _profile_values(
