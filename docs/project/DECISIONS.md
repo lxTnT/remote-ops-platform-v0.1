@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-19 FE-013D源码接收与候选边界
+
+用户批准以管理员网页一次输入完成资源接入。冻结设计8211采用专用Unix socket/root worker、无Secret业务状态/预留、全Guac维护闩、正式producer/config/Java及原子MAINTENANCE登记；后台生成CID/catalog/批准映射，原C2连接选择路径保留。累计5f690经独立0f84684f Spec/Standards PASS，PM接收源码；首实现与中间失败记录保留。
+
+分配v0.13.0-rc.1作为本批候选，索引/本地远端tags与已认证GitHub releases查重无冲突。八镜像/生产JAR从必要文档完成后的同一clean SOURCE完整构建，T2不启用；业务717/host0d不是新候选来源。默认STRICT/NLA，新的测试证书选择草案待人类决定，原单目标例外不扩散。源码接收不签公司部署/网页接入/Windows或正式发布。见[源码接收](../reports/FE-013D-源码接收-20261019.md)。
+
 ## 2026-10-19 C2公司开发验收裁定（非执行凭证）
 
 按冻结v2 SHA-256 7946d836a07641d2bca649afecad8b84f1f71a26e1701deb2897be9589f297da及原矩阵，继承此前已接受范围、接收独立3f685fa5的921成功增量，C2本次公司开发验收裁定COMPANY_ACCEPTED_WITH_EXCEPTION。两轮真实RDP/普通用户disconnect/v1/USER_DISCONNECT revoke/release/同singleton真实复用闭合；单目标管理员证书例外/NLA/撤销条件保持，R-045继续开放。原password错误、503/up UNKNOWN与helper停止原件保留，不重构建或修改SOURCE717/host0d。正式发布、医院/干净安装/文件方向/完整登记UI与旧FE012不扩签；后续C3和T2/维护工具整合按下一范围裁定。见[最终接收](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)。

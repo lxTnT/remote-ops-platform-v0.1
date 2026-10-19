@@ -1,5 +1,9 @@
 # 版本与部署索引
 
+## 2026-10-19 v0.13.0-rc.1源码接收
+
+[管理员资源接入向导v0.13.0-rc.1](v0.13.0-rc.1.md)累计5f690已独立Spec/Standards PASS，SOURCE_ACCEPTED / CANDIDATE_SOURCE_PREPARATION / COMPANY_PENDING。最终SOURCE、八镜像/JAR身份由本次实际freeze/build回执绑定，尚无新部署、tag或正式Release。实际仍717/v0.12.0-rc.4与独立host0d，C2原范围已接受；见[源码接收](../reports/FE-013D-源码接收-20261019.md)。以下为历史。
+
 ## 2026-10-19 rc.4完成C2公司开发验收
 
 实际业务[v0.12.0-rc.4](v0.12.0-rc.4.md)/SOURCE717、独立宿主0d保持。最后921真实RDP/用户断开/v1/revoke/释放/重新申请连接由3f685fa5独立接受，C2原范围COMPANY_ACCEPTED_WITH_EXCEPTION，指定测试环境安全关闭。单目标管理员证书例外保持NLA及撤销条件，R-045开放；正式发布/其它环境验收另按原门禁。见[最终接收凭证](../reports/FE-013-C2-rc4公司部分验收接收-20261017.md)，无新rc或构建。
