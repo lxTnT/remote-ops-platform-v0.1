@@ -193,6 +193,44 @@ def operation_projection(operation: ResourceOnboardingOperation) -> dict[str, An
     return _operation_projection(operation)
 
 
+def _operation_identity(operation: ResourceOnboardingOperation) -> tuple[Any, ...]:
+    """Freeze immutable operation/target primitives before an external RPC."""
+
+    return (
+        operation.id,
+        operation.actor_user_id,
+        operation.operation_key,
+        _enum_value(operation.mode),
+        operation.proxmox_node,
+        operation.proxmox_vm_id,
+        operation.pve_selection_marker,
+        operation.pool_id,
+        operation.dedicated_environment_id,
+        operation.compatibility_key,
+        operation.instance_id,
+        operation.connection_id,
+        operation.retry_of,
+    )
+
+
+def _require_operation_identity(
+    operation: ResourceOnboardingOperation, expected: tuple[Any, ...]
+) -> None:
+    if _operation_identity(operation) != expected:
+        raise _app_error("TARGET_CHANGED")
+
+
+def _commit_loaded(session: Session) -> None:
+    """End a transaction without expiring the primitive result we return."""
+
+    previous = session.expire_on_commit
+    session.expire_on_commit = False
+    try:
+        session.commit()
+    finally:
+        session.expire_on_commit = previous
+
+
 def lock_maintenance_fence(session: Session) -> GuacamoleMaintenanceFence:
     """Lock the singleton fence, creating it for isolated local fixtures."""
 
@@ -586,6 +624,10 @@ def create_operation(
     if existing is not None:
         if existing.metadata_fingerprint != fingerprint:
             raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+        # A same-key replay must not leave the FOR UPDATE row lock open for
+        # the caller's subsequent root RPC.  The caller re-locks the newest
+        # row after the reply; this commit only ends this read/replay scope.
+        _commit_loaded(session)
         return existing
 
     if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
@@ -658,6 +700,7 @@ def create_operation(
             )
         )
         if existing is not None and existing.metadata_fingerprint == fingerprint:
+            _commit_loaded(session)
             return existing
         raise _app_error("TARGET_RESERVATION_CONFLICT") from exc
     _append_audit(
@@ -667,7 +710,7 @@ def create_operation(
         operation=operation,
         result="SUCCESS",
     )
-    session.commit()
+    _commit_loaded(session)
     return operation
 
 
@@ -881,17 +924,28 @@ def submit_credentials(
     operation = session.get(ResourceOnboardingOperation, operation_id)
     if operation is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
+    expected_identity = _operation_identity(operation)
     if _enum_value(operation.status) in TERMINAL_STATUSES:
         # A terminal replay still goes to the root peer for private HMAC
         # comparison; the API cannot decide whether a replacement password is
         # the same and must never persist it.
         pass
+    # End the ORM transaction before the socket call.  The root may need the
+    # same operation row for preflight/confirm, so holding this session's
+    # transaction would turn a bounded RPC into a lock cycle on MySQL.
+    session.rollback()
     try:
         reply = rpc.submit(operation_id, credentials)
     except OnboardingRpcError as error:
         operation = _lock_operation(session, operation_id)
+        _require_operation_identity(operation, expected_identity)
+        if error.code == "CREDENTIAL_INPUT_CONFLICT":
+            # The rejected replay says nothing about the original job's
+            # progress. Preserve that job and reject only this input.
+            _commit_loaded(session)
+            raise _app_error(error.code, 409) from None
         if _enum_value(operation.status) in TERMINAL_STATUSES:
-            session.commit()
+            _commit_loaded(session)
             if error.code in {"CREDENTIAL_INPUT_CONFLICT", "TARGET_CHANGED", "SOURCE_CHANGED"}:
                 raise _app_error(error.code, 409) from None
             raise _app_error(error.code, 503) from None
@@ -899,17 +953,18 @@ def submit_credentials(
         if error.code in {"CREDENTIAL_INPUT_CONFLICT", "TARGET_CHANGED", "SOURCE_CHANGED"}:
             operation.status = ResourceOnboardingStatus.NEEDS_ATTENTION
             operation.stage = ResourceOnboardingStage.NEEDS_ATTENTION
-        session.commit()
+        _commit_loaded(session)
         if error.code == "PROTOCOL_INVALID":
             raise _app_error(error.code, 503) from None
         return operation
     _validate_host_reply(reply, operation_id)
     operation = _lock_operation(session, operation_id)
+    _require_operation_identity(operation, expected_identity)
     if _enum_value(operation.status) in TERMINAL_STATUSES:
         # A trusted root ACK may race the final DB transaction.  Once the
         # database has committed a terminal result, preserve that result and
         # only acknowledge the valid, HMAC-checked replay projection.
-        session.commit()
+        _commit_loaded(session)
         return operation
     initial_durable_ack = (
         reply.get("accepted") is True
@@ -929,7 +984,7 @@ def submit_credentials(
         reason_code=reply.get("reason_code") or "NONE",
         credentials_received=True,
     )
-    session.commit()
+    _commit_loaded(session)
     return operation
 
 
@@ -939,12 +994,15 @@ def confirm_operation(
     operation = session.get(ResourceOnboardingOperation, operation_id)
     if operation is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
+    expected_identity = _operation_identity(operation)
+    session.rollback()
     try:
         reply = rpc.confirm(operation_id)
     except OnboardingRpcError as error:
         operation = _lock_operation(session, operation_id)
+        _require_operation_identity(operation, expected_identity)
         operation.reason_code = _validate_host_reason(error.code)
-        session.commit()
+        _commit_loaded(session)
         return operation
     _validate_reply_operation_id(reply, operation_id)
     # Confirmation is a recovery acknowledgement.  A root worker may have
@@ -953,9 +1011,10 @@ def confirm_operation(
     # credentials bit, but never roll a non-NEEDS_ATTENTION state (or a
     # terminal result) backwards.  NEEDS_ATTENTION remains explicitly
     # recoverable through the normal monotonic projection path below.
-    current = session.get(ResourceOnboardingOperation, operation_id)
+    current = _lock_operation(session, operation_id)
     if current is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
+    _require_operation_identity(current, expected_identity)
     incoming_status = reply.get("status")
     current_status = _enum_value(current.status)
     if (
@@ -976,7 +1035,7 @@ def confirm_operation(
         reason_code=reply.get("reason_code"),
         credentials_received=reply.get("credentials_received"),
     )
-    session.commit()
+    _commit_loaded(session)
     return operation
 
 
@@ -1188,9 +1247,14 @@ def complete_registration(
 
 
 def end_maintenance(
-    session: Session, *, operation_id: UUID, generation: int
+    session: Session, *, operation_id: UUID, generation: int,
+    expected_result_instance_id: UUID | None = None,
 ) -> tuple[ResourceOnboardingOperation, GuacamoleMaintenanceFence]:
     fence, operation = _lock_fence_and_operation(session, operation_id)
+    if expected_result_instance_id is not None:
+        if operation.result_instance_id != expected_result_instance_id:
+            raise _app_error("REGISTRATION_CONFLICT")
+        registration_result_projection(session, operation, fence)
     if _enum_value(operation.status) == ResourceOnboardingStatus.COMPLETED.value:
         session.commit()
         return operation, fence
@@ -1233,6 +1297,48 @@ def inspect_operation(
         fence = lock_maintenance_fence(session)
         session.commit()
     return operation, fence
+
+
+def registration_result_projection(
+    session: Session,
+    operation: ResourceOnboardingOperation,
+    fence: GuacamoleMaintenanceFence,
+) -> dict[str, Any]:
+    """Read the committed result independently of the host's lost CLI ACK."""
+
+    status, stage = _enum_value(operation.status), _enum_value(operation.stage)
+    registered = status == ResourceOnboardingStatus.REGISTERING.value and stage == ResourceOnboardingStage.REGISTERED.value
+    completed = status == ResourceOnboardingStatus.COMPLETED.value and stage == ResourceOnboardingStage.COMPLETED.value
+    if not (registered or completed):
+        return {}
+    instance = session.get(WorkspaceInstance, operation.result_instance_id) if operation.result_instance_id else None
+    if (
+        instance is None
+        or instance.proxmox_node != operation.proxmox_node
+        or instance.proxmox_vm_id != operation.proxmox_vm_id
+        or instance.guacamole_connection_id != operation.connection_id
+        or instance.pool_id != operation.pool_id
+        or instance.dedicated_environment_id != operation.dedicated_environment_id
+        or instance.compatibility_key != operation.compatibility_key
+        or (operation.instance_id is not None and instance.id != operation.instance_id)
+        or (registered and instance.status != WorkspaceInstanceStatus.MAINTENANCE)
+    ):
+        raise _app_error("REGISTRATION_CONFLICT", 503)
+    if registered and (
+        fence.holder_operation_id != operation.id
+        or fence.phase != "REGISTERING"
+        or fence.generation <= 0
+    ):
+        raise _app_error("TARGET_CHANGED", 503)
+    return {
+        "source": "DB_REGISTRATION_RESULT_V1",
+        "operation_id": str(operation.id),
+        "result_instance_id": str(instance.id),
+        "proxmox_node": operation.proxmox_node,
+        "proxmox_vm_id": operation.proxmox_vm_id,
+        "connection_id": operation.connection_id,
+        "source_version_marker": operation.source_version_marker,
+    }
 
 
 def safe_cli_result(

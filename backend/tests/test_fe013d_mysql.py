@@ -27,6 +27,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import Response
+from pydantic import SecretStr
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, select, text
@@ -40,7 +42,12 @@ if str(TOOLS_ROOT) not in sys.path:
 
 from alembic import command
 from app.api.errors import AppError
-from app.core.config import get_settings
+from app.api.resource_onboarding import (
+    ResourceOnboardingCreateRequest,
+    UpdateCredentials,
+    create_onboarding_operation,
+)
+from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -73,9 +80,11 @@ from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     begin_maintenance,
     complete_registration,
+    confirm_operation,
     create_operation,
     end_maintenance,
     inspect_operation,
+    submit_credentials,
 )
 from app.workspaces.registration import register_workspace_instance_in_transaction
 from app.workspaces.service import acquire_lease
@@ -613,6 +622,291 @@ def test_mysql_same_actor_key_is_one_operation_and_secret_free(
             conflict = exc
         assert conflict is not None
         assert conflict.code == "CREDENTIAL_INPUT_CONFLICT"
+
+
+def test_mysql_submit_rpc_relocks_after_api_transaction_is_closed(
+    mysql_factory: sessionmaker[Session],
+) -> None:
+    """Both new and same-key API branches release before the independent RPC lock."""
+
+    seed = _seed(mysql_factory)
+
+    def exercise(
+        session: Session, operation: ResourceOnboardingOperation
+    ) -> dict[str, Any]:
+        observed: dict[str, Any] = {}
+        api_session_holder: dict[str, Session] = {}
+
+        class LockProbeRpc:
+            def submit(self, operation_id: UUID, _credentials: dict[str, Any]):
+                with mysql_factory() as rpc_session:
+                    rpc_session.execute(text("SET SESSION innodb_lock_wait_timeout=2"))
+                    observed["api_transaction_open"] = api_session_holder["session"].in_transaction()
+                    observed["row"] = rpc_session.scalar(
+                        select(ResourceOnboardingOperation.id)
+                        .where(ResourceOnboardingOperation.id == operation_id)
+                        .with_for_update()
+                    )
+                    return {
+                        "accepted": True,
+                        "operation_id": str(operation_id),
+                        "status": "QUEUED",
+                        "stage": "ACCEPTED",
+                        "reason_code": "NONE",
+                        "sequence": 0,
+                        "credentials_received": True,
+                    }
+
+        api_session_holder["session"] = session
+        accepted = submit_credentials(
+            session,
+            operation_id=operation.id,
+            credentials={"hostname": "synthetic", "password": "synthetic"},
+            rpc=LockProbeRpc(),
+        )
+        assert accepted.id == operation.id
+        assert accepted.credentials_received is True
+        assert accepted.status == ResourceOnboardingStatus.QUEUED
+        return observed
+
+    first_key = uuid4()
+    with mysql_factory() as session:
+        first = create_operation(
+            session,
+            actor_user_id=seed.user_id,
+            operation_key=first_key,
+            mode=OnboardingMode.CREATE,
+            proxmox_node="fe013d-first-api-branch",
+            proxmox_vm_id=21_001,
+            pve_selection_marker=_MARKER,
+            pool_id=seed.pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+        )
+        assert exercise(session, first) == {"api_transaction_open": False, "row": first.id}
+
+    replay_key = uuid4()
+    replay_original = _create_operation(mysql_factory, seed, operation_key=replay_key, vm_id=21_002)
+    with mysql_factory() as session:
+        replay = create_operation(
+            session,
+            actor_user_id=seed.user_id,
+            operation_key=replay_key,
+            mode=OnboardingMode.CREATE,
+            proxmox_node=replay_original.proxmox_node,
+            proxmox_vm_id=replay_original.proxmox_vm_id,
+            pve_selection_marker=_MARKER,
+            pool_id=seed.pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+        )
+        assert replay.id == replay_original.id
+        assert not session.in_transaction()
+        assert exercise(session, replay) == {"api_transaction_open": False, "row": replay.id}
+
+
+def test_mysql_confirm_relocks_fresh_authority_after_api_row_lock(
+    mysql_factory: sessionmaker[Session],
+) -> None:
+    seed = _seed(mysql_factory)
+    operation = _create_operation(mysql_factory, seed, vm_id=21_003)
+    observed: dict[str, Any] = {}
+
+    class ConfirmProbeRpc:
+        def confirm(self, operation_id: UUID):
+            with mysql_factory() as rpc_session:
+                rpc_session.execute(text("SET SESSION innodb_lock_wait_timeout=2"))
+                observed["api_transaction_open"] = api_session_holder["session"].in_transaction()
+                locked = rpc_session.scalar(
+                    select(ResourceOnboardingOperation)
+                    .where(ResourceOnboardingOperation.id == operation_id)
+                    .with_for_update()
+                )
+                assert locked is not None
+                locked.status = ResourceOnboardingStatus.NEEDS_ATTENTION
+                locked.stage = "NEEDS_ATTENTION"
+                locked.reason_code = "CONFIRMATION_REQUIRED"
+                rpc_session.commit()
+            return {
+                "operation_id": str(operation_id),
+                "status": "QUEUED",
+                "stage": "ACCEPTED",
+                "reason_code": "NONE",
+                "sequence": 1,
+                "credentials_received": True,
+            }
+
+    api_session_holder: dict[str, Session] = {}
+    with mysql_factory() as session:
+        api_session_holder["session"] = session
+        locked_api = session.scalar(
+            select(ResourceOnboardingOperation)
+            .where(ResourceOnboardingOperation.id == operation.id)
+            .with_for_update()
+        )
+        assert locked_api is not None
+        confirmed = confirm_operation(
+            session,
+            operation_id=operation.id,
+            rpc=ConfirmProbeRpc(),
+        )
+        assert confirmed.status == ResourceOnboardingStatus.QUEUED
+        assert confirmed.credentials_received is True
+    assert observed == {"api_transaction_open": False}
+
+
+def test_mysql_default_update_marker_retry_reuses_db_reservation_without_pve_replay(
+    mysql_factory: sessionmaker[Session], monkeypatch,
+) -> None:
+    """Same public UPDATE key reuses the frozen marker and operation row."""
+
+    seed = _seed(mysql_factory)
+    create = _create_operation(mysql_factory, seed, vm_id=21_002)
+    _set_credentials_received(mysql_factory, create.id)
+    source_marker = str(uuid4())
+    with mysql_factory() as session:
+        registered, fence = begin_maintenance(session, operation_id=create.id)
+        import app.workspaces.registration as registration_domain
+
+        monkeypatch.setattr(
+            registration_domain,
+            "current_source",
+            lambda: RegistrationSource(
+                state="ACTIVE",
+                marker=source_marker,
+                declared=(
+                    {
+                        "provider": "primary",
+                        "proxmox_node": create.proxmox_node,
+                        "proxmox_vm_id": create.proxmox_vm_id,
+                        "connection_id": create.connection_id,
+                        "certificate_policy": "STRICT",
+                    },
+                ),
+            ),
+        )
+        complete_registration(
+            session,
+            operation_id=create.id,
+            generation=fence.generation,
+            result={
+                "connection_id": create.connection_id,
+                "source_version_marker": source_marker,
+                "pve_selection_marker": _MARKER,
+                "vm_name": "FE013D update retry VM",
+            },
+        )
+        end_maintenance(session, operation_id=create.id, generation=fence.generation)
+        instance_id = create.result_instance_id
+        assert instance_id is not None
+
+    marker = selection_marker(
+        create.proxmox_node,
+        create.proxmox_vm_id,
+        "FE013D update retry VM",
+        ProxmoxStatus.STOPPED.value,
+    )
+    operation_key = uuid4()
+    with mysql_factory() as session:
+        reserved = create_operation(
+            session,
+            actor_user_id=seed.user_id,
+            operation_key=operation_key,
+            mode=OnboardingMode.CREDENTIAL_UPDATE,
+            proxmox_node=None,
+            proxmox_vm_id=None,
+            pve_selection_marker=marker,
+            pool_id=None,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=instance_id,
+            retry_of=None,
+        )
+        reserved_id = reserved.id
+        assert reserved.status == ResourceOnboardingStatus.AWAITING_INPUT
+
+    settings = Settings(
+        database_url=SecretStr(str(mysql_factory.kw["bind"].url)),
+        resource_onboarding_enabled=True,
+        resource_onboarding_socket_path="/run/fe013d/onboarding.sock",
+    )
+
+    class NoPveReplay:
+        def get_vm_status(self, *_args, **_kwargs):
+            raise AssertionError("DB-only marker retry must not read PVE")
+
+    class Rpc:
+        enabled = True
+
+        def submit(self, operation_id, _credentials):
+            with mysql_factory() as rpc_session:
+                rpc_session.execute(text("SET SESSION innodb_lock_wait_timeout=2"))
+                assert not api_session_holder["session"].in_transaction()
+                assert rpc_session.scalar(
+                    select(ResourceOnboardingOperation.id)
+                    .where(ResourceOnboardingOperation.id == operation_id)
+                    .with_for_update()
+                ) == operation_id
+            return {
+                "accepted": True,
+                "operation_id": str(operation_id),
+                "status": "QUEUED",
+                "stage": "ACCEPTED",
+                "reason_code": "NONE",
+                "sequence": 0,
+                "credentials_received": True,
+            }
+
+    api_session_holder: dict[str, Session] = {}
+
+    monkeypatch.setattr(
+        "app.api.resource_onboarding.OnboardingRpcClient", lambda _settings: Rpc()
+    )
+    payload = ResourceOnboardingCreateRequest(
+        operation_key=operation_key,
+        mode=OnboardingMode.CREDENTIAL_UPDATE,
+        instance_id=instance_id,
+        credentials=UpdateCredentials(
+            password=SecretStr("synthetic-update-password"),
+            username_action="KEEP",
+            domain_action="KEEP",
+        ),
+    )
+    provider = NoPveReplay()
+    with mysql_factory() as session:
+        api_session_holder["session"] = session
+        admin = session.get(User, seed.user_id)
+        first = create_onboarding_operation(
+            payload,
+            request=SimpleNamespace(),
+            response=Response(),
+            session=session,
+            admin=admin,
+            settings=settings,
+            provider=provider,
+        )
+        first_id = first.id
+        first_marker = session.get(ResourceOnboardingOperation, first_id).pve_selection_marker
+    assert first_id == reserved_id
+
+    monkeypatch.setattr("app.api.resource_onboarding.OnboardingRpcClient", lambda _settings: Rpc())
+    with mysql_factory() as session:
+        api_session_holder["session"] = session
+        replay = create_onboarding_operation(
+            payload,
+            request=SimpleNamespace(),
+            response=Response(),
+            session=session,
+            admin=session.get(User, seed.user_id),
+            settings=settings,
+            provider=provider,
+        )
+        assert replay.id == first_id
+        assert session.get(ResourceOnboardingOperation, first_id).pve_selection_marker == first_marker
 
 
 def test_mysql_same_vm_reservation_has_one_winner(

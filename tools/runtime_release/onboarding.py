@@ -1677,6 +1677,56 @@ class ProductionOnboardingAdapter:
         context.result(stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.APPLYING_CATALOG.value, result=result if isinstance(result, Mapping) else {})
         return result
 
+    def _claim_db_registration(self, job: Mapping[str, Any], generation: int, response: Mapping[str, Any], context: ExecutionContext) -> str | None:
+        """Adopt only the original DB result, including a lost complete ACK."""
+
+        operation_id = str(job["operation_id"])
+        self._check_reply(response, operation_id)
+        operation = self._operation(response)
+        status, stage = operation.get("status"), operation.get("stage")
+        if (status, stage) not in {("REGISTERING", "REGISTERED"), ("COMPLETED", "COMPLETED")}:
+            if operation.get("result_instance_id") is not None:
+                raise OnboardingEffectUnknown("REGISTRATION_CONFLICT")
+            return None
+        witness = response.get("registration_result")
+        result_id = operation.get("result_instance_id")
+        target = [item for item in job.get("new_declarations", ()) if isinstance(item, Mapping) and item.get("connection_id") == job.get("connection_id")]
+        if (
+            not isinstance(witness, Mapping)
+            or witness.get("source") != "DB_REGISTRATION_RESULT_V1"
+            or witness.get("operation_id") != operation_id
+            or not isinstance(result_id, str) or not _UUID_RE.fullmatch(result_id)
+            or witness.get("result_instance_id") != result_id
+            or not isinstance(witness.get("source_version_marker"), str)
+            or not _UUID_RE.fullmatch(witness["source_version_marker"])
+            or (job.get("result_instance_id") is not None and job["result_instance_id"] != result_id)
+            or len(target) != 1
+            or any(witness.get(key) != target[0].get(key) for key in ("proxmox_node", "proxmox_vm_id", "connection_id"))
+            or witness.get("source_version_marker") != job.get("source_version_marker")
+        ):
+            raise OnboardingEffectUnknown("REGISTRATION_CONFLICT")
+        if status == "REGISTERING":
+            self._check_reply(response, operation_id, generation)
+            fence = response.get("fence")
+            if not isinstance(fence, Mapping) or fence.get("holder_operation_id") != operation_id or fence.get("phase") != "REGISTERING":
+                raise OnboardingEffectUnknown("TARGET_CHANGED")
+            proof = self._root_inspect_payload(job, generation, effect_phase="active")
+            if any(proof.get(key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")) or not self._verify_java_active(job):
+                raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+        elif not self._caller_ended(job, "active"):
+            # The DB already closed this operation. Only claim that result;
+            # its former fence may now belong to a different operation.
+            raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+        context.store.update_job(operation_id, registered_generation=generation, result_instance_id=result_id)
+        return str(status)
+
+    def _recover_db_registration(self, job: Mapping[str, Any], generation: int, context: ExecutionContext) -> AdapterResult | None:
+        response = self._cli("inspect", str(job["operation_id"]), {}, context, OnboardingStage.ENDING_MAINTENANCE.value)
+        status = self._claim_db_registration(job, generation, response, context)
+        if status is None:
+            return None
+        return self._finish_registered_cleanup(context.store.load_job(str(job["operation_id"])), generation, context, receipt=response)
+
     def _finish_registration(self, job: Mapping[str, Any], generation: int, context: ExecutionContext) -> AdapterResult:
         operation_id = str(job["operation_id"])
         if (
@@ -1686,6 +1736,8 @@ class ProductionOnboardingAdapter:
         ):
             return self._finish_registered_cleanup(job, generation, context)
         inspect = self._cli("inspect", operation_id, self._root_inspect_payload(job, generation, effect_phase="active"), context, OnboardingStage.VERIFYING_JAVA.value)
+        if self._claim_db_registration(job, generation, inspect, context) is not None:
+            return self._finish_registered_cleanup(context.store.load_job(operation_id), generation, context, receipt=inspect)
         self._check_reply(inspect, operation_id, generation)
         if any(self._response_value(inspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
@@ -1716,33 +1768,28 @@ class ProductionOnboardingAdapter:
         return AdapterResult("PASS", OnboardingStage.COMPLETED.value, fields={"generation": generation, "result_instance_id": self._response_value(complete, "result_instance_id")}, clear_credentials=self._response_value(ending, "credentials_released") is True)
 
     def _finish_registered_cleanup(
-        self, job: Mapping[str, Any], generation: int, context: ExecutionContext
+        self, job: Mapping[str, Any], generation: int, context: ExecutionContext,
+        *, receipt: Mapping[str, Any] | None = None,
     ) -> AdapterResult:
         """Release an already registered result without report/complete replay."""
 
         operation_id = str(job["operation_id"])
-        inspect = self._cli(
+        inspect = receipt if receipt is not None else self._cli(
             "inspect",
             operation_id,
-            self._root_inspect_payload(job, generation, effect_phase="active"),
+            {},
             context,
             OnboardingStage.ENDING_MAINTENANCE.value,
         )
-        self._check_reply(inspect, operation_id, generation)
-        if any(
-            self._response_value(inspect, key) is not True
-            for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")
-        ):
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
-        if self._response_status(inspect) not in {"REGISTERING", "COMPLETED"}:
+        claimed = self._claim_db_registration(job, generation, inspect, context)
+        if claimed is None:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "CONFIRMATION_REQUIRED")
-        observed_result = self._response_value(inspect, "result_instance_id")
-        if observed_result != job.get("result_instance_id"):
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ENDING_MAINTENANCE.value, "REGISTRATION_CONFLICT")
+        if claimed == "COMPLETED":
+            return AdapterResult("PASS", OnboardingStage.COMPLETED.value, fields={"generation": generation, "result_instance_id": job["result_instance_id"]}, clear_credentials=True)
         ending = self._cli(
             "end-maintenance",
             operation_id,
-            {"generation": generation},
+            {"generation": generation, "result_instance_id": job["result_instance_id"]},
             context,
             OnboardingStage.ENDING_MAINTENANCE.value,
         )
@@ -1851,6 +1898,8 @@ class ProductionOnboardingAdapter:
         if not formal_operation_id:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
         preinspect = self._cli("inspect", str(job["operation_id"]), self._root_inspect_payload(job, generation, effect_phase=str(phase)), context, OnboardingStage.NEEDS_ATTENTION.value)
+        if phase == "active" and self._claim_db_registration(job, generation, preinspect, context) is not None:
+            return self._finish_registered_cleanup(context.store.load_job(str(job["operation_id"])), generation, context, receipt=preinspect)
         self._check_reply(preinspect, str(job["operation_id"]), generation)
         if any(self._response_value(preinspect, key) is not True for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")):
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
@@ -2460,6 +2509,11 @@ class ProductionOnboardingAdapter:
         # tail/CAS when it can prove the exact target and generation.
         if self.config_workflow is None:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.NEEDS_ATTENTION.value, "CONFIRMATION_REQUIRED")
+        generation = job.get("generation")
+        if job.get("host_phase") == "active" and type(generation) is int and generation > 0:
+            registered = self._recover_db_registration(job, generation, context)
+            if registered is not None:
+                return registered
         resume_job = dict(job)
         if isinstance(job.get("confirm_resume_stage"), str):
             resume_job["stage"] = job["confirm_resume_stage"]

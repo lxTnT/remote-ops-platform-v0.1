@@ -1343,7 +1343,7 @@ class FirstMigration:
                           'compose_sha256': plan.metadata['target_compose_sha256']}
                 def start():
                     with high.control(engine.control_lock_path):
-                        return engine.adapter.up(WRITERS, root=Path(plan.version_root), project=plan.project)
+                        return engine._service_up(context, plan, WRITERS)
                 self._effect(context, high, 'start-writers', intent, start, external.confirm_writers,
                              getattr(external, 'before_action', None))
                 self._stage(context, 'SERVICES_SWITCHED')
@@ -1750,7 +1750,7 @@ class SupersessionMigration:
             external.assert_replaced_writers(context['writers_replaced_receipt'])
         def action():
             with high.control(self.engine.control_lock_path):
-                return self.engine.adapter.up(WRITERS, root=Path(plan.version_root), project=plan.project)
+                return self.engine._service_up(context, plan, WRITERS)
         self._effect(context, high, 'supersession-start-writers', intent, action,
                      external.confirm_writers, before)
 

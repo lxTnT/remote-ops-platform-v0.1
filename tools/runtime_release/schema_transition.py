@@ -1108,13 +1108,7 @@ class SchemaTransition:
                         context["admission_before"],
                     )
                     with high.control(engine.control_lock_path):
-                        result = _outcome(
-                            engine.adapter.up(
-                                services,
-                                root=Path(plan.version_root),
-                                project=plan.project,
-                            )
-                        )
+                        result = engine._service_up(context, plan, services)
                     if result.status != "PASS":
                         fail("SCHEMA_TARGET_UP_UNCONFIRMED")
                     return confirmed_up()

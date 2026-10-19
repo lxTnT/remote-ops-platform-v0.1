@@ -54,6 +54,7 @@ from app.workspaces.onboarding import (
     end_maintenance,
     inspect_evidence_projection,
     inspect_operation,
+    registration_result_projection,
     report_operation,
     safe_cli_result,
 )
@@ -479,6 +480,7 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                         raise AppError("TARGET_CHANGED", "Maintenance generation changed", 503)
                 result = safe_cli_result(operation, fence=fence, generation=fence.generation)
                 result.update(inspect_evidence_projection(operation, fence, payload))
+                result["registration_result"] = registration_result_projection(session, operation, fence)
                 return _onboarding_output(result)
             if action == "authorize":
                 if payload.get("preflight") is True:
@@ -669,12 +671,13 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     safe_cli_result(operation, fence=fence, generation=fence.generation)
                 )
             if action == "end-maintenance":
-                if set(payload) != {"generation"}:
+                if set(payload) not in ({"generation"}, {"generation", "result_instance_id"}):
                     raise ValueError("PROTOCOL_INVALID")
                 operation, fence = end_maintenance(
                     session,
                     operation_id=operation_id,
                     generation=payload["generation"],
+                    expected_result_instance_id=_onboarding_uuid(payload["result_instance_id"]) if "result_instance_id" in payload else None,
                 )
                 return _onboarding_output(
                     safe_cli_result(operation, fence=fence, generation=fence.generation)

@@ -34,6 +34,17 @@ pytestmark = pytest.mark.skipif(
 def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path: Path):
     operation_id = str(uuid4())
     formal_id = str(uuid4())
+    result_instance_id = str(uuid4())
+    source_marker = str(uuid4())
+    registration_result = {
+        "source": "DB_REGISTRATION_RESULT_V1",
+        "operation_id": operation_id,
+        "result_instance_id": result_instance_id,
+        "proxmox_node": "synthetic-node",
+        "proxmox_vm_id": 901,
+        "connection_id": "new",
+        "source_version_marker": source_marker,
+    }
     candidate = tmp_path / "jobs" / operation_id / "candidate" / "connection_catalog"
     store_root = tmp_path / "jobs"
 
@@ -52,7 +63,7 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
     candidate.write_bytes(b"candidate\n")
     active_output = candidate.parent.parent / "active-values.json"
     active_output.write_text(json.dumps({"APP_REGISTRATION_SOURCE_JSON": json.dumps({
-        "source_version_marker": "11111111-2222-4333-8444-555555555555",
+        "source_version_marker": source_marker,
     })}), encoding="utf-8")
     store.update_job(
         operation_id,
@@ -64,15 +75,16 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
         formal_operation_id=formal_id,
         active_formal_operation_id=formal_id,
         active_output_path=str(active_output),
+        source_version_marker=source_marker,
         formal_plan_sha256="a" * 64,
         catalog_base_path=str(candidate),
         catalog_base_sha256=sha256(candidate.read_bytes()),
         candidate_catalog=str(candidate),
         connection_id="new",
         old_declarations=[],
-        new_declarations=[{"connection_id": "new", "certificate_policy": "STRICT"}],
-        shadow_declarations=[{"connection_id": "new", "certificate_policy": "STRICT"}],
-        active_declarations=[{"connection_id": "new", "certificate_policy": "STRICT"}],
+        new_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
+        shadow_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
+        active_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
     )
 
     class Reader:
@@ -122,7 +134,7 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
                     effect_phase="active",
                 )
                 return {
-                    "operation": {"id": received_id, "status": "REGISTERING"},
+                    "operation": {"id": received_id, "status": "REGISTERING", "stage": "VERIFYING_JAVA"},
                     "generation": 1,
                     "fence": {"generation": 1},
                     **{key: proof[key] for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")},
@@ -130,9 +142,9 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
             if action == "report":
                 return {"operation": {"id": received_id, "status": payload.get("status")}}
             if action == "complete":
-                return {"operation": {"id": received_id, "status": "REGISTERING", "result_instance_id": "instance"}, "generation": 1, "fence": {"generation": 1}}
+                return {"operation": {"id": received_id, "status": "REGISTERING", "stage": "REGISTERED", "result_instance_id": result_instance_id}, "generation": 1, "fence": {"generation": 1}, "registration_result": registration_result}
             if action == "end-maintenance":
-                return {"operation": {"id": received_id, "status": "COMPLETED"}, "generation": 1, "fence": {"generation": 1}, "credentials_released": True}
+                return {"operation": {"id": received_id, "status": "COMPLETED", "stage": "COMPLETED", "result_instance_id": result_instance_id}, "generation": 1, "fence": {"generation": 1}, "registration_result": registration_result, "credentials_released": True}
             raise AssertionError(action)
 
     cli = Cli()
@@ -165,7 +177,7 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
             time.sleep(0.02)
         assert status.get("status") == "COMPLETED"
         assert workflow.confirmed == [formal_id]
-        assert cli.actions[0] == "inspect" and cli.actions.count("inspect") == 2
+        assert cli.actions[0] == "inspect" and cli.actions.count("inspect") == 1
         assert cli.actions.index("report") < cli.actions.index("complete")
         assert cli.actions.count("complete") == cli.actions.count("end-maintenance") == 1
         assert "authorize" not in cli.actions and "begin-maintenance" not in cli.actions
@@ -176,6 +188,17 @@ def test_socket_confirm_active_phase_uses_original_child_and_safe_tail(tmp_path:
 def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
     operation_id = str(uuid4())
     formal_id = str(uuid4())
+    result_instance_id = str(uuid4())
+    source_marker = str(uuid4())
+    registration_result = {
+        "source": "DB_REGISTRATION_RESULT_V1",
+        "operation_id": operation_id,
+        "result_instance_id": result_instance_id,
+        "proxmox_node": "synthetic-node",
+        "proxmox_vm_id": 901,
+        "connection_id": "new",
+        "source_version_marker": source_marker,
+    }
     from runtime_release.onboarding import JobStore
 
     store = JobStore(tmp_path / "jobs", require_root=False)
@@ -196,15 +219,16 @@ def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
         active_formal_operation_id=formal_id,
         formal_plan_sha256="a" * 64,
         registered_generation=4,
-        result_instance_id="instance",
+        result_instance_id=result_instance_id,
+        source_version_marker=source_marker,
         catalog_base_path=str(candidate),
         catalog_base_sha256=sha256(candidate.read_bytes()),
         candidate_catalog=str(candidate),
         connection_id="new",
         old_declarations=[],
-        new_declarations=[],
-        shadow_declarations=[],
-        active_declarations=[],
+        new_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
+        shadow_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
+        active_declarations=[{"provider": "primary", "proxmox_node": "synthetic-node", "proxmox_vm_id": 901, "connection_id": "new", "certificate_policy": "STRICT"}],
     )
 
     class Workflow:
@@ -237,13 +261,14 @@ def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
                     effect_phase="active",
                 )
                 return {
-                    "operation": {"id": received_id, "status": "REGISTERING", "result_instance_id": "instance"},
+                    "operation": {"id": received_id, "status": "REGISTERING", "stage": "REGISTERED", "result_instance_id": result_instance_id},
                     "generation": 4,
-                    "fence": {"generation": 4},
+                    "fence": {"holder_operation_id": received_id, "generation": 4, "phase": "REGISTERING"},
+                    "registration_result": registration_result,
                     **{key: proof[key] for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")},
                 }
             if action == "end-maintenance":
-                return {"operation": {"id": received_id, "status": "COMPLETED"}, "generation": 4, "fence": {"generation": 4}, "credentials_released": True}
+                return {"operation": {"id": received_id, "status": "COMPLETED", "stage": "COMPLETED", "result_instance_id": result_instance_id}, "generation": 4, "fence": {"generation": 4}, "registration_result": registration_result, "credentials_released": True}
             raise AssertionError(f"unexpected action: {action}")
 
     adapter = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
@@ -259,4 +284,4 @@ def test_registered_revocation_tail_skips_report_and_complete(tmp_path: Path):
     context.result(stage=OnboardingStage.VERIFYING_JAVA.value, result={"formal_operation_id": formal_id})
     result = adapter.confirm(store.load_job(operation_id), {}, context)
     assert result.status == "PASS"
-    assert adapter.cli.actions == ["inspect", "inspect", "end-maintenance"]
+    assert adapter.cli.actions == ["inspect", "end-maintenance"]

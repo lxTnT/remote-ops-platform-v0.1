@@ -381,6 +381,7 @@ def create_onboarding_operation(
 ) -> ResourceOnboardingOperationResponse:
     del request
     _ensure_feature(settings)
+    actor_user_id = admin.id
     pve_selection_marker = payload.pve_selection_marker
     if payload.mode == OnboardingMode.CREDENTIAL_UPDATE and pve_selection_marker is None:
         existing = session.scalar(
@@ -396,6 +397,9 @@ def create_onboarding_operation(
             # a terminal HMAC replay must not perform fresh PVE I/O or change
             # its metadata fingerprint because the VM status moved later.
             pve_selection_marker = existing.pve_selection_marker
+            # Do not carry the FOR UPDATE transaction into submit_credentials;
+            # the root socket call must be able to acquire the same row.
+            session.rollback()
         else:
             # The browser does not carry a PVE marker for a credential
             # correction. Read the current VM before create_operation takes
@@ -426,7 +430,7 @@ def create_onboarding_operation(
             )
     operation = create_operation(
         session,
-        actor_user_id=admin.id,
+        actor_user_id=actor_user_id,
         operation_key=payload.operation_key,
         mode=payload.mode,
         proxmox_node=payload.proxmox_node,

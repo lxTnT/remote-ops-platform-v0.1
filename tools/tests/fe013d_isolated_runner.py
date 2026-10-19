@@ -20,9 +20,9 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("host", "mysql"))
-    parser.add_argument("--host-scope", choices=("full", "vertical", "correction"), default="full")
-    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction", "policy-cli"), default="full")
-    parser.add_argument("--joined-case", action="append", choices=("None", "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration"))
+    parser.add_argument("--host-scope", choices=("full", "vertical", "correction", "lifecycle"), default="full")
+    parser.add_argument("--mysql-scope", choices=("full", "joined", "correction", "policy-cli", "lifecycle"), default="full")
+    parser.add_argument("--joined-case", action="append", choices=("None", "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration", "registered-ack-lost-revoked", "registered-ack-lost-password"))
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
     if args.joined_case and (args.stage != "mysql" or args.mysql_scope != "joined"):
@@ -103,6 +103,8 @@ def main():
         elif args.host_scope == "correction":
             names = ["test_runtime_release_onboarding.py", "test_runtime_release_operations.py", "test_fe013d_vertical_slice.py"]
             names.extend(path.name for path in sorted((source / "tools/tests").glob("test_fe013d_correction*.py")))
+        elif args.host_scope == "lifecycle":
+            names = ["test_fe013d_lifecycle_callers.py", "test_fe013d_lifecycle_registration.py", "test_fe013d_correction_confirm.py", "test_fe013d_vertical_slice.py"]
         result = run(
             [
                 sys.executable,
@@ -293,6 +295,22 @@ def main():
             ]
         elif args.mysql_scope == "policy-cli":
             test_nodes = ["backend/tests/test_fe013d_onboarding.py::test_complete_rejects_final_source_drift_without_registration"]
+        elif args.mysql_scope == "lifecycle":
+            test_nodes = [
+                "backend/tests/test_fe013d_mysql.py::test_mysql_submit_rpc_relocks_after_api_transaction_is_closed",
+                "backend/tests/test_fe013d_mysql.py::test_mysql_default_update_marker_retry_reuses_db_reservation_without_pve_replay",
+                "backend/tests/test_fe013d_mysql.py::test_mysql_confirm_relocks_fresh_authority_after_api_row_lock",
+                "backend/tests/test_fe013d_mysql.py::test_mysql_same_actor_key_is_one_operation_and_secret_free",
+                "backend/tests/test_fe013d_lifecycle_db_result.py",
+                "backend/tests/test_fe013d_onboarding.py::test_terminal_credential_hmac_conflict_preserves_completed_state",
+                "backend/tests/test_fe013d_onboarding.py::test_terminal_credential_submit_unreachable_is503_but_state_stays_completed",
+                "backend/tests/test_fe013d_onboarding.py::test_completed_db_replay_accepts_valid_lagging_framed_root_ack",
+                "backend/tests/test_fe013d_onboarding.py::test_api_get_reconciles_root_attention_and_preserves_state_on_bad_poll",
+                "backend/tests/test_fe013d_onboarding.py::test_initial_durable_zero_sequence_ack_is_accepted_without_regressing_later_report",
+                "backend/tests/test_fe013d_onboarding.py::test_confirm_lagging_root_ack_preserves_domain_progress",
+                "tools/tests/test_fe013d_joined_chain.py::test_joined_api_rpc_host_producer_config_and_cli[registered-ack-lost-revoked]",
+                "tools/tests/test_fe013d_joined_chain.py::test_joined_api_rpc_host_producer_config_and_cli[registered-ack-lost-password]",
+            ]
         result = docker(
             "exec",
             test,

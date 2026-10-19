@@ -134,9 +134,10 @@ HttpProxmoxProvider.get_vm_status = _status
     path.chmod(0o600)
 
 
-@pytest.mark.parametrize("lost_return_phase", [None, "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration"])
+@pytest.mark.parametrize("lost_return_phase", [None, "staged-off", "shadow-reload", "active", "up-unknown-staged", "revoked-after-registration", "registered-ack-lost-revoked", "registered-ack-lost-password"])
 def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, monkeypatch, lost_return_phase):
     mysql_url = _guarded_url()
+    lost_registered_ack = lost_return_phase in {"registered-ack-lost-revoked", "registered-ack-lost-password"}
     assert mysql_url is not None
     monkeypatch.setenv("APP_DATABASE_URL", mysql_url)
     monkeypatch.setenv("APP_AUTH_COOKIE_SECURE", "false")
@@ -260,7 +261,13 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
         _ensure_owner_snapshot(application, package)
         fault = {"armed": False, "raised": False}
 
+        config_confirm_calls = []
+
         class LostReturnWorkflow(RuntimeApplicationConfigWorkflow):
+            def confirm(self, **kwargs):
+                config_confirm_calls.append(kwargs["operation_id"])
+                return super().confirm(**kwargs)
+
             def apply(self, **kwargs):
                 result = super().apply(**kwargs)
                 if fault["armed"] and not fault["raised"] and kwargs.get("phase", "staged-off") == lost_return_phase and result.get("status") == "COMMITTED":
@@ -293,14 +300,22 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             current = parse_env((package.root / ".env").read_text(encoding="utf-8"), schema=None, allow_unknown=True)
             runtime_env = {**child_env, "APP_REGISTRATION_ENABLED": current.get("APP_REGISTRATION_ENABLED", "false"), "APP_REGISTRATION_SOURCE_JSON": current.get("APP_REGISTRATION_SOURCE_JSON", "")}
             completed = subprocess.run([sys.executable, "-m", "app.cli", *argv[8:]], input=input, stdout=stdout, stderr=stderr, timeout=timeout, check=False, env=runtime_env)
-            if lost_return_phase == "revoked-after-registration" and not fault["raised"] and argv[9] == "complete" and completed.returncode == 0:
+            if (lost_return_phase == "revoked-after-registration" or lost_registered_ack) and not fault["raised"] and argv[9] == "complete" and completed.returncode == 0:
                 with SessionLocal() as session:
                     operation = session.get(ResourceOnboardingOperation, UUID(argv[11]))
                     assert operation is not None and operation.result_instance_id is not None
                     actor = session.get(User, admin_id)
-                    actor.role = UserRole.OPERATOR
+                    if lost_return_phase == "registered-ack-lost-password":
+                        credential = session.scalar(select(LocalCredential).where(LocalCredential.user_id == admin_id))
+                        credential.password_must_change = True
+                    else:
+                        actor.role = UserRole.OPERATOR
                     session.commit()
-                fault.update(raised=True, revoked_action_start=len(observed_argv), up_count_at_revoke=len(applied_service_calls))
+                fault.update(raised=True, revoked_action_start=len(observed_argv), up_count_at_revoke=len(applied_service_calls), config_confirms_at_revoke=len(config_confirm_calls))
+                if lost_registered_ack:
+                    # The real CLI/transaction committed. Its success ACK is
+                    # lost before FixedDomainCli/root can record the result.
+                    raise subprocess.TimeoutExpired(argv, timeout)
             return completed
 
         cli = FixedDomainCli(container_id="a" * 64, runner=runner)
@@ -340,7 +355,7 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                     assert client.post("/api/v1/auth/local/login", json={"username": "joined-cleanup-admin", "password": "Joined-Cleanup-123!"}).status_code == 200
                     final = client.get(f"/api/v1/admin/resource-onboarding/operations/{operation_id}")
                     break
-                if final.json().get("status") == "COMPLETED":
+                if final.json().get("status") == "COMPLETED" and (not lost_registered_ack or service.store.load_job(operation_id).get("status") == "COMPLETED"):
                     break
                 if service.store.load_job(operation_id).get("status") in {"FAILED", "NEEDS_ATTENTION"}:
                     if lost_return_phase == "up-unknown-staged" and not confirmed_after_loss:
@@ -355,8 +370,16 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
                         assert any(item.get("exit") == 29 for item in projection["receipts"])
                         fault["raised"] = True
                     if fault["raised"] and not confirmed_after_loss:
-                        if lost_return_phase == "revoked-after-registration":
+                        if lost_return_phase == "revoked-after-registration" or lost_registered_ack:
                             assert client.post("/api/v1/auth/local/login", json={"username": "joined-cleanup-admin", "password": "Joined-Cleanup-123!"}).status_code == 200
+                        if lost_registered_ack:
+                            job_before_confirm = service.store.load_job(operation_id)
+                            assert job_before_confirm.get("registered_generation") is None
+                            assert job_before_confirm.get("result_instance_id") is None
+                            with SessionLocal() as session:
+                                committed = session.get(ResourceOnboardingOperation, UUID(operation_id))
+                                assert committed.status == ResourceOnboardingStatus.REGISTERING
+                                assert committed.stage.value == "REGISTERED" and committed.result_instance_id is not None
                         confirmed = client.post(f"/api/v1/admin/resource-onboarding/operations/{operation_id}/confirm", headers={"Origin": "http://testserver"})
                         assert confirmed.status_code == 200, confirmed.text
                         confirmed_after_loss = True
@@ -367,6 +390,27 @@ def test_joined_api_rpc_host_producer_config_and_cli(joined_package, tmp_path, m
             root_progress = {key: root_job.get(key) for key in ("status", "stage", "reason_code", "host_phase", "sequence")}
             assert final.json().get("status") == "COMPLETED", json.dumps({"api": final.json(), "root": root_progress, "actions": [item[9] for item in observed_argv]}, sort_keys=True)
             assert fault["raised"] == (lost_return_phase is not None)
+            if lost_registered_ack:
+                assert confirmed_after_loss
+                assert len(applied_service_calls) == fault["up_count_at_revoke"]
+                assert len(config_confirm_calls) == fault["config_confirms_at_revoke"]
+                assert [item[9] for item in observed_argv[fault["revoked_action_start"]:]] == ["inspect", "end-maintenance"]
+                with SessionLocal() as session:
+                    committed = session.get(ResourceOnboardingOperation, UUID(operation_id))
+                    assert committed.status == ResourceOnboardingStatus.COMPLETED
+                    assert str(committed.result_instance_id) == final.json()["result_instance_id"]
+                    assert session.scalar(select(func.count(ResourceOnboardingOperation.id))) == 1
+                    assert session.scalar(select(func.count(WorkspaceInstance.id))) == 2
+                    assert session.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "WORKSPACE_INSTANCE_CREATED")) == 1
+                    actor = session.get(User, admin_id)
+                    if lost_return_phase == "registered-ack-lost-password":
+                        assert session.scalar(select(LocalCredential).where(LocalCredential.user_id == admin_id)).password_must_change is True
+                    else:
+                        assert actor.role == UserRole.OPERATOR
+                    fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+                    assert fence.phase == "IDLE" and fence.holder_operation_id is None
+                assert service.store.load_job(operation_id)["status"] == "COMPLETED"
+                return
             if lost_return_phase in {"staged-off", "shadow-reload", "active", "up-unknown-staged"}:
                 assert confirmed_after_loss
             if lost_return_phase == "revoked-after-registration":

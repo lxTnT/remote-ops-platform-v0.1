@@ -726,6 +726,18 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         )
         phase_ids["active"] = active_result["formal_operation_id"]
 
+    result_instance_id = str(uuid4())
+    source_marker = str(uuid4())
+    registration_result = {
+        "source": "DB_REGISTRATION_RESULT_V1",
+        "operation_id": operation_id,
+        "result_instance_id": result_instance_id,
+        "proxmox_node": "synthetic-node",
+        "proxmox_vm_id": 901,
+        "connection_id": "new",
+        "source_version_marker": source_marker,
+    }
+
     class Cli:
         def __init__(self):
             self.calls: list[tuple[str, dict[str, object]]] = []
@@ -739,7 +751,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
             if action == "inspect":
                 if payload.get("evidence_source") is None:
                     reader.path = candidate
-                response = {"operation": {"id": received_id, "status": "REGISTERING"}, "generation": 1, "fence": {"generation": 1}}
+                response = {"operation": {"id": received_id, "status": "REGISTERING", "stage": "VERIFYING_JAVA"}, "generation": 1, "fence": {"generation": 1}}
                 if payload.get("evidence_source") is not None:
                     proof = adapter._root_inspect_payload(
                         store.load_job(received_id),
@@ -749,9 +761,9 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
                     response.update({key: proof[key] for key in ("caller_ended", "roles_verified", "current_verified", "effects_verified")})
                 return response
             if action == "complete":
-                return {"operation": {"id": received_id, "status": "REGISTERING", "result_instance_id": "synthetic-instance"}, "generation": 1, "fence": {"generation": 1}}
+                return {"operation": {"id": received_id, "status": "REGISTERING", "stage": "REGISTERED", "result_instance_id": result_instance_id}, "generation": 1, "fence": {"generation": 1}, "registration_result": registration_result}
             if action == "end-maintenance":
-                return {"operation": {"id": received_id, "status": "COMPLETED"}, "generation": 1, "fence": {"generation": 1}, "credentials_released": True}
+                return {"operation": {"id": received_id, "status": "COMPLETED", "stage": "COMPLETED", "result_instance_id": result_instance_id}, "generation": 1, "fence": {"generation": 1}, "registration_result": registration_result, "credentials_released": True}
             if action == "report":
                 return {"operation": {"id": received_id, "status": payload.get("status")}, "sequence": payload.get("sequence")}
             raise AssertionError(f"unexpected action {action}")
@@ -772,6 +784,7 @@ def test_real_three_phase_resume_continues_only_unissued_phases(prepared_package
         candidate_catalog=str(candidate),
         catalog_base_path=str(old_catalog),
         catalog_base_sha256=sha256(old_catalog.read_bytes()),
+        source_version_marker=source_marker,
         connection_id="new",
         old_declarations=old_declarations,
         new_declarations=new_declarations,
