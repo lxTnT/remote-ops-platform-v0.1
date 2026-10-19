@@ -357,9 +357,9 @@ print(json.dumps({'operation_id':str(operation.id),'actor_user_id':str(seed.user
                 {
                     "source_sha": sha,
                     "operation_id": op,
-                    "inspect": inspected,
-                    "report": reported,
-                    "begin": begun,
+                    "inspect": {key: value for key, value in inspected.items() if not key.startswith("_")},
+                    "report": {key: value for key, value in reported.items() if not key.startswith("_")},
+                    "begin": {key: value for key, value in begun.items() if not key.startswith("_")},
                     "premature_end_rejected": blocked,
                     "exit": 0,
                 },
