@@ -3214,8 +3214,65 @@ class RuntimeApplication:
             source_manifest_sha256=sha256(read_ordinary(Path(snapshot.version_root) / 'MANIFEST-SHA256.txt')),
         )
 
+    @staticmethod
+    def _ordinary_deploy_completion(plan: OperationPlan) -> bool:
+        return (plan.kind == 'deploy' and plan.metadata.get('profile') == 'ordinary'
+                and bool(plan.base_revision) and not plan.metadata.get('schema_transition'))
+
+    @staticmethod
+    def _completion_owner_payload(plan, root, env_raw, capability):
+        return {
+            "key": CONTROLLED_CAPABILITY_KEY,
+            "value": capability,
+            "raw_hex": env_raw.hex(),
+            "raw_sha256": sha256(env_raw),
+            "version_root": str(root),
+            "source_commit": plan.source_commit,
+            "config_revision": plan.target_revision,
+            "trusted": True,
+            "completed": True,
+            "producer": "config_apply",
+            "accepted": True,
+            "owner_uid": 0,
+            "operation_id": plan.operation_id,
+        }
+
+    def _verify_ordinary_completion_owner(self, plan, root, env_raw, capability):
+        try:
+            revision = self.store.read_revision(plan.target_revision)
+            values = parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA)
+            enabled = values.pop(CONTROLLED_CAPABILITY_KEY, None)
+            if (type(capability) is not bool or enabled not in {'true', 'false'}
+                    or capability is not (enabled == 'true') or values != dict(revision.values)
+                    or revision.environment != plan.environment or plan.environment != self.environment
+                    or revision.source.source_commit != plan.source_commit
+                    or Path(revision.source.version_root) != root
+                    or self._project_for_revision(revision) != plan.project):
+                return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_SCOPE_INVALID')
+            expected = canonical_bytes(self._completion_owner_payload(plan, root, env_raw, capability))
+            owner_dir = _trusted_directory(self.registry_root / 'owner')
+            owned = read_ordinary(_trusted_file(owner_dir / f'owned-{plan.operation_id}.json'),
+                                  expected_uid=0, private=True)
+            if owned != expected:
+                return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_RECEIPT_MISMATCH')
+            current = read_ordinary(_trusted_file(owner_dir / 'current.json'),
+                                    expected_uid=0, private=True)
+            if current != owned:
+                return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_CURRENT_MISMATCH')
+            return ActionOutcome('PASS', 'EFFECT_OWNER_REVERIFIED')
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError):
+            return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_READBACK_UNKNOWN')
+
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
         """Publish owned provenance only after the engine confirmed all effects."""
+        # The receipt is published before parent.effect_completed. A lost return
+        # must verify the completed pair before any owner write can hide drift.
+        if self._ordinary_deploy_completion(plan) and os.path.lexists(
+                self.registry_root / 'journal' / plan.operation_id / 'effects.json'):
+            verified = self._verify_completion(plan)
+            if verified.status != 'PASS':
+                return verified
+            return ActionOutcome('PASS', 'EFFECTS_CONFIRMED', fields={'effect_completed': True})
         revision = self.store.read_revision(plan.target_revision)
         root = _trusted_directory(Path(plan.version_root))
         self._validate_target_layout(revision, root)
@@ -3276,21 +3333,7 @@ class RuntimeApplication:
         owner_dir = self.registry_root / "owner"
         owner_dir.mkdir(mode=0o700, exist_ok=True)
         _trusted_directory(owner_dir)
-        payload = {
-            "key": CONTROLLED_CAPABILITY_KEY,
-            "value": capability == "true",
-            "raw_hex": env_raw.hex(),
-            "raw_sha256": sha256(env_raw),
-            "version_root": str(root),
-            "source_commit": plan.source_commit,
-            "config_revision": plan.target_revision,
-            "trusted": True,
-            "completed": True,
-            "producer": "config_apply",
-            "accepted": True,
-            "owner_uid": 0,
-            "operation_id": plan.operation_id,
-        }
+        payload = self._completion_owner_payload(plan, root, env_raw, capability == 'true')
         supersession_summary = None
         if plan.metadata.get('profile') == 'legacy-supersession':
             context = read_private_json(
@@ -3400,20 +3443,51 @@ class RuntimeApplication:
             from .c2_producer import verify_api_projection
             verify_api_projection(Path(plan.version_root),plan.project,
                                   self.store.read_revision(plan.target_revision).values,plan.source_commit)
-            receipt = read_private_json(self.registry_root / 'journal' / plan.operation_id / 'effects.json')
+            ordinary = self._ordinary_deploy_completion(plan)
+            receipt_path = self.registry_root / 'journal' / plan.operation_id / 'effects.json'
+            if ordinary:
+                receipt_raw = read_ordinary(_trusted_file(receipt_path), expected_uid=0, private=True)
+                receipt = json.loads(receipt_raw)
+                if not isinstance(receipt, Mapping):
+                    return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_IDENTITY_INVALID')
+            else:
+                receipt = read_private_json(receipt_path)
             root = Path(plan.version_root)
             if (receipt.get('operation_id') != plan.operation_id or receipt.get('target_revision') != plan.target_revision
                     or receipt.get('source_commit') != plan.source_commit or receipt.get('version_root') != str(root)):
                 return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_IDENTITY_INVALID')
+            files, identities = {}, {}
             for name, key in (('.env', 'env'), ('docker-compose.yml', 'compose')):
                 path = _trusted_file(root / name)
-                if (sha256(read_ordinary(path, private=True)) != receipt.get(key + '_sha256')
-                        or self._effect_identity(path) != receipt.get(key + '_identity')):
+                files[key] = read_ordinary(path, private=True)
+                identities[key] = self._effect_identity(path)
+                if (sha256(files[key]) != receipt.get(key + '_sha256')
+                        or identities[key] != receipt.get(key + '_identity')):
                     return ActionOutcome('UNKNOWN', 'EFFECT_EXTERNAL_DRIFT')
             self._validate_target_layout(self.store.read_revision(plan.target_revision), root)
-            if receipt.get('control_observation') is not None:
-                if dict(self.engine.effect_adapter(plan).observe().__dict__) != receipt['control_observation']:
+            if receipt.get('control_observation') is not None or ordinary:
+                observed = self.engine.effect_adapter(plan).observe()
+                observation = dict(observed.__dict__)
+                if observation != receipt.get('control_observation'):
                     return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
+                if ordinary:
+                    if (type(observed.env_enabled) is not bool or type(observed.db_enabled) is not bool
+                            or observed.inflight is not False or observed.admission is not observed.db_enabled
+                            or observed.db_enabled and observed.worker_state not in {'RUNNING', 'ENABLED'}
+                            or not observed.db_enabled and observed.worker_state not in {'STOPPED', 'NONE'}):
+                        return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
+                    expected_receipt = {
+                        'operation_id': plan.operation_id, 'source_commit': plan.source_commit,
+                        'target_revision': plan.target_revision, 'version_root': str(root),
+                        'env_sha256': sha256(files['env']), 'compose_sha256': sha256(files['compose']),
+                        'status': 'EFFECTS_CONFIRMED', 'env_identity': identities['env'],
+                        'compose_identity': identities['compose'], 'control_observation': observation,
+                    }
+                    if receipt_raw != canonical_bytes(expected_receipt):
+                        return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_MISMATCH')
+                    owner = self._verify_ordinary_completion_owner(plan, root, files['env'], observed.env_enabled)
+                    if owner.status != 'PASS':
+                        return owner
             if plan.kind == 'config' and (plan.metadata.get('target_pve_host_mapping') is not None
                     or plan.metadata.get('base_pve_host_mapping') is not None):
                 revision = self.store.read_revision(plan.target_revision)

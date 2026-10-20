@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -89,6 +89,7 @@ class DeployControlScopeTests(unittest.TestCase):
         )
         self.app.engine.high_lock_path = self.root / "high.lock"
         self.app.engine.control_lock_path = self.root / "control.lock"
+        self.app.registry_root.mkdir(mode=0o700, exist_ok=True)
         self.revisions = {}
         for name, root in [("r1", self.old), ("r2", self.target)]:
             source = config.SourceIdentity(str(root), self.sources[root], "c" * 64)
@@ -144,6 +145,9 @@ class DeployControlScopeTests(unittest.TestCase):
         self.native._control = self.control_io
         self.native.validate_deployment = self.deployment_io
         self.app._build_adapter = lambda root: (self.native, "synthetic")
+        self._patch_external_io()
+
+    def _patch_external_io(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(
@@ -469,3 +473,326 @@ class DeployControlScopeTests(unittest.TestCase):
         observed = self.native.observe()
         self.assertIs(observed.db_enabled, False)
         self.assertEqual(observed.worker_state, "STOPPED")
+
+    @contextmanager
+    def _owner_case(self):
+        case = DeployControlScopeTests("test_ordinary_owner_legal_new_process_resume")
+        try:
+            case.setUp()
+            yield case
+        finally:
+            case.doCleanups()
+
+    def _owner_pending(self, stage):
+        from runtime_release import application
+
+        effects = self.app.registry_root / "journal" / self.plan.operation_id / "effects.json"
+        owner = self.app.registry_root / "owner/current.json"
+        original = application.atomic_write
+        pointer_writer = self.app.store._writer
+
+        def interrupted(path, *args, **kwargs):
+            if stage == "cas" and path == self.app.store.pointer_path:
+                raise ReleaseError("SYNTHETIC_CAS_INTERRUPTED")
+            if stage == "owned-only" and path == owner:
+                raise ReleaseError("SYNTHETIC_CURRENT_OWNER_INTERRUPTED")
+            if stage == "current-before-effects" and path == effects:
+                raise ReleaseError("SYNTHETIC_EFFECTS_INTERRUPTED")
+            result = original(path, *args, **kwargs)
+            if stage == "effects-before-parent-flag" and path == effects:
+                raise ReleaseError("SYNTHETIC_EFFECTS_WRITE_RETURN_LOST")
+            return result
+
+        try:
+            if stage == "cas":
+                self.app.store._writer = interrupted
+                result = self.app.apply(self.plan)
+            else:
+                with patch("runtime_release.application.atomic_write", side_effect=interrupted):
+                    result = self.app.apply(self.plan)
+        finally:
+            self.app.store._writer = pointer_writer
+        self.assertEqual(result["status"], "FINALIZATION_PENDING", result)
+        context = json.loads(Path(result["journal_path"]).read_text())
+        self.assertIs(context["effect_completed"], stage == "cas")
+        self.assertEqual(effects.exists(), stage in {"cas", "effects-before-parent-flag"})
+        self.assertEqual(self.app.store.current().revision, "r1")
+        self.assertEqual(self.actions, ["disable", "up", "enable"])
+
+    def _owner_snapshot(self):
+        paths = [
+            self.app.store.pointer_path,
+            self.app.store.active_selection_path,
+            self.app.registry_root / "owner/current.json",
+            self.app.registry_root / "owner" / f"owned-{self.plan.operation_id}.json",
+            self.app.registry_root / "journal" / self.plan.operation_id / "effects.json",
+        ]
+        result = {}
+        for path in paths:
+            if os.path.lexists(path):
+                item = path.lstat()
+                result[str(path)] = (
+                    path.read_bytes(),
+                    item.st_ino,
+                    item.st_mtime_ns,
+                    item.st_mode,
+                    item.st_uid,
+                    item.st_nlink,
+                )
+            else:
+                result[str(path)] = None
+        return result
+
+    def _owner_resume_process(self, scenario):
+        import subprocess
+
+        binding = self.root / "resume-binding.json"
+        atomic_write(
+            binding,
+            canonical_bytes(
+                {
+                    "root": str(self.root),
+                    "registry": str(self.registry),
+                    "old": str(self.old),
+                    "target": str(self.target),
+                    "operation_id": self.plan.operation_id,
+                    "world": {**self.world, "root": str(self.world["root"])},
+                    "actions": self.actions,
+                }
+            ),
+            mode=0o600,
+        )
+        argv = [
+            sys.executable,
+            "-B",
+            str(Path(__file__).resolve()),
+            "--resume-owner-fixture",
+            str(binding),
+        ]
+        child = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        value = json.loads(child.stdout)
+        self.assertNotEqual(value["pid"], os.getpid())
+        self.assertEqual(value["actions"], ["disable", "up", "enable"])
+        self.assertGreaterEqual(value["fresh_backend_reads"], 1)
+        print(json.dumps({"owner_resume_scenario": scenario, **value}, sort_keys=True))
+        return value
+
+    def test_ordinary_owner_legal_new_process_resume(self):
+        for stage in ("cas", "owned-only", "current-before-effects", "effects-before-parent-flag"):
+            with self.subTest(stage=stage), self._owner_case() as case:
+                case._owner_pending(stage)
+                result = case._owner_resume_process(stage)
+                self.assertEqual(result["result"]["status"], "COMPLETE", result)
+                self.assertEqual(result["current_revision"], "r2")
+                self.assertTrue(result["complete_owner_equal"])
+                self.assertEqual(result["verifier"]["status"], "PASS")
+
+    def test_ordinary_owner_initial_payload_bytes_and_other_scopes_unchanged(self):
+        raw = (self.target / ".env").read_bytes()
+        expected = {
+            "key": KEY,
+            "value": True,
+            "raw_hex": raw.hex(),
+            "raw_sha256": sha256(raw),
+            "version_root": str(self.target),
+            "source_commit": self.plan.source_commit,
+            "config_revision": self.plan.target_revision,
+            "trusted": True,
+            "completed": True,
+            "producer": "config_apply",
+            "accepted": True,
+            "owner_uid": 0,
+            "operation_id": self.plan.operation_id,
+        }
+        self.assertEqual(len(expected), 13)
+        for plan in (
+            self.plan,
+            replace(self.plan, kind="config"),
+            replace(
+                self.plan, metadata={**self.plan.metadata, "schema_transition": {"version": 1}}
+            ),
+            replace(self.plan, metadata={**self.plan.metadata, "profile": "legacy-migrate"}),
+        ):
+            actual = self.app._completion_owner_payload(plan, self.target, raw, True)
+            self.assertEqual(canonical_bytes(actual), canonical_bytes(expected))
+            self.assertEqual(self.app._ordinary_deploy_completion(plan), plan == self.plan)
+
+    def test_ordinary_owner_drift_at_both_complete_effects_frontiers_refuses(self):
+        for stage in ("cas", "effects-before-parent-flag"):
+            with self.subTest(stage=stage), self._owner_case() as case:
+                case._owner_pending(stage)
+                path = case.app.registry_root / "owner/current.json"
+                owner = json.loads(path.read_text())
+                owner["trusted"] = False
+                atomic_write(path, canonical_bytes(owner), mode=0o600)
+                before = case._owner_snapshot()
+                result = case._owner_resume_process(stage + "-trusted-drift")
+                self.assertIn(result["result"]["status"], {"UNKNOWN", "FINALIZATION_PENDING"})
+                self.assertEqual(
+                    result["verifier"],
+                    {"status": "UNKNOWN", "code": "EFFECT_OWNER_CURRENT_MISMATCH"},
+                )
+                self.assertEqual(result["current_revision"], "r1")
+                self.assertEqual(case._owner_snapshot(), before)
+
+    def test_ordinary_owner_complete_payload_bytes_and_original_required(self):
+        mutations = {
+            "key": {"key": "other"},
+            "value": {"value": False},
+            "raw_hex": {"raw_hex": "00"},
+            "raw_sha256": {"raw_sha256": "0" * 64},
+            "root": {"version_root": "/synthetic/other"},
+            "source": {"source_commit": "a" * 40},
+            "revision": {"config_revision": "r1"},
+            "trusted": {"trusted": False},
+            "completed": {"completed": False},
+            "producer": {"producer": "other"},
+            "accepted": {"accepted": False},
+            "uid": {"owner_uid": 1},
+            "op": {"operation_id": "00000000-0000-0000-0000-000000000000"},
+            "extra": {"extra": True},
+            "bool_as_int": {"trusted": 1},
+            "value_as_int": {"value": 1},
+            "completed_as_int": {"completed": 1},
+            "accepted_as_int": {"accepted": 1},
+            "uid_as_float": {"owner_uid": 0.0},
+            "missing-key": {},
+            "missing-original": None,
+            "original-only-change": {"trusted": False},
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(mutation=name), self._owner_case() as case:
+                case._owner_pending("cas")
+                current = case.app.registry_root / "owner/current.json"
+                owned = current.with_name(f"owned-{case.plan.operation_id}.json")
+                if mutation is None:
+                    owned.unlink()
+                else:
+                    payload = json.loads(owned.read_text())
+                    payload.update(mutation)
+                    if name == "missing-key":
+                        payload.pop("key")
+                    raw = canonical_bytes(payload)
+                    atomic_write(owned, raw, mode=0o600)
+                    if name != "original-only-change":
+                        atomic_write(current, raw, mode=0o600)
+                before = case._owner_snapshot()
+                result = case._owner_resume_process(name)
+                self.assertEqual(result["result"]["status"], "UNKNOWN", result)
+                self.assertEqual(result["verifier"]["status"], "UNKNOWN")
+                self.assertTrue(result["verifier"]["code"].startswith("EFFECT_OWNER_"))
+                self.assertEqual(case._owner_snapshot(), before)
+
+    def test_ordinary_owner_private_regular_single_link_read_guards(self):
+        for name in ("missing-current", "mode", "hardlink", "symlink", "uid"):
+            with self.subTest(guard=name), self._owner_case() as case:
+                case._owner_pending("cas")
+                current = case.app.registry_root / "owner/current.json"
+                if name == "missing-current":
+                    current.unlink()
+                elif name == "mode":
+                    current.chmod(0o644)
+                elif name == "hardlink":
+                    os.link(current, current.with_name("extra-link"))
+                elif name == "symlink":
+                    original = current.with_name("current-original")
+                    current.rename(original)
+                    current.symlink_to(original)
+                else:
+                    os.chown(current, 1234, 1234)
+                before = case._owner_snapshot()
+                result = case._owner_resume_process(name)
+                self.assertEqual(result["result"]["status"], "UNKNOWN", result)
+                self.assertEqual(
+                    result["verifier"],
+                    {"status": "UNKNOWN", "code": "EFFECT_OWNER_READBACK_UNKNOWN"},
+                )
+                self.assertEqual(case._owner_snapshot(), before)
+
+    def test_ordinary_owner_existing_effects_receipt_is_not_replaced(self):
+        for name in ("extra", "missing", "status"):
+            with self.subTest(receipt=name), self._owner_case() as case:
+                case._owner_pending("effects-before-parent-flag")
+                path = case.app.registry_root / "journal" / case.plan.operation_id / "effects.json"
+                receipt = json.loads(path.read_text())
+                if name == "extra":
+                    receipt["extra"] = True
+                elif name == "missing":
+                    receipt.pop("control_observation")
+                else:
+                    receipt["status"] = "INCOMPLETE"
+                atomic_write(path, canonical_bytes(receipt), mode=0o600)
+                before = case._owner_snapshot()
+                result = case._owner_resume_process("receipt-" + name)
+                self.assertNotEqual(result["result"]["status"], "COMPLETE")
+                self.assertEqual(result["verifier"]["status"], "UNKNOWN")
+                self.assertEqual(case._owner_snapshot(), before)
+
+
+def _resume_owner_fixture(binding):
+    """Fresh-process consumer; no setUp, OS durability or SDK algorithm mocks."""
+    from runtime_release.operations import OperationPlan
+
+    data = json.loads(binding.read_text())
+    case = DeployControlScopeTests("test_ordinary_owner_legal_new_process_resume")
+    case.root, case.registry = Path(data["root"]), Path(data["registry"])
+    case.old, case.target = Path(data["old"]), Path(data["target"])
+    case.world = {**data["world"], "root": Path(data["world"]["root"])}
+    case.actions = list(data["actions"])
+    case.backend_overrides, case.worker_overrides = {}, None
+    case.status_bad = case.gate_present = case.bad_drain = case.enable_unknown = False
+    case.control_reads = 0
+    case.app = RuntimeApplication(
+        case.registry, "synthetic", case.target, material_verifier=case.material
+    )
+    case.native = SubprocessActionAdapter(
+        root=case.target,
+        project="synthetic",
+        control_script=case.target / "unused",
+        scoped_on_observer=case.app._observe_rc5_on,
+    )
+    case.native._control, case.native.validate_deployment = case.control_io, case.deployment_io
+    case.app._build_adapter = lambda root=None: (case.native, "synthetic")
+    case._patch_external_io()
+    try:
+        case.app._ensure_runtime()
+        case.app.engine.high_lock_path, case.app.engine.control_lock_path = (
+            case.root / "high.lock",
+            case.root / "control.lock",
+        )
+        context = json.loads(
+            (case.app.registry_root / "journal" / (data["operation_id"] + ".json")).read_text()
+        )
+        case.plan = OperationPlan.from_value(context["plan"])
+        result = case.app.resume(data["operation_id"])
+        verified = case.app._verify_completion(case.plan)
+        current = case.app.registry_root / "owner/current.json"
+        owned = current.with_name(f"owned-{case.plan.operation_id}.json")
+        equal = current.exists() and owned.exists() and current.read_bytes() == owned.read_bytes()
+        print(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "result": result,
+                    "verifier": {"status": verified.status, "code": verified.code},
+                    "current_revision": case.app.store.current().revision,
+                    "complete_owner_equal": bool(equal),
+                    "actions": case.actions,
+                    "fresh_backend_reads": case.control_reads,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        case.doCleanups()
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--resume-owner-fixture":
+    _resume_owner_fixture(Path(sys.argv[2]))
