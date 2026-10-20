@@ -10,6 +10,11 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 32 * 1024
 RPC_TIMEOUT_SECONDS = 5
 RPC_ACTIONS = frozenset({"submit", "status", "confirm"})
+CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
+CERTIFICATE_POLICIES = frozenset(
+    {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
+)
+PUBLIC_CERTIFICATE_POLICIES = frozenset({"STRICT", "COMPANY_TEST_VM_EXCEPTION"})
 DOMAIN_CLI_COMMAND = "resource-onboarding"
 OPERATION_TABLE = "resource_onboarding_operations"
 FENCE_TABLE = "guacamole_maintenance_fence"
@@ -95,3 +100,20 @@ UPDATE_CREDENTIAL_FIELDS = frozenset(
 )
 USERNAME_ACTIONS = frozenset({"KEEP", "SET"})
 DOMAIN_ACTIONS = frozenset({"KEEP", "SET", "CLEAR"})
+
+
+def site_certificate_policy(enabled: bool) -> str:
+    """Return the policy available for a newly accepted site operation.
+
+    The legacy TEST_DEDICATED_EXCEPTION policy is declaration-owned and is
+    intentionally not selected by this helper.  A site switch only selects
+    the new company-wide test policy or the default strict policy.
+    """
+
+    return "COMPANY_TEST_VM_EXCEPTION" if enabled else "STRICT"
+
+
+def certificate_exception_approval(policy: str) -> str | None:
+    if policy == "COMPANY_TEST_VM_EXCEPTION":
+        return CERTIFICATE_EXCEPTION_APPROVAL
+    return None

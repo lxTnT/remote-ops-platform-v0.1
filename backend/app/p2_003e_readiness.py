@@ -139,13 +139,15 @@ def validate_catalog(
     workspace_policy: WorkspacePolicy | None = None,
     environment_status: RemoteEnvironmentStatus | None = None,
     allow_multiple: bool = False,
+    certificate_policy: str | None = None,
+    company_test_policy_enabled: bool = False,
 ) -> None:
     """Require one exact RDP mapping without ever returning property values.
 
-    The temporary RDP certificate exception is not a caller-controlled Boolean.
-    It is accepted only when the exact environment classification already held
-    by the business database proves TEST and DEDICATED.  Missing classification
-    therefore fails closed.
+    Certificate exceptions are not caller-controlled Booleans. The legacy
+    policy remains TEST/DEDICATED-only. The company policy additionally allows
+    valid DEDICATED/POOL assignments when the typed site switch is enabled.
+    Missing assignment classification therefore fails closed.
     """
 
     entries: dict[str, str] = {}
@@ -205,11 +207,18 @@ def validate_catalog(
     if ignore_cert_key in entries:
         if entries[ignore_cert_key] != "true":
             raise CatalogError("CATALOG_IGNORE_CERT_VALUE_INVALID")
-        if not (
+        legacy_scope = (
             environment_type == EnvironmentType.TEST
             and workspace_policy == WorkspacePolicy.DEDICATED
             and environment_status == RemoteEnvironmentStatus.ENABLED
-        ):
+        )
+        company_scope = (
+            certificate_policy == "COMPANY_TEST_VM_EXCEPTION"
+            and company_test_policy_enabled
+            and workspace_policy in {WorkspacePolicy.DEDICATED, WorkspacePolicy.POOL}
+            and environment_status == RemoteEnvironmentStatus.ENABLED
+        )
+        if not (legacy_scope if certificate_policy in {None, "TEST_DEDICATED_EXCEPTION"} else company_scope):
             raise CatalogError("CATALOG_IGNORE_CERT_SCOPE_INVALID")
     try:
         port = int(entries[port_key])
@@ -262,6 +271,7 @@ def evaluate_readiness(
             if value
         }
         declared_ids: set[str] = set()
+        source = None
         if settings.registration_source_json:
             from app.registration_source import SourceError, parse_source
 
@@ -277,7 +287,12 @@ def evaluate_readiness(
                     or not record.nla
                     or (
                         record.ignore_certificate
-                        and declaration["certificate_policy"] != "TEST_DEDICATED_EXCEPTION"
+                        and declaration["certificate_policy"]
+                        not in {"TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
+                    )
+                    or (
+                        declaration["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
+                        and not settings.company_test_rdp_certificate_exception_enabled
                     )
                 ):
                     raise CatalogError("CATALOG_DECLARED_POLICY_INVALID")
@@ -293,6 +308,19 @@ def evaluate_readiness(
             workspace_policy=environment.workspace_policy if environment else None,
             environment_status=environment.status if environment else None,
             allow_multiple=True,
+            certificate_policy=(
+                next(
+                    (
+                        item["certificate_policy"]
+                        for item in source.declared
+                        if item["connection_id"] == fixture.connection_id
+                    ),
+                    None,
+                )
+                if source is not None
+                else None
+            ),
+            company_test_policy_enabled=settings.company_test_rdp_certificate_exception_enabled,
         )
         checks.append(ReadinessCheck("FIXTURE_CATALOG", True))
     except (OSError, CatalogError) as exc:

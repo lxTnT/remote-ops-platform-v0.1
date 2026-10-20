@@ -11,6 +11,12 @@ from .core import ReleaseError, atomic_write, canonical_bytes, read_ordinary, sh
 from .c2_shared import source, catalog
 from .c2_config import JSON_KEY, ENABLED_KEY, PROOF_KEY, PROOF_SHA_KEY
 
+COMPANY_CERTIFICATE_POLICY_KEY = "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED"
+CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
+CERTIFICATE_POLICIES = frozenset(
+    {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
+)
+
 # Select exactly one actual Java process. docker exec's environment is the
 # original Compose environment, not the environment rewritten by entrypoint.
 LOADED_CATALOG_SCRIPT = r"""set -eu
@@ -191,11 +197,20 @@ def produce(
     state: str,
     provider_values,
     pve_host_mapping=None,
+    company_test_policy_enabled=None,
 ):
     """Consume explicit D and a current DB B. Only a root-only proof is emitted."""
     if state not in {"STAGED", "ACTIVE"}:
         raise ReleaseError("REGISTRATION_SOURCE_INVALID")
     approval_raw = read_ordinary(declarations_path, private=True)
+    if company_test_policy_enabled is None:
+        company_test_policy_enabled = provider_values.get(COMPANY_CERTIFICATE_POLICY_KEY, False)
+    if type(company_test_policy_enabled) is str:
+        if company_test_policy_enabled not in {"true", "false"}:
+            raise ReleaseError("REGISTRATION_SOURCE_POLICY_INVALID")
+        company_test_policy_enabled = company_test_policy_enabled == "true"
+    if type(company_test_policy_enabled) is not bool:
+        raise ReleaseError("REGISTRATION_SOURCE_POLICY_INVALID")
     try:
         approval = source.strict_json(approval_raw)
         if (
@@ -223,11 +238,17 @@ def produce(
         )
         for item in declared:
             record = inventory.records[item["connection_id"]]
-            if (
-                not record.nla
-                or record.ignore_certificate
-                and item["certificate_policy"] != "TEST_DEDICATED_EXCEPTION"
+            policy = item["certificate_policy"]
+            if policy not in CERTIFICATE_POLICIES or not record.nla:
+                raise ValueError()
+            if policy == "COMPANY_TEST_VM_EXCEPTION" and (
+                not company_test_policy_enabled or not record.ignore_certificate
             ):
+                raise ValueError()
+            if record.ignore_certificate and policy not in {
+                "TEST_DEDICATED_EXCEPTION",
+                "COMPANY_TEST_VM_EXCEPTION",
+            }:
                 raise ValueError()
             if any(
                 x["guacamole_connection_id"] == item["connection_id"]
@@ -299,6 +320,15 @@ def produce(
         "database_identity": api["c2_database_identity"],
         "exact_union_verified": True,
         "policy_verified": True,
+        "certificate_policy_enabled": company_test_policy_enabled,
+        "certificate_exception_approval": (
+            CERTIFICATE_EXCEPTION_APPROVAL
+            if any(
+                item["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
+                for item in declared
+            )
+            else None
+        ),
         "loaded_catalog_verified": state == "ACTIVE",
         "provider_binding": provider_binding(
             provider_values, version_root=reader.root, pve_host_mapping=pve_host_mapping
@@ -328,6 +358,12 @@ def produce(
 def verify_live_proof(proof, values, *, docker="docker", runtime_root=None):
     """Recheck the exact approved inputs before publishing/activating configuration."""
     parsed = source.parse_source(values[JSON_KEY])
+    proof_enabled = proof.get("certificate_policy_enabled")
+    if "certificate_policy_enabled" in proof and type(proof_enabled) is not bool:
+        raise ReleaseError("REGISTRATION_SOURCE_CHANGED")
+    if any(item["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION" for item in parsed.declared):
+        if proof_enabled is not True or proof.get("certificate_exception_approval") != CERTIFICATE_EXCEPTION_APPROVAL:
+            raise ReleaseError("REGISTRATION_SOURCE_CHANGED")
     if (
         sha256(read_ordinary(Path(proof["catalog_path"]), private=True))
         != proof["catalog_sha256"]

@@ -2,7 +2,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, StrictBool, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BrowserTransportMode = Literal["http", "https"]
@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     resource_onboarding_enabled: bool = False
     resource_onboarding_socket_path: str | None = None
     resource_onboarding_rpc_timeout_seconds: float = Field(default=5.0, gt=0, le=5)
+    # The company test certificate exception is an explicit typed site policy.
+    # StrictBool rejects permissive spellings such as 1/yes while accepting
+    # the normal JSON true/false values used by the controlled configuration.
+    company_test_rdp_certificate_exception_enabled: StrictBool = False
     proxmox_api_token: SecretStr | None = None
     # The controlled runtime injects the PVE CA bundle as a read-only file.
     # Keep this unset by default so an unconfigured Proxmox provider remains a
@@ -128,6 +132,25 @@ class Settings(BaseSettings):
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),
     ]
+
+    @field_validator("company_test_rdp_certificate_exception_enabled", mode="before")
+    @classmethod
+    def parse_company_test_certificate_flag(cls, value: object) -> object:
+        # Environment variables arrive as text. Accept only the two explicit
+        # JSON spellings; permissive values such as 1/yes/on are rejected.
+        if isinstance(value, str):
+            if value == "true":
+                return True
+            if value == "false":
+                return False
+            raise ValueError(
+                "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED must be true or false"
+            )
+        if type(value) is bool:
+            return value
+        raise ValueError(
+            "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED must be true or false"
+        )
 
     @model_validator(mode="after")
     def validate_controlled_browser_origin(self) -> "Settings":

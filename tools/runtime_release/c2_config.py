@@ -17,6 +17,8 @@ PROOF_KEY = "REGISTRATION_SOURCE_PROOF_FILE"
 PROOF_SHA_KEY = "REGISTRATION_SOURCE_PROOF_SHA256"
 KEYS = (JSON_KEY, ENABLED_KEY, PROOF_KEY, PROOF_SHA_KEY)
 ROLES = {"api", "p2-003e-readiness", "p2-003e-readiness-gate"}
+COMPANY_CERTIFICATE_POLICY_KEY = "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED"
+CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
 
 
 def provider_binding(values, *, version_root, pve_host_mapping=None):
@@ -102,6 +104,22 @@ def validate_proof(
             proof["state"] != parsed.state
             or proof["producer"] != "C2_HOST_CONTROLLED_V1"
         ):
+            raise ValueError()
+        has_company_policy = any(
+            item.get("certificate_policy") == "COMPANY_TEST_VM_EXCEPTION"
+            for item in parsed.declared
+        )
+        policy_enabled = proof.get("certificate_policy_enabled")
+        if type(policy_enabled) is not bool:
+            if has_company_policy:
+                raise ValueError()
+            policy_enabled = False
+        if has_company_policy and (
+            policy_enabled is not True
+            or proof.get("certificate_exception_approval") != CERTIFICATE_EXCEPTION_APPROVAL
+        ):
+            raise ValueError()
+        if not has_company_policy and policy_enabled not in {True, False}:
             raise ValueError()
         if (
             proof["exact_union_verified"] is not True

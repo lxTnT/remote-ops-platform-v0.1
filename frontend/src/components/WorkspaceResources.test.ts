@@ -14,7 +14,10 @@ import type {
   WorkspacePool,
   RegistrationRdpOptions,
 } from '@/api/platform'
-import { ApiError } from '@/api/platform'
+import {
+  ApiError,
+  COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+} from '@/api/platform'
 
 import WorkspaceResources from './WorkspaceResources.vue'
 
@@ -280,6 +283,31 @@ describe('WorkspaceResources', () => {
       value: false,
     })
     window.history.replaceState({}, '', '/')
+  })
+
+  it('renders the effective site-wide certificate exception through the onboarding entry', async () => {
+    const api = apiWith({
+      getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+        available: true,
+        modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+        reason_code: null,
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+        certificate_exception_approval:
+          COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+      }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(
+      wrapper
+        .get('[data-testid="resource-onboarding-certificate-policy"]')
+        .text(),
+    ).toContain('公司测试环境证书例外（保留NLA）')
+    expect(wrapper.find('[data-testid="onboarding-approval"]').exists()).toBe(
+      false,
+    )
+    wrapper.unmount()
   })
 
   it('keeps the last resource lists when an active-state poll fails', async () => {

@@ -479,14 +479,49 @@ export type ResourceOnboardingStage =
 export type ResourceOnboardingUsernameAction = 'KEEP' | 'SET'
 export type ResourceOnboardingDomainAction = 'KEEP' | 'SET' | 'CLEAR'
 
+export type ResourceOnboardingCertificatePolicy =
+  'STRICT' | 'COMPANY_TEST_VM_EXCEPTION'
+
+export const COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL =
+  'COMPANY-TEST-RDP-EXCEPTION-20261020'
+
 export interface ResourceOnboardingCapabilities {
   ready?: boolean
   available: boolean
   available_modes?: ResourceOnboardingMode[]
   modes: ResourceOnboardingMode[]
   reason_code: string | null
-  certificate_policy?: 'STRICT' | string | null
+  certificate_policy?: ResourceOnboardingCertificatePolicy | string | null
+  certificate_exception_approval?: string | null
   rpc_version?: number
+}
+
+/**
+ * Resolve the policy that the UI is allowed to describe to an administrator.
+ *
+ * Older services omit the policy fields and therefore retain the strict
+ * default. A claimed company exception is only effective when the capability
+ * response is available and carries the fixed, non-secret approval reference.
+ * Returning null keeps unavailable or malformed responses from advertising an
+ * exception.
+ */
+export function getEffectiveResourceOnboardingCertificatePolicy(
+  capabilities: ResourceOnboardingCapabilities | null | undefined,
+): ResourceOnboardingCertificatePolicy | null {
+  if (!capabilities?.available) return null
+  if (
+    capabilities.reason_code !== null &&
+    capabilities.reason_code !== undefined
+  ) {
+    return null
+  }
+  if (capabilities.certificate_policy !== 'COMPANY_TEST_VM_EXCEPTION') {
+    return 'STRICT'
+  }
+  return capabilities.certificate_exception_approval ===
+    COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL
+    ? 'COMPANY_TEST_VM_EXCEPTION'
+    : null
 }
 
 export interface ResourceOnboardingAssignment {

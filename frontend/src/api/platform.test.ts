@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+  getEffectiveResourceOnboardingCertificatePolicy,
   isAppliedSummaryQuery,
   platformApi,
   setSessionExpiredHandler,
@@ -61,6 +63,9 @@ describe('administrator resource onboarding API', () => {
           available: true,
           modes: ['CREATE', 'CREDENTIAL_UPDATE'],
           reason_code: null,
+          certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+          certificate_exception_approval:
+            COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
         }),
       })
       .mockResolvedValueOnce({
@@ -89,6 +94,10 @@ describe('administrator resource onboarding API', () => {
     })
 
     expect(capabilities.available).toBe(true)
+    expect(capabilities.certificate_policy).toBe('COMPANY_TEST_VM_EXCEPTION')
+    expect(capabilities.certificate_exception_approval).toBe(
+      COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+    )
     expect(created.status).toBe('QUEUED')
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       '/api/v1/admin/resource-onboarding/capabilities',
@@ -105,6 +114,94 @@ describe('administrator resource onboarding API', () => {
       mode: 'CREATE',
       credentials: { password: 'secret-not-rendered' },
     })
+    expect(JSON.parse(String(request.body))).not.toHaveProperty(
+      'certificate_exception_approval',
+    )
+  })
+
+  it.each([
+    [
+      'legacy response without policy fields',
+      { available: true, modes: [], reason_code: null },
+      'STRICT',
+    ],
+    [
+      'legacy strict response',
+      {
+        available: true,
+        modes: [],
+        reason_code: null,
+        certificate_policy: 'STRICT_NLA',
+      },
+      'STRICT',
+    ],
+    [
+      'valid company exception',
+      {
+        available: true,
+        modes: [],
+        reason_code: null,
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+        certificate_exception_approval:
+          COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+      },
+      'COMPANY_TEST_VM_EXCEPTION',
+    ],
+  ])(
+    'normalizes %s to the effective policy',
+    (_label, capabilities, expected) => {
+      expect(
+        getEffectiveResourceOnboardingCertificatePolicy(capabilities),
+      ).toBe(expected)
+    },
+  )
+
+  it.each([
+    {
+      label: 'unavailable capability',
+      capabilities: {
+        available: false,
+        modes: [],
+        reason_code: 'FEATURE_DISABLED',
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+        certificate_exception_approval:
+          COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+      },
+    },
+    {
+      label: 'missing approval reference',
+      capabilities: {
+        available: true,
+        modes: [],
+        reason_code: null,
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+      },
+    },
+    {
+      label: 'wrong approval reference',
+      capabilities: {
+        available: true,
+        modes: [],
+        reason_code: null,
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+        certificate_exception_approval: 'OTHER-APPROVAL',
+      },
+    },
+    {
+      label: 'authorized capability with an error reason',
+      capabilities: {
+        available: true,
+        modes: [],
+        reason_code: 'ACTOR_NOT_AUTHORIZED',
+        certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+        certificate_exception_approval:
+          COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+      },
+    },
+  ])('does not normalize %s as a company exception', ({ capabilities }) => {
+    expect(getEffectiveResourceOnboardingCertificatePolicy(capabilities)).toBe(
+      null,
+    )
   })
 
   it('confirms the original operation through the confirm endpoint and exposes fixed API errors', async () => {

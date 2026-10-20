@@ -163,6 +163,7 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
     "APP_RESOURCE_ONBOARDING_ENABLED",
     "APP_RESOURCE_ONBOARDING_SOCKET_PATH",
+    "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
     "RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY",
     "RESOURCE_ONBOARDING_SOCKET_GID",
     "APP_REGISTRATION_SOURCE_JSON",
@@ -257,6 +258,7 @@ FLOAT_KEYS = frozenset(
 BOOL_KEYS = frozenset(
     {
         "APP_RESOURCE_ONBOARDING_ENABLED",
+        "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
         "APP_FILE_TRANSFER_ENABLED",
         "APP_P2_003E_ACCEPTANCE_UI_ENABLED",
@@ -290,6 +292,9 @@ class FieldSpec:
     source: str = "template"
 
     def normalize(self, value: Any) -> str:
+        if self.name == "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED" and isinstance(value, str):
+            if value not in {"true", "false"}:
+                raise _error("CONFIG_INVALID_VALUE")
         if self.name == "APP_REGISTRATION_SOURCE_JSON" and value:
             from .c2_shared import source
             try:
@@ -390,6 +395,7 @@ class ConfigSchema:
         result: dict[str, str] = {}
         for name, spec in self.fields.items():
             if name in {'APP_RESOURCE_ONBOARDING_ENABLED','APP_RESOURCE_ONBOARDING_SOCKET_PATH',
+                        'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED',
                         'RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY','RESOURCE_ONBOARDING_SOCKET_GID',
                         'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
                         'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256'}:
@@ -847,6 +853,7 @@ for _service_role in SERVICE_PREFLIGHT_ROLES:
     ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_RESOURCE_ONBOARDING_ENABLED', 'APP_RESOURCE_ONBOARDING_SOCKET_PATH'}
+ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED'}
 
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
@@ -2011,6 +2018,7 @@ def render_role_expectations(
     expectations = {role: replace(snapshot, environment=role_environment(role, snapshot.environment, target))
                     for role,snapshot in expectations.items()}
     expectations = _onboarding_roles(expectations, base, target)
+    expectations = _certificate_policy_roles(expectations, target)
     return expectations
 
 
@@ -2892,9 +2900,12 @@ def create_plan(
         for role,snapshot in roles.items():
             value=snapshot.to_mapping()
             value['environment']={k:v for k,v in value['environment'].items()
-                if not (role in {'api','p2-003e-readiness','p2-003e-readiness-gate'}
-                        and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})
-                and not (role == 'api' and k in _ONBOARDING_ENV)}
+                if not (
+                    (role in {'api','p2-003e-readiness','p2-003e-readiness-gate'}
+                     and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})
+                    or (role == 'api' and k == _COMPANY_CERTIFICATE_POLICY_KEY)
+                    or (role == 'api' and k in _ONBOARDING_ENV)
+                )}
             if role == 'api' and binding:
                 value['volumes'] = [v for v in value['volumes'] if v['target'] != _ONBOARDING_TARGET]
                 value['bind_refs'] = [v for v in value['bind_refs'] if ':' + _ONBOARDING_TARGET + ':' not in v]
@@ -3195,6 +3206,7 @@ def _service_preflight_compose(compose_text: str, roles: Mapping[str, RoleSnapsh
 
 _ONBOARDING_ENV = ("APP_RESOURCE_ONBOARDING_ENABLED", "APP_RESOURCE_ONBOARDING_SOCKET_PATH")
 _ONBOARDING_TARGET = "/run/remote-ops-onboarding"
+_COMPANY_CERTIFICATE_POLICY_KEY = "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED"
 
 
 def _onboarding_socket(values):
@@ -3255,6 +3267,53 @@ def _onboarding_compose(text, values):
     return "".join(result)
 
 
+def _certificate_policy_compose(text, values):
+    """Project the typed site certificate policy into the API only.
+
+    The field is deliberately rendered from the normal `.env` projection and
+    is never accepted from a role override or a client payload.  Historical
+    revisions omit the optional key and therefore retain their exact Compose
+    text.
+    """
+
+    if _COMPANY_CERTIFICATE_POLICY_KEY not in values:
+        return text
+    if not re.search(r"^  api:\s*$", text, re.MULTILINE):
+        return text
+    expected = str(values[_COMPANY_CERTIFICATE_POLICY_KEY]).strip()
+    if expected not in {"true", "false"}:
+        raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+    marker = f"      {_COMPANY_CERTIFICATE_POLICY_KEY}: ${{{_COMPANY_CERTIFICATE_POLICY_KEY}:-false}}"
+    lines = text.splitlines(keepends=True)
+    existing = [
+        line.rstrip("\r\n")
+        for line in lines
+        if line.startswith("      " + _COMPANY_CERTIFICATE_POLICY_KEY + ":")
+    ]
+    if existing:
+        if len(existing) != 1 or existing[0] != marker:
+            raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+        return text
+    result: list[str] = []
+    role = None
+    in_services = False
+    inserted = False
+    for line in lines:
+        if line and not line[0].isspace() and not line.startswith("#"):
+            in_services = line.strip() == "services:"
+            role = None
+        match = re.fullmatch(r"  ([a-z0-9-]+):\s*\n?", line) if in_services else None
+        if match:
+            role = match[1]
+        result.append(line)
+        if role == "api" and re.fullmatch(r"    environment:\s*\n?", line):
+            result.append(marker + "\n")
+            inserted = True
+    if not inserted:
+        raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+    return "".join(result)
+
+
 def _onboarding_roles(roles, base, target):
     if _ONBOARDING_ENV[0] not in target:
         return dict(roles)
@@ -3283,6 +3342,42 @@ def _onboarding_roles(roles, base, target):
                            group_add=groups, bind_refs=tuple(
                                f"{v.source}:{v.target}:{'ro' if v.read_only else 'rw'}" for v in volumes))
     return result
+
+
+def _certificate_policy_roles(roles, target, *, force: bool = False):
+    if _COMPANY_CERTIFICATE_POLICY_KEY not in target:
+        return dict(roles)
+    result = dict(roles)
+    snapshot = result.get("api")
+    if snapshot is None:
+        raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+    value = str(target[_COMPANY_CERTIFICATE_POLICY_KEY]).strip()
+    if value not in {"true", "false"}:
+        raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+    environment = dict(snapshot.environment)
+    if value == "false" and _COMPANY_CERTIFICATE_POLICY_KEY not in environment and not force:
+        return result
+    environment[_COMPANY_CERTIFICATE_POLICY_KEY] = value
+    result["api"] = replace(snapshot, environment=environment)
+    return result
+
+
+def _validate_certificate_policy_render(rendered, values):
+    expected = values.get(_COMPANY_CERTIFICATE_POLICY_KEY)
+    services = rendered.get("services", {})
+    for role, service in services.items():
+        env = service.get("environment") or {}
+        if role != "api":
+            if _COMPANY_CERTIFICATE_POLICY_KEY in env:
+                raise _error("CONFIG_CERTIFICATE_POLICY_ROLE_VIOLATION")
+            continue
+        if expected is None:
+            if _COMPANY_CERTIFICATE_POLICY_KEY in env:
+                raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
+            continue
+        actual = decode_compose_serialized_value(str(env.get(_COMPANY_CERTIFICATE_POLICY_KEY, "")))
+        if actual != str(expected).strip():
+            raise _error("CONFIG_CERTIFICATE_POLICY_INVALID")
 
 
 def _validate_onboarding_render(rendered, values):
@@ -3329,15 +3424,19 @@ def build_compose_render(
 ) -> RenderedConfiguration:
     mapping_values = values.values if isinstance(values,(ConfigRevision,ConfigDraft)) else values
     mapping = normalize_pve_host_mapping(getattr(values,"pve_host_mapping",None),mapping_values)
-    compose_text = _pve_mapping_compose(compose_text,mapping)
-    from .c2_config import project_compose, role_environment, validate_render
-    compose_text = project_compose(compose_text, mapping_values)
-    compose_text = _onboarding_compose(compose_text, mapping_values)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
     if schema is not None:
         _require_complete_runtime_role_facts(render_role_values)
+    compose_text = _pve_mapping_compose(compose_text,mapping)
+    from .c2_config import project_compose, role_environment, validate_render
+    compose_text = project_compose(compose_text, mapping_values)
+    compose_text = _onboarding_compose(compose_text, mapping_values)
+    compose_text = _certificate_policy_compose(compose_text, mapping_values)
+    policy_rendered = _COMPANY_CERTIFICATE_POLICY_KEY in mapping_values and re.search(
+        r"^  api:\s*$", compose_text, re.MULTILINE
+    ) is not None
     compose_text = _service_preflight_compose(compose_text, render_role_values or {})
     render_source = source
     if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
@@ -3359,8 +3458,12 @@ def build_compose_render(
     validate_pve_host_projection(rendered,mapping)
     validate_render(rendered, mapping_values)
     _validate_onboarding_render(rendered, mapping_values)
+    if policy_rendered:
+        _validate_certificate_policy_render(rendered, mapping_values)
     render_role_values = {role: replace(snapshot,environment=role_environment(role,snapshot.environment,mapping_values))
                          for role,snapshot in (render_role_values or {}).items()}
+    if policy_rendered:
+        render_role_values = _certificate_policy_roles(render_role_values, mapping_values, force=True)
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,

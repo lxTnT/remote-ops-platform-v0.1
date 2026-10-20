@@ -15,6 +15,8 @@ from uuid import UUID
 
 from app.core.config import Settings
 from app.onboarding_contract import (
+    CERTIFICATE_EXCEPTION_APPROVAL,
+    PUBLIC_CERTIFICATE_POLICIES,
     MAX_REQUEST_BYTES,
     PUBLIC_STATUSES,
     PROTOCOL_VERSION,
@@ -89,6 +91,7 @@ def _validate_response(
     if action == "status" and operation_id is None:
         if response.get("status") != "OK" or type(response.get("backend_reachable")) is not bool:
             raise OnboardingRpcError("PROTOCOL_INVALID")
+        _validate_capability_projection(response)
         return response
     status = response.get("status")
     stage = response.get("stage")
@@ -111,6 +114,39 @@ def _validate_response(
     if action == "status" and type(response.get("backend_reachable")) is not bool:
         raise OnboardingRpcError("PROTOCOL_INVALID")
     return response
+
+
+def _validate_capability_projection(response: dict[str, Any]) -> None:
+    """Validate optional non-secret site-policy fields from the root peer."""
+
+    if "certificate_policy" in response:
+        policy = response.get("certificate_policy")
+        if policy not in PUBLIC_CERTIFICATE_POLICIES:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        approval = response.get("certificate_exception_approval")
+        if policy == "COMPANY_TEST_VM_EXCEPTION":
+            if approval != CERTIFICATE_EXCEPTION_APPROVAL:
+                raise OnboardingRpcError("PROTOCOL_INVALID")
+        elif approval is not None:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+    if "company_test_rdp_certificate_exception_enabled" in response and type(
+        response.get("company_test_rdp_certificate_exception_enabled")
+    ) is not bool:
+        raise OnboardingRpcError("PROTOCOL_INVALID")
+    marker = response.get("source_version_marker")
+    if marker is not None:
+        try:
+            if not isinstance(marker, str) or str(UUID(marker)) != marker:
+                raise ValueError
+        except (ValueError, AttributeError):
+            raise OnboardingRpcError("PROTOCOL_INVALID") from None
+    identity = response.get("configuration_identity")
+    if identity is not None and (
+        not isinstance(identity, str)
+        or len(identity) != 64
+        or any(character not in "0123456789abcdef" for character in identity)
+    ):
+        raise OnboardingRpcError("PROTOCOL_INVALID")
 
 
 class OnboardingRpcClient:

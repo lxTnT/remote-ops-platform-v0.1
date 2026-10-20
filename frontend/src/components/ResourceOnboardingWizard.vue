@@ -25,6 +25,7 @@ import {
   type RemoteEnvironmentOption,
   type WorkspaceInstanceAdmin,
   type WorkspacePool,
+  getEffectiveResourceOnboardingCertificatePolicy,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
 
@@ -99,6 +100,7 @@ const fixedReasonLabels: Record<string, string> = {
   OPERATION_NOT_FOUND: '原操作不存在',
   PROTOCOL_INVALID: '接入请求格式无效',
   FEATURE_DISABLED: '接入能力未启用',
+  CERTIFICATE_POLICY_INVALID: '受控证书策略暂不可用',
 }
 
 const wizardOpen = ref(false)
@@ -144,14 +146,19 @@ const form = reactive({
 })
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
+const effectiveCertificatePolicy = computed(() =>
+  getEffectiveResourceOnboardingCertificatePolicy(capability.value),
+)
 const supportsCreate = computed(
   () =>
     capability.value?.available === true &&
+    effectiveCertificatePolicy.value !== null &&
     capability.value.modes.includes('CREATE'),
 )
 const supportsUpdate = computed(
   () =>
     capability.value?.available === true &&
+    effectiveCertificatePolicy.value !== null &&
     capability.value.modes.includes('CREDENTIAL_UPDATE'),
 )
 const capabilityReady = computed(
@@ -517,6 +524,10 @@ async function loadCapabilities(): Promise<void> {
       capabilityMessage.value =
         fixedReasonLabels[next.reason_code ?? 'FEATURE_DISABLED'] ??
         '接入能力暂不可用。'
+    } else if (effectiveCertificatePolicy.value === null) {
+      capabilityState.value = 'UNAVAILABLE'
+      capabilityErrorCode.value = 'CERTIFICATE_POLICY_INVALID'
+      capabilityMessage.value = fixedReasonLabels.CERTIFICATE_POLICY_INVALID
     } else {
       capabilityState.value = 'AVAILABLE'
     }
@@ -734,7 +745,19 @@ onBeforeUnmount(() => {
       正在读取接入能力…
     </span>
     <span
-      v-else-if="capabilityReady && capability?.certificate_policy === 'STRICT'"
+      v-else-if="
+        capabilityReady &&
+        effectiveCertificatePolicy === 'COMPANY_TEST_VM_EXCEPTION'
+      "
+      class="onboarding-capability-note"
+      data-testid="resource-onboarding-certificate-policy"
+      role="status"
+    >
+      公司测试环境证书例外（保留NLA）已由受控站点策略启用；页面不会提供逐台批准、跳过
+      NLA 或修改证书的选项。
+    </span>
+    <span
+      v-else-if="capabilityReady"
       class="onboarding-capability-note"
       data-testid="resource-onboarding-certificate-policy"
       role="status"

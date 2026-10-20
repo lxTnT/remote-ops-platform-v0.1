@@ -7,7 +7,10 @@ import type {
   ResourceOnboardingOperation,
   WorkspaceInstanceAdmin,
 } from '@/api/platform'
-import { ApiError } from '@/api/platform'
+import {
+  ApiError,
+  COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+} from '@/api/platform'
 
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 
@@ -291,6 +294,95 @@ describe('ResourceOnboardingWizard', () => {
     expect(
       wrapper.get('[data-testid="resource-onboarding-unavailable"]').text(),
     ).toContain('接入能力未启用')
+  })
+
+  it('shows the site-wide certificate exception while keeping NLA and no per-VM approval step', async () => {
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+            available: true,
+            modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+            reason_code: null,
+            certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+            certificate_exception_approval:
+              COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+          }),
+        }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await flushPromises()
+
+    const policy = wrapper.get(
+      '[data-testid="resource-onboarding-certificate-policy"]',
+    )
+    expect(policy.text()).toContain('公司测试环境证书例外（保留NLA）')
+    expect(policy.text()).toContain('不会提供逐台批准')
+    expect(wrapper.find('[data-testid="onboarding-approval"]').exists()).toBe(
+      false,
+    )
+    expect(wrapper.text()).not.toContain(
+      COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
+    )
+    wrapper.unmount()
+  })
+
+  it('fails closed when a capability claims the exception without the fixed approval reference', async () => {
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+            available: true,
+            modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+            reason_code: null,
+            certificate_policy: 'COMPANY_TEST_VM_EXCEPTION',
+            certificate_exception_approval: 'OTHER-APPROVAL',
+          }),
+        }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper
+        .get('[data-testid="open-resource-onboarding"]')
+        .attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="resource-onboarding-unavailable"]').text(),
+    ).toContain('受控证书策略暂不可用')
+    expect(wrapper.text()).not.toContain('公司测试环境证书例外（保留NLA）')
+    wrapper.unmount()
+  })
+
+  it('treats legacy strict capability values as strict without adding approval fields', async () => {
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: {
+        api: apiWith({
+          getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+            available: true,
+            modes: ['CREATE', 'CREDENTIAL_UPDATE'],
+            reason_code: null,
+            certificate_policy: 'STRICT_NLA',
+          }),
+        }),
+        user: admin,
+        instances: [],
+      },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper
+        .get('[data-testid="resource-onboarding-certificate-policy"]')
+        .text(),
+    ).toContain('严格证书校验')
+    expect(wrapper.text()).not.toContain('公司测试环境证书例外（保留NLA）')
+    wrapper.unmount()
   })
 
   it('maps CSRF and missing-endpoint failures to fixed text without echoing server messages', async () => {

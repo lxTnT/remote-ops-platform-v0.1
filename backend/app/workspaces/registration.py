@@ -5,7 +5,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.api.errors import AppError
 from app.core.config import Settings, get_settings
@@ -23,7 +23,63 @@ from app.db.models import (
     WorkspaceReuseStatus,
 )
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
+from app.onboarding_contract import CERTIFICATE_EXCEPTION_APPROVAL, CERTIFICATE_POLICIES
 from app.registration_source import RegistrationSource, SourceError, active_source, selection_marker
+
+
+def _policy_assignment_allowed(
+    session: Session | None,
+    *,
+    certificate_policy: str,
+    pool_id: UUID | None,
+    dedicated_environment_id: UUID | None,
+    settings: Settings,
+) -> bool:
+    """Check declaration policy against the immutable workspace assignment.
+
+    ``TEST_DEDICATED_EXCEPTION`` remains the legacy dedicated-only policy.
+    ``COMPANY_TEST_VM_EXCEPTION`` is site-authorized and applies to both
+    valid dedicated assignments and valid pools.
+    The pool's normal enablement, cleanup and lease gates remain owned by the
+    existing workspace lifecycle and are deliberately not bypassed here.
+    """
+
+    if certificate_policy == "STRICT":
+        return True
+    if certificate_policy == "TEST_DEDICATED_EXCEPTION":
+        if session is None:
+            return False
+        environment = (
+            session.get(RemoteEnvironment, dedicated_environment_id)
+            if dedicated_environment_id is not None
+            else None
+        )
+        return bool(
+            environment
+            and environment.environment_type == EnvironmentType.TEST
+            and environment.workspace_policy == WorkspacePolicy.DEDICATED
+        )
+    if certificate_policy != "COMPANY_TEST_VM_EXCEPTION" or (
+        not settings.company_test_rdp_certificate_exception_enabled
+    ):
+        return False
+    # The company policy is a typed site authority for all valid Windows RDP
+    # assignments. It must not be inferred from environment labels or a
+    # pool's linked environment; ordinary assignment and pool lifecycle gates
+    # remain enforced by the caller.
+    return (pool_id is None) != (dedicated_environment_id is None)
+
+
+def _validate_policy_approval(certificate_policy: str, approval: str | None) -> None:
+    if certificate_policy not in CERTIFICATE_POLICIES:
+        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+    expected = (
+        CERTIFICATE_EXCEPTION_APPROVAL
+        if certificate_policy == "COMPANY_TEST_VM_EXCEPTION"
+        else None
+    )
+    if approval != expected:
+        raise AppError("SOURCE_CHANGED", "Approved resource policy changed", 409)
 
 
 def current_source(settings: Settings | None = None) -> RegistrationSource:
@@ -52,7 +108,7 @@ def admission_reason(instance: WorkspaceInstance, settings: Settings | None = No
     if instance.registration_source_marker is None:
         return None
     try:
-        source = current_source(settings)
+        source = current_source() if settings is None else current_source(settings)
     except AppError:
         return "CATALOG_OPTION_SOURCE_UNAVAILABLE"
     if not source.permits(
@@ -62,9 +118,10 @@ def admission_reason(instance: WorkspaceInstance, settings: Settings | None = No
     item = next(
         x for x in source.declared if x["connection_id"] == instance.guacamole_connection_id
     )
-    if item["certificate_policy"] == "TEST_DEDICATED_EXCEPTION":
-        from app.db.models import EnvironmentType, WorkspacePolicy
-
+    session = object_session(instance)
+    if item["certificate_policy"] == "STRICT":
+        return None
+    if item["certificate_policy"] == "TEST_DEDICATED_EXCEPTION" and session is None:
         environment = instance.dedicated_environment
         if (
             environment is None
@@ -72,6 +129,15 @@ def admission_reason(instance: WorkspaceInstance, settings: Settings | None = No
             or environment.workspace_policy != WorkspacePolicy.DEDICATED
         ):
             return "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+        return None
+    if not _policy_assignment_allowed(
+        session,
+        certificate_policy=item["certificate_policy"],
+        pool_id=instance.pool_id,
+        dedicated_environment_id=instance.dedicated_environment_id,
+        settings=settings or get_settings(),
+    ):
+        return "CATALOG_OPTION_SOURCE_UNAVAILABLE"
     return None
 
 
@@ -106,24 +172,18 @@ def validate_new_selection(
     declaration = next(
         x for x in source.declared if x["connection_id"] == payload.guacamole_connection_id
     )
-    if declaration["certificate_policy"] == "TEST_DEDICATED_EXCEPTION":
-        from app.db.models import EnvironmentType, RemoteEnvironment, WorkspacePolicy
-
-        environment = (
-            session.get(RemoteEnvironment, payload.dedicated_environment_id)
-            if payload.dedicated_environment_id
-            else None
+    if not _policy_assignment_allowed(
+        session,
+        certificate_policy=declaration["certificate_policy"],
+        pool_id=payload.pool_id,
+        dedicated_environment_id=payload.dedicated_environment_id,
+        settings=get_settings(),
+    ):
+        raise AppError(
+            "RESOURCE_REGISTRATION_POLICY_INVALID",
+            "Selected resource policy does not match its assignment",
+            409,
         )
-        if (
-            environment is None
-            or environment.environment_type != EnvironmentType.TEST
-            or environment.workspace_policy != WorkspacePolicy.DEDICATED
-        ):
-            raise AppError(
-                "RESOURCE_REGISTRATION_POLICY_INVALID",
-                "Selected resource policy does not match its assignment",
-                409,
-            )
     vm = next(
         (
             x
@@ -157,25 +217,40 @@ def validate_final_registration_policy(
     dedicated_environment_id: UUID | None,
     compatibility_key: str | None,
     instance_id: UUID | None = None,
+    certificate_policy: str | None = None,
+    certificate_exception_approval: str | None = None,
+    settings: Settings | None = None,
 ) -> WorkspaceInstance | None:
     """Lock and recheck the current source, assignment and policy at commit time."""
 
-    source = current_source()
-    if source.state != "ACTIVE" or source.marker != source_version_marker:
-        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
-    declaration = next(
-        (
-            item
-            for item in source.declared
-            if item["proxmox_node"] == proxmox_node
-            and item["proxmox_vm_id"] == proxmox_vm_id
-            and item["connection_id"] == connection_id
-        ),
-        None,
-    )
-    if declaration is None:
-        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
-    certificate_policy = declaration["certificate_policy"] if declaration else "STRICT"
+    settings = settings or get_settings()
+    if certificate_policy is None:
+        source = current_source()
+        if source.state != "ACTIVE" or source.marker != source_version_marker:
+            raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+        declaration = next(
+            (
+                item
+                for item in source.declared
+                if item["proxmox_node"] == proxmox_node
+                and item["proxmox_vm_id"] == proxmox_vm_id
+                and item["connection_id"] == connection_id
+            ),
+            None,
+        )
+        if declaration is None:
+            raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+        certificate_policy = declaration["certificate_policy"]
+        certificate_exception_approval = (
+            CERTIFICATE_EXCEPTION_APPROVAL
+            if certificate_policy == "COMPANY_TEST_VM_EXCEPTION"
+            else None
+        )
+    else:
+        # A completed host job carries the policy from its first durable
+        # authorization.  Do not re-read the mutable current source here:
+        # revoking the site switch must not rewrite an already accepted job.
+        _validate_policy_approval(certificate_policy, certificate_exception_approval)
 
     pool = None
     environment = None
@@ -208,13 +283,14 @@ def validate_final_registration_policy(
     else:
         raise AppError("TARGET_CHANGED", "Workspace assignment changed", 409)
 
-    if certificate_policy == "TEST_DEDICATED_EXCEPTION":
-        if (
-            environment is None
-            or environment.environment_type != EnvironmentType.TEST
-            or environment.workspace_policy != WorkspacePolicy.DEDICATED
-        ):
-            raise AppError("TARGET_CHANGED", "Resource policy changed", 409)
+    if not _policy_assignment_allowed(
+        session,
+        certificate_policy=certificate_policy,
+        pool_id=pool_id,
+        dedicated_environment_id=dedicated_environment_id,
+        settings=settings,
+    ):
+        raise AppError("TARGET_CHANGED", "Resource policy changed", 409)
 
     if instance_id is not None:
         instance = session.scalar(
@@ -250,6 +326,41 @@ def validate_final_registration_policy(
     if existing is not None:
         raise AppError("WORKSPACE_INSTANCE_CONFLICT", "Resource is already registered", 409)
     return None
+
+
+def validate_frozen_registration_source(
+    *,
+    proxmox_node: str,
+    proxmox_vm_id: int,
+    connection_id: str,
+    source_version_marker: str,
+    certificate_policy: str,
+    certificate_exception_approval: str | None,
+) -> None:
+    """Validate the current ACTIVE source witness for an accepted job.
+
+    The policy and initial source proof remain frozen in the job/audit. The
+    normal STAGED/shadow/ACTIVE pipeline may publish a later source marker;
+    this check binds that phase witness to the same operation target and
+    policy without re-deriving authority from a mutable site switch.
+    """
+
+    _validate_policy_approval(certificate_policy, certificate_exception_approval)
+    source = current_source()
+    if source.state != "ACTIVE" or source.marker != source_version_marker:
+        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+    declaration = next(
+        (
+            item
+            for item in source.declared
+            if item["proxmox_node"] == proxmox_node
+            and item["proxmox_vm_id"] == proxmox_vm_id
+            and item["connection_id"] == connection_id
+        ),
+        None,
+    )
+    if declaration is None or declaration["certificate_policy"] != certificate_policy:
+        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
 
 
 def register_workspace_instance_in_transaction(

@@ -33,7 +33,12 @@ from app.db.models import (
     WorkspaceInstanceStatus,
 )
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
-from app.onboarding_contract import MAX_REQUEST_BYTES
+from app.onboarding_contract import (
+    CERTIFICATE_EXCEPTION_APPROVAL,
+    MAX_REQUEST_BYTES,
+    certificate_exception_approval,
+    site_certificate_policy,
+)
 from app.proxmox.control import (
     ControlError,
     drain_snapshot,
@@ -52,12 +57,58 @@ from app.workspaces.onboarding import (
     begin_maintenance,
     complete_registration,
     end_maintenance,
+    authorization_projection,
     inspect_evidence_projection,
     inspect_operation,
+    freeze_authorization,
     registration_result_projection,
     report_operation,
     safe_cli_result,
 )
+
+_ACCEPTANCE_FIELDS = frozenset(
+    {
+        "certificate_policy",
+        "certificate_exception_approval",
+        "company_test_rdp_certificate_exception_enabled",
+        "source_version_marker",
+        "configuration_identity",
+    }
+)
+
+
+def _validate_acceptance_payload(value: object) -> dict[str, Any]:
+    """Validate the exact five-key root acceptance proof before state checks."""
+
+    if not isinstance(value, dict) or set(value) != _ACCEPTANCE_FIELDS:
+        raise ValueError("PROTOCOL_INVALID")
+    policy = value["certificate_policy"]
+    approval = value["certificate_exception_approval"]
+    enabled = value["company_test_rdp_certificate_exception_enabled"]
+    marker = value["source_version_marker"]
+    identity = value["configuration_identity"]
+    if policy not in {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}:
+        raise ValueError("PROTOCOL_INVALID")
+    expected_approval = (
+        CERTIFICATE_EXCEPTION_APPROVAL
+        if policy == "COMPANY_TEST_VM_EXCEPTION"
+        else None
+    )
+    if approval != expected_approval or type(enabled) is not bool:
+        raise ValueError("PROTOCOL_INVALID")
+    if policy == "COMPANY_TEST_VM_EXCEPTION" and not enabled:
+        raise ValueError("PROTOCOL_INVALID")
+    try:
+        if not isinstance(marker, str) or str(UUID(marker)) != marker:
+            raise ValueError
+        from app.registration_source import configuration_identity
+
+        expected_identity = configuration_identity(marker, enabled)
+    except (ValueError, TypeError):
+        raise ValueError("PROTOCOL_INVALID") from None
+    if identity != expected_identity:
+        raise ValueError("PROTOCOL_INVALID")
+    return dict(value)
 
 
 def _session_local() -> sessionmaker[Session]:
@@ -479,6 +530,9 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     if requested_generation != fence.generation:
                         raise AppError("TARGET_CHANGED", "Maintenance generation changed", 503)
                 result = safe_cli_result(operation, fence=fence, generation=fence.generation)
+                authorization = authorization_projection(session, operation)
+                if authorization is not None:
+                    result["authorization"] = authorization
                 result.update(inspect_evidence_projection(operation, fence, payload))
                 result["registration_result"] = registration_result_projection(session, operation, fence)
                 return _onboarding_output(result)
@@ -487,17 +541,35 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     if set(payload) != {"preflight"}:
                         raise ValueError("PROTOCOL_INVALID")
                     return _onboarding_output(_onboarding_preflight(session, operation_id))
-                allowed = {"sequence"}
+                allowed = {"sequence", "acceptance"}
                 if set(payload) - allowed:
                     raise ValueError("PROTOCOL_INVALID")
+                acceptance = payload.get("acceptance")
+                if acceptance is not None:
+                    acceptance = _validate_acceptance_payload(acceptance)
                 operation, _fence = inspect_operation(session, operation_id=operation_id)
                 mode = _validate_onboarding_actor_target(session, operation)
+
+                def _authorized_result() -> dict[str, Any]:
+                    result = safe_cli_result(operation)
+                    persisted = authorization_projection(session, operation)
+                    if persisted is not None:
+                        if acceptance is not None and any(
+                            persisted.get(key) != acceptance.get(key)
+                            for key in _ACCEPTANCE_FIELDS
+                        ):
+                            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+                        result["authorization"] = {
+                            key: persisted[key] for key in _ACCEPTANCE_FIELDS
+                        }
+                    return result
+
                 current_status = getattr(operation.status, "value", operation.status)
                 if current_status in {
                     ResourceOnboardingStatus.COMPLETED.value,
                     ResourceOnboardingStatus.FAILED.value,
                 }:
-                    return _onboarding_output(safe_cli_result(operation))
+                    return _onboarding_output(_authorized_result())
                 if current_status in {
                     ResourceOnboardingStatus.APPLYING.value,
                     ResourceOnboardingStatus.REGISTERING.value,
@@ -505,7 +577,7 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     # Once a host effect has started, do not read a newly
                     # active source or move the operation back to QUEUED.
                     # Resume/confirm uses the root job's immutable declarations.
-                    return _onboarding_output(safe_cli_result(operation))
+                    return _onboarding_output(_authorized_result())
                 if current_status == ResourceOnboardingStatus.AWAITING_INPUT.value:
                     # The root preflight is intentionally repeated before the
                     # first durable worker transition.  It closes the window
@@ -519,12 +591,12 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                         ResourceOnboardingStatus.COMPLETED.value,
                         ResourceOnboardingStatus.FAILED.value,
                     }:
-                        return _onboarding_output(safe_cli_result(operation))
+                        return _onboarding_output(_authorized_result())
                     if current_status in {
                         ResourceOnboardingStatus.APPLYING.value,
                         ResourceOnboardingStatus.REGISTERING.value,
                     }:
-                        return _onboarding_output(safe_cli_result(operation))
+                        return _onboarding_output(_authorized_result())
                 sequence = payload.get("sequence")
                 if current_status == ResourceOnboardingStatus.AWAITING_INPUT.value:
                     if sequence is None:
@@ -547,84 +619,186 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                 }:
                     raise AppError("CONFIRMATION_REQUIRED", "Onboarding operation requires confirmation", 409)
                 try:
+                    from app.registration_source import (
+                        SourceError,
+                        configuration_identity,
+                        parse_source,
+                    )
                     from app.workspaces.registration import current_source
 
-                    source = current_source()
-                    if (
-                        mode == ResourceOnboardingMode.CREATE.value
-                        and operation.source_version_marker is not None
-                        and operation.source_version_marker != source.marker
-                    ):
-                        raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
-                    declaration = next(
-                        (
-                            item
-                            for item in source.declared
-                            if item["proxmox_node"] == operation.proxmox_node
-                            and item["proxmox_vm_id"] == operation.proxmox_vm_id
-                        ),
-                        None,
-                    )
-                    declarations = list(source.declared)
-                    if declaration is not None and mode == "CREATE":
-                        # A CREATE operation always owns a fresh server CID.
-                        # Reusing an old declaration would make the host's
-                        # CREATE path overwrite the existing connection's
-                        # credentials while leaving its old bytes unprotected.
-                        raise AppError(
-                            "REGISTRATION_CONFLICT",
-                            "Approved resource is already mapped to this VM",
-                            409,
-                        )
-                    if declaration is not None and mode == "CREDENTIAL_UPDATE":
-                        # Updates are bound to the instance CID captured when
-                        # the operation was reserved.  Never select another
-                        # declaration when the source changed underneath it.
-                        if declaration["connection_id"] != operation.connection_id:
+                    settings = get_settings()
+                    first_accept = current_status == ResourceOnboardingStatus.AWAITING_INPUT.value
+                    frozen = authorization_projection(session, operation)
+                    if acceptance is not None:
+                        try:
+                            proof_source = parse_source(settings.registration_source_json or "")
+                        except SourceError:
                             raise AppError(
-                                "TARGET_CHANGED",
-                                "Approved resource mapping changed",
-                                409,
-                            )
-                    elif mode == "CREDENTIAL_UPDATE":
-                        # Root may reconcile an old D with the current B from
-                        # its private config evidence, but the API must not
-                        # manufacture or reselect an update CID here.
-                        raise AppError(
-                            "TARGET_CHANGED",
-                            "Approved resource mapping changed",
-                            409,
-                        )
-                    else:
-                        connection_id = operation.connection_id
-                        if not isinstance(connection_id, str) or not connection_id:
-                            raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
-                        if any(
-                            item.get("connection_id") == connection_id
-                            for item in declarations
+                                "SOURCE_CHANGED", "Approved resource source changed", 409
+                            ) from None
+                        if (
+                            proof_source.state != "ACTIVE"
+                            or acceptance["source_version_marker"] != proof_source.marker
                         ):
                             raise AppError(
+                                "SOURCE_CHANGED", "Approved resource source changed", 409
+                            )
+                        if acceptance["configuration_identity"] != configuration_identity(
+                            proof_source.marker,
+                            acceptance["company_test_rdp_certificate_exception_enabled"],
+                        ):
+                            raise AppError("SOURCE_CHANGED", "Approved resource policy changed", 409)
+                        if frozen is not None and any(
+                            frozen.get(key) != acceptance.get(key) for key in _ACCEPTANCE_FIELDS
+                        ):
+                            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+                        frozen = dict(acceptance)
+                    source = None
+                    if frozen is not None:
+                        # Resume uses the immutable authorization projection;
+                        # a revoked site setting or changed current source must
+                        # not rewrite an already accepted job.
+                        source_marker = frozen["source_version_marker"]
+                        policy = frozen["certificate_policy"]
+                        approval = frozen["certificate_exception_approval"]
+                        try:
+                            source = parse_source(settings.registration_source_json or "")
+                        except SourceError:
+                            source = None
+                        declarations = list(source.declared) if source is not None else []
+                        declaration = next(
+                            (
+                                dict(item)
+                                for item in declarations
+                                if item.get("connection_id") == operation.connection_id
+                            ),
+                            None,
+                        )
+                        if declaration is None:
+                            declaration = {
+                                "provider": "primary",
+                                "proxmox_node": operation.proxmox_node,
+                                "proxmox_vm_id": operation.proxmox_vm_id,
+                                "connection_id": operation.connection_id,
+                                "certificate_policy": policy,
+                            }
+                            declarations.append(declaration)
+                        else:
+                            # The target's policy is frozen; preserve all
+                            # other current declarations for the root merge.
+                            declaration["certificate_policy"] = policy
+                        source_marker = frozen["source_version_marker"]
+                        config_identity = frozen["configuration_identity"]
+                    else:
+                        source = current_source()
+                        source_marker = source.marker
+                        if (
+                            mode == ResourceOnboardingMode.CREATE
+                            and operation.source_version_marker is not None
+                            and operation.source_version_marker != source.marker
+                        ):
+                            raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+                        declaration = next(
+                            (
+                                item
+                                for item in source.declared
+                                if item["proxmox_node"] == operation.proxmox_node
+                                and item["proxmox_vm_id"] == operation.proxmox_vm_id
+                            ),
+                            None,
+                        )
+                        declarations = list(source.declared)
+                        if declaration is not None and mode == "CREATE":
+                            # A CREATE operation always owns a fresh server CID.
+                            # Reusing an old declaration would make the host's
+                            # CREATE path overwrite the existing connection's
+                            # credentials while leaving its old bytes unprotected.
+                            raise AppError(
+                                "REGISTRATION_CONFLICT",
+                                "Approved resource is already mapped to this VM",
+                                409,
+                            )
+                        if declaration is not None and mode == "CREDENTIAL_UPDATE":
+                            # Updates are bound to the instance CID captured when
+                            # the operation was reserved.  Never select another
+                            # declaration when the source changed underneath it.
+                            if declaration["connection_id"] != operation.connection_id:
+                                raise AppError(
+                                    "TARGET_CHANGED",
+                                    "Approved resource mapping changed",
+                                    409,
+                                )
+                        elif mode == "CREDENTIAL_UPDATE":
+                            # Root may reconcile an old D with the current B from
+                            # its private config evidence, but the API must not
+                            # manufacture or reselect an update CID here.
+                            raise AppError(
                                 "TARGET_CHANGED",
                                 "Approved resource mapping changed",
                                 409,
                             )
-                        declaration = {
-                            "provider": "primary",
-                            "proxmox_node": operation.proxmox_node,
-                            "proxmox_vm_id": operation.proxmox_vm_id,
-                            "connection_id": connection_id,
-                            "certificate_policy": "STRICT",
-                        }
-                        declarations.append(declaration)
-                    operation.source_version_marker = source.marker
+                        else:
+                            connection_id = operation.connection_id
+                            if not isinstance(connection_id, str) or not connection_id:
+                                raise AppError("SOURCE_CHANGED", "Approved resource source changed", 409)
+                            if any(
+                                item.get("connection_id") == connection_id
+                                for item in declarations
+                            ):
+                                raise AppError(
+                                    "TARGET_CHANGED",
+                                    "Approved resource mapping changed",
+                                    409,
+                                )
+                            declaration = {
+                                "provider": "primary",
+                                "proxmox_node": operation.proxmox_node,
+                                "proxmox_vm_id": operation.proxmox_vm_id,
+                                "connection_id": connection_id,
+                                # Only a new AWAITING_INPUT operation may
+                                # choose the current site policy. A legacy
+                                # queued job stays strict until its old root
+                                # declaration is used.
+                                "certificate_policy": (
+                                    site_certificate_policy(
+                                        settings.company_test_rdp_certificate_exception_enabled
+                                    )
+                                    if first_accept
+                                    else "STRICT"
+                                ),
+                            }
+                            declarations.append(declaration)
+                        policy = declaration["certificate_policy"]
+                        approval = certificate_exception_approval(policy)
+                        config_identity = configuration_identity(
+                            source_marker,
+                            settings.company_test_rdp_certificate_exception_enabled,
+                        )
+                    authorization = freeze_authorization(
+                        session,
+                        operation_id=operation_id,
+                        certificate_policy=policy,
+                        certificate_exception_approval=approval,
+                        company_test_rdp_certificate_exception_enabled=bool(
+                            frozen["company_test_rdp_certificate_exception_enabled"]
+                            if frozen is not None
+                            else settings.company_test_rdp_certificate_exception_enabled
+                        ),
+                        source_version_marker=source_marker,
+                        configuration_identity=config_identity,
+                    )
+                    operation.source_version_marker = source_marker
                     session.commit()
                     result["operation"].update(
                         {
-                            "source_version_marker": source.marker,
+                            "source_version_marker": source_marker,
                             "connection_id": declaration["connection_id"],
                             "declarations": declarations,
                         }
                     )
+                    result["authorization"] = {
+                        key: authorization[key] for key in _ACCEPTANCE_FIELDS
+                    }
                 except AppError:
                     raise
                 return _onboarding_output(result)

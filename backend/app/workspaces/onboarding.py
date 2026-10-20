@@ -49,6 +49,8 @@ from app.db.models import (
     TransferStatus,
 )
 from app.onboarding_contract import (
+    CERTIFICATE_EXCEPTION_APPROVAL,
+    CERTIFICATE_POLICIES,
     FENCE_SCOPE as CONTRACT_FENCE_SCOPE,
     PUBLIC_STATUSES,
     REASON_CODES,
@@ -60,6 +62,7 @@ from app.onboarding_contract import (
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 from app.workspaces.registration import (
     register_workspace_instance_in_transaction,
+    validate_frozen_registration_source,
     validate_final_registration_policy,
 )
 
@@ -71,7 +74,7 @@ _SAFE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,255}\Z")
 _DECLARATION_KEYS = frozenset(
     {"provider", "proxmox_node", "proxmox_vm_id", "connection_id", "certificate_policy"}
 )
-_CERTIFICATE_POLICIES = frozenset({"STRICT", "TEST_DEDICATED_EXCEPTION"})
+_CERTIFICATE_POLICIES = CERTIFICATE_POLICIES
 _INSPECT_EVIDENCE_KEYS = frozenset(
     {
         "evidence_source",
@@ -185,6 +188,165 @@ def _operation_projection(operation: ResourceOnboardingOperation) -> dict[str, A
         "created_at": operation.created_at,
         "updated_at": operation.updated_at,
     }
+
+
+def authorization_projection(
+    session: Session,
+    operation: ResourceOnboardingOperation,
+    *,
+    for_update: bool = False,
+) -> dict[str, Any] | None:
+    """Return the immutable authorization bound at first durable accept.
+
+    The additive FE-013D schema has no policy column.  The existing audit JSON
+    is the durable, non-secret operation metadata store, and the root job
+    keeps the same projection privately.  Missing rows are intentionally
+    treated as legacy operations so old jobs retain their original flow.
+    """
+
+    query = (
+        select(AuditLog)
+        .where(
+            AuditLog.object_type == "RESOURCE_ONBOARDING_OPERATION",
+            AuditLog.object_id == operation.id,
+            AuditLog.action == "RESOURCE_ONBOARDING_AUTHORIZED",
+            AuditLog.result == "SUCCESS",
+        )
+        .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
+        .limit(1)
+    )
+    if for_update:
+        query = query.with_for_update()
+    row = session.scalar(query)
+    if row is None or not isinstance(row.change_summary, dict):
+        return None
+    summary = row.change_summary
+    required = {
+        "certificate_policy",
+        "certificate_exception_approval",
+        "company_test_rdp_certificate_exception_enabled",
+        "source_version_marker",
+        "configuration_identity",
+        "operation_id",
+        "actor_user_id",
+        "proxmox_node",
+        "proxmox_vm_id",
+        "connection_id",
+    }
+    if set(summary) != required:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    policy = summary["certificate_policy"]
+    approval = summary["certificate_exception_approval"]
+    if policy not in _CERTIFICATE_POLICIES:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    expected_approval = (
+        CERTIFICATE_EXCEPTION_APPROVAL
+        if policy == "COMPANY_TEST_VM_EXCEPTION"
+        else None
+    )
+    if approval != expected_approval:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if type(summary["company_test_rdp_certificate_exception_enabled"]) is not bool:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if summary["operation_id"] != str(operation.id):
+        raise _app_error("TARGET_CHANGED", 503)
+    if summary["actor_user_id"] != str(operation.actor_user_id):
+        raise _app_error("TARGET_CHANGED", 503)
+    if (
+        summary["proxmox_node"] != operation.proxmox_node
+        or summary["proxmox_vm_id"] != operation.proxmox_vm_id
+        or summary["connection_id"] != operation.connection_id
+    ):
+        raise _app_error("TARGET_CHANGED", 503)
+    from app.registration_source import configuration_identity as compute_configuration_identity
+
+    try:
+        expected_identity = compute_configuration_identity(
+            summary["source_version_marker"],
+            summary["company_test_rdp_certificate_exception_enabled"],
+        )
+    except ValueError:
+        raise _app_error("PROTOCOL_INVALID", 503) from None
+    if summary["configuration_identity"] != expected_identity:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    return dict(summary)
+
+
+def freeze_authorization(
+    session: Session,
+    *,
+    operation_id: UUID,
+    certificate_policy: str,
+    certificate_exception_approval: str | None,
+    company_test_rdp_certificate_exception_enabled: bool,
+    source_version_marker: str,
+    configuration_identity: str | None,
+) -> dict[str, Any]:
+    """Durably bind the first accepted policy under the operation row lock."""
+
+    operation = _lock_operation(session, operation_id)
+    if operation.active_reservation is not True:
+        raise _app_error("TARGET_CHANGED")
+    if certificate_policy not in _CERTIFICATE_POLICIES:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    expected_approval = (
+        CERTIFICATE_EXCEPTION_APPROVAL
+        if certificate_policy == "COMPANY_TEST_VM_EXCEPTION"
+        else None
+    )
+    if certificate_exception_approval != expected_approval:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if type(company_test_rdp_certificate_exception_enabled) is not bool:
+        raise _app_error("PROTOCOL_INVALID", 503)
+    if (
+        certificate_policy == "COMPANY_TEST_VM_EXCEPTION"
+        and not company_test_rdp_certificate_exception_enabled
+    ):
+        raise _app_error("SOURCE_CHANGED", 409)
+    try:
+        source_version_marker = _require_uuid_text(
+            source_version_marker, field="source_version_marker"
+        )
+    except AppError:
+        raise _app_error("SOURCE_CHANGED") from None
+    from app.registration_source import configuration_identity as compute_configuration_identity
+
+    if configuration_identity != compute_configuration_identity(
+        source_version_marker,
+        company_test_rdp_certificate_exception_enabled,
+    ):
+        raise _app_error("PROTOCOL_INVALID", 503)
+    expected = {
+        "certificate_policy": certificate_policy,
+        "certificate_exception_approval": certificate_exception_approval,
+        "company_test_rdp_certificate_exception_enabled": bool(
+            company_test_rdp_certificate_exception_enabled
+        ),
+        "source_version_marker": source_version_marker,
+        "configuration_identity": configuration_identity,
+        "operation_id": str(operation.id),
+        "actor_user_id": str(operation.actor_user_id),
+        "proxmox_node": operation.proxmox_node,
+        "proxmox_vm_id": operation.proxmox_vm_id,
+        "connection_id": operation.connection_id,
+    }
+    existing = authorization_projection(session, operation, for_update=True)
+    if existing is not None:
+        if existing != expected:
+            raise _app_error("TARGET_CHANGED", 409)
+        return existing
+    session.add(
+        AuditLog(
+            actor_user_id=operation.actor_user_id,
+            action="RESOURCE_ONBOARDING_AUTHORIZED",
+            object_type="RESOURCE_ONBOARDING_OPERATION",
+            object_id=operation.id,
+            result="SUCCESS",
+            change_summary=expected,
+        )
+    )
+    session.flush()
+    return expected
 
 
 def operation_projection(operation: ResourceOnboardingOperation) -> dict[str, Any]:
@@ -1163,6 +1325,18 @@ def complete_registration(
     except AppError:
         raise _app_error("SOURCE_CHANGED") from None
     operation.source_version_marker = source_marker
+    authorization = authorization_projection(session, operation)
+    if authorization is not None:
+        validate_frozen_registration_source(
+            proxmox_node=operation.proxmox_node,
+            proxmox_vm_id=operation.proxmox_vm_id,
+            connection_id=connection_id,
+            source_version_marker=source_marker,
+            certificate_policy=authorization["certificate_policy"],
+            certificate_exception_approval=authorization[
+                "certificate_exception_approval"
+            ],
+        )
     validate_final_registration_policy(
         session,
         proxmox_node=operation.proxmox_node,
@@ -1173,6 +1347,14 @@ def complete_registration(
         dedicated_environment_id=operation.dedicated_environment_id,
         compatibility_key=operation.compatibility_key,
         instance_id=operation.instance_id,
+        certificate_policy=(
+            authorization["certificate_policy"] if authorization is not None else None
+        ),
+        certificate_exception_approval=(
+            authorization["certificate_exception_approval"]
+            if authorization is not None
+            else None
+        ),
     )
     if operation.mode == ResourceOnboardingMode.CREATE:
         if session.scalar(
@@ -1449,11 +1631,13 @@ def inspect_evidence_projection(
 __all__ = [
     "ACTIVE_LEASE_STATUSES",
     "assert_new_activity_allowed",
+    "authorization_projection",
     "begin_maintenance",
     "complete_registration",
     "confirm_operation",
     "create_operation",
     "end_maintenance",
+    "freeze_authorization",
     "inspect_operation",
     "lock_maintenance_fence",
     "maintenance_fence_projection",

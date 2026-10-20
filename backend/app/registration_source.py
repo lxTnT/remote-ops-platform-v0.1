@@ -17,7 +17,7 @@ MAX_PROJECTION_BYTES = 64 * 1024
 MAX_OPTIONS = 128
 SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,255}\Z")
 NODE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
-POLICIES = {"STRICT", "TEST_DEDICATED_EXCEPTION"}
+POLICIES = {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
 
 
 class SourceError(ValueError):
@@ -168,5 +168,34 @@ def selection_marker(node: str, vmid: int, name: str, status: str) -> str:
     return hashlib.sha256(
         canonical(
             {"provider": "primary", "node": node, "vm_id": vmid, "name": name, "status": status}
+        )
+    ).hexdigest()
+
+
+def configuration_identity(source_marker: str | None, company_policy_enabled: bool) -> str | None:
+    """Hash only the non-secret source/policy inputs shared with the host.
+
+    The identity lets the API reject a host capability projection produced
+    from a different current source or site policy without exposing config
+    values.  ``None`` is used while no active source is configured.
+    """
+
+    if type(company_policy_enabled) is not bool:
+        raise SourceError("CATALOG_OPTION_SOURCE_UNAVAILABLE")
+    if source_marker is None:
+        return None
+    try:
+        if not isinstance(source_marker, str) or str(UUID(source_marker)) != source_marker:
+            raise SourceError("CATALOG_OPTION_SOURCE_UNAVAILABLE")
+    except (ValueError, AttributeError):
+        raise SourceError("CATALOG_OPTION_SOURCE_UNAVAILABLE") from None
+    return hashlib.sha256(
+        canonical(
+            {
+                "source_version_marker": source_marker,
+                "company_test_rdp_certificate_exception_enabled": bool(
+                    company_policy_enabled
+                ),
+            }
         )
     ).hexdigest()

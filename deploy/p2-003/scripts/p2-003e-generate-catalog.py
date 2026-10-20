@@ -182,8 +182,10 @@ def _prompt_record() -> CatalogRecord:
     domain = input("Optional domain (blank to omit): ")
     if any(character in domain for character in "\r\n\x00"):
         fail("domain contains a forbidden control character")
+    # Legacy TEST/DEDICATED declarations remain compatible in the producer;
+    # this prompt selects the site-wide company test policy for new input.
     ignore_certificate = input(
-        "Ignore the RDP certificate for an approved TEST/DEDICATED VM only? [no]: "
+        "Ignore the RDP certificate for an approved company test VM (NLA remains enabled)? [no]: "
     ).strip().lower() or "no"
     if ignore_certificate not in {"yes", "no"}:
         fail("RDP certificate exception choice must be yes or no")

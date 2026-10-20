@@ -36,6 +36,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .core import ReleaseError, canonical_bytes, read_ordinary, sha256
 from .config import CONTROLLED_CAPABILITY_KEY, DEFAULT_SCHEMA, parse_env
+from .c2_shared import source as _C2_SOURCE
 
 
 def _load_contract():
@@ -82,6 +83,20 @@ CREATE_CREDENTIAL_FIELDS = _CONTRACT.CREATE_CREDENTIAL_FIELDS
 UPDATE_CREDENTIAL_FIELDS = _CONTRACT.UPDATE_CREDENTIAL_FIELDS
 USERNAME_ACTIONS = _CONTRACT.USERNAME_ACTIONS
 DOMAIN_ACTIONS = _CONTRACT.DOMAIN_ACTIONS
+CERTIFICATE_EXCEPTION_APPROVAL = getattr(
+    _CONTRACT, "CERTIFICATE_EXCEPTION_APPROVAL", "COMPANY-TEST-RDP-EXCEPTION-20261020"
+)
+CERTIFICATE_POLICIES = frozenset(
+    getattr(
+        _CONTRACT,
+        "CERTIFICATE_POLICIES",
+        {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"},
+    )
+)
+PUBLIC_CERTIFICATE_POLICIES = frozenset(
+    getattr(_CONTRACT, "PUBLIC_CERTIFICATE_POLICIES", {"STRICT", "COMPANY_TEST_VM_EXCEPTION"})
+)
+COMPANY_CERTIFICATE_POLICY_KEY = "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED"
 
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
@@ -99,6 +114,64 @@ _NO_SECRET_KEYS = frozenset(
         "token",
     }
 )
+
+
+def _strict_bool(value: Any, *, default: bool | None = None) -> bool:
+    if value is None and default is not None:
+        return default
+    if type(value) is bool:
+        return value
+    if isinstance(value, str) and value in {"true", "false"}:
+        return value == "true"
+    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+
+
+def _configuration_identity(source_marker: str | None, enabled: bool) -> str | None:
+    try:
+        return _C2_SOURCE.configuration_identity(source_marker, enabled)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from exc
+
+
+def _policy_approval(policy: str) -> str | None:
+    if policy == "COMPANY_TEST_VM_EXCEPTION":
+        return CERTIFICATE_EXCEPTION_APPROVAL
+    return None
+
+
+def _freeze_policy_fields(value: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        return {}
+    required = {
+        "certificate_policy",
+        "certificate_exception_approval",
+        "company_test_rdp_certificate_exception_enabled",
+        "source_version_marker",
+        "configuration_identity",
+    }
+    if not required <= set(value):
+        return {}
+    policy = value.get("certificate_policy")
+    approval = value.get("certificate_exception_approval")
+    enabled = value.get("company_test_rdp_certificate_exception_enabled")
+    marker = value.get("source_version_marker")
+    identity = value.get("configuration_identity")
+    if policy not in CERTIFICATE_POLICIES or approval != _policy_approval(policy):
+        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+    if type(enabled) is not bool or not isinstance(marker, str) or not _UUID_RE.fullmatch(marker):
+        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+    if identity != _configuration_identity(marker, enabled):
+        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+    if policy == "COMPANY_TEST_VM_EXCEPTION" and not enabled:
+        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+    return {key: value[key] for key in required}
+
+
+def _acceptance_fields(value: Mapping[str, Any] | None) -> dict[str, Any]:
+    # The acceptance wire is deliberately the exact five-field policy proof.
+    # Actor/target identity is independently checked by the domain CLI and its
+    # locked operation row; it is never copied into the root job proof.
+    return _freeze_policy_fields(value)
 
 
 def _journal_safe(value: Any, *, key: str = "") -> Any:
@@ -506,7 +579,7 @@ class AdapterResult:
 
 
 class OnboardingAdapter(Protocol):
-    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> None: ...
+    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> Mapping[str, Any] | None: ...
 
     def execute(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: "ExecutionContext") -> AdapterResult: ...
 
@@ -673,7 +746,13 @@ class JobStore:
     def _hmac(self, credentials: Mapping[str, Any]) -> str:
         return hmac.new(self._key, canonical_bytes(credentials), hashlib.sha256).hexdigest()
 
-    def create_or_replay(self, operation_id: str, credentials: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    def create_or_replay(
+        self,
+        operation_id: str,
+        credentials: Mapping[str, Any],
+        *,
+        frozen_policy: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         with self._lock:
             digest = self._hmac(credentials)
             directory = self._job_dir(operation_id)
@@ -686,8 +765,9 @@ class JobStore:
                 directory.mkdir(mode=0o700)
                 self._secure_directory(directory)
             except FileExistsError:
-                return self.create_or_replay(operation_id, credentials)
+                return self.create_or_replay(operation_id, credentials, frozen_policy=frozen_policy)
             now = time.time()
+            frozen = _acceptance_fields(frozen_policy)
             job = {
                 "version": 1,
                 "operation_id": operation_id,
@@ -700,6 +780,7 @@ class JobStore:
                 "created_at": now,
                 "updated_at": now,
                 "boot_id": self.service_boot_id,
+                **frozen,
             }
             self._atomic_write(self._credentials_json(operation_id), canonical_bytes(dict(credentials)))
             self._atomic_write(self._job_json(operation_id), canonical_bytes(job))
@@ -1308,6 +1389,170 @@ class ProductionOnboardingAdapter:
             else None
         )
 
+    def _current_revision_values(self) -> Mapping[str, Any]:
+        workflow = self.config_workflow
+        application = getattr(workflow, "application", None)
+        store = getattr(application, "store", None)
+        current = store.current() if store is not None and callable(getattr(store, "current", None)) else None
+        if current is None:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        revision = store.read_revision(current.revision)
+        if (
+            Path(str(revision.source.version_root)).resolve() != self.runtime_root.resolve()
+            or revision.source.source_commit != self.source_commit
+        ):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        if not isinstance(revision.values, Mapping):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        provider_keys = (
+            "APP_PROXMOX_API_BASE_URL",
+            "PROXMOX_API_TOKEN_FILE",
+            "PROXMOX_CA_CERT_HOST_PATH",
+            "APP_MYSQL_DATABASE",
+            "APP_MYSQL_USER",
+            "APP_MYSQL_VOLUME_NAME",
+        )
+        if set(self.provider_values) != set(provider_keys):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        bound_provider_values = {key: revision.values.get(key) for key in provider_keys}
+        if (
+            any(not isinstance(value, str) for value in bound_provider_values.values())
+            or bound_provider_values != self.provider_values
+        ):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        bound_mapping = dict(getattr(revision, "pve_host_mapping", None) or {})
+        if bound_mapping != self.pve_host_mapping:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        return revision.values
+
+    def _actual_api_environment(self, expected_values: Mapping[str, Any]) -> dict[str, str]:
+        reader = self.reader
+        service = getattr(reader, "service", None)
+        if not callable(service):
+            raise OnboardingSecurityError("HOST_IDENTITY_UNAVAILABLE")
+        row = service("api")
+        labels = row.get("Config", {}).get("Labels") or {}
+        if (
+            labels.get("com.docker.compose.project.working_dir") != str(self.runtime_root)
+            or labels.get("org.opencontainers.image.revision") != self.source_commit
+        ):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        env = row.get("Config", {}).get("Env") or []
+        if not isinstance(env, list):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        result: dict[str, str] = {}
+        for item in env:
+            if not isinstance(item, str) or "=" not in item:
+                continue
+            key, value = item.split("=", 1)
+            result[key] = value
+        expected_base_url = expected_values.get("APP_PROXMOX_API_BASE_URL")
+        actual_base_url = result.get("APP_PROXMOX_API_BASE_URL")
+        if (
+            not isinstance(expected_base_url, str)
+            or not isinstance(actual_base_url, str)
+            or expected_base_url.rstrip("/") != actual_base_url.rstrip("/")
+        ):
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        return result
+
+    def _trusted_policy_snapshot(self) -> dict[str, Any]:
+        values = self._current_revision_values()
+        enabled = _strict_bool(values.get(COMPANY_CERTIFICATE_POLICY_KEY), default=False)
+        registration_enabled = _strict_bool(values.get("APP_REGISTRATION_ENABLED"), default=False)
+        raw_source = values.get("APP_REGISTRATION_SOURCE_JSON")
+        marker: str | None = None
+        if registration_enabled:
+            try:
+                parsed = _C2_SOURCE.parse_source(raw_source)
+            except (ValueError, TypeError):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+            if parsed.state != "ACTIVE":
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            if any(
+                item.get("certificate_policy") == "COMPANY_TEST_VM_EXCEPTION"
+                for item in parsed.declared
+            ) and not enabled:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            marker = parsed.marker
+        actual = self._actual_api_environment(values)
+        actual_policy = actual.get(COMPANY_CERTIFICATE_POLICY_KEY)
+        if actual_policy is None:
+            if enabled:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        elif _strict_bool(actual_policy) != enabled:
+            raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        actual_registration_enabled = actual.get("APP_REGISTRATION_ENABLED")
+        actual_source = actual.get("APP_REGISTRATION_SOURCE_JSON")
+        if registration_enabled:
+            if actual_registration_enabled is None or not _strict_bool(actual_registration_enabled):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            try:
+                actual_parsed = _C2_SOURCE.parse_source(actual_source)
+            except (ValueError, TypeError):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+            if actual_parsed.state != "ACTIVE" or actual_parsed.marker != marker:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+        elif actual_registration_enabled is not None:
+            if _strict_bool(actual_registration_enabled):
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            if actual_source:
+                try:
+                    _C2_SOURCE.parse_source(actual_source)
+                except (ValueError, TypeError):
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+        return {
+            "certificate_policy": "COMPANY_TEST_VM_EXCEPTION" if enabled else "STRICT",
+            "certificate_exception_approval": (
+                CERTIFICATE_EXCEPTION_APPROVAL if enabled else None
+            ),
+            "company_test_rdp_certificate_exception_enabled": enabled,
+            "source_version_marker": marker,
+            "configuration_identity": _configuration_identity(marker, enabled),
+        }
+
+    def capability_projection(self) -> Mapping[str, Any]:
+        projection = self._trusted_policy_snapshot()
+        projection["available"] = True
+        return projection
+
+    def _target_policy(self, operation: Mapping[str, Any], trusted: Mapping[str, Any]) -> dict[str, Any]:
+        mode = operation.get("mode")
+        if mode == OnboardingMode.CREATE.value:
+            return dict(trusted)
+        values = self._current_revision_values()
+        enabled = bool(trusted["company_test_rdp_certificate_exception_enabled"])
+        try:
+            source = _C2_SOURCE.parse_source(values.get("APP_REGISTRATION_SOURCE_JSON"))
+        except (ValueError, TypeError):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+        node, vm_id, connection_id = (
+            operation.get("proxmox_node"),
+            operation.get("proxmox_vm_id"),
+            operation.get("connection_id"),
+        )
+        declaration = next(
+            (
+                item
+                for item in source.declared
+                if item.get("proxmox_node") == node
+                and item.get("proxmox_vm_id") == vm_id
+                and item.get("connection_id") == connection_id
+            ),
+            None,
+        )
+        if declaration is None:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        policy = declaration.get("certificate_policy")
+        if policy == "COMPANY_TEST_VM_EXCEPTION" and not enabled:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        if policy not in CERTIFICATE_POLICIES:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        result = dict(trusted)
+        result["certificate_policy"] = policy
+        result["certificate_exception_approval"] = _policy_approval(policy)
+        return result
+
     def _current_catalog_path(self) -> tuple[Path, str, str]:
         """Read the catalog from the current committed config revision."""
 
@@ -1460,8 +1705,14 @@ class ProductionOnboardingAdapter:
         )
         return response
 
-    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> None:
-        """Perform the bounded read-only authorize preflight before ACK storage."""
+    def authorize_submission(self, operation_id: str, credentials: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """Preflight and bind policy before the root accepts credentials.
+
+        The normal domain ``authorize`` action remains a worker step.  This
+        method never advances the API operation; it independently reads the
+        trusted current revision and actual API source/env so the root job has
+        an immutable policy snapshot before its credential ACK.
+        """
 
         try:
             validated = validate_credentials(dict(credentials))
@@ -1473,7 +1724,21 @@ class ProductionOnboardingAdapter:
         preflight = response.get("preflight")
         if not isinstance(operation, Mapping) or not isinstance(preflight, Mapping):
             raise OnboardingEffectUnknown("PROTOCOL_INVALID")
-        if set(preflight) != {"operation_id", "actor_active", "mode", "reservation", "fresh_target"}:
+        required_preflight = {"operation_id", "actor_active", "mode", "reservation", "fresh_target"}
+        allowed_preflight = required_preflight | {
+            "certificate_policy",
+            "certificate_exception_approval",
+            "company_test_rdp_certificate_exception_enabled",
+            "source_version_marker",
+            "configuration_identity",
+            "operation_id",
+            "actor_user_id",
+            "proxmox_node",
+            "proxmox_vm_id",
+            "connection_id",
+            "authorization",
+        }
+        if not required_preflight <= set(preflight) or not set(preflight) <= allowed_preflight:
             raise OnboardingEffectUnknown("PROTOCOL_INVALID")
         mode = preflight.get("mode")
         if (
@@ -1489,6 +1754,34 @@ class ProductionOnboardingAdapter:
             raise OnboardingEffectUnknown("ACTOR_NOT_AUTHORIZED" if preflight.get("actor_active") is not True else "TARGET_CHANGED")
         if _public_credentials_shape(validated) != mode:
             raise OnboardingEffectUnknown("INVALID_INPUT")
+        if not hasattr(self, "config_workflow") or self.config_workflow is None:
+            # Source-only unit fixtures predate the policy seam.  Their
+            # original preflight contract remains valid and no policy is
+            # persisted without an independent runtime authority.
+            return None
+        try:
+            trusted = self._trusted_policy_snapshot()
+        except OnboardingSecurityError:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+        expected = self._target_policy(operation, trusted)
+        optional = {
+            key: preflight[key]
+            for key in allowed_preflight - required_preflight
+            if key in preflight
+        }
+        nested_authorization = optional.pop("authorization", None)
+        if isinstance(nested_authorization, Mapping):
+            optional.update(dict(nested_authorization))
+        if optional:
+            observed = _freeze_policy_fields(
+                {
+                    **trusted,
+                    **optional,
+                }
+            )
+            if observed != _freeze_policy_fields(expected):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        return {"authorization": _acceptance_fields(expected)}
 
     @staticmethod
     def _check_reply(response: Mapping[str, Any], operation_id: str, generation: int | None = None) -> None:
@@ -1702,7 +1995,8 @@ class ProductionOnboardingAdapter:
             or (job.get("result_instance_id") is not None and job["result_instance_id"] != result_id)
             or len(target) != 1
             or any(witness.get(key) != target[0].get(key) for key in ("proxmox_node", "proxmox_vm_id", "connection_id"))
-            or witness.get("source_version_marker") != job.get("source_version_marker")
+            or witness.get("source_version_marker")
+            != job.get("current_source_version_marker", job.get("source_version_marker"))
         ):
             raise OnboardingEffectUnknown("REGISTRATION_CONFLICT")
         if status == "REGISTERING":
@@ -1745,9 +2039,12 @@ class ProductionOnboardingAdapter:
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.VERIFYING_JAVA.value, "JAVA_LOAD_UNCONFIRMED")
         self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
         complete_payload = {"generation": generation}
-        for key in ("connection_id", "source_version_marker", "vm_name"):
+        for key in ("connection_id", "vm_name"):
             if key in job:
                 complete_payload[key] = job[key]
+        current_marker = job.get("current_source_version_marker", job.get("source_version_marker"))
+        if current_marker is not None:
+            complete_payload["source_version_marker"] = current_marker
         complete = self._cli("complete", operation_id, complete_payload, context, OnboardingStage.REGISTERED.value)
         self._check_reply(complete, operation_id, generation)
         if self._response_status(complete) not in {"REGISTERING", "COMPLETED", "PASS", "REGISTERED"}:
@@ -1821,7 +2118,11 @@ class ProductionOnboardingAdapter:
         fresh = context.store.load_job(operation_id)
         if isinstance(fresh.get("active_formal_operation_id"), str):
             pass
-        context.store.update_job(operation_id, source_version_marker=self._source_marker(output) or fresh.get("source_version_marker"))
+        context.store.update_job(
+            operation_id,
+            current_source_version_marker=self._source_marker(output)
+            or fresh.get("current_source_version_marker", fresh.get("source_version_marker")),
+        )
         context.transition(status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="active")
         self._report(operation_id, generation, status=OnboardingStatus.REGISTERING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
         return self._finish_registration(context.store.load_job(operation_id), generation, context)
@@ -1927,7 +2228,14 @@ class ProductionOnboardingAdapter:
         # output/marker and publish domain progress, without issuing config.
         return self._continue_active(fresh, generation, context, run_config=False)
     def _authorized(self, operation_id: str, context: ExecutionContext) -> dict[str, Any]:
-        response = self._cli("authorize", operation_id, {}, context, OnboardingStage.PREPARING.value)
+        job = context.store.load_job(operation_id)
+        authorize_payload: dict[str, Any] = {}
+        frozen = _freeze_policy_fields(job) if "certificate_policy" in job else {}
+        if frozen:
+            authorize_payload["acceptance"] = frozen
+        response = self._cli(
+            "authorize", operation_id, authorize_payload, context, OnboardingStage.PREPARING.value
+        )
         self._check_reply(response, operation_id)
         operation = self._operation(response)
         mode = self._response_value(response, "mode")
@@ -1935,6 +2243,10 @@ class ProductionOnboardingAdapter:
             raise OnboardingEffectUnknown("ACTOR_NOT_AUTHORIZED")
         normalized = dict(response)
         normalized.update({key: value for key, value in operation.items() if key not in normalized})
+        authorization = response.get("authorization")
+        if frozen:
+            if not isinstance(authorization, Mapping) or _freeze_policy_fields(authorization) != frozen:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
         old_declarations = normalized.get("old_declarations")
         new_declarations = normalized.get("new_declarations")
         shadow_declarations = normalized.get("shadow_declarations")
@@ -1949,12 +2261,48 @@ class ProductionOnboardingAdapter:
             selected = [item for item in all_declarations if isinstance(item, Mapping) and (item.get("proxmox_node"), item.get("proxmox_vm_id"), item.get("connection_id")) == target_tuple]
             if selected:
                 new_declarations = selected
+        if not isinstance(normalized.get("target"), Mapping) and isinstance(new_declarations, list):
+            connection_id = normalized.get("connection_id", operation.get("connection_id"))
+            selected_target = next(
+                (
+                    dict(item)
+                    for item in new_declarations
+                    if isinstance(item, Mapping) and item.get("connection_id") == connection_id
+                ),
+                None,
+            )
+            if selected_target is not None:
+                normalized["target"] = selected_target
         if isinstance(old_declarations, list) and isinstance(new_declarations, list):
             merged = {item.get("connection_id"): dict(item) for item in [*old_declarations, *new_declarations] if isinstance(item, Mapping) and item.get("connection_id")}
             shadow_declarations = list(merged.values())
             active_declarations = list(shadow_declarations)
         if not all(isinstance(value, list) for value in (old_declarations, new_declarations, shadow_declarations, active_declarations)):
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        target_declaration = next(
+            (
+                item
+                for item in new_declarations
+                if isinstance(item, Mapping)
+                and item.get("connection_id") == normalized.get("connection_id", operation.get("connection_id"))
+            ),
+            None,
+        )
+        if frozen:
+            if not isinstance(target_declaration, Mapping) or target_declaration.get("certificate_policy") != frozen["certificate_policy"]:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            if frozen["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION":
+                effect_started = (
+                    type(job.get("generation")) is int
+                    or job.get("host_phase") in {"staged-off", "shadow-reload", "active"}
+                )
+                if not effect_started:
+                    try:
+                        current = self._trusted_policy_snapshot()
+                    except (OSError, ReleaseError, TypeError, ValueError, KeyError):
+                        raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+                    if _freeze_policy_fields(current) != frozen:
+                        raise OnboardingEffectUnknown("SOURCE_CHANGED")
         normalized.update({"old_declarations": old_declarations, "new_declarations": new_declarations, "shadow_declarations": shadow_declarations, "active_declarations": active_declarations})
         context.store.update_job(operation_id, mode=mode, old_declarations=old_declarations, new_declarations=new_declarations, shadow_declarations=shadow_declarations, active_declarations=active_declarations)
         return normalized
@@ -2132,7 +2480,7 @@ class ProductionOnboardingAdapter:
                 or not 0 <= item["proxmox_vm_id"] <= 2**31 - 1
                 or not isinstance(item["connection_id"], str)
                 or not _SAFE_ID_RE.fullmatch(item["connection_id"])
-                or item["certificate_policy"] not in {"STRICT", "TEST_DEDICATED_EXCEPTION"}
+                or item["certificate_policy"] not in CERTIFICATE_POLICIES
             ):
                 raise OnboardingEffectUnknown("SOURCE_CHANGED")
             normalized.append(dict(item))
@@ -2178,7 +2526,7 @@ class ProductionOnboardingAdapter:
         shutil.copyfile(base_catalog, candidate)
         candidate.chmod(0o600)
         policy = target.get("certificate_policy", "STRICT")
-        if policy not in {"STRICT", "TEST_DEDICATED_EXCEPTION"}:
+        if policy not in CERTIFICATE_POLICIES:
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
         generator = self._official_generator()
         if mode == OnboardingMode.CREDENTIAL_UPDATE.value:
@@ -2201,7 +2549,7 @@ class ProductionOnboardingAdapter:
             username,
             credentials["password"],
             domain,
-            policy == "TEST_DEDICATED_EXCEPTION",
+            policy in {"TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"},
         )
         # Use the official generator's record encoder, while preserving every
         # unrelated byte in the shadow catalog.  ``write_catalog(upsert)``
@@ -2294,6 +2642,14 @@ class ProductionOnboardingAdapter:
             reader = self.reader
             if isinstance(reader, Mapping):
                 reader = DockerSourceReader(Path(reader["root"]), str(reader["project"]))
+            policy_values = (
+                self._current_revision_values()
+                if self.config_workflow is not None
+                else self.provider_values
+            )
+            policy_enabled = _strict_bool(
+                policy_values.get(COMPANY_CERTIFICATE_POLICY_KEY), default=False
+            )
             return produce(
                 reader=reader,
                 catalog_path=candidate,
@@ -2305,6 +2661,7 @@ class ProductionOnboardingAdapter:
                 state=state,
                 provider_values=self.provider_values,
                 pve_host_mapping=self.pve_host_mapping,
+                company_test_policy_enabled=policy_enabled,
             )
         return dict(
             producer(
@@ -2496,7 +2853,12 @@ class ProductionOnboardingAdapter:
         if not isinstance(active_applied, Mapping) or active_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(active_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(active_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
-        active_changes: dict[str, Any] = {"source_version_marker": self._source_marker(Path(active_path)) or context.store.load_job(operation_id).get("source_version_marker")}
+        active_changes: dict[str, Any] = {
+            "current_source_version_marker": self._source_marker(Path(active_path))
+            or context.store.load_job(operation_id).get(
+                "current_source_version_marker", context.store.load_job(operation_id).get("source_version_marker")
+            )
+        }
         if isinstance(active_applied.get("formal_operation_id"), str):
             active_changes["active_formal_operation_id"] = active_applied["formal_operation_id"]
         context.store.update_job(operation_id, **active_changes)
@@ -2823,13 +3185,39 @@ class OnboardingHostService:
             raise _error("PROTOCOL_INVALID")
         operation_id = _canonical_uuid(request.get("operation_id"), allow_none=action == "status")
         if action == "status" and operation_id is None:
-            return {
+            result = {
                 "version": PROTOCOL_VERSION,
                 "ok": True,
                 "action": "status",
                 "status": "OK",
                 "backend_reachable": True,
             }
+            capability = getattr(self.adapter, "capability_projection", None)
+            if callable(capability):
+                try:
+                    projection = capability()
+                    if not isinstance(projection, Mapping):
+                        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                    allowed = {
+                        "available",
+                        "reason_code",
+                        "certificate_policy",
+                        "certificate_exception_approval",
+                        "company_test_rdp_certificate_exception_enabled",
+                        "source_version_marker",
+                        "configuration_identity",
+                    }
+                    if set(projection) - allowed:
+                        raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                    result.update(dict(projection))
+                except (OSError, ReleaseError, TypeError, ValueError, KeyError):
+                    result.update(
+                        {
+                            "available": False,
+                            "reason_code": "HOST_SOURCE_MISMATCH",
+                        }
+                    )
+            return result
         assert operation_id is not None
         if action == "submit":
             credentials = validate_credentials(request.get("credentials"))
@@ -2845,8 +3233,13 @@ class OnboardingHostService:
                 preflight = getattr(self.adapter, "authorize_submission", None)
                 if not callable(preflight):
                     raise OnboardingSecurityError("HOST_UNAVAILABLE")
-                preflight(operation_id, credentials)
-                job, replay = self.store.create_or_replay(operation_id, credentials)
+                authorization = preflight(operation_id, credentials)
+                frozen_policy = None
+                if isinstance(authorization, Mapping):
+                    frozen_policy = authorization.get("authorization")
+                job, replay = self.store.create_or_replay(
+                    operation_id, credentials, frozen_policy=frozen_policy
+                )
                 if job.get("status") in {"QUEUED", "WAITING_FOR_IDLE", "APPLYING", "REGISTERING"}:
                     self._schedule(operation_id)
             return {

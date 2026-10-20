@@ -24,11 +24,14 @@ from app.core.config import Settings, get_settings
 from app.db.models import ResourceOnboardingOperation, User
 from app.onboarding_contract import (
     MAX_REQUEST_BYTES,
+    PUBLIC_CERTIFICATE_POLICIES,
     PUBLIC_STATUSES,
     PROTOCOL_VERSION,
     REASON_CODES,
     OnboardingMode,
     OnboardingStage,
+    certificate_exception_approval,
+    site_certificate_policy,
 )
 from app.workspaces.onboarding import (
     apply_host_projection,
@@ -39,6 +42,7 @@ from app.workspaces.onboarding import (
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
+from app.registration_source import SourceError, active_source, configuration_identity
 
 router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -257,7 +261,8 @@ class ResourceOnboardingCapabilitiesResponse(ApiModel):
     available: bool
     available_modes: list[OnboardingMode]
     modes: list[OnboardingMode]
-    certificate_policy: Literal["STRICT"]
+    certificate_policy: Literal["STRICT", "COMPANY_TEST_VM_EXCEPTION"]
+    certificate_exception_approval: str | None
     rpc_version: int
     reason_code: str | None
 
@@ -305,6 +310,70 @@ def _ensure_feature(settings: Settings) -> None:
         raise AppError("FEATURE_DISABLED", "Resource onboarding is unavailable", 503)
 
 
+def _trusted_policy_projection(settings: Settings) -> dict[str, str | None]:
+    """Derive the effective site policy from typed config and active source."""
+
+    policy = site_certificate_policy(
+        settings.company_test_rdp_certificate_exception_enabled
+    )
+    marker: str | None = None
+    if settings.registration_enabled:
+        try:
+            marker = active_source(
+                settings.registration_source_json, settings.registration_enabled
+            ).marker
+        except SourceError:
+            # Capabilities remain a safe read, but the identity is omitted so
+            # a new policy cannot claim source consistency without a source.
+            marker = None
+    return {
+        "certificate_policy": policy,
+        "certificate_exception_approval": certificate_exception_approval(policy),
+        "source_version_marker": marker,
+        "configuration_identity": configuration_identity(
+            marker, settings.company_test_rdp_certificate_exception_enabled
+        ),
+    }
+
+
+def _root_policy_matches(
+    settings: Settings, probe: dict[str, Any], expected: dict[str, str | None]
+) -> bool:
+    """Fail closed when a live root projection disagrees with API config."""
+
+    expected_policy = expected["certificate_policy"]
+    expected_approval = expected["certificate_exception_approval"]
+    expected_marker = expected["source_version_marker"]
+    expected_identity = expected["configuration_identity"]
+    has_policy = "certificate_policy" in probe
+    has_approval = "certificate_exception_approval" in probe
+    has_enabled = "company_test_rdp_certificate_exception_enabled" in probe
+    if settings.company_test_rdp_certificate_exception_enabled:
+        if not (has_policy and has_approval and has_enabled):
+            return False
+        if not settings.registration_enabled or expected_marker is None or expected_identity is None:
+            return False
+        if "source_version_marker" not in probe or "configuration_identity" not in probe:
+            return False
+    if has_policy and probe.get("certificate_policy") not in PUBLIC_CERTIFICATE_POLICIES:
+        return False
+    if has_policy and probe.get("certificate_policy") != expected_policy:
+        return False
+    if has_approval and probe.get("certificate_exception_approval") != expected_approval:
+        return False
+    if has_enabled and type(probe.get("company_test_rdp_certificate_exception_enabled")) is not bool:
+        return False
+    if has_enabled and probe.get("company_test_rdp_certificate_exception_enabled") != bool(
+        settings.company_test_rdp_certificate_exception_enabled
+    ):
+        return False
+    if "source_version_marker" in probe and probe.get("source_version_marker") != expected_marker:
+        return False
+    if "configuration_identity" in probe and probe.get("configuration_identity") != expected_identity:
+        return False
+    return True
+
+
 def _credential_mapping(credentials: CreateCredentials | UpdateCredentials) -> dict[str, Any]:
     if isinstance(credentials, CreateCredentials):
         return {
@@ -336,6 +405,7 @@ def capabilities(
 ) -> ResourceOnboardingCapabilitiesResponse:
     response.headers["Cache-Control"] = "no-store"
     modes = [OnboardingMode.CREATE, OnboardingMode.CREDENTIAL_UPDATE]
+    trusted = _trusted_policy_projection(settings)
     if not settings.resource_onboarding_enabled:
         return ResourceOnboardingCapabilitiesResponse(
             ready=False,
@@ -343,6 +413,7 @@ def capabilities(
             available_modes=[],
             modes=[],
             certificate_policy="STRICT",
+            certificate_exception_approval=None,
             rpc_version=PROTOCOL_VERSION,
             reason_code="FEATURE_DISABLED",
         )
@@ -353,12 +424,20 @@ def capabilities(
         probe = {"available": False, "reason_code": "HOST_UNAVAILABLE"}
     available = bool(probe.get("available", True)) and rpc.enabled
     reason = None if available else str(probe.get("reason_code") or "HOST_UNAVAILABLE")
+    if available and not _root_policy_matches(settings, probe, trusted):
+        available = False
+        reason = "CERTIFICATE_POLICY_MISMATCH"
+    public_policy = trusted if available else {
+        "certificate_policy": "STRICT",
+        "certificate_exception_approval": None,
+    }
     return ResourceOnboardingCapabilitiesResponse(
         ready=available,
         available=available,
         available_modes=modes if available else [],
         modes=modes if available else [],
-        certificate_policy="STRICT",
+        certificate_policy=public_policy["certificate_policy"],
+        certificate_exception_approval=public_policy["certificate_exception_approval"],
         rpc_version=PROTOCOL_VERSION,
         reason_code=reason,
     )
