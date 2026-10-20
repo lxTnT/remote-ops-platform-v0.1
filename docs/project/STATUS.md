@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-20 当前：共享恢复矩阵源码接收，rc.3准备
+
+累计d7b4f0e标准源码已独立Spec/Standards PASS、全部必须修正关闭：向导options50、普通deploy真实观察、180/240预算及deploy/config/向导共享完成证明、origin/active/current有限恢复和历史ID守卫。PM全链复核/统一矩阵及DEV-FAST§0规则已落文档，受审代码已集成，接续[v0.13.0-rc.3](../releases/v0.13.0-rc.3.md)一次冻结、完整native和正常同head升级；不再逐局部修正构建候选。
+
+实际公司f732/v0.13.0-rc.2已部署、统一政策/向导和限定ADMIN入口独立接收，12running、原九/catalog/四DATA/原ON保持。原upUNKNOWN/exit1与7d受审确认结果分列；新目标首窗口因options缺陷在0提交/租约/Windows认证处停止，资源正常收尾，唯一新环境DISABLED/member0保留复用。VM111地址/共享凭据公司私有已就绪，目标登记/WAIT/Windows-NLA仍待新候选续验。见[源码接收](../reports/FE-013D-共享恢复矩阵源码接收-20261020.md)、[公司接收](../reports/FE-013D-rc2部署策略与入口接收-20261020.md)，以下为历史。
+
 ## 2026-10-20 当前：统一测试证书策略源码已接受
 
 4c71340累计策略增量已独立Spec/Standards PASS、两P1 CLOSED，当前SOURCE_ACCEPTED / COMPANY_POLICY_PENDING，接续[v0.13.0-rc.2](../releases/v0.13.0-rc.2.md)主线/公司同步、一次完整native及正常部署/typed启用。用户已批准全部公司测试Windows RDP、现有/后续、POOL/DEDICATED及既有管理员账号，NLA保持，不逐VM请批。实际仍792/rc.1/head26，9条现有RDP均NLA+ignore-cert；新向导统一策略、新目标/Windows尚未现场通过。见[源码接收](../reports/FE-013D-统一证书策略源码接收-20261020.md)，以下为历史。

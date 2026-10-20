@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-20 共享恢复源码关闭与现场余项
+
+向导options上限、普通目标观察、共享owner/effects/config-origin、foreign active覆盖、metadata崩溃接续及历史ID守卫均已在累计d7b适用源码/隔离证据上独立关闭，首失败/旧FAIL保留。新增私有快照在实际应用/CLI status有限投影中未泄露。剩余风险为新候选物料/正常升级实际消费者和VM111网页/WAIT/Windows-NLA现场验证，不把合成Docker/控制IO或本机界面当公司通过。
+
+当前f732/rc.2实际部署/政策/限定入口独立接收，原九/四DATA/ON及首目标窗口正常收尾保持。retained_data_verified=false仍与独立物理保持分列；原upUNKNOWN/exit1不改，受审7d确认同原op完成。R-045测试证书身份校验风险保留、NLA不降；产生新COMPANY声明/任务后优先兼容前滚，不盲降库/回灌/删fence。详[源码接收](../reports/FE-013D-共享恢复矩阵源码接收-20261020.md)，以下为历史。
+
 ## 2026-10-20 统一策略源码通过与启用边界
 
 4c71340的缓存/produce→apply撤销门禁与旧durable任务误升级两P1已独立关闭，7文件修正/62封存文件及未变证据准确继承，首失败/UNKNOWN不改。站点统一授权已批准，但公司新flag仍ABSENT_LEGACY、实际792/rc.1；9条现有NLA+ignore-cert不等新向导策略已启用。rc.2部署、实际root/API同策略及新目标/Windows仍待，R-045身份校验风险保留。产生新COMPANY声明/任务后不能盲用旧rc.1消费者或清fence回退，优先兼容前滚。见[接收](../reports/FE-013D-统一证书策略源码接收-20261020.md)；以下为历史。
