@@ -30,7 +30,7 @@ from .core import (
     read_private_json,
     sha256,
 )
-from .config import ConfigPlan, CurrentConfigStore, RevisionStore, decode_compose_serialized_value
+from .config import CONFIG_SCHEMA_VERSION, ConfigPlan, CurrentConfigStore, RevisionStore, decode_compose_serialized_value
 from .locks import (
     DEFAULT_CONTROL_LOCK_PATH,
     DEFAULT_HIGH_LOCK_PATH,
@@ -1963,6 +1963,13 @@ class OperationEngine:
                 if evidence.status != 'PASS':
                     self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
                     return self._result(context)
+            if self._shared_metadata_plan(plan):
+                try:
+                    self._capture_metadata_base(context, plan)
+                    self._write_journal(context)
+                except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+                    self._unknown(context, 'METADATA_BASE_UNVERIFIED')
+                    return self._result(context)
             if plan.kind == "config":
                 self._bind_target(context)
                 self._apply_config(context, high)
@@ -1993,6 +2000,9 @@ class OperationEngine:
     def resume(self, operation_id: str, *, restore_source: bool = False) -> OperationResult:
         with self._operation_lock() as high:
             high.assert_valid()
+            context = self._read_journal(self._journal_path(operation_id))
+            if context.get('kind') in {'config', 'deploy'} and context.get('status') in {'COMPLETE', 'COMMITTED'}:
+                return self._result(context)
             self._assert_no_pending(exclude=operation_id)
             return self._resume_locked(operation_id, high,restore_source=restore_source)
 
@@ -2002,6 +2012,8 @@ class OperationEngine:
         if context.get("operation_id") != operation_id:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
+        if context.get('kind') in {'config', 'deploy'} and status in {'COMPLETE', 'COMMITTED'}:
+            return self._result(context)
         if context.get('plan',{}).get('metadata',{}).get('schema_transition'):
             from .schema_transition import SchemaTransition
             return SchemaTransition(self).run(context,high,restore_source=restore_source)
@@ -2022,6 +2034,9 @@ class OperationEngine:
             except (ReleaseError, OSError, ValueError):
                 self._unknown(context, 'TARGET_ADAPTER_UNKNOWN')
                 return self._result(context)
+        plan = self._context_plan(context)
+        if self.metadata_resume_candidate(context):
+            return self._resume_metadata(context, plan)
         if status == "UNKNOWN":
             if (
                 context.get("resume_action") == "files_publish"
@@ -2135,17 +2150,11 @@ class OperationEngine:
             status = context.get("status")
             if status in {"COMMITTED", "COMPLETE"}:
                 return self._result(context)
-            if status not in {"UNKNOWN", "FINALIZATION_PENDING"}:
-                context["status"] = "UNKNOWN"
-                context["phase"] = "UNKNOWN"
-                context["detail"] = "CONFIRMATION_REQUIRED"
-                self._write_journal(context)
+            if status not in {"UNKNOWN", "FINALIZATION_PENDING"} and not self.metadata_resume_candidate(context):
+                self._unknown(context, 'CONFIRMATION_REQUIRED')
                 return self._result(context)
             if context.get("external_effects_confirmed") is not True:
-                context["status"] = "UNKNOWN"
-                context["phase"] = "UNKNOWN"
-                context["detail"] = "CONFIRMATION_REQUIRED"
-                self._write_journal(context)
+                self._unknown(context, 'CONFIRMATION_REQUIRED')
                 return self._result(context)
             plan = OperationPlan.from_value(context["plan"])
             if plan.operation_id != operation_id or plan.kind != "config":
@@ -2154,6 +2163,10 @@ class OperationEngine:
                 context["detail"] = "CONFIRMATION_REQUIRED"
                 self._write_journal(context)
                 return self._result(context)
+            if self._shared_metadata_plan(plan):
+                self._bind_target(context)
+                context['confirmed_from'] = {'status': status, 'detail': context.get('detail', '')}
+                return self._resume_metadata(context, plan)
             if not context.get("effect_completed"):
                 if not self._complete_effects(context, plan):
                     return self._result(context)
@@ -2363,6 +2376,7 @@ class OperationEngine:
             admission_before = observed.admission
             context["admission_before"] = admission_before
             context["observed_before"] = self._observation_dict(observed)
+            self._write_journal(context)
             result = self._control_call(
                 "disable", high, self._journal_path(plan.operation_id)
             )
@@ -2515,6 +2529,7 @@ class OperationEngine:
                 return self._unknown(context, "CONTROL_STATE_UNKNOWN")
             admission_before = observed.admission
             context["admission_before"] = admission_before
+            self._write_journal(context)
             result = self._control_call(
                 "disable", high, self._journal_path(plan.operation_id)
             )
@@ -2630,6 +2645,156 @@ class OperationEngine:
         self._write_journal(context)
         return True
 
+    @staticmethod
+    def _shared_metadata_plan(plan):
+        return (plan.kind == 'config' and not plan.metadata.get('continuation_contract') or plan.kind == 'deploy'
+                and plan.metadata.get('profile') == 'ordinary'
+                and not plan.metadata.get('schema_transition'))
+
+    @classmethod
+    def metadata_resume_candidate(cls, context):
+        """Classify a possible metadata tail; this grants no completion authority."""
+        try:
+            plan = OperationPlan.from_value(context['plan'])
+            return (cls._shared_metadata_plan(plan) and context.get('kind') == plan.kind
+                and str(uuid.UUID(plan.operation_id)) == plan.operation_id
+                and context.get('operation_id') == plan.operation_id
+                and context.get('environment') == plan.environment
+                and context.get('external_effects_confirmed') is True
+                and context.get('status') in {'IN_PROGRESS', 'FINALIZATION_PENDING', 'UNKNOWN'}
+                and context.get('phase') in {'FEATURES_RESTORED', 'FINALIZATION_PENDING',
+                    'POINTER_PUBLISHED', 'CONFIG_COMMITTED', 'SERVICES_SWITCHED', 'UNKNOWN'})
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _private_proof(path):
+        if not os.path.lexists(path):
+            return {'raw_hex': None, 'sha256': None, 'identity': None}
+        identity = file_identity(path.lstat())
+        raw = read_ordinary(path, private=True, expected_identity=identity)
+        return {'raw_hex': raw.hex(), 'sha256': sha256(raw), 'identity': identity}
+
+    def _capture_metadata_base(self, context, plan):
+        if self._current_metadata_evidence(plan).status != 'PASS':
+            _raise('CURRENT_REVISION_DRIFT')
+        context['completion_base_owner'] = self._private_proof(self.journal_dir.parent/'owner/current.json')
+        if plan.kind == 'config' and self.active_store is not None:
+            evidence = self.completion_selection_evidence(plan)
+            if evidence.status != 'PASS':
+                _raise(evidence.code)
+        if plan.kind == 'deploy' and self.active_store is not None:
+            proof = self.active_store.active_selection_proof()
+            raw = bytes.fromhex(proof['raw_hex']) if proof['raw_hex'] is not None else None
+            if plan.base_revision:
+                selected = json.loads(raw) if raw is not None else {}
+                base = self.revision_store.read_revision(plan.base_revision)
+                if (selected.get('source_commit') != base.source.source_commit
+                        or selected.get('version_root') != base.source.version_root
+                        or selected.get('project') != plan.project
+                        or selected.get('environment_ref') != self.environment):
+                    _raise('ACTIVE_BASE_SCOPE_INVALID')
+            elif raw is not None:
+                _raise('ACTIVE_BASE_SCOPE_INVALID')
+            context['base_active_selection'] = proof
+
+    def _current_metadata_evidence(self, plan):
+        if self.revision_store is None:
+            return ActionOutcome('PASS', 'NO_REVISION_STORE')
+        try:
+            current = self.revision_store.current()
+            if current is None:
+                valid = not plan.base_revision
+            elif current.revision in {plan.base_revision, plan.target_revision}:
+                revision = self.revision_store.read_revision(current.revision)
+                valid = current.config_digest == revision.config_digest
+                expected = {'schema_version': CONFIG_SCHEMA_VERSION, 'environment': self.environment,
+                    'revision': current.revision, 'config_digest': revision.config_digest}
+                if hasattr(current, 'pointer_digest'):
+                    valid = valid and current.pointer_digest == sha256(canonical_bytes(expected))
+            else:
+                valid = False
+            return ActionOutcome('PASS' if valid else 'UNKNOWN', 'CURRENT_REVISION_VERIFIED' if valid else 'CURRENT_REVISION_DRIFT')
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError, AttributeError):
+            return ActionOutcome('UNKNOWN', 'CURRENT_REVISION_DRIFT')
+
+    def _active_selection(self, plan):
+        selection = {'environment_ref': self.environment, 'project': plan.project,
+            'version_root': plan.version_root, 'source_commit': plan.source_commit,
+            'config_revision_at_selection': plan.target_revision,
+            'previous_version_root': plan.metadata.get('previous_version_root'),
+            'operation_id': plan.operation_id}
+        if plan.metadata.get('profile') == 'legacy-supersession':
+            selection.update({'supersession_contract': 'GOV-V2-04K-SUPERSESSION-v1',
+                'superseded_operation_id': plan.metadata.get('superseded_operation_id'),
+                'retained_data_source': 'APPROVED_CURRENT_DATA_RECEIPT',
+                'retained_data_receipt_sha256': plan.metadata.get('retained_data_sha256')})
+        return selection
+
+    def completion_selection_evidence(self, plan):
+        current = self._current_metadata_evidence(plan)
+        if current.status != 'PASS' or self.active_store is None:
+            return current
+        try:
+            context = self._read_journal(self._journal_path(plan.operation_id))
+            if (context.get('plan') != plan.as_dict() or context.get('operation_id') != plan.operation_id
+                    or context.get('kind') != plan.kind or context.get('environment') != self.environment
+                    or context.get('target_revision') != plan.target_revision):
+                _raise('METADATA_PLAN_CHANGED')
+            if 'current_published' in context and type(context['current_published']) is not bool:
+                return ActionOutcome('UNKNOWN', 'METADATA_PROGRESS_INVALID')
+            if (context.get('current_published') is True
+                    or context.get('phase') in {'POINTER_PUBLISHED', 'CONFIG_COMMITTED'}):
+                state = self.revision_store.current() if self.revision_store is not None else None
+                if state is None or state.revision != plan.target_revision:
+                    return ActionOutcome('UNKNOWN', 'CURRENT_PUBLICATION_DRIFT')
+            proof = self.active_store.active_selection_proof()
+            raw = bytes.fromhex(proof['raw_hex']) if proof['raw_hex'] is not None else None
+            if plan.kind == 'deploy':
+                if raw == canonical_bytes(self._active_selection(plan)):
+                    return ActionOutcome('PASS', 'ACTIVE_SELF_TARGET')
+                if 'base_active_selection' not in context or proof != context['base_active_selection']:
+                    return ActionOutcome('UNKNOWN', 'ACTIVE_SELECTION_DRIFT')
+            else:
+                active = json.loads(raw) if raw is not None else {}
+                if (active.get('source_commit') != plan.source_commit
+                        or active.get('version_root') != plan.version_root
+                        or active.get('project') != plan.project
+                        or active.get('environment_ref') != self.environment):
+                    return ActionOutcome('UNKNOWN', 'ACTIVE_CODE_SELECTION_DRIFT')
+            return ActionOutcome('PASS', 'METADATA_SELECTION_VERIFIED')
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError, AttributeError):
+            return ActionOutcome('UNKNOWN', 'METADATA_SELECTION_UNKNOWN')
+
+    def _resume_metadata(self, context, plan):
+        if not self.service_receipt_evidence(plan.operation_id):
+            self._unknown(context, 'SERVICE_CALLER_UNCONFIRMED')
+            return self._result(context)
+        evidence = self.completion_selection_evidence(plan)
+        if evidence.status != 'PASS':
+            self._unknown(context, evidence.code)
+            return self._result(context)
+        observed = self._with_admission(_observe(self.adapter.observe())) if 'pve' in plan.need_drain else None
+        if not self._metadata_effects_match(context, observed):
+            self._unknown(context, 'METADATA_CONTROL_UNVERIFIED')
+            return self._result(context, observed=observed)
+        if not context.get('effect_completed') and not self._complete_effects(context, plan):
+            return self._result(context, observed=observed)
+        if self.effect_verifier is None:
+            self._unknown(context, 'EFFECT_VERIFIER_REQUIRED')
+            return self._result(context, observed=observed)
+        evidence = _outcome(self.effect_verifier(plan))
+        if evidence.status != 'PASS':
+            self._unknown(context, evidence.code or 'EFFECT_READBACK_UNKNOWN')
+            return self._result(context, observed=observed)
+        context['status'] = 'FINALIZATION_PENDING'
+        self._write_journal(context)
+        if plan.kind == 'deploy':
+            self._publish_active(context, allow_retry=True)
+        if context.get('status') != 'UNKNOWN':
+            self._publish_revision(context, allow_retry=True)
+        return self._result(context, observed=observed)
+
     def _publish_revision(
         self, context: dict[str, Any], *, allow_retry: bool = False
     ) -> None:
@@ -2676,6 +2841,7 @@ class OperationEngine:
             context["phase"] = "FINALIZATION_PENDING"
             self._write_journal(context)
             return
+        context['current_published'] = True
         if plan.kind == "config":
             context["phase"] = "POINTER_PUBLISHED"
             context["status"] = "IN_PROGRESS"
@@ -2702,6 +2868,12 @@ class OperationEngine:
         plan = self._context_plan(context)
         if self.active_store is None:
             return
+        daily = self._shared_metadata_plan(plan)
+        if daily:
+            evidence = self.completion_selection_evidence(plan)
+            if evidence.status != 'PASS':
+                self._unknown(context, evidence.code)
+                return
         if allow_retry and context.get('effect_completed') and self.effect_verifier is not None:
             evidence = _outcome(self.effect_verifier(plan))
             if evidence.status != 'PASS':
@@ -2713,23 +2885,14 @@ class OperationEngine:
             self._unknown(context, 'DEPLOY_ACTIVATION_RECEIPT_REQUIRED')
             return
         try:
-            selection = {
-                    "environment_ref": self.environment,
-                    "project": plan.project,
-                    "version_root": plan.version_root,
-                    "source_commit": plan.source_commit,
-                    "config_revision_at_selection": plan.target_revision,
-                    "previous_version_root": plan.metadata.get("previous_version_root"),
-                    "operation_id": plan.operation_id,
-            }
-            if plan.metadata.get('profile') == 'legacy-supersession':
-                selection.update({
-                    'supersession_contract': 'GOV-V2-04K-SUPERSESSION-v1',
-                    'superseded_operation_id': plan.metadata.get('superseded_operation_id'),
-                    'retained_data_source': 'APPROVED_CURRENT_DATA_RECEIPT',
-                    'retained_data_receipt_sha256': plan.metadata.get('retained_data_sha256'),
-                })
-            self.active_store.write_active_selection(selection)
+            selection = self._active_selection(plan)
+            if daily:
+                proof = self.active_store.active_selection_proof()
+                target = canonical_bytes(selection).hex()
+                if proof['raw_hex'] != target:
+                    self.active_store.compare_and_write_active_selection(selection, context['base_active_selection'])
+            else:
+                self.active_store.write_active_selection(selection)
             context['active_published'] = True
             self._write_journal(context)
         except ReleaseError:
@@ -3011,6 +3174,8 @@ class OperationEngine:
             return {"valid": False, "caller_ended": False, "receipts": []}
 
     def _unknown(self, context: dict[str, Any], detail: str) -> None:
+        if context.get('phase') in {'POINTER_PUBLISHED', 'CONFIG_COMMITTED'}:
+            context['current_published'] = True
         context["status"] = "UNKNOWN"
         context["phase"] = "UNKNOWN"
         context["detail"] = detail
@@ -3258,7 +3423,7 @@ class OperationEngine:
                 and observed.worker_state in {"STOPPED", "NONE"}
                 and observed.inflight is False
             )
-        return True
+        return False
 
     def _services_for_state(
         self, services: Sequence[str], admission_before: bool | None

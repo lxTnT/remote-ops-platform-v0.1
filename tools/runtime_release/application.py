@@ -3220,6 +3220,12 @@ class RuntimeApplication:
                 and bool(plan.base_revision) and not plan.metadata.get('schema_transition'))
 
     @staticmethod
+    def _shared_completion(plan):
+        return (plan.kind == 'config' and not plan.metadata.get('continuation_contract') or plan.kind == 'deploy'
+                and plan.metadata.get('profile') == 'ordinary'
+                and not plan.metadata.get('schema_transition'))
+
+    @staticmethod
     def _completion_owner_payload(plan, root, env_raw, capability):
         return {
             "key": CONTROLLED_CAPABILITY_KEY,
@@ -3263,15 +3269,65 @@ class RuntimeApplication:
         except (OSError, ReleaseError, KeyError, ValueError, TypeError):
             return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_READBACK_UNKNOWN')
 
+    def _verify_partial_owner(self, plan, expected):
+        try:
+            context = self.engine._read_journal(self.engine._journal_path(plan.operation_id))
+            owner_dir = self.registry_root/'owner'
+            owned_path = owner_dir/f'owned-{plan.operation_id}.json'
+            owned = read_ordinary(_trusted_file(owned_path), private=True) if os.path.lexists(owned_path) else None
+            if owned is not None and owned != expected:
+                return ActionOutcome('UNKNOWN', 'EFFECT_OWNER_RECEIPT_MISMATCH')
+            current = self.engine._private_proof(owner_dir/'current.json')
+            if current['raw_hex'] == expected.hex():
+                valid = owned == expected
+            elif 'completion_base_owner' in context:
+                valid = current == context['completion_base_owner']
+            else:
+                valid = current['raw_hex'] is None and owned == expected
+            return ActionOutcome('PASS' if valid else 'UNKNOWN',
+                'PARTIAL_OWNER_VERIFIED' if valid else 'PARTIAL_OWNER_DRIFT')
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError):
+            return ActionOutcome('UNKNOWN', 'PARTIAL_OWNER_UNVERIFIED')
+
+    def _config_origin_bytes(self, plan, revision, effects):
+        return canonical_bytes({'version': 1, 'environment': self.environment,
+            'revision': revision.revision, 'revision_fingerprint': revision.fingerprint,
+            'source_commit': plan.source_commit, 'version_root': plan.version_root,
+            'project': plan.project, 'operation_id': plan.operation_id,
+            'plan_sha256': sha256(canonical_bytes(plan.as_dict())), 'effects_sha256': sha256(effects)})
+
+    def _publish_config_origin(self, plan, revision, effects):
+        path = self._config_origin_path(revision)
+        raw = self._config_origin_bytes(plan, revision, effects)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        _trusted_directory(path.parent)
+        if os.path.lexists(path):
+            if read_ordinary(_trusted_file(path), private=True) != raw:
+                _fail('CONFIG_ORIGIN_CONFLICT')
+        else:
+            atomic_write(path, raw, mode=0o600, replace=False)
+
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
         """Publish owned provenance only after the engine confirmed all effects."""
         # The receipt is published before parent.effect_completed. A lost return
         # must verify the completed pair before any owner write can hide drift.
-        if self._ordinary_deploy_completion(plan) and os.path.lexists(
+        if self._shared_completion(plan):
+            progress = self.engine.completion_selection_evidence(plan)
+            if progress.status != 'PASS':
+                return progress
+            if not self.engine.service_receipt_evidence(plan.operation_id):
+                return ActionOutcome('UNKNOWN', 'SERVICE_CALLER_UNCONFIRMED')
+        if self._shared_completion(plan) and os.path.lexists(
                 self.registry_root / 'journal' / plan.operation_id / 'effects.json'):
-            verified = self._verify_completion(plan)
+            receipt_path = self.registry_root/'journal'/plan.operation_id/'effects.json'
+            original = read_ordinary(_trusted_file(receipt_path), private=True)
+            verified = self._verify_completion(plan, allow_missing_origin=True)
             if verified.status != 'PASS':
                 return verified
+            if read_ordinary(_trusted_file(receipt_path), private=True) != original:
+                return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_CHANGED')
+            if plan.kind == 'config':
+                self._publish_config_origin(plan, self.store.read_revision(plan.target_revision), original)
             return ActionOutcome('PASS', 'EFFECTS_CONFIRMED', fields={'effect_completed': True})
         revision = self.store.read_revision(plan.target_revision)
         root = _trusted_directory(Path(plan.version_root))
@@ -3331,6 +3387,11 @@ class RuntimeApplication:
         }:
             return ActionOutcome("UNKNOWN", "EFFECT_REVISION_CONFLICT")
         owner_dir = self.registry_root / "owner"
+        if self._shared_completion(plan):
+            expected = canonical_bytes(self._completion_owner_payload(plan, root, env_raw, capability == 'true'))
+            partial = self._verify_partial_owner(plan, expected)
+            if partial.status != 'PASS':
+                return partial
         owner_dir.mkdir(mode=0o700, exist_ok=True)
         _trusted_directory(owner_dir)
         payload = self._completion_owner_payload(plan, root, env_raw, capability == 'true')
@@ -3415,19 +3476,7 @@ class RuntimeApplication:
         else:
             atomic_write(receipt_path, receipt_raw, mode=0o600, replace=False)
         if plan.kind == 'config':
-            origin_path = self._config_origin_path(revision)
-            origin_path.parent.mkdir(mode=0o700, exist_ok=True)
-            _trusted_directory(origin_path.parent)
-            origin = {'version': 1, 'environment': self.environment, 'revision': revision.revision,
-                'revision_fingerprint': revision.fingerprint, 'source_commit': plan.source_commit,
-                'version_root': plan.version_root, 'project': plan.project, 'operation_id': plan.operation_id,
-                'plan_sha256': sha256(canonical_bytes(plan.as_dict())), 'effects_sha256': sha256(receipt_raw)}
-            raw = canonical_bytes(origin)
-            if origin_path.exists():
-                if read_ordinary(_trusted_file(origin_path), private=True) != raw:
-                    return ActionOutcome('UNKNOWN', 'CONFIG_ORIGIN_CONFLICT')
-            else:
-                atomic_write(origin_path, raw, mode=0o600, replace=False)
+            self._publish_config_origin(plan, revision, receipt_raw)
         return ActionOutcome(
             "PASS", "EFFECTS_CONFIRMED", fields={"effect_completed": True}
         )
@@ -3438,12 +3487,23 @@ class RuntimeApplication:
         return {key: getattr(item, key) for key in
                 ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns')}
 
-    def _verify_completion(self, plan: OperationPlan) -> ActionOutcome:
+    def _verify_completion(self, plan: OperationPlan, *, allow_missing_origin=False) -> ActionOutcome:
         try:
             from .c2_producer import verify_api_projection
             verify_api_projection(Path(plan.version_root),plan.project,
                                   self.store.read_revision(plan.target_revision).values,plan.source_commit)
-            ordinary = self._ordinary_deploy_completion(plan)
+            ordinary = self._shared_completion(plan)
+            if ordinary:
+                progress = self.engine.completion_selection_evidence(plan)
+                if progress.status != 'PASS':
+                    return progress
+                if not self.engine.service_receipt_evidence(plan.operation_id):
+                    return ActionOutcome('UNKNOWN', 'SERVICE_CALLER_UNCONFIRMED')
+                from .c2_config import validate_proof
+                revision = self.store.read_revision(plan.target_revision)
+                validate_proof(revision.values, environment=self.environment, version_root=Path(plan.version_root),
+                    source_commit=plan.source_commit, pve_host_mapping=revision.pve_host_mapping,
+                    live=True, runtime_root=Path(plan.version_root))
             receipt_path = self.registry_root / 'journal' / plan.operation_id / 'effects.json'
             if ordinary:
                 receipt_raw = read_ordinary(_trusted_file(receipt_path), expected_uid=0, private=True)
@@ -3465,7 +3525,9 @@ class RuntimeApplication:
                         or identities[key] != receipt.get(key + '_identity')):
                     return ActionOutcome('UNKNOWN', 'EFFECT_EXTERNAL_DRIFT')
             self._validate_target_layout(self.store.read_revision(plan.target_revision), root)
-            if receipt.get('control_observation') is not None or ordinary:
+            requires_control = plan.kind == 'deploy' or 'pve' in plan.need_drain
+            observation = None
+            if receipt.get('control_observation') is not None or ordinary and requires_control:
                 observed = self.engine.effect_adapter(plan).observe()
                 observation = dict(observed.__dict__)
                 if observation != receipt.get('control_observation'):
@@ -3476,18 +3538,32 @@ class RuntimeApplication:
                             or observed.db_enabled and observed.worker_state not in {'RUNNING', 'ENABLED'}
                             or not observed.db_enabled and observed.worker_state not in {'STOPPED', 'NONE'}):
                         return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
-                    expected_receipt = {
-                        'operation_id': plan.operation_id, 'source_commit': plan.source_commit,
-                        'target_revision': plan.target_revision, 'version_root': str(root),
-                        'env_sha256': sha256(files['env']), 'compose_sha256': sha256(files['compose']),
-                        'status': 'EFFECTS_CONFIRMED', 'env_identity': identities['env'],
-                        'compose_identity': identities['compose'], 'control_observation': observation,
-                    }
-                    if receipt_raw != canonical_bytes(expected_receipt):
-                        return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_MISMATCH')
-                    owner = self._verify_ordinary_completion_owner(plan, root, files['env'], observed.env_enabled)
-                    if owner.status != 'PASS':
-                        return owner
+            if ordinary:
+                if not requires_control:
+                    observation = None
+                expected_receipt = {'operation_id': plan.operation_id, 'source_commit': plan.source_commit,
+                    'target_revision': plan.target_revision, 'version_root': str(root),
+                    'env_sha256': sha256(files['env']), 'compose_sha256': sha256(files['compose']),
+                    'status': 'EFFECTS_CONFIRMED', 'env_identity': identities['env'],
+                    'compose_identity': identities['compose'], 'control_observation': observation}
+                if receipt_raw != canonical_bytes(expected_receipt):
+                    return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_MISMATCH')
+                capability = parse_env(files['env'].decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY)
+                if requires_control and observed.env_enabled is not (capability == 'true'):
+                    return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
+                owner = self._verify_ordinary_completion_owner(plan, root, files['env'], capability == 'true')
+                if owner.status != 'PASS':
+                    return owner
+                if plan.kind == 'config':
+                    revision = self.store.read_revision(plan.target_revision)
+                    origin_path = self._config_origin_path(revision)
+                    if os.path.lexists(origin_path):
+                        if read_ordinary(_trusted_file(origin_path), private=True) != self._config_origin_bytes(plan, revision, receipt_raw):
+                            return ActionOutcome('UNKNOWN', 'CONFIG_ORIGIN_CONFLICT')
+                    else:
+                        context = self.engine._read_journal(self.engine._journal_path(plan.operation_id))
+                        if not allow_missing_origin or context.get('effect_completed') is not False:
+                            return ActionOutcome('UNKNOWN', 'CONFIG_ORIGIN_MISSING')
             if plan.kind == 'config' and (plan.metadata.get('target_pve_host_mapping') is not None
                     or plan.metadata.get('base_pve_host_mapping') is not None):
                 revision = self.store.read_revision(plan.target_revision)

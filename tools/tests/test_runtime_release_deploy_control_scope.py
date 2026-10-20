@@ -76,7 +76,9 @@ class DeployControlScopeTests(unittest.TestCase):
 
         def up(*args, **kwargs):
             self.actions.append("up")
-            self.world.update(root=self.target, source="b" * 40, worker=True)
+            self.world.update(
+                root=self.target, source="b" * 40, worker="proxmox-refresh-worker" in args[0]
+            )
             return original_up(*args, **kwargs)
 
         self.fake_old.disable, self.fake_old.up = disable, up
@@ -107,6 +109,8 @@ class DeployControlScopeTests(unittest.TestCase):
         self.app.store._write_immutable_revision(self.revisions["r2"])
         self.app.store.write_active_selection(
             {
+                "environment_ref": "synthetic",
+                "project": "synthetic",
                 "source_commit": "a" * 40,
                 "version_root": str(self.old),
                 "config_revision_at_selection": "r1",

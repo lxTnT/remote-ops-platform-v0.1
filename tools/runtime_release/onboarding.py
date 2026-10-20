@@ -1135,7 +1135,9 @@ class RuntimeApplicationConfigWorkflow:
             if (
                 journal.get("operation_id") != formal
                 or journal.get("kind") != "config"
-                or journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}
+                or (journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}
+                    and not (journal.get('status') == 'IN_PROGRESS'
+                        and self.application.engine.metadata_resume_candidate(journal)))
                 or not isinstance(plan, Mapping)
             ):
                 return False
@@ -1353,7 +1355,9 @@ class RuntimeApplicationConfigWorkflow:
             journal = application.engine._read_journal(path)
             if journal.get("operation_id") != operation_id or journal.get("kind") != "config":
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
-            if journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}:
+            if (journal.get("status") not in {"UNKNOWN", "FINALIZATION_PENDING", "COMMITTED", "COMPLETE"}
+                    and not (journal.get('status') == 'IN_PROGRESS'
+                        and application.engine.metadata_resume_candidate(journal))):
                 return {"status": "NEEDS_ATTENTION", "reason_code": "CONFIRMATION_REQUIRED"}
             required = ("caller_ended", "roles_verified", "current_verified", "effects_verified")
             if effect_proof is not None and any(effect_proof.get(key) is not True for key in required):

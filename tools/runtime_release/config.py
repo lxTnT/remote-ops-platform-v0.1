@@ -25,6 +25,7 @@ from .core import (
     ReleaseError,
     atomic_write,
     canonical_bytes,
+    file_identity,
     read_ordinary,
     sha256,
 )
@@ -3876,6 +3877,24 @@ class CurrentConfigStore:
         self.root.mkdir(parents=True, exist_ok=True)
         payload = canonical_bytes(dict(value))
         self._writer(self.active_selection_path, payload, mode=0o600)
+
+    def active_selection_proof(self) -> dict[str, Any]:
+        path = self.active_selection_path
+        if not os.path.lexists(path):
+            return {'raw_hex': None, 'sha256': None, 'identity': None}
+        identity = file_identity(path.lstat())
+        raw = self._reader(path, expected_uid=self.expected_uid, private=True,
+                           expected_identity=identity)
+        if not isinstance(json.loads(raw), dict):
+            raise _error('ACTIVE_SELECTION_INVALID')
+        return {'raw_hex': raw.hex(), 'sha256': sha256(raw), 'identity': identity}
+
+    def compare_and_write_active_selection(self, value, expected) -> None:
+        if self.active_selection_proof() != expected:
+            raise _error('ACTIVE_SELECTION_CHANGED')
+        raw = bytes.fromhex(expected['raw_hex']) if expected['raw_hex'] is not None else None
+        self._writer(self.active_selection_path, canonical_bytes(dict(value)), mode=0o600,
+                     expected=raw, replace=raw is not None)
 
     def bootstrap(self, revision: ConfigRevision) -> CurrentConfigState:
         if revision.environment != self.environment:
