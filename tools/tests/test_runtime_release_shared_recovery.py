@@ -1,15 +1,18 @@
 """Shared publication seams, real Linux processes; only external IO is synthetic."""
 
 import json
+import io
 import os
 import subprocess
 import sys
 import unittest
+import tempfile
 import pytest
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 
 sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
 import test_runtime_release_deploy_control_scope as owner_fixture  # noqa: E402
@@ -783,6 +786,190 @@ def test_shared_workflow_apply_three_phase_bridge(bridge_package):
         check_workflow_bridge(bridge_package)
     origins = list((bridge_package.registry / "synthetic/config-origins").glob("onboarding-*.json"))
     assert len(origins) == 3
+
+
+class TerminalIdentityTests(unittest.TestCase):
+    def test_public_app_and_cli_bind_terminal_header_before_historical_return(self):
+        from runtime_release.cli import main
+
+        for kind, status in [("deploy", "COMPLETE"), ("config", "COMMITTED")]:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                registry = root / "registry"
+                registry.mkdir(mode=0o700)
+                scope = registry / "synthetic"
+                scope.mkdir(mode=0o700)
+                version = root / "old-version"
+                version.mkdir(mode=0o700)
+                (version / "VERSION.json").write_text("{}")
+                (version / "SOURCE-COMMIT.txt").write_text("a" * 40)
+                (version / ".env").write_text(
+                    "COMPOSE_PROJECT_NAME=synthetic\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n"
+                )
+                requested = "11111111-1111-4111-8111-111111111111"
+                foreign = "22222222-2222-4222-8222-222222222222"
+                pending = "33333333-3333-4333-8333-333333333333"
+                journal = scope / "journal"
+                journal.mkdir(mode=0o700)
+                plan = OperationPlan(
+                    requested,
+                    kind,
+                    "synthetic",
+                    "synthetic",
+                    "r1",
+                    version_root=str(version),
+                    source_commit="a" * 40,
+                )
+                history = {
+                    "version": 1,
+                    "operation_id": requested,
+                    "kind": kind,
+                    "environment": "synthetic",
+                    "status": status,
+                    "phase": status,
+                    "plan": plan.as_dict(),
+                    "target_revision": "r1",
+                }
+                path = journal / (requested + ".json")
+                path.write_bytes(canonical_bytes(history))
+                path.chmod(0o600)
+                # This is persisted synthetic input, not a new live deployment.
+                # A later config/selection and another pending op must not make
+                # matching history consult live ownership or pending guards.
+                later = root / "later-version"
+                later.mkdir(mode=0o700)
+                later_values = config.parse_env(owner_fixture.actual_env_text(control="false"))
+                later_values["COMPOSE_PROJECT_NAME"] = "synthetic"
+                later_env = "".join(f"{key}={later_values[key]}\n" for key in sorted(later_values))
+                (later / ".env").write_text(later_env)
+                (later / ".env").chmod(0o600)
+                later_revision = config.ConfigRevision.from_draft(
+                    "later",
+                    config.import_actual(
+                        later_env,
+                        environment="synthetic",
+                        source=config.SourceIdentity(str(later), "b" * 40, "c" * 64),
+                        role_values=owner_fixture.role_snapshots(actual=True),
+                    ),
+                )
+                (scope / "revisions").mkdir(mode=0o700)
+                (scope / "revisions/later.json").write_bytes(
+                    canonical_bytes(later_revision.to_mapping())
+                )
+                (scope / "current-config.json").write_bytes(
+                    canonical_bytes(
+                        {
+                            "schema_version": config.CONFIG_SCHEMA_VERSION,
+                            "environment": "synthetic",
+                            "revision": "later",
+                            "config_digest": later_revision.config_digest,
+                        }
+                    )
+                )
+                (scope / "active-deployment.json").write_bytes(
+                    canonical_bytes(
+                        {
+                            "environment_ref": "synthetic",
+                            "project": "synthetic",
+                            "version_root": str(root / "later-version"),
+                            "source_commit": "b" * 40,
+                            "config_revision_at_selection": "later",
+                            "operation_id": foreign,
+                        }
+                    )
+                )
+                (journal / (pending + ".json")).write_bytes(
+                    canonical_bytes(
+                        {
+                            "operation_id": pending,
+                            "kind": "config",
+                            "status": "UNKNOWN",
+                            "phase": "UNKNOWN",
+                        }
+                    )
+                )
+                owner = scope / "owner"
+                owner.mkdir(mode=0o700)
+                (owner / "current.json").write_bytes(
+                    canonical_bytes({"synthetic_untrusted_live_owner": True})
+                )
+                for p in scope.rglob("*.json"):
+                    p.chmod(0o600)
+                adapters = []
+
+                def factory(**kwargs):
+                    adapter = FakeActionAdapter()
+                    adapters.append(adapter)
+                    app = RuntimeApplication(
+                        **kwargs,
+                        adapter=adapter,
+                        material_verifier=lambda root, **kw: SimpleNamespace(
+                            layout=SimpleNamespace(root=root, source_commit="a" * 40),
+                            version_record={},
+                        ),
+                    )
+                    app.engine.high_lock_path = root / "high.lock"
+                    app.engine.control_lock_path = root / "control.lock"
+                    return app
+
+                def state():
+                    return {
+                        str(p.relative_to(scope)): p.read_bytes()
+                        for p in scope.rglob("*")
+                        if p.is_file()
+                    }
+
+                argv = [
+                    "--registry-root",
+                    str(registry),
+                    "--environment",
+                    "synthetic",
+                    "--version-directory",
+                    str(version),
+                    "deploy",
+                    "resume",
+                    "--operation-id",
+                    requested,
+                ]
+                before = state()
+                app = factory(registry_root=registry, environment="synthetic", version_root=version)
+                actual = app.resume(requested)
+                self.assertEqual((actual["operation_id"], actual["status"]), (requested, status))
+                self.assertEqual(actual["actual"], {})
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(
+                    main(argv, application_factory=factory, stdout=out, stderr=err),
+                    0,
+                    err.getvalue(),
+                )
+                self.assertEqual(json.loads(out.getvalue())["operation_id"], requested)
+                self.assertEqual(state(), before)
+                mismatched = {**history, "operation_id": foreign}
+                path.write_bytes(canonical_bytes(mismatched))
+                before = state()
+                app = factory(registry_root=registry, environment="synthetic", version_root=version)
+                with self.assertRaisesRegex(ReleaseError, "OPERATION_ID_MISMATCH"):
+                    app.resume(requested)
+                out, err = io.StringIO(), io.StringIO()
+                code = main(argv, application_factory=factory, stdout=out, stderr=err)
+                self.assertNotEqual(code, 0)
+                self.assertIn("OPERATION_ID_MISMATCH", out.getvalue() + err.getvalue())
+                self.assertEqual(state(), before)
+                self.assertTrue(all(not a.calls for a in adapters))
+                print(
+                    json.dumps(
+                        {
+                            "terminal_kind": kind,
+                            "terminal_status": status,
+                            "matching_app_cli": "HISTORICAL_ORIGINAL_ID",
+                            "wrong_header_app": "OPERATION_ID_MISMATCH",
+                            "wrong_header_cli_exit": code,
+                            "adapter_calls": 0,
+                            "metadata_writes": 0,
+                            "directory_fsync_shim": False,
+                        }
+                    )
+                )
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--child":

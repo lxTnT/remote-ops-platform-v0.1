@@ -2001,6 +2001,8 @@ class OperationEngine:
         with self._operation_lock() as high:
             high.assert_valid()
             context = self._read_journal(self._journal_path(operation_id))
+            if context.get('operation_id') != operation_id:
+                _raise('OPERATION_ID_MISMATCH')
             if context.get('kind') in {'config', 'deploy'} and context.get('status') in {'COMPLETE', 'COMMITTED'}:
                 return self._result(context)
             self._assert_no_pending(exclude=operation_id)
