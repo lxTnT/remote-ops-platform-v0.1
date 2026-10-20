@@ -1,5 +1,14 @@
 # 项目待办
 
+## 2026-10-21 FE-013D公司开发验收收口
+
+| 任务 | 当前状态 | 下一步 |
+| --- | --- | --- |
+| FE-013D管理员资源接入向导 | COMPANY_DEVELOPMENT_ACCEPTED_WITH_TEST_CERT_EXCEPTION：登记/WAIT/Windows-NLA/正常收尾通过 | [固定接收](../reports/FE-013D-rc3公司开发验收接收-20261021.md)归档，保测试证书例外和正式发布边界 |
+| FE-013D-CONTROL-INTEGRATION | Control3fd已独立审查并实际完成原操作confirm，尚未合main | 下一正常源码批次优先整合标准CLI接线，不改变本次Business5a9或为凭证重构建 |
+
+以下日期表为当时状态。
+
 ## 2026-10-20 当前：一次rc.3候选与原目标续验
 
 | 任务 | 状态 | 接续 |

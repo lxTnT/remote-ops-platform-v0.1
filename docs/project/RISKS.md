@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-21 FE-013D公司使用链通过与保留边界
+
+Business5a9/rc.3部署及共享恢复、网页登记、真实WAIT和Windows/NLA/正常回收已现场闭合；原认证阻塞解除，原首失败/confirm漂移/UNKNOWN保留，不倒签旧Windows子因。原64/65及新29封存已由PM核同，见[最终接收](../reports/FE-013D-rc3公司开发验收接收-20261021.md)。
+
+R-045/统一公司测试证书身份风险继续开放，NLA保持。独立Control3fd尚未合main，下一正常源码批次优先整合；正式发布、医院、干净安装、T2/C3和旧暂停范围不外推。以下为历史。
+
 ## 2026-10-20 共享恢复源码关闭与现场余项
 
 向导options上限、普通目标观察、共享owner/effects/config-origin、foreign active覆盖、metadata崩溃接续及历史ID守卫均已在累计d7b适用源码/隔离证据上独立关闭，首失败/旧FAIL保留。新增私有快照在实际应用/CLI status有限投影中未泄露。剩余风险为新候选物料/正常升级实际消费者和VM111网页/WAIT/Windows-NLA现场验证，不把合成Docker/控制IO或本机界面当公司通过。
