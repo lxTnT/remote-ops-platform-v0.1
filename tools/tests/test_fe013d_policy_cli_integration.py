@@ -18,7 +18,7 @@ ROOT = Path(__file__).parents[2]
 BACKEND = ROOT / "backend"
 sys.path.insert(0, str(TOOLS))
 
-from runtime_release.config import parse_env  # noqa: E402
+from runtime_release.config import CONTROLLED_CAPABILITY_KEY, parse_env  # noqa: E402
 from runtime_release.onboarding import (  # noqa: E402
     ExecutionContext,
     FixedDomainCli,
@@ -313,9 +313,14 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     )
     old_values = json.loads(Path(old_produced["output_path"]).read_text())
     source_raw = old_values["APP_REGISTRATION_SOURCE_JSON"]
+    marker = json.loads(source_raw)["source_version_marker"]
+    actual_control = parse_env(
+        (package.root / ".env").read_text(), schema=None, allow_unknown=True
+    )[CONTROLLED_CAPABILITY_KEY]
     values = dict(base.values)
     values.update(old_values)
     values[POLICY_KEY] = "true"
+    values[CONTROLLED_CAPABILITY_KEY] = actual_control
     api = base.role_values["api"]
     api_env = dict(api.environment)
     api_env.update(
@@ -566,6 +571,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     assert inspect["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
     revoked_values = dict(application.store.read_revision(application.store.current().revision).values)
     revoked_values[POLICY_KEY] = "false"
+    revoked_values[CONTROLLED_CAPABILITY_KEY] = actual_control
     revoked_base = application.store.read_revision(application.store.current().revision)
     revoked_api = revoked_base.role_values["api"]
     revoked_roles = dict(revoked_base.role_values)
