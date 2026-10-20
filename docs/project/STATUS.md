@@ -1,5 +1,9 @@
 # 项目状态
 
+## 2026-10-20 当前：统一测试证书策略源码已接受
+
+4c71340累计策略增量已独立Spec/Standards PASS、两P1 CLOSED，当前SOURCE_ACCEPTED / COMPANY_POLICY_PENDING，接续[v0.13.0-rc.2](../releases/v0.13.0-rc.2.md)主线/公司同步、一次完整native及正常部署/typed启用。用户已批准全部公司测试Windows RDP、现有/后续、POOL/DEDICATED及既有管理员账号，NLA保持，不逐VM请批。实际仍792/rc.1/head26，9条现有RDP均NLA+ignore-cert；新向导统一策略、新目标/Windows尚未现场通过。见[源码接收](../reports/FE-013D-统一证书策略源码接收-20261020.md)，以下为历史。
+
 ## 2026-10-19 当前：FE-013D部署、启用和入口已接受
 
 COMPANY_DEPLOYMENT_ENTRY_ACCEPTED / TARGET_PENDING。实际[v0.13.0-rc.1](../releases/v0.13.0-rc.1.md)/SOURCE792，物料/配置/部署/受限服务启用/真实ADMIN入口五层由独立fc4c70df接受，必须修正0；Backend26/Gateway0003、12running、原ON与原8自然SUCCESS恢复，原九/catalog/D1/精确例外和四DATA保持。新target登记及Windows/NLA仍PENDING，operations0/fence IDLE0，未发新目标认证。默认STRICT，新的测试证书草案未批准。见[本次接收](../reports/FE-013D-公司部署与入口接收-20261019.md)与[矩阵](../reports/FE-013D-验收矩阵-20261019.md)；以下为历史时点。

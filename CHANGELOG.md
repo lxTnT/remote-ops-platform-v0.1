@@ -1,5 +1,11 @@
 # 产品变更日志
 
+## v0.13.0-rc.2（源码接受，2026-10-20）
+
+- 公司测试站点可统一授权全部Windows RDP目标，保留NLA；新向导自动继承，无逐VM批准步骤。
+- 新5字段接受证明冻结政策，新配置作用在原锁内核当前授权；旧任务保持原策略，正常marker变化/缓存恢复与撤销后原安全确认闭合。
+- 4c71340独立Spec/Standards PASS；无新schema，实际构建/部署/启用仍待，见[版本说明](docs/releases/v0.13.0-rc.2.md)。旧9连接已NLA+ignore-cert，未因批准扩大改写。
+
 ## v0.13.0-rc.1（公司部署与入口接受，2026-10-19）
 
 管理员接入向导已部署并启用，正常ADMIN可打开页面并取得CREATE/CREDENTIAL_UPDATE能力；Backend升级26，原ON、原8自然刷新和九登记/四DATA保持。独立接受物料/配置/部署/启用/入口五层。完整新目标登记及Windows/RDP/NLA仍PENDING，STRICT和原精确例外保持；见[本次接收](docs/reports/FE-013D-公司部署与入口接收-20261019.md)。实际SOURCE792保持，无新构建/rc/正式Release。以下源码接收条目为历史。

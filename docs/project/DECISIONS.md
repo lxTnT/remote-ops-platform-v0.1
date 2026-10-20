@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-20 COMPANY-TEST-RDP-EXCEPTION-20261020及源码接收
+
+用户明确扩大原批准至当前公司开发测试部署全部Windows RDP目标，现有/后续、DEDICATED/POOL及既有管理员测试账号均覆盖，保持NLA，不逐VM续批或填理由。7024bytes/265fbbd1补充合同与8211并行，新typed站点flag默认false、此站正常启用，新COMPANY_TEST_VM_EXCEPTION不改旧enum/旧任务语义；其它部署默认严格，不从名称/DB标签猜站点授权。R-045风险保留，管理员不称最小权限。
+
+累计4c71340独立dafa5cf2双轴PASS、原两P1关闭；新作用guard在原high锁内且先于child claim/作用，旧无acceptance不从DB AWAITING/新flag授新grant。原2c6 FAIL/run4未知保留，无新schema/公开HTTP/plan字段，rc.2拟同head26正常升级，实际新政策尚未启用。见[源码接收](../reports/FE-013D-统一证书策略源码接收-20261020.md)。
+
 ## 2026-10-19 FE-013D部署与入口范围接收（非执行凭证）
 
 独立fc4c70df接受实际物料/配置/部署/启用/入口五层，PM据固定51份执行及6份独立封存文件接收同范围，COMPANY_DEPLOYMENT_ENTRY_ACCEPTED / TARGET_PENDING。运行来源792/v0.13.0-rc.1、Backend26；原0d仅SOURCE25前置工具来源，不混标业务或移植特殊恢复代码。正式八load准确在目标26升级成功后、启用前，raw/先验daemon身份分别记录。原失败、首只读SQL stderr缺口及独立未亲自现场读取的边界保留，不扩成产品失败或未采事实。新目标/Windows、证书草案、正式Release未通过或扩大，STRICT/NLA及原精确例外保持。详见[接收](../reports/FE-013D-公司部署与入口接收-20261019.md)；无架构或范围变更，不反标792或重构建。
