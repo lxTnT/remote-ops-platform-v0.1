@@ -201,6 +201,33 @@ def test_actual_api_provider_root_must_match_current_revision(tmp_path: Path) ->
         )
 
 
+@pytest.mark.parametrize("state", ["ACTIVE", "STAGED"])
+@pytest.mark.parametrize("drift", ["marker", "declaration"])
+def test_policy_snapshot_compares_complete_actual_source_during_all_phases(state, drift):
+    source = {
+        "version": 1, "state": state, "source_version_marker": MARKER,
+        "declarations": [{"provider": "primary", "proxmox_node": "original-node",
+                          "proxmox_vm_id": 10, "connection_id": "old", "certificate_policy": "STRICT"}],
+    }
+    values = {
+        POLICY_KEY: "true", "APP_REGISTRATION_ENABLED": "true" if state == "ACTIVE" else "false",
+        "APP_REGISTRATION_SOURCE_JSON": json.dumps(source),
+    }
+    actual = dict(values)
+    adapter = ProductionOnboardingAdapter.__new__(ProductionOnboardingAdapter)
+    adapter._current_revision_values = lambda: values
+    adapter._actual_api_environment = lambda expected: actual
+    assert adapter._trusted_policy_snapshot()["company_test_rdp_certificate_exception_enabled"] is True
+    altered = json.loads(actual["APP_REGISTRATION_SOURCE_JSON"])
+    if drift == "marker":
+        altered["source_version_marker"] = str(uuid4())
+    else:
+        altered["declarations"][0]["proxmox_vm_id"] += 1
+    actual["APP_REGISTRATION_SOURCE_JSON"] = json.dumps(altered)
+    with pytest.raises(OnboardingSecurityError):
+        adapter._trusted_policy_snapshot()
+
+
 def test_job_accept_persists_policy_before_worker_authorize(tmp_path: Path) -> None:
     operation_id = str(uuid4())
     store = JobStore(tmp_path / "jobs", require_root=False)

@@ -1462,12 +1462,14 @@ class ProductionOnboardingAdapter:
         registration_enabled = _strict_bool(values.get("APP_REGISTRATION_ENABLED"), default=False)
         raw_source = values.get("APP_REGISTRATION_SOURCE_JSON")
         marker: str | None = None
-        if registration_enabled:
+        parsed = None
+        if raw_source:
             try:
                 parsed = _C2_SOURCE.parse_source(raw_source)
             except (ValueError, TypeError):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
-            if parsed.state != "ACTIVE":
+        if registration_enabled:
+            if parsed is None or parsed.state != "ACTIVE":
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
             if any(
                 item.get("certificate_policy") == "COMPANY_TEST_VM_EXCEPTION"
@@ -1491,16 +1493,20 @@ class ProductionOnboardingAdapter:
                 actual_parsed = _C2_SOURCE.parse_source(actual_source)
             except (ValueError, TypeError):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
-            if actual_parsed.state != "ACTIVE" or actual_parsed.marker != marker:
+            if actual_parsed.state != "ACTIVE" or actual_parsed.mapping() != parsed.mapping():
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
-        elif actual_registration_enabled is not None:
-            if _strict_bool(actual_registration_enabled):
+        else:
+            if actual_registration_enabled is not None and _strict_bool(actual_registration_enabled):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
             if actual_source:
                 try:
-                    _C2_SOURCE.parse_source(actual_source)
+                    actual_parsed = _C2_SOURCE.parse_source(actual_source)
                 except (ValueError, TypeError):
                     raise OnboardingSecurityError("HOST_SOURCE_MISMATCH") from None
+                if parsed is not None and actual_parsed.mapping() != parsed.mapping():
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+            elif parsed is not None:
+                raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
         return {
             "certificate_policy": "COMPANY_TEST_VM_EXCEPTION" if enabled else "STRICT",
             "certificate_exception_approval": (

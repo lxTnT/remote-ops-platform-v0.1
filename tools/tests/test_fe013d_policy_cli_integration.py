@@ -18,7 +18,7 @@ ROOT = Path(__file__).parents[2]
 BACKEND = ROOT / "backend"
 sys.path.insert(0, str(TOOLS))
 
-from runtime_release.config import ConfigRevision, parse_env  # noqa: E402
+from runtime_release.config import CONTROLLED_CAPABILITY_KEY, ConfigRevision, parse_env  # noqa: E402
 from runtime_release.onboarding import (  # noqa: E402
     ExecutionContext,
     FixedDomainCli,
@@ -298,6 +298,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
 
     package = policy_package
     base = package.revision
+    original_controlled_value = parse_env((package.root / ".env").read_text(), schema=None, allow_unknown=True)[CONTROLLED_CAPABILITY_KEY]
     values = dict(base.values)
     values.update(
         {
@@ -330,7 +331,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     )
     package.store.bootstrap(revision)
     package.revision = revision
-    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted(values.items())))
+    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted({**values, CONTROLLED_CAPABILITY_KEY: original_controlled_value}.items())))
 
     application = RuntimeApplication(
         package.registry,
@@ -463,7 +464,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
         capability_rules=application.store.read_revision(application.store.current().revision).capability_rules,
     )
     application.store.bootstrap(revoked)
-    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted(revoked.values.items())))
+    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted({**revoked.values, CONTROLLED_CAPABILITY_KEY: original_controlled_value}.items())))
     inspect_after_revoke = cli.invoke("inspect", operation_id, {})
     assert inspect_after_revoke["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
     with pytest.raises(OnboardingEffectUnknown):
