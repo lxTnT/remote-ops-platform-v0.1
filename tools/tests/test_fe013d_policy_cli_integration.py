@@ -127,6 +127,7 @@ class _PolicyReader:
             for key in (
                 "APP_REGISTRATION_SOURCE_JSON",
                 "APP_REGISTRATION_ENABLED",
+                "APP_PROXMOX_API_BASE_URL",
                 POLICY_KEY,
             ):
                 if key in values:
@@ -217,12 +218,17 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     old_decl = _decl("bound", "bound-node", 900, "STRICT")
     source_raw = _source(marker, [old_decl])
     monkeypatch.setattr("app.cli._session_local", lambda: session_factory)
+    from app.registration_source import selection_marker
+
+    observations = [
+        SimpleNamespace(node="synthetic-node", vm_id=value,
+                        name=f"Synthetic Windows fixture {value}",
+                        status=SimpleNamespace(value="STOPPED"))
+        for value in (901, 902)
+    ]
     monkeypatch.setattr(
-        "app.cli._fresh_onboarding_pve_proof",
-        lambda session, operation_id, result: {
-            "pve_selection_marker": "a" * 64,
-            "vm_name": "synthetic-vm",
-        },
+        "app.proxmox.provider.HttpProxmoxProvider",
+        lambda settings: SimpleNamespace(discover_vms=lambda: observations),
     )
 
     def dynamic_settings():
@@ -270,7 +276,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
             mode="CREATE",
             proxmox_node="synthetic-node",
             proxmox_vm_id=901,
-            pve_selection_marker="a" * 64,
+            pve_selection_marker=selection_marker("synthetic-node", 901, observations[0].name, "STOPPED"),
             pool_id=pool.id,
             dedicated_environment_id=None,
             compatibility_key="rdp-default",
@@ -286,7 +292,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
             mode="CREATE",
             proxmox_node="synthetic-node",
             proxmox_vm_id=902,
-            pve_selection_marker="a" * 64,
+            pve_selection_marker=selection_marker("synthetic-node", 902, observations[1].name, "STOPPED"),
             pool_id=pool.id,
             dedicated_environment_id=None,
             compatibility_key="rdp-default",
@@ -407,7 +413,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     credentials = {
         "hostname": "synthetic.invalid",
         "port": 3389,
-        "username": "synthetic-user",
+        "username": "Administrator",
         "password": "synthetic-password",
         "domain": None,
     }

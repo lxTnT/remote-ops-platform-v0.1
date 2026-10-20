@@ -106,13 +106,14 @@ def test_real_compose_company_policy_api_role_projection(tmp_path: Path) -> None
         config._validate_onboarding_render(rendered.compose_json, target)
 
 
-def test_official_generator_keeps_nla_and_encodes_certificate_exception() -> None:
+@pytest.mark.parametrize("username", ["synthetic-user", "Administrator"])
+def test_official_generator_keeps_nla_and_encodes_certificate_exception(username) -> None:
     path = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts" / "p2-003e-generate-catalog.py"
     spec = importlib.util.spec_from_file_location("certificate_catalog_generator", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    record = module.CatalogRecord("cid", "synthetic.invalid", "3389", "user", "password", None, True)
+    record = module.CatalogRecord("cid", "synthetic.invalid", "3389", username, "password", None, True)
     rows = module._record_rows(record)
     assert "connection.cid.parameter.security=nla" in rows
     assert "connection.cid.parameter.ignore-cert=true" in rows
