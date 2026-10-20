@@ -581,7 +581,7 @@ class OperationTests(unittest.TestCase):
             self.assertIn("--no-build", argv)
             self.assertIn("--wait", argv)
             self.assertIn("--wait-timeout", argv)
-            self.assertIn("30", argv)
+            self.assertEqual(argv[argv.index("--wait-timeout") + 1], "180")
             self.assertIn("--pull", argv)
             self.assertIn("never", argv)
             self.assertNotIn("--remove-orphans", argv)
@@ -649,7 +649,7 @@ class OperationTests(unittest.TestCase):
                     expected = ["docker", "compose", "--project-name", "synthetic",
                         "--project-directory", str(root), "--env-file", str(root / ".env"),
                         "-f", str(root / "docker-compose.yml"), "up", "-d", "--wait",
-                        "--wait-timeout", "30", "--pull", "never", "--no-build", "--no-deps"]
+                        "--wait-timeout", "180", "--pull", "never", "--no-build", "--no-deps"]
                     if force:
                         expected.append("--force-recreate")
                     self.assertEqual(list(calls[-1]), expected + ["guacamole"])
@@ -776,6 +776,29 @@ class OperationTests(unittest.TestCase):
 
 
 class SubprocessAdapterTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'native process gate requires POSIX')
+    def test_compose_health_budget_leaves_real_outer_process_margin(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child = Mock(pid=123, returncode=0)
+            child.communicate.return_value = (b'', b'')
+            adapter = SubprocessActionAdapter(root=root, project='synthetic',
+                control_script=root/'unused')
+            intents = []
+            adapter.service_intent_hook = intents.append
+            with patch('runtime_release.operations.subprocess.Popen', return_value=child) as spawn, \
+                    patch('runtime_release.operations._child_starttime', return_value='1234'), \
+                    patch('runtime_release.operations._boot_id', return_value='synthetic-boot'), \
+                    patch('runtime_release.operations.os.write', return_value=8):
+                result = adapter.up(('api',), root=root, project='synthetic')
+            self.assertEqual(result.status, 'PASS')
+            argv = spawn.call_args.args[0]
+            self.assertEqual(argv[argv.index('--wait-timeout')+1], '180')
+            child.communicate.assert_called_once_with(timeout=240)
+            self.assertLess(180, child.communicate.call_args.kwargs['timeout'])
+            self.assertEqual(len(intents), 1)
+
     def test_up_uses_fixed_wait_readiness_and_unknown_on_nonzero(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -797,7 +820,7 @@ class SubprocessAdapterTests(unittest.TestCase):
             self.assertEqual(ready.status, "PASS")
             self.assertIn("--wait", adapter.last_argv)
             self.assertEqual(
-                adapter.last_argv[adapter.last_argv.index("--wait-timeout") + 1], "30"
+                adapter.last_argv[adapter.last_argv.index("--wait-timeout") + 1], "180"
             )
             failed = type(
                 "Completed", (), {"returncode": 1, "stdout": "", "stderr": "unsafe"}

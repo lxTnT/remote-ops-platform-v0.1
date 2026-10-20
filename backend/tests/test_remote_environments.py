@@ -310,6 +310,9 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
         named = client.get(
             "/api/v1/admin/remote-environment-options", params={"name": "环境", "limit": "1"}
         )
+        wizard_page = client.get(
+            "/api/v1/admin/remote-environment-options", params={"offset": "0", "limit": "50"}
+        )
 
     assert literal.status_code == 200
     assert literal.headers["cache-control"] == "no-store"
@@ -330,6 +333,11 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
     assert invalid.status_code == 422
     assert named.status_code == 200
     assert named.json()["total"] >= len(named.json()["items"])
+    assert wizard_page.status_code == 200
+    assert wizard_page.json()["limit"] == 50
+    assert {str(first_id), str(second_id)} <= {
+        item["id"] for item in wizard_page.json()["items"]
+    }
 
 
 @pytest.mark.parametrize(
@@ -337,6 +345,7 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
     [
         {"limit": "0"},
         {"limit": "51"},
+        {"limit": "100"},
         {"offset": "-1"},
         {"offset": "100001"},
         {"ids": "not-a-uuid"},

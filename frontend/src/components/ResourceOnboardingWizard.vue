@@ -549,8 +549,8 @@ async function loadFormOptions(): Promise<void> {
       listVms ? listVms(0) : Promise.reject(new Error('vm source unavailable')),
       listPools ? listPools({ enabled: true }) : Promise.resolve([]),
       listEnvironments
-        ? listEnvironments({ limit: 100 })
-        : Promise.resolve({ items: [], total: 0, offset: 0, limit: 100 }),
+        ? listEnvironments({ limit: 50 })
+        : Promise.resolve({ items: [], total: 0, offset: 0, limit: 50 }),
     ])
     if (vmPage.availability !== 'AVAILABLE') {
       throw new Error('vm source unavailable')

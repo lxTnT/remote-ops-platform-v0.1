@@ -749,8 +749,10 @@ class RuntimeApplication:
         ), project
 
     def _observe_rc5_on(self, adapter):
-        """Fresh ON facts for the one approved, already enabled child only."""
-        observed = self._observe_config_control(adapter)
+        """Observe ordinary scopes before the retained approved-child fallback."""
+        observed = self._observe_deploy_control(adapter)
+        if observed is None:
+            observed = self._observe_config_control(adapter)
         if observed is not None:
             return observed
         from .legacy import MigrationRuntime, D122_OPERATION_ID, SUPERSESSION_CONTRACT
@@ -826,6 +828,41 @@ class RuntimeApplication:
             adapter.last_observation_evidence = {'reason':getattr(exc,'code','RC5_ON_OBSERVATION_UNKNOWN')}
             return unknown
 
+    def _observe_deploy_control(self, adapter):
+        """Observe only the real target of a bound ordinary same-head deploy."""
+        plan = getattr(adapter, 'deploy_operation_plan', None)
+        if plan is None:
+            return None
+        try:
+            operation = str(uuid.UUID(plan.operation_id))
+            context = read_private_json(_trusted_file(
+                self.registry_root / 'journal' / (operation + '.json')))
+            current = self.store.current()
+            target = self.store.read_revision(plan.target_revision)
+            base = self.store.read_revision(plan.base_revision)
+            binding = {'operation_id': operation, 'version_root': plan.version_root,
+                'source_commit': plan.source_commit, 'project': plan.project}
+            if (operation != plan.operation_id or plan.kind != 'deploy'
+                    or plan.metadata.get('profile') != 'ordinary'
+                    or plan.metadata.get('schema_transition')
+                    or plan.environment != self.environment
+                    or adapter.project != plan.project or adapter.root != Path(plan.version_root)
+                    or context.get('operation_id') != operation
+                    or context.get('kind') != 'deploy' or context.get('environment') != self.environment
+                    or context.get('plan') != plan.as_dict()
+                    or context.get('observation_target') != binding
+                    or current is None or current.revision not in {plan.base_revision, plan.target_revision}
+                    or target.revision != plan.target_revision or base.revision != plan.base_revision
+                    or target.source.source_commit != plan.source_commit
+                    or Path(target.source.version_root) != adapter.root
+                    or base.source.source_commit != plan.metadata.get('previous_source_commit')
+                    or base.source.version_root != plan.metadata.get('previous_version_root')):
+                _fail('DEPLOY_CONTROL_SCOPE_INVALID')
+            return self._observe_control_plan(adapter, plan, kind='deploy')
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            adapter.last_observation_evidence = {'reason': getattr(exc, 'code', 'DEPLOY_CONTROL_SCOPE_INVALID')}
+            return ControlObservation(None, None, None, None, True)
+
     def _observe_config_control(self, adapter):
         """Observe a normal current config operation using fresh native facts."""
         plan = getattr(adapter, 'config_operation_plan', None)
@@ -845,15 +882,25 @@ class RuntimeApplication:
                 plan = OperationPlan(str(uuid.uuid4()), 'config', self.environment,
                     adapter.project, revision.revision, version_root=revision.source.version_root,
                     source_commit=revision.source.source_commit)
+        return self._observe_control_plan(adapter, plan, kind='config')
+
+    def _observe_control_plan(self, adapter, plan, *, kind):
+        """Shared native facts; deploy scope is established by its real journal."""
+        current = self.store.current()
         unknown = ControlObservation(None, None, None, None, True)
         try:
-            if (plan.kind != 'config' or plan.environment != self.environment
+            if (plan.kind != kind or plan.environment != self.environment
                     or Path(plan.version_root) != adapter.root or plan.project != adapter.project
                     or current is None or current.revision not in {plan.base_revision, plan.target_revision}):
                 _fail('CONFIG_CONTROL_SCOPE_INVALID')
             revision = self.store.read_revision(plan.target_revision)
             self._validate_target_layout(revision, adapter.root)
             raw = read_ordinary(_trusted_file(adapter.root / '.env'), private=True)
+            if kind == 'deploy' and (
+                    sha256(raw) != plan.metadata.get('target_env_sha256')
+                    or sha256(read_ordinary(_trusted_file(adapter.root / 'docker-compose.yml'), private=True))
+                    != plan.metadata.get('target_compose_sha256')):
+                _fail('DEPLOY_CONTROL_FILES_CHANGED')
             enabled = parse_env(raw.decode('utf-8')).get(CONTROLLED_CAPABILITY_KEY)
             if enabled not in {'true', 'false'}:
                 _fail('CONFIG_CONTROL_ENV_INVALID')
@@ -921,19 +968,43 @@ class RuntimeApplication:
                 '  print("\\t".join(drain_snapshot(session,worker_container_id=sys.argv[1],worker_env_state=sys.argv[2])))\n'
                 'finally:\n engine.dispose()\n'
             )
+            if kind == 'deploy':
+                code = (
+                    'import json,sys\nfrom app.cli import _control_session_factory\n'
+                    'from app.proxmox.control import status,drain_snapshot\n'
+                    'engine,sessions=_control_session_factory()\n'
+                    'try:\n'
+                    ' with sessions() as session:\n'
+                    '  control=status(session).values\n'
+                    '  drain=drain_snapshot(session,worker_container_id=sys.argv[1],worker_env_state=sys.argv[2])\n'
+                    '  print(json.dumps({"control":control,"drain":drain},sort_keys=True))\n'
+                    'finally:\n engine.dispose()\n'
+                )
             expected = (fence + '\t' + ('BLOCKED' if db_enabled else 'CONFIRMED')).encode()
             result = external.reader.run(['docker', 'exec', api['Id'],
                 '/usr/local/bin/remote-ops-runtime-env', 'python', '-c', code,
                 ids[0], 'ENABLED' if db_enabled else 'STOPPED'], timeout=30)
-            if result.strip() != expected or os.path.lexists(gate):
+            if kind == 'deploy':
+                facts = json.loads(result)
+                control = facts['control']
+                if (control.get('enabled') is not db_enabled
+                        or control.get('schema_ok') is not True or control.get('db_time_ok') is not True
+                        or any(control.get(key) is not False for key in (
+                            'time_block', 'circuit_active', 'owner_present', 'claim_active', 'pending_present'))
+                        or facts.get('drain') != [fence, 'BLOCKED' if db_enabled else 'CONFIRMED']):
+                    _fail('DEPLOY_CONTROL_BACKEND_UNKNOWN')
+            elif result.strip() != expected:
+                _fail('CONFIG_CONTROL_DRAIN_UNKNOWN')
+            if os.path.lexists(gate):
                 _fail('CONFIG_CONTROL_DRAIN_UNKNOWN')
             if read_ordinary(_trusted_file(adapter.root / '.env'), private=True) != raw:
                 _fail('CONFIG_CONTROL_ENV_CHANGED')
             adapter.last_observation_evidence = {'basis': 'STATUS_ENV_WORKER_BACKEND_DRAIN_GATE',
-                'source_commit': plan.source_commit, 'revision': plan.target_revision}
+                'source_commit': plan.source_commit, 'revision': plan.target_revision,
+                'kind': kind, 'operation_id': plan.operation_id}
             return ControlObservation(enabled == 'true', db_enabled, worker_state, db_enabled, False)
-        except (OSError, ReleaseError, KeyError, ValueError, TypeError):
-            adapter.last_observation_evidence = {'reason': 'CONFIG_CONTROL_OBSERVATION_UNKNOWN'}
+        except (OSError, ReleaseError, KeyError, ValueError, TypeError) as exc:
+            adapter.last_observation_evidence = {'reason': getattr(exc, 'code', kind.upper() + '_CONTROL_OBSERVATION_UNKNOWN')}
             return unknown
 
     def _config_origin_path(self, revision):
@@ -1160,12 +1231,16 @@ class RuntimeApplication:
         binding = getattr(self, '_native_controller_binding', None)
         if binding is not None:
             adapter.native_controller_binding = binding
+        adapter.config_operation_plan = None
+        adapter.deploy_operation_plan = None
         if plan.kind == 'config':
             adapter.config_operation_plan = plan
         elif plan.metadata.get('schema_transition'):
             # During the transition current still points at the source while
             # native facts must already be observed through the target adapter.
             adapter.config_operation_plan = replace(plan,kind='config')
+        elif plan.kind == 'deploy' and plan.metadata.get('profile') == 'ordinary' and plan.base_revision:
+            adapter.deploy_operation_plan = plan
         if self.owner_controller is not None:
             self.owner_controller.adapter = adapter
         return adapter

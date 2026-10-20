@@ -170,7 +170,7 @@ DEPLOYMENT_PHASES = (
 )
 _READ_ONLY = {"status", "logs", "plan"}
 _DRAIN_POLICIES = {"pve"}
-_COMPOSE_WAIT_TIMEOUT_SECONDS = "30"
+_COMPOSE_WAIT_TIMEOUT_SECONDS = "180"
 
 
 def _raise(code: str) -> None:
