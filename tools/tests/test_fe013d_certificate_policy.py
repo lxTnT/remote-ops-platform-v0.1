@@ -73,6 +73,39 @@ def test_typed_certificate_policy_is_rendered_for_api_only() -> None:
         )
 
 
+@pytest.mark.skipif(not os.environ.get("REMOTEOPS_TEST_COMPOSE"), reason="requires cached real Compose renderer")
+def test_real_compose_company_policy_api_role_projection(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from test_fe013d_onboarding_config import ONBOARDING_ENV
+    from test_runtime_release_config import Resolver, SOURCE, actual_env_text
+
+    renderer = config.SubprocessComposeRenderer(os.environ["REMOTEOPS_TEST_COMPOSE"])
+    template = (Path(__file__).parents[2] / "deploy/p2-003/docker-compose.yml").read_text()
+    values = config.parse_env(actual_env_text())
+    source = replace(SOURCE, version_root=str(tmp_path))
+    actual = renderer.render_json(template, values, project_directory=str(tmp_path))
+    roles = config.synthetic_role_snapshots_from_compose(actual, values)
+    base = config.import_actual(actual_env_text(), environment="synthetic", source=source, role_values=roles)
+    for enabled in ("true", "false"):
+        target = {**base.values, **ONBOARDING_ENV, POLICY_KEY: enabled}
+        expected = config.render_role_expectations(
+            roles, base_values=base.values, target_values=target,
+            approved_fields=(*ONBOARDING_ENV, POLICY_KEY),
+        )
+        rendered = config.build_compose_render(
+            template, replace(base, values=target, role_values=expected),
+            renderer=renderer, source=source, capability_resolver=Resolver(), role_values=expected,
+        )
+        assert rendered.compose_json["services"]["api"]["environment"][POLICY_KEY] == enabled
+        assert all(
+            POLICY_KEY not in (service.get("environment") or {})
+            for name, service in rendered.compose_json["services"].items() if name != "api"
+        )
+        assert rendered.role_values["api"].environment[POLICY_KEY] == enabled
+        config._validate_onboarding_render(rendered.compose_json, target)
+
+
 def test_official_generator_keeps_nla_and_encodes_certificate_exception() -> None:
     path = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts" / "p2-003e-generate-catalog.py"
     spec = importlib.util.spec_from_file_location("certificate_catalog_generator", path)
