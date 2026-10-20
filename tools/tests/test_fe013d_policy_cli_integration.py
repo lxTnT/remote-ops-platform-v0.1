@@ -18,7 +18,7 @@ ROOT = Path(__file__).parents[2]
 BACKEND = ROOT / "backend"
 sys.path.insert(0, str(TOOLS))
 
-from runtime_release.config import CONTROLLED_CAPABILITY_KEY, ConfigRevision, parse_env  # noqa: E402
+from runtime_release.config import parse_env  # noqa: E402
 from runtime_release.onboarding import (  # noqa: E402
     ExecutionContext,
     FixedDomainCli,
@@ -29,6 +29,9 @@ from runtime_release.onboarding import (  # noqa: E402
 )
 from runtime_release.application import RuntimeApplication  # noqa: E402
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
+from runtime_release.c2_config import KEYS as C2_KEYS  # noqa: E402
+from runtime_release.c2_producer import produce  # noqa: E402
+from runtime_release.core import canonical_bytes  # noqa: E402
 
 from test_c2_sources import Reader  # noqa: E402
 from test_fe013d_vertical_slice import (  # noqa: E402
@@ -268,51 +271,51 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
             status=RemoteEnvironmentStatus.ENABLED,
         )
         session.add_all([user, pool, hospital, environment])
-        session.flush()
-        operation = create_operation(
-            session,
-            actor_user_id=user.id,
-            operation_key=uuid4(),
-            mode="CREATE",
-            proxmox_node="synthetic-node",
-            proxmox_vm_id=901,
-            pve_selection_marker=selection_marker("synthetic-node", 901, observations[0].name, "STOPPED"),
-            pool_id=pool.id,
-            dedicated_environment_id=None,
-            compatibility_key="rdp-default",
-            instance_id=None,
-            retry_of=None,
-        )
         session.commit()
-        operation_id = str(operation.id)
-        operation2 = create_operation(
-            session,
-            actor_user_id=user.id,
-            operation_key=uuid4(),
-            mode="CREATE",
-            proxmox_node="synthetic-node",
-            proxmox_vm_id=902,
-            pve_selection_marker=selection_marker("synthetic-node", 902, observations[1].name, "STOPPED"),
-            pool_id=pool.id,
-            dedicated_environment_id=None,
-            compatibility_key="rdp-default",
-            instance_id=None,
-            retry_of=None,
-        )
-        session.commit()
-        operation2_id = str(operation2.id)
+        user_id, pool_id = user.id, pool.id
 
     package = policy_package
     base = package.revision
-    original_controlled_value = parse_env((package.root / ".env").read_text(), schema=None, allow_unknown=True)[CONTROLLED_CAPABILITY_KEY]
-    values = dict(base.values)
-    values.update(
-        {
-            "APP_REGISTRATION_SOURCE_JSON": source_raw,
-            "APP_REGISTRATION_ENABLED": "true",
-            POLICY_KEY: "true",
-        }
+    old_catalog = package.inputs / "catalog.properties"
+    raw_reader = Reader(old_catalog)
+    raw_reader.root = package.root
+    raw_reader.provider_values.update(
+        {key: base.values[key] for key in raw_reader.provider_values if key in base.values}
     )
+    reader = _PolicyReader(raw_reader, package.root)
+    reader.source_commit = base.source.source_commit
+    from runtime_release import c2_producer
+
+    monkeypatch.setattr(
+        c2_producer,
+        "DockerSourceReader",
+        lambda root, project, **kwargs: reader,
+    )
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir(mode=0o700)
+    old_approval = seed_dir / "approval-old.json"
+    old_approval.write_bytes(
+        canonical_bytes(
+            {"version": 1, "approval": "EXPLICIT_HOST_C2", "declarations": [old_decl]}
+        )
+    )
+    old_approval.chmod(0o600)
+    old_produced = produce(
+        reader=reader,
+        catalog_path=old_catalog,
+        declarations_path=old_approval,
+        output=seed_dir / "producer-old",
+        environment="synthetic",
+        version_root=package.root,
+        source_commit=base.source.source_commit,
+        state="ACTIVE",
+        provider_values=raw_reader.provider_values,
+    )
+    old_values = json.loads(Path(old_produced["output_path"]).read_text())
+    source_raw = old_values["APP_REGISTRATION_SOURCE_JSON"]
+    values = dict(base.values)
+    values.update(old_values)
+    values[POLICY_KEY] = "true"
     api = base.role_values["api"]
     api_env = dict(api.environment)
     api_env.update(
@@ -326,19 +329,6 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     from dataclasses import replace
 
     roles["api"] = replace(api, environment=api_env)
-    revision = ConfigRevision.from_values(
-        "policy-base",
-        base.environment,
-        base.source,
-        values,
-        parent_revision=base.revision,
-        role_values=roles,
-        capability_rules=base.capability_rules,
-    )
-    package.store.bootstrap(revision)
-    package.revision = revision
-    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted({**values, CONTROLLED_CAPABILITY_KEY: original_controlled_value}.items())))
-
     application = RuntimeApplication(
         package.registry,
         "synthetic",
@@ -347,18 +337,67 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
         adapter=FakeActionAdapter(db_enabled=True, env_enabled=True),
     )
     _ensure_owner_snapshot(application, package)
+    snapshot = tmp_path / "policy-snapshot.json"
+    snapshot.write_bytes(
+        canonical_bytes(
+            {
+                "environment": "synthetic",
+                "source": base.source.to_mapping(),
+                "values": values,
+                "role_values": {name: role.to_mapping() for name, role in roles.items()},
+            }
+        )
+    )
+    snapshot.chmod(0o600)
+    assert application.config_import(snapshot=snapshot, revision="policy-enabled")["status"] == "IMPORTED"
+    plan = application.configplan(
+        base_revision=base.revision,
+        target_revision="policy-enabled",
+        allowed_fields=(*C2_KEYS, POLICY_KEY),
+    )
+    assert application.apply(plan)["status"] == "COMMITTED"
+    package.revision = application.store.read_revision("policy-enabled")
     workflow = RuntimeApplicationConfigWorkflow(
         application=application,
         catalog_path=package.inputs / "catalog.properties",
     )
-    old_catalog = package.inputs / "catalog.properties"
-    raw_reader = Reader(old_catalog)
-    raw_reader.root = package.root
-    raw_reader.provider_values.update(
-        {key: values[key] for key in raw_reader.provider_values if key in values}
-    )
-    reader = _PolicyReader(raw_reader, package.root)
-    reader.source_commit = base.source.source_commit
+    with session_factory() as session:
+        operation = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=uuid4(),
+            mode="CREATE",
+            proxmox_node="synthetic-node",
+            proxmox_vm_id=901,
+            pve_selection_marker=selection_marker(
+                "synthetic-node", 901, observations[0].name, "STOPPED"
+            ),
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key="rdp-default",
+            instance_id=None,
+            retry_of=None,
+        )
+        session.commit()
+        operation_id = str(operation.id)
+        operation2 = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=uuid4(),
+            mode="CREATE",
+            proxmox_node="synthetic-node",
+            proxmox_vm_id=902,
+            pve_selection_marker=selection_marker(
+                "synthetic-node", 902, observations[1].name, "STOPPED"
+            ),
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key="rdp-default",
+            instance_id=None,
+            retry_of=None,
+        )
+        session.commit()
+        operation2_id = str(operation2.id)
 
     cli_actions: list[str] = []
     cli_source_markers: list[str | None] = []
@@ -426,10 +465,74 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     job, replay = store.create_or_replay(operation_id, credentials, frozen_policy=acceptance)
     assert replay is False and job["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
 
-    result = adapter.execute(
-        store.load_job(operation_id), credentials, ExecutionContext(store, operation_id)
-    )
-    assert result.status == "PASS", result
+    try:
+        result = adapter.execute(
+            store.load_job(operation_id), credentials, ExecutionContext(store, operation_id)
+        )
+    except Exception as exc:
+        failed_job = store.load_job(operation_id)
+        safe_job = {
+            key: failed_job.get(key)
+            for key in (
+                "status",
+                "stage",
+                "reason_code",
+                "host_phase",
+                "source_version_marker",
+                "current_source_version_marker",
+                "formal_operation_id",
+                "active_formal_operation_id",
+            )
+        }
+        formal = {
+            key: failed_job.get(key)
+            for key in ("formal_operation_id", "active_formal_operation_id")
+            if isinstance(failed_job.get(key), str)
+        }
+        journals = {}
+        for key, formal_id in formal.items():
+            try:
+                journal = application.engine._read_journal(
+                    application.engine._journal_path(formal_id)
+                )
+                journals[key] = {
+                    field: journal.get(field)
+                    for field in ("status", "phase", "external_effects_confirmed", "effect_completed")
+                }
+            except Exception as journal_error:  # pragma: no cover - failure diagnostics
+                journals[key] = {"read_error": type(journal_error).__name__}
+        pytest.fail(
+            "normal onboarding execute failed: "
+            + json.dumps(
+                {"error": type(exc).__name__, "job": safe_job, "formal_journals": journals},
+                sort_keys=True,
+            )
+        )
+    if result.status != "PASS":
+        failed_job = store.load_job(operation_id)
+        pytest.fail(
+            "normal onboarding returned non-PASS: "
+            + json.dumps(
+                {
+                    "result": result.__dict__,
+                    "job": {
+                        key: failed_job.get(key)
+                        for key in (
+                            "status",
+                            "stage",
+                            "reason_code",
+                            "host_phase",
+                            "source_version_marker",
+                            "current_source_version_marker",
+                            "formal_operation_id",
+                            "active_formal_operation_id",
+                        )
+                    },
+                },
+                sort_keys=True,
+                default=str,
+            )
+        )
     assert {"authorize", "begin-maintenance", "inspect", "complete", "end-maintenance"} <= set(cli_actions)
     assert len({marker for marker in cli_source_markers if marker is not None}) >= 3
     final_job = store.load_job(operation_id)
@@ -463,14 +566,32 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
     assert inspect["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
     revoked_values = dict(application.store.read_revision(application.store.current().revision).values)
     revoked_values[POLICY_KEY] = "false"
-    revoked = ConfigRevision.from_values(
-        "policy-revoked", base.environment, base.source, revoked_values,
-        parent_revision=application.store.current().revision,
-        role_values=application.store.read_revision(application.store.current().revision).role_values,
-        capability_rules=application.store.read_revision(application.store.current().revision).capability_rules,
+    revoked_base = application.store.read_revision(application.store.current().revision)
+    revoked_api = revoked_base.role_values["api"]
+    revoked_roles = dict(revoked_base.role_values)
+    revoked_roles["api"] = replace(
+        revoked_api,
+        environment={**revoked_api.environment, POLICY_KEY: "false"},
     )
-    application.store.bootstrap(revoked)
-    (package.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in sorted({**revoked.values, CONTROLLED_CAPABILITY_KEY: original_controlled_value}.items())))
+    revoked_snapshot = tmp_path / "policy-revoked-snapshot.json"
+    revoked_snapshot.write_bytes(
+        canonical_bytes(
+            {
+                "environment": "synthetic",
+                "source": revoked_base.source.to_mapping(),
+                "values": revoked_values,
+                "role_values": {name: role.to_mapping() for name, role in revoked_roles.items()},
+            }
+        )
+    )
+    revoked_snapshot.chmod(0o600)
+    assert application.config_import(snapshot=revoked_snapshot, revision="policy-revoked")["status"] == "IMPORTED"
+    revoked_plan = application.configplan(
+        base_revision=revoked_base.revision,
+        target_revision="policy-revoked",
+        allowed_fields=(POLICY_KEY,),
+    )
+    assert application.apply(revoked_plan)["status"] == "COMMITTED"
     inspect_after_revoke = cli.invoke("inspect", operation_id, {})
     assert inspect_after_revoke["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
     with pytest.raises(OnboardingEffectUnknown):
