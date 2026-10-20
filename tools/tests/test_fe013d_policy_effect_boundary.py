@@ -253,3 +253,30 @@ def test_wrong_actual_plan_is_rejected_before_any_child_effect(effect_runtime, m
     assert _effects(f) == effects
     job = f.store.load_job(f.operation_id)
     assert not f.app.engine._journal_path(job["formal_operation_id"]).exists()
+
+
+def test_unissued_child_retries_same_plan_then_clears_first_issue_hint(effect_runtime, monkeypatch):
+    f = effect_runtime
+    output = _output(f, "staged-off")
+    service = f.reader.service
+
+    def revoked_api(role):
+        row = service(role)
+        if role == "api":
+            row["Config"]["Env"] = [
+                item if not item.startswith(POLICY_KEY + "=") else POLICY_KEY + "=false"
+                for item in row["Config"]["Env"]
+            ]
+        return row
+
+    monkeypatch.setattr(f.reader, "service", revoked_api)
+    rejected = _apply(f, "staged-off", output)
+    assert rejected["effect_not_issued"] is True
+    first = f.store.load_job(f.operation_id)
+    assert first["confirm_resume_stage"] == "STAGING"
+    monkeypatch.setattr(f.reader, "service", service)
+    result = _apply(f, "staged-off", output)
+    assert result["status"] == "COMMITTED"
+    final = f.store.load_job(f.operation_id)
+    assert final["formal_operation_id"] == first["formal_operation_id"]
+    assert final["confirm_resume_stage"] is None

@@ -2002,9 +2002,20 @@ class ProductionOnboardingAdapter:
             before_effect=lambda plan: self._authorize_config_effect(context, str(job["operation_id"]), phase, plan),
         )
         context.result(stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.APPLYING_CATALOG.value, result=result if isinstance(result, Mapping) else {})
-        if isinstance(result, Mapping) and result.get("effect_not_issued") is True:
-            context.store.update_job(str(job["operation_id"]), confirm_resume_stage=OnboardingStage.STAGING.value)
+        self._remember_config_issue(context, str(job["operation_id"]), phase, result)
         return result
+
+    def _remember_config_issue(self, context: ExecutionContext, operation_id: str, phase: str, result: Any) -> None:
+        if isinstance(result, Mapping) and result.get("effect_not_issued") is True:
+            context.store.update_job(operation_id, confirm_resume_stage=OnboardingStage.STAGING.value)
+        elif isinstance(result, Mapping):
+            fresh = context.store.load_job(operation_id)
+            child = fresh.get("config_phase_bindings", {}).get(phase, {}).get("operation_id")
+            application = getattr(self.config_workflow, "application", None)
+            if isinstance(child, str) and application is not None and application.engine._journal_path(child).is_file():
+                # Once this exact child is claimed, any lost reply must use
+                # its confirm-only path, not the former unissued retry hint.
+                context.store.update_job(operation_id, confirm_resume_stage=None)
 
     @staticmethod
     def _config_failure(applied: Any, stage: str) -> AdapterResult:
@@ -2922,6 +2933,7 @@ class ProductionOnboardingAdapter:
         )
         staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=base_catalog, mode=authorized["mode"], phase="staged-off", catalog_path=base_catalog, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "staged-off", plan))
         context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=staged_applied if isinstance(staged_applied, Mapping) else {})
+        self._remember_config_issue(context, operation_id, "staged-off", staged_applied)
         if not isinstance(staged_applied, Mapping) or staged_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(staged_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(staged_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
@@ -2958,6 +2970,7 @@ class ProductionOnboardingAdapter:
         )
         shadow_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(shadow_path), candidate_catalog=candidate, mode=authorized["mode"], phase="shadow-reload", catalog_path=candidate, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "shadow-reload", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "shadow-reload", plan))
         context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=shadow_applied if isinstance(shadow_applied, Mapping) else {})
+        self._remember_config_issue(context, operation_id, "shadow-reload", shadow_applied)
         if not isinstance(shadow_applied, Mapping) or shadow_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(shadow_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(shadow_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
@@ -3001,6 +3014,7 @@ class ProductionOnboardingAdapter:
         )
         active_applied = activate(operation_id=operation_id, generation=generation, source_values=Path(active_path), candidate_catalog=candidate, mode=authorized["mode"], before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "active", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "active", plan))
         context.result(stage=OnboardingStage.ACTIVATING.value, result=active_applied if isinstance(active_applied, Mapping) else {})
+        self._remember_config_issue(context, operation_id, "active", active_applied)
         if not isinstance(active_applied, Mapping) or active_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(active_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(active_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
             return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
