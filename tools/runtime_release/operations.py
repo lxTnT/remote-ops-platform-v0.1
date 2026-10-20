@@ -1939,7 +1939,10 @@ class OperationEngine:
         _raise("OPERATION_KIND_INVALID")
         raise AssertionError
 
-    def apply(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
+    def apply(
+        self, plan: OperationPlan | Mapping[str, Any],
+        *, before_effect: Callable[[OperationPlan], None] | None = None,
+    ) -> OperationResult:
         plan = OperationPlan.from_value(plan)
         self._validate_plan(plan)
         with self._operation_lock() as high:
@@ -1948,6 +1951,10 @@ class OperationEngine:
             if path.exists() or path.is_symlink():
                 _raise('OPERATION_ALREADY_CLAIMED')
             self._assert_no_pending()
+            # First-issue guards run under the same high lock as the normal
+            # input/CAS checks. Confirmation never enters this apply path.
+            if before_effect is not None:
+                before_effect(plan)
             self.journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             context = self._initial_context(plan)
             atomic_write(path, canonical_bytes(context), mode=0o600, replace=False)

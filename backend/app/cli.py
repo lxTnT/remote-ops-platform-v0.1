@@ -37,7 +37,6 @@ from app.onboarding_contract import (
     CERTIFICATE_EXCEPTION_APPROVAL,
     MAX_REQUEST_BYTES,
     certificate_exception_approval,
-    site_certificate_policy,
 )
 from app.proxmox.control import (
     ControlError,
@@ -627,7 +626,6 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     from app.workspaces.registration import current_source
 
                     settings = get_settings()
-                    first_accept = current_status == ResourceOnboardingStatus.AWAITING_INPUT.value
                     frozen = authorization_projection(session, operation)
                     if acceptance is not None:
                         try:
@@ -755,19 +753,27 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                                 "proxmox_node": operation.proxmox_node,
                                 "proxmox_vm_id": operation.proxmox_vm_id,
                                 "connection_id": connection_id,
-                                # Only a new AWAITING_INPUT operation may
-                                # choose the current site policy. A legacy
-                                # queued job stays strict until its old root
-                                # declaration is used.
-                                "certificate_policy": (
-                                    site_certificate_policy(
-                                        settings.company_test_rdp_certificate_exception_enabled
-                                    )
-                                    if first_accept
-                                    else "STRICT"
-                                ),
+                                # Without a root acceptance proof, a CREATE
+                                # job has no durable declaration authority and
+                                # remains STRICT.
+                                "certificate_policy": "STRICT",
                             }
                             declarations.append(declaration)
+                        if (
+                            mode == ResourceOnboardingMode.CREDENTIAL_UPDATE.value
+                            and declaration["certificate_policy"]
+                            == "COMPANY_TEST_VM_EXCEPTION"
+                            and acceptance is None
+                        ):
+                            # A current COMPANY declaration cannot stand in
+                            # for the missing root acceptance proof. Preserve
+                            # the operation's fail-closed boundary rather than
+                            # upgrading an old DB AWAITING_INPUT row.
+                            raise AppError(
+                                "SOURCE_CHANGED",
+                                "Root acceptance proof is unavailable",
+                                409,
+                            )
                         policy = declaration["certificate_policy"]
                         approval = certificate_exception_approval(policy)
                         config_identity = configuration_identity(

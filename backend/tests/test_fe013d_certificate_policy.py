@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import io
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -36,6 +38,10 @@ from app.db.models import (
     Hospital,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    ResourceOnboardingMode,
+    ResourceOnboardingOperation,
+    ResourceOnboardingStage,
+    ResourceOnboardingStatus,
     User,
     UserRole,
     UserStatus,
@@ -59,6 +65,17 @@ from app.workspaces.registration import (
     admission_reason,
     current_source,
     validate_final_registration_policy,
+)
+
+TOOLS_ROOT = Path(__file__).resolve().parents[2] / "tools"
+if str(TOOLS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TOOLS_ROOT))
+
+from runtime_release.onboarding import (  # noqa: E402
+    ExecutionContext,
+    FixedDomainCli,
+    JobStore,
+    ProductionOnboardingAdapter,
 )
 
 
@@ -147,6 +164,89 @@ def _settings(*, enabled: bool, source: str | None = None) -> Settings:
         registration_enabled=source is not None,
         company_test_rdp_certificate_exception_enabled=enabled,
     )
+
+
+def _root_authorize_without_acceptance(
+    *,
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    operation_id,
+    source: RegistrationSource,
+    initial_settings: Settings | None = None,
+    settings: Settings,
+    monkeypatch,
+) -> tuple[dict[str, object], dict[str, object], JobStore]:
+    """Bridge a real legacy root JobStore job through ProductionAdapter._authorized."""
+
+    credentials = {
+        "hostname": "synthetic.invalid",
+        "port": 3389,
+        "username": "Administrator",
+        "password": "synthetic-password",
+        "domain": None,
+    }
+    if initial_settings is not None:
+        monkeypatch.setattr("app.cli.get_settings", lambda: initial_settings)
+        monkeypatch.setattr("app.workspaces.registration.get_settings", lambda: initial_settings)
+    store = JobStore(tmp_path / "jobs", require_root=False)
+    job, replay = store.create_or_replay(str(operation_id), credentials, frozen_policy=None)
+    assert replay is False
+    assert not {
+        "certificate_policy",
+        "certificate_exception_approval",
+        "company_test_rdp_certificate_exception_enabled",
+        "source_version_marker",
+        "configuration_identity",
+    } & set(job)
+
+    monkeypatch.setattr("app.cli._session_local", lambda: factory)
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.workspaces.registration.get_settings", lambda: settings)
+    with factory() as session:
+        operation = session.get(ResourceOnboardingOperation, operation_id)
+        assert operation is not None
+        pve_marker = operation.pve_selection_marker
+    monkeypatch.setattr(
+        "app.cli._fresh_onboarding_pve_proof",
+        lambda _session, _operation_id, result: {
+            **result,
+            "pve_selection_marker": pve_marker,
+        },
+    )
+
+    def runner(argv, *, input, stdout, stderr, timeout, check):
+        del stdout, stderr, timeout, check
+        action = argv[-3]
+        invoked_operation_id = argv[-1]
+        old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+        captured_out, captured_err = io.StringIO(), io.StringIO()
+        sys.stdin = io.TextIOWrapper(io.BytesIO(input))
+        sys.stdout, sys.stderr = captured_out, captured_err
+        try:
+            code = resource_onboarding_command(action, invoked_operation_id)
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+        return SimpleNamespace(
+            returncode=code,
+            stdout=captured_out.getvalue().encode(),
+            stderr=captured_err.getvalue().encode(),
+        )
+
+    workflow = SimpleNamespace(
+        current_declarations=lambda: [dict(item) for item in source.declared]
+    )
+    adapter = ProductionOnboardingAdapter(
+        runtime_root=tmp_path,
+        environment="synthetic",
+        source_commit="a" * 40,
+        catalog_path=tmp_path / "catalog.properties",
+        cli=FixedDomainCli(container_id="a" * 64, runner=runner),
+        config_workflow=workflow,
+    )
+    authorized = adapter._authorized(
+        str(operation_id), ExecutionContext(store, str(operation_id))
+    )
+    return authorized, store.load_job(str(operation_id)), store
 
 
 def test_typed_company_setting_rejects_permissive_values(monkeypatch):
@@ -579,6 +679,280 @@ def test_registered_witness_can_finish_safely_after_company_revocation(cert_db, 
         assert stored is not None
         assert stored.status.value == "COMPLETED"
         assert stored.active_reservation is None
+
+
+def test_cli_without_root_acceptance_keeps_awaiting_create_strict_after_flag_turns_on(
+    cert_db, monkeypatch, capsys
+):
+    engine, (user_id, _other_id, pool_id, _environment_id) = cert_db
+    settings = _settings(enabled=True, source=_source_raw())
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with Session(engine) as session:
+        operation = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=uuid4(),
+            mode="CREATE",
+            proxmox_node=NODE,
+            proxmox_vm_id=VM_ID + 100,
+            pve_selection_marker="f" * 64,
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+        )
+        operation_id = operation.id
+        marker = operation.pve_selection_marker
+    monkeypatch.setattr("app.cli._session_local", lambda: factory)
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.workspaces.registration.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.cli._fresh_onboarding_pve_proof",
+        lambda _session, _operation_id, result: {
+            **result,
+            "pve_selection_marker": marker,
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.TextIOWrapper(io.BytesIO(b"{}\n")),
+    )
+    assert resource_onboarding_command("authorize", str(operation_id)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["authorization"]["certificate_policy"] == "STRICT"
+    with Session(engine) as session:
+        stored = session.get(ResourceOnboardingOperation, operation_id)
+        assert stored is not None
+        persisted = authorization_projection(session, stored)
+        assert persisted is not None
+        assert persisted["certificate_policy"] == "STRICT"
+
+
+def test_cli_without_root_acceptance_preserves_legacy_test_dedicated_declaration(
+    cert_db, monkeypatch, capsys
+):
+    engine, (user_id, _other_id, _pool_id, _environment_id) = cert_db
+    settings = _settings(
+        enabled=True,
+        source=json.dumps(
+            {
+                "version": 1,
+                "state": "ACTIVE",
+                "source_version_marker": MARKER,
+                "declarations": [
+                    {
+                        "provider": "primary",
+                        "proxmox_node": "legacy-test-node",
+                        "proxmox_vm_id": VM_ID + 101,
+                        "connection_id": "legacy-test-cid",
+                        "certificate_policy": "TEST_DEDICATED_EXCEPTION",
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ),
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with Session(engine) as session:
+        hospital = session.scalar(select(Hospital))
+        environment = RemoteEnvironment(
+            id=uuid4(),
+            hospital_id=hospital.id,
+            name=f"Legacy test dedicated {uuid4().hex}",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="legacy-test-node",
+            proxmox_vm_id=VM_ID + 101,
+            vm_name="Legacy test VM",
+            guacamole_connection_id="legacy-test-cid",
+            status=WorkspaceInstanceStatus.MAINTENANCE,
+        )
+        operation = ResourceOnboardingOperation(
+            id=uuid4(),
+            actor_user_id=user_id,
+            operation_key=str(uuid4()),
+            mode=ResourceOnboardingMode.CREDENTIAL_UPDATE,
+            proxmox_node=instance.proxmox_node,
+            proxmox_vm_id=instance.proxmox_vm_id,
+            pve_selection_marker="a" * 64,
+            source_version_marker=MARKER,
+            pool_id=None,
+            dedicated_environment_id=environment.id,
+            compatibility_key=None,
+            instance_id=instance.id,
+            active_reservation=True,
+            connection_id=instance.guacamole_connection_id,
+            metadata_fingerprint="b" * 64,
+            status=ResourceOnboardingStatus.AWAITING_INPUT,
+            stage=ResourceOnboardingStage.AWAITING_INPUT,
+            reason_code="INPUT_REQUIRED",
+        )
+        session.add_all([environment, instance, operation])
+        session.commit()
+        operation_id = operation.id
+        marker = operation.pve_selection_marker
+    monkeypatch.setattr("app.cli._session_local", lambda: factory)
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.workspaces.registration.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.cli._fresh_onboarding_pve_proof",
+        lambda _session, _operation_id, result: {
+            **result,
+            "pve_selection_marker": marker,
+        },
+    )
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}\n")))
+    assert resource_onboarding_command("authorize", str(operation_id)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["authorization"]["certificate_policy"] == "TEST_DEDICATED_EXCEPTION"
+
+
+def test_root_durable_legacy_create_job_without_five_fields_stays_strict(
+    cert_db, tmp_path, monkeypatch
+):
+    engine, (user_id, _other_id, pool_id, _environment_id) = cert_db
+    source_raw = _source_raw(policy="STRICT")
+    source = RegistrationSource(
+        state="ACTIVE",
+        marker=MARKER,
+        declared=(
+            {
+                "provider": "primary",
+                "proxmox_node": NODE,
+                "proxmox_vm_id": VM_ID,
+                "connection_id": CID,
+                "certificate_policy": "STRICT",
+            },
+        ),
+    )
+    settings_false = _settings(enabled=False, source=source_raw)
+    settings_true = _settings(enabled=True, source=source_raw)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with Session(engine) as session:
+        operation = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=uuid4(),
+            mode="CREATE",
+            proxmox_node=NODE,
+            proxmox_vm_id=VM_ID + 110,
+            pve_selection_marker="1" * 64,
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+        )
+        assert operation.status.value == "AWAITING_INPUT"
+        operation_id = operation.id
+    authorized, job, _store = _root_authorize_without_acceptance(
+        tmp_path=tmp_path,
+        factory=factory,
+        operation_id=operation_id,
+        source=source,
+        initial_settings=settings_false,
+        settings=settings_true,
+        monkeypatch=monkeypatch,
+    )
+    assert authorized["authorization"]["certificate_policy"] == "STRICT"
+    assert "certificate_policy" not in job
+    with Session(engine) as session:
+        stored = session.get(ResourceOnboardingOperation, operation_id)
+        assert stored is not None
+        persisted = authorization_projection(session, stored)
+        assert persisted is not None
+        assert persisted["certificate_policy"] == "STRICT"
+
+
+def test_root_durable_legacy_test_dedicated_job_without_five_fields_preserves_policy(
+    cert_db, tmp_path, monkeypatch
+):
+    engine, (user_id, _other_id, _pool_id, _environment_id) = cert_db
+    source = RegistrationSource(
+        state="ACTIVE",
+        marker=MARKER,
+        declared=(
+            {
+                "provider": "primary",
+                "proxmox_node": "root-legacy-test-node",
+                "proxmox_vm_id": VM_ID + 111,
+                "connection_id": "root-legacy-test-cid",
+                "certificate_policy": "TEST_DEDICATED_EXCEPTION",
+            },
+        ),
+    )
+    source_raw = json.dumps(
+        {
+            "version": 1,
+            "state": "ACTIVE",
+            "source_version_marker": MARKER,
+            "declarations": list(source.declared),
+        },
+        separators=(",", ":"),
+    )
+    settings_false = _settings(enabled=False, source=source_raw)
+    settings_true = _settings(enabled=True, source=source_raw)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with Session(engine) as session:
+        hospital = session.scalar(select(Hospital))
+        environment = RemoteEnvironment(
+            id=uuid4(),
+            hospital_id=hospital.id,
+            name=f"Root legacy dedicated {uuid4().hex}",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="root-legacy-test-node",
+            proxmox_vm_id=VM_ID + 111,
+            vm_name="Root legacy test VM",
+            guacamole_connection_id="root-legacy-test-cid",
+            status=WorkspaceInstanceStatus.MAINTENANCE,
+        )
+        operation = ResourceOnboardingOperation(
+            id=uuid4(),
+            actor_user_id=user_id,
+            operation_key=str(uuid4()),
+            mode=ResourceOnboardingMode.CREDENTIAL_UPDATE,
+            proxmox_node=instance.proxmox_node,
+            proxmox_vm_id=instance.proxmox_vm_id,
+            pve_selection_marker="2" * 64,
+            source_version_marker=MARKER,
+            pool_id=None,
+            dedicated_environment_id=environment.id,
+            compatibility_key=None,
+            instance_id=instance.id,
+            active_reservation=True,
+            connection_id=instance.guacamole_connection_id,
+            metadata_fingerprint="3" * 64,
+            status=ResourceOnboardingStatus.AWAITING_INPUT,
+            stage=ResourceOnboardingStage.AWAITING_INPUT,
+            reason_code="INPUT_REQUIRED",
+        )
+        session.add_all([environment, instance, operation])
+        session.commit()
+        operation_id = operation.id
+    authorized, job, _store = _root_authorize_without_acceptance(
+        tmp_path=tmp_path,
+        factory=factory,
+        operation_id=operation_id,
+        source=source,
+        initial_settings=settings_false,
+        settings=settings_true,
+        monkeypatch=monkeypatch,
+    )
+    assert authorized["authorization"]["certificate_policy"] == "TEST_DEDICATED_EXCEPTION"
+    assert "certificate_policy" not in job
 
 
 def test_company_policy_uses_site_authority_for_non_test_assignments(cert_db):

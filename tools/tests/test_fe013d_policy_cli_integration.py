@@ -404,10 +404,25 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
         session.commit()
         operation2_id = str(operation2.id)
 
+    def revoke_registered_policy():
+        live = application.store.read_revision(application.store.current().revision)
+        revoked_values = {**live.values, POLICY_KEY: "false", CONTROLLED_CAPABILITY_KEY: actual_control}
+        roles = dict(live.role_values)
+        roles["api"] = replace(roles["api"], environment={**roles["api"].environment, POLICY_KEY: "false"})
+        snapshot = tmp_path / "policy-revoked-snapshot.json"
+        snapshot.write_bytes(canonical_bytes({"environment": "synthetic", "source": live.source.to_mapping(),
+            "values": revoked_values, "role_values": {name: role.to_mapping() for name, role in roles.items()}}))
+        snapshot.chmod(0o600)
+        assert application.config_import(snapshot=snapshot, revision="policy-revoked")["status"] == "IMPORTED"
+        plan = application.configplan(base_revision=live.revision, target_revision="policy-revoked", allowed_fields=(POLICY_KEY,))
+        assert application.apply(plan)["status"] == "COMMITTED"
+
     cli_actions: list[str] = []
     cli_source_markers: list[str | None] = []
+    revoked_before_end = False
 
     def runner(argv, *, input, stdout, stderr, timeout, check):
+        nonlocal revoked_before_end
         del stdout, stderr, timeout, check
         action = argv[9]
         received_id = argv[11]
@@ -430,6 +445,12 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
             code = resource_onboarding_command(action, received_id)
         finally:
             sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+        if action == "complete" and code == 0 and not revoked_before_end:
+            # The real DB registration is committed. Revocation must not
+            # prevent finishing this original registered result/end fence.
+            assert json.loads(out.getvalue())["operation"]["stage"] == "REGISTERED"
+            revoke_registered_policy()
+            revoked_before_end = True
         return SimpleNamespace(returncode=code, stdout=out.getvalue().encode(), stderr=err.getvalue().encode())
 
     cli = FixedDomainCli(container_id="a" * 64, runner=runner)
@@ -539,6 +560,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
             )
         )
     assert {"authorize", "begin-maintenance", "inspect", "complete", "end-maintenance"} <= set(cli_actions)
+    assert revoked_before_end is True
     assert len({marker for marker in cli_source_markers if marker is not None}) >= 3
     final_job = store.load_job(operation_id)
     phase_markers = []
@@ -569,35 +591,7 @@ def test_real_cli_root_freeze_c2_three_phases_and_revocation(
 
     inspect = cli.invoke("inspect", operation_id, {})
     assert inspect["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
-    revoked_values = dict(application.store.read_revision(application.store.current().revision).values)
-    revoked_values[POLICY_KEY] = "false"
-    revoked_values[CONTROLLED_CAPABILITY_KEY] = actual_control
-    revoked_base = application.store.read_revision(application.store.current().revision)
-    revoked_api = revoked_base.role_values["api"]
-    revoked_roles = dict(revoked_base.role_values)
-    revoked_roles["api"] = replace(
-        revoked_api,
-        environment={**revoked_api.environment, POLICY_KEY: "false"},
-    )
-    revoked_snapshot = tmp_path / "policy-revoked-snapshot.json"
-    revoked_snapshot.write_bytes(
-        canonical_bytes(
-            {
-                "environment": "synthetic",
-                "source": revoked_base.source.to_mapping(),
-                "values": revoked_values,
-                "role_values": {name: role.to_mapping() for name, role in revoked_roles.items()},
-            }
-        )
-    )
-    revoked_snapshot.chmod(0o600)
-    assert application.config_import(snapshot=revoked_snapshot, revision="policy-revoked")["status"] == "IMPORTED"
-    revoked_plan = application.configplan(
-        base_revision=revoked_base.revision,
-        target_revision="policy-revoked",
-        allowed_fields=(POLICY_KEY,),
-    )
-    assert application.apply(revoked_plan)["status"] == "COMMITTED"
+    assert application.store.read_revision(application.store.current().revision).values[POLICY_KEY] == "false"
     inspect_after_revoke = cli.invoke("inspect", operation_id, {})
     assert inspect_after_revoke["authorization"]["certificate_policy"] == "COMPANY_TEST_VM_EXCEPTION"
     with pytest.raises(OnboardingEffectUnknown):

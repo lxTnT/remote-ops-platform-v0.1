@@ -1201,9 +1201,12 @@ class RuntimeApplicationConfigWorkflow:
         phase: str = "staged-off",
         catalog_path: Path | None = None,
         before_apply: Callable[[str, Mapping[str, Any]], None] | None = None,
+        before_effect: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> Mapping[str, Any]:
         del generation, mode, candidate_catalog
         application = self.application
+        effect_not_issued = False
+        plan_payload = None
         try:
             current = application.store.current()
             if current is None:
@@ -1260,15 +1263,37 @@ class RuntimeApplicationConfigWorkflow:
                     allowed_fields=fields,
                 )
                 JobStore._atomic_write(plan_path, canonical_bytes(plan_payload))
+            supplied_plan = {"config_plan": plan_payload["config_plan"], "operation_plan": plan_payload["operation_plan"]}
             if callable(before_apply):
                 before_apply(str(plan_payload["operation_plan"]["operation_id"]), plan_payload)
-            result = application.apply({"config_plan": plan_payload["config_plan"], "operation_plan": plan_payload["operation_plan"]})
+            if callable(before_effect):
+                def guard(actual_plan):
+                    nonlocal effect_not_issued
+                    # The hook authorizes the exact normal plan, under its
+                    # existing high lock, rather than the producer/cache file.
+                    try:
+                        if canonical_bytes(actual_plan.as_dict()) != canonical_bytes(plan_payload["operation_plan"]):
+                            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+                        before_effect(plan_payload)
+                    except (OSError, KeyError, TypeError, ValueError, ReleaseError):
+                        effect_not_issued = True
+                        raise
+
+                result = application.apply(supplied_plan, before_effect=guard)
+            else:
+                result = application.apply(supplied_plan)
             projected = self._result_mapping(result)
             projected["formal_operation_id"] = plan_payload["operation_plan"]["operation_id"]
             projected["reason_code"] = projected.get("detail", "NONE") or "NONE"
             return projected
         except (OSError, KeyError, TypeError, ValueError, ReleaseError) as exc:
-            return {"status": "NEEDS_ATTENTION", "reason_code": getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN")}
+            if callable(before_effect) and isinstance(plan_payload, Mapping):
+                child = plan_payload.get("operation_plan", {}).get("operation_id")
+                if isinstance(child, str):
+                    path = application.engine._journal_path(child)
+                    effect_not_issued = not path.exists() and not path.is_symlink()
+            return {"status": "NEEDS_ATTENTION", "reason_code": "SOURCE_CHANGED" if effect_not_issued else getattr(exc, "code", "CONFIG_EFFECT_UNKNOWN"),
+                    **({"effect_not_issued": True} if effect_not_issued else {})}
 
     def _bound_actual_values(self, base: Any) -> dict[str, str]:
         """Capture the current typed .env, including the controlled fact."""
@@ -1300,6 +1325,7 @@ class RuntimeApplicationConfigWorkflow:
         candidate_catalog: Path,
         mode: str,
         before_apply: Callable[[str, Mapping[str, Any]], None] | None = None,
+        before_effect: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> Mapping[str, Any]:
         return self.apply(
             operation_id=operation_id,
@@ -1310,6 +1336,7 @@ class RuntimeApplicationConfigWorkflow:
             phase="active",
             catalog_path=candidate_catalog,
             before_apply=before_apply,
+            before_effect=before_effect,
         )
 
     def confirm(
@@ -1972,9 +1999,17 @@ class ProductionOnboardingAdapter:
             phase=phase,
             catalog_path=candidate_catalog,
             before_apply=lambda child, plan: self._bind_formal_operation(context, str(job["operation_id"]), phase, child, plan),
+            before_effect=lambda plan: self._authorize_config_effect(context, str(job["operation_id"]), phase, plan),
         )
         context.result(stage=OnboardingStage.ACTIVATING.value if phase == "active" else OnboardingStage.APPLYING_CATALOG.value, result=result if isinstance(result, Mapping) else {})
+        if isinstance(result, Mapping) and result.get("effect_not_issued") is True:
+            context.store.update_job(str(job["operation_id"]), confirm_resume_stage=OnboardingStage.STAGING.value)
         return result
+
+    @staticmethod
+    def _config_failure(applied: Any, stage: str) -> AdapterResult:
+        code = applied.get("reason_code") if isinstance(applied, Mapping) else None
+        return AdapterResult("NEEDS_ATTENTION", stage, code if code in REASON_CODES else "CONFIG_EFFECT_UNKNOWN")
 
     def _claim_db_registration(self, job: Mapping[str, Any], generation: int, response: Mapping[str, Any], context: ExecutionContext) -> str | None:
         """Adopt only the original DB result, including a lost complete ACK."""
@@ -2120,7 +2155,7 @@ class ProductionOnboardingAdapter:
         if run_config:
             applied = self._apply_resume_phase(job, context, generation, "active", output, candidate, str(authorized.get("mode")))
             if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
-                return AdapterResult("NEEDS_ATTENTION", OnboardingStage.ACTIVATING.value, "CONFIG_EFFECT_UNKNOWN")
+                return self._config_failure(applied, OnboardingStage.ACTIVATING.value)
         fresh = context.store.load_job(operation_id)
         if isinstance(fresh.get("active_formal_operation_id"), str):
             pass
@@ -2148,7 +2183,7 @@ class ProductionOnboardingAdapter:
             context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
             applied = self._apply_resume_phase(job, context, generation, "shadow-reload", output, candidate, str(authorized.get("mode")))
             if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
-                return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_EFFECT_UNKNOWN")
+                return self._config_failure(applied, OnboardingStage.APPLYING_CATALOG.value)
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", generation=generation, host_phase="shadow-reload")
         self._report(operation_id, generation, status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.VERIFYING_JAVA.value, reason_code="NONE", context=context)
         inspect = self._cli("inspect", operation_id, {}, context, OnboardingStage.VERIFYING_JAVA.value)
@@ -2172,7 +2207,7 @@ class ProductionOnboardingAdapter:
         context.transition(status=OnboardingStatus.APPLYING.value, stage=OnboardingStage.APPLYING_CATALOG.value, reason_code="NONE", generation=generation, host_phase="staged-off")
         applied = self._apply_resume_phase(job, context, generation, "staged-off", output, base_catalog, str(authorized.get("mode")))
         if not isinstance(applied, Mapping) or applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
-            return AdapterResult("NEEDS_ATTENTION", OnboardingStage.APPLYING_CATALOG.value, "CONFIG_EFFECT_UNKNOWN")
+            return self._config_failure(applied, OnboardingStage.APPLYING_CATALOG.value)
         return self._continue_shadow(context.store.load_job(operation_id), generation, context, run_config=True)
 
     def _resume_tail(self, job: Mapping[str, Any], context: ExecutionContext) -> AdapterResult | None:
@@ -2685,6 +2720,102 @@ class ProductionOnboardingAdapter:
             )
         )
 
+    def _guard_company_config_effect(
+        self, job: Mapping[str, Any], phase: str, plan_payload: Mapping[str, Any],
+    ) -> None:
+        """Authorize a new child against its actual base and owned source.
+
+        Called only by first apply, under the normal engine's high lock.
+        Historical proof readers and confirm/end never enter this gate.
+        """
+
+        company = "COMPANY_TEST_VM_EXCEPTION"
+        declarations = [
+            item for name in ("old_declarations", "new_declarations", "shadow_declarations", "active_declarations")
+            for item in job.get(name, ()) if isinstance(item, Mapping)
+        ]
+        if job.get("certificate_policy") != company and not any(
+            item.get("certificate_policy") == company for item in declarations
+        ):
+            return
+        frozen = _freeze_policy_fields(job)
+        if any(item.get("certificate_policy") == company for item in job.get("new_declarations", ())):
+            if not frozen or frozen["certificate_policy"] != company:
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        trusted = self._trusted_policy_snapshot()
+        if trusted["company_test_rdp_certificate_exception_enabled"] is not True:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        application = self.config_workflow.application
+        current = application.store.current()
+        plan = plan_payload.get("operation_plan")
+        config_plan = plan_payload.get("config_plan")
+        operation_id = str(job["operation_id"])
+        if (
+            current is None or not isinstance(plan, Mapping) or not isinstance(config_plan, Mapping)
+            or plan.get("kind") != "config" or plan.get("environment") != self.environment
+            or plan.get("base_revision") != current.revision
+            or config_plan.get("base_revision") != current.revision
+            or plan.get("target_revision") != f"onboarding-{operation_id}-{phase}"
+            or config_plan.get("target_revision") != plan.get("target_revision")
+            or plan.get("source_commit") != self.source_commit
+            or plan.get("version_root") != str(self.runtime_root)
+            or plan.get("metadata", {}).get("config_plan") != config_plan
+        ):
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        # Revalidate the immutable config fingerprint/current/env/CAS input
+        # used by normal apply. This does not take another high lock.
+        application._config_plan_from_mapping(config_plan)
+        base = application.store.read_revision(current.revision)
+        source = _C2_SOURCE.parse_source(base.values.get("APP_REGISTRATION_SOURCE_JSON"))
+        if phase == "staged-off":
+            if (
+                current.revision != job.get("catalog_base_revision")
+                or source.state != "ACTIVE"
+                or source.marker != job.get("source_version_marker")
+                or canonical_bytes(list(source.declared)) != canonical_bytes(job.get("old_declarations", []))
+            ):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        else:
+            previous = {"shadow-reload": "staged-off", "active": "shadow-reload"}.get(phase)
+            output_field = {"shadow-reload": "staged_off_output_path", "active": "shadow_output_path"}.get(phase)
+            output = self._job_file(job, job.get(output_field))
+            if previous is None or output is None or current.revision != f"onboarding-{operation_id}-{previous}":
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            previous_source = _C2_SOURCE.parse_source(json.loads(output.read_text())["APP_REGISTRATION_SOURCE_JSON"])
+            binding = job.get("config_phase_bindings", {}).get(previous, {})
+            formal = binding.get("operation_id")
+            if not isinstance(formal, str):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            journal = application.engine._read_journal(application.engine._journal_path(formal))
+            previous_plan = journal.get("plan")
+            if (
+                source.mapping() != previous_source.mapping()
+                or journal.get("operation_id") != formal or journal.get("kind") != "config"
+                or journal.get("status") not in {"COMMITTED", "COMPLETE"}
+                or journal.get("external_effects_confirmed") is not True
+                or journal.get("effect_completed") is not True
+                or not isinstance(previous_plan, Mapping)
+                or previous_plan.get("target_revision") != current.revision
+                or sha256(canonical_bytes(dict(previous_plan))) != binding.get("plan_sha256")
+            ):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+
+    def _authorize_config_effect(
+        self,
+        context: ExecutionContext,
+        operation_id: str,
+        phase: str,
+        plan_payload: Mapping[str, Any],
+    ) -> None:
+        try:
+            self._guard_company_config_effect(context.store.load_job(operation_id), phase, plan_payload)
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError):
+            # A durable plan/child binding is not an issued operation. A
+            # later confirm must re-enter first-issue authorization for this
+            # same phase, never adopt the preceding child's receipt.
+            context.store.update_job(operation_id, confirm_resume_stage=OnboardingStage.STAGING.value)
+            raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
+
     @staticmethod
     def _bind_formal_operation(
         context: ExecutionContext,
@@ -2696,9 +2827,23 @@ class ProductionOnboardingAdapter:
         plan = plan_payload.get("operation_plan")
         if not isinstance(plan, Mapping) or plan.get("operation_id") != child_id or plan.get("kind") != "config":
             raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN")
+        job = context.store.load_job(operation_id)
+        bindings = dict(job.get("config_phase_bindings", {}))
+        # Preserve a legacy predecessor's real child binding when the new
+        # phase is first planned. The formal journal remains the authority.
+        if job.get("formal_phase") in {"staged-off", "shadow-reload", "active"}:
+            previous = job["formal_phase"]
+            previous_id = job.get("active_formal_operation_id" if previous == "active" else "formal_operation_id")
+            if isinstance(previous_id, str) and isinstance(job.get("formal_plan_sha256"), str):
+                bindings.setdefault(previous, {"operation_id": previous_id, "plan_sha256": job["formal_plan_sha256"]})
+        binding = {"operation_id": child_id, "plan_sha256": sha256(canonical_bytes(dict(plan)))}
+        if phase in bindings and bindings[phase] != binding:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        bindings[phase] = binding
         changes = {
             "formal_phase": phase,
             "formal_plan_sha256": sha256(canonical_bytes(dict(plan))),
+            "config_phase_bindings": bindings,
         }
         changes["active_formal_operation_id" if phase == "active" else "formal_operation_id"] = child_id
         context.store.update_job(operation_id, **changes)
@@ -2775,7 +2920,7 @@ class ProductionOnboardingAdapter:
             argv=["config", "import-plan-apply", "staged-off"],
             effect="normal-config-import-plan-apply",
         )
-        staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=base_catalog, mode=authorized["mode"], phase="staged-off", catalog_path=base_catalog, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan))
+        staged_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(staged_off_path), candidate_catalog=base_catalog, mode=authorized["mode"], phase="staged-off", catalog_path=base_catalog, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "staged-off", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "staged-off", plan))
         context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=staged_applied if isinstance(staged_applied, Mapping) else {})
         if not isinstance(staged_applied, Mapping) or staged_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(staged_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(staged_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
@@ -2811,7 +2956,7 @@ class ProductionOnboardingAdapter:
             argv=["config", "import-plan-apply", "shadow-reload"],
             effect="normal-config-import-plan-apply",
         )
-        shadow_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(shadow_path), candidate_catalog=candidate, mode=authorized["mode"], phase="shadow-reload", catalog_path=candidate, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "shadow-reload", child, plan))
+        shadow_applied = self.config_workflow.apply(operation_id=operation_id, generation=generation, source_values=Path(shadow_path), candidate_catalog=candidate, mode=authorized["mode"], phase="shadow-reload", catalog_path=candidate, before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "shadow-reload", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "shadow-reload", plan))
         context.result(stage=OnboardingStage.APPLYING_CATALOG.value, result=shadow_applied if isinstance(shadow_applied, Mapping) else {})
         if not isinstance(shadow_applied, Mapping) or shadow_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(shadow_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(shadow_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"
@@ -2854,7 +2999,7 @@ class ProductionOnboardingAdapter:
             argv=["config", "import-plan-apply", "active"],
             effect="normal-config-import-plan-apply",
         )
-        active_applied = activate(operation_id=operation_id, generation=generation, source_values=Path(active_path), candidate_catalog=candidate, mode=authorized["mode"], before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "active", child, plan))
+        active_applied = activate(operation_id=operation_id, generation=generation, source_values=Path(active_path), candidate_catalog=candidate, mode=authorized["mode"], before_apply=lambda child, plan: self._bind_formal_operation(context, operation_id, "active", child, plan), before_effect=lambda plan: self._authorize_config_effect(context, operation_id, "active", plan))
         context.result(stage=OnboardingStage.ACTIVATING.value, result=active_applied if isinstance(active_applied, Mapping) else {})
         if not isinstance(active_applied, Mapping) or active_applied.get("status") not in {"COMMITTED", "PASS", "SUCCESS"}:
             code = str(active_applied.get("reason_code", "CONFIG_EFFECT_UNKNOWN")) if isinstance(active_applied, Mapping) else "CONFIG_EFFECT_UNKNOWN"

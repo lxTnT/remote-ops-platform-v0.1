@@ -1720,7 +1720,8 @@ class RuntimeApplication:
         }
 
     def apply(
-        self, plan: Mapping[str, Any] | OperationPlan | ConfigPlan
+        self, plan: Mapping[str, Any] | OperationPlan | ConfigPlan,
+        *, before_effect: Callable[[OperationPlan], None] | None = None,
     ) -> Mapping[str, Any]:
         self._ensure_runtime()
         if isinstance(plan, Mapping) and isinstance(plan.get("plan"), str):
@@ -1816,7 +1817,11 @@ class RuntimeApplication:
                 or operation_plan.metadata != expected.metadata
             ):
                 _fail("CONFIG_PLAN_STALE")
-        return _redact_projection(self.engine.apply(operation_plan).as_dict())
+        result = (
+            self.engine.apply(operation_plan, before_effect=before_effect)
+            if before_effect is not None else self.engine.apply(operation_plan)
+        )
+        return _redact_projection(result.as_dict())
 
     def _find_supersession(self, operation_id: str) -> str | None:
         """Read the one explicit old->child link; never scan ambient journals."""
