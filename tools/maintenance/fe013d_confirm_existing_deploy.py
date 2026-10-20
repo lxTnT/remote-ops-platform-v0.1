@@ -393,7 +393,33 @@ def native_captures(parent):
     return result
 
 
-def validate_live(a, sdk, app, plan, facts, *, ledger=None):
+def sdk_target_owner(sdk, app, plan, owner_raw, *, effects_completed):
+    """Recognize only the full ordinary SDK owner payload and its witness.
+
+    The SDK publishes owned -> current -> effects. An owned-only write may
+    precede current, but completed effects must already have target current.
+    Never derive an authority hash from the potentially drifted current file.
+    """
+    env_raw = read(Path(plan.version_root) / ".env")
+    require(sdk.config.parse_env(env_raw.decode(), schema=None, allow_unknown=True).get(KEY) == "true", "OWNER_TARGET_ENV_INVALID")
+    expected = {"key": KEY, "value": True, "raw_hex": env_raw.hex(), "raw_sha256": digest(env_raw),
+                "version_root": plan.version_root, "source_commit": plan.source_commit,
+                "config_revision": plan.target_revision, "trusted": True, "completed": True,
+                "producer": "config_apply", "accepted": True, "owner_uid": 0, "operation_id": plan.operation_id}
+    owned_path = app.registry_root / "owner" / ("owned-" + plan.operation_id + ".json")
+    exists = os.path.lexists(owned_path)
+    owned_raw = read(owned_path) if exists else None
+    if exists:
+        # Exact SDK canonical bytes also enforce full shape and strict bools,
+        # including rejecting 1 in place of True or an extra/missing field.
+        require(owned_raw == sdk.core.canonical_bytes(expected), "OWNER_OWNED_PAYLOAD_MISMATCH")
+    require(not effects_completed or exists, "OWNER_OWNED_WITNESS_REQUIRED")
+    own = exists and owner_raw == owned_raw
+    require(not effects_completed or own, "OWNER_CURRENT_DRIFT")
+    return own
+
+
+def validate_live(a, sdk, app, plan, facts, *, ledger=None, parent_context=None):
     require(read(a["target_env"]["path"]) == ref(a["target_env"], Path(plan.version_root) / ".env"), "TARGET_ENV_CHANGED")
     require(digest(ref(a["target_env"])) == plan.metadata["target_env_sha256"] and digest(ref(a["target_compose"], Path(plan.version_root) / "docker-compose.yml")) == plan.metadata["target_compose_sha256"], "TARGET_PLAN_FILES_CHANGED")
     root = Path(plan.version_root)
@@ -447,10 +473,13 @@ def validate_live(a, sdk, app, plan, facts, *, ledger=None):
     require(current is not None and current.revision in ({plan.base_revision, plan.target_revision} if ledger and ledger.get("current_intent") else {plan.base_revision}), "CURRENT_EXTERNAL_DRIFT")
     active = json_value(read(app.store.active_selection_path))
     owner_path = app.registry_root / "owner/current.json"
-    owner = json_value(read(owner_path))
+    owner_raw = read(owner_path)
+    # Validate any immutable witness before the first parent/current rewrite,
+    # even when current still points to the explicitly approved base owner.
+    own_owner = sdk_target_owner(sdk, app, plan, owner_raw,
+                                 effects_completed=bool((parent_context or {}).get("effect_completed")))
     expected_active = {"environment_ref": plan.environment, "project": plan.project, "version_root": plan.version_root, "source_commit": BUSINESS, "config_revision_at_selection": plan.target_revision, "previous_version_root": plan.metadata.get("previous_version_root"), "operation_id": OPERATION}
     own_active = active == expected_active
-    own_owner = owner.get("operation_id") == OPERATION and owner.get("config_revision") == plan.target_revision and owner.get("source_commit") == BUSINESS and owner.get("raw_sha256") == a["target_env"]["sha256"] and owner.get("accepted") is True and owner.get("completed") is True
     if not ledger:
         ref(a["pointers"]["current"], app.store.pointer_path)
     if current.revision == plan.target_revision:
@@ -458,6 +487,7 @@ def validate_live(a, sdk, app, plan, facts, *, ledger=None):
     if not (ledger and ledger.get("active_intent") and own_active):
         ref(a["pointers"]["active"], app.store.active_selection_path)
     if not (ledger and ledger.get("effects_intent") and own_owner):
+        require(digest(owner_raw) == a["pointers"]["owner"]["sha256"], "OWNER_CURRENT_DRIFT")
         ref(a["pointers"]["owner"], owner_path)
     ref(a["pointers"]["host"], app.registry_root / "host-runtime.json")
     require(json_value(read(app.store.revisions / (plan.base_revision + ".json")))["source"]["source_commit"] == SOURCE, "BASE_SOURCE_CHANGED")
@@ -513,7 +543,7 @@ def run(a, approval_raw, sdk, app, facts_factory=LiveFacts, observer_factory=Dep
         require(app.engine.service_receipt_projection(OPERATION).get("valid") is True, "UP_RAW_OR_CALLER_INVALID")
         native = app._target_adapter(plan)
         facts = facts_factory(sdk, app, native, plan)
-        native, after, evidence = validate_live(a, sdk, app, plan, facts, ledger=ledger)
+        native, after, evidence = validate_live(a, sdk, app, plan, facts, ledger=ledger, parent_context=j)
         controls = native_captures(parent)
         enable_paths = [path for path, intent in controls if intent.get("action") == "enable"]
         require(len([1 for _, intent in controls if intent.get("action") == "disable"]) == 1, "DISABLE_HISTORY_CHANGED")

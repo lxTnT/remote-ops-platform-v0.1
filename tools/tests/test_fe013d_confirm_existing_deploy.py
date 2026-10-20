@@ -306,8 +306,8 @@ def test_unknown_enable_cannot_be_reissued_even_if_now_enabled(fixture):
     assert f.app.store.current().revision == f.plan.base_revision
 
 
-def test_metadata_failure_resumes_only_same_sdk_cas_tail(fixture):
-    f=fixture;armed={"value":True}
+def interrupt_current_cas(f):
+    armed={"value":True}
     def writer(path,data,**kwargs):
         if Path(path)==f.app.store.pointer_path and armed["value"]:
             armed["value"]=False
@@ -319,8 +319,80 @@ def test_metadata_failure_resumes_only_same_sdk_cas_tail(fixture):
     with pytest.raises(tool.Refusal,match="CURRENT_METADATA_PENDING"):
         f.execute()
     assert json.loads(f.state_file.read_text())["enable"]==1
+    assert json.loads(f.parent.read_text())["effect_completed"] is True
+    assert (f.app.registry_root/'owner'/('owned-'+tool.OPERATION+'.json')).is_file()
+
+
+def test_metadata_failure_resumes_only_same_sdk_cas_tail(fixture):
+    f=fixture
+    interrupt_current_cas(f)
     assert f.execute()["status"]=="CONFIRMED_COMPLETE"
     assert json.loads(f.state_file.read_text())["enable"]==1
+
+
+@pytest.mark.parametrize('drift',['trusted','raw_hex','version_root','key','value','owned'])
+def test_metadata_owner_drift_is_rejected_without_progress(fixture,drift):
+    f=fixture
+    interrupt_current_cas(f)
+    owner=f.app.registry_root/'owner/current.json'
+    owned=f.app.registry_root/'owner'/('owned-'+tool.OPERATION+'.json')
+    changed=owned if drift=='owned' else owner
+    payload=json.loads(changed.read_text())
+    if drift=='trusted' or drift=='owned':payload['trusted']=False
+    elif drift in {'raw_hex','version_root'}:payload.pop(drift)
+    elif drift=='key':payload['key']='UNRELATED_CONTROLLED_FIELD'
+    elif drift=='value':payload['value']=1  # int is not the strict SDK bool
+    write(changed,payload)
+    state=f.parent.with_suffix('')/'fe013d-confirm-v1/state.json'
+    before={path:path.read_bytes() for path in (f.parent,f.app.store.pointer_path,state,owner,owned)}
+    receipts=json.loads(f.parent.read_text())['service_action_receipts']
+    raw_before={Path(row[key]):Path(row[key]).read_bytes() for row in receipts for key in ('stdout_path','stderr_path')}
+    expected='OWNER_OWNED_PAYLOAD_MISMATCH' if drift=='owned' else 'OWNER_CURRENT_DRIFT'
+    with pytest.raises(tool.Refusal,match=expected):f.execute()
+    assert all(path.read_bytes()==raw for path,raw in before.items())
+    assert all(path.read_bytes()==raw for path,raw in raw_before.items())
+    assert json.loads(f.state_file.read_text())['enable']==1
+    assert f.app.store.current().revision==f.plan.base_revision
+    assert json.loads(f.parent.read_text())['service_action_receipts']==receipts
+    assert receipts[0]['status']=='UNKNOWN' and receipts[0]['exit']==1
+    assert (state.parent/'original-unknown.json').read_bytes()==f.original
+
+
+def test_existing_bad_owned_witness_rejected_before_first_parent_write(fixture):
+    f=fixture
+    owned=f.app.registry_root/'owner'/('owned-'+tool.OPERATION+'.json')
+    write(owned,{'trusted':True})
+    with pytest.raises(tool.Refusal,match='OWNER_OWNED_PAYLOAD_MISMATCH'):f.execute()
+    assert f.parent.read_bytes()==f.original
+    assert not (f.parent.with_suffix('')/'fe013d-confirm-v1').exists()
+    assert json.loads(f.state_file.read_text())['enable']==0
+
+
+def test_sdk_owned_before_current_partial_order_remains_resumable(fixture):
+    f=fixture
+    owner=f.app.registry_root/'owner/current.json';base_owner=owner.read_bytes()
+    interrupt_current_cas(f)
+    owned=f.app.registry_root/'owner'/('owned-'+tool.OPERATION+'.json');sdk_owned=owned.read_bytes()
+    # Model the SDK's earlier owned -> current boundary, using its actual
+    # generated owned bytes. No SDK method or publisher is replaced.
+    write(owner,base_owner)
+    effects=f.parent.with_suffix('')/'effects.json';effects.unlink()
+    j=json.loads(f.parent.read_text())
+    j.update(effect_completed=False,effect_receipt=None,status='FINALIZATION_PENDING',phase='FINALIZATION_PENDING',detail='EFFECT_COMPLETION_UNKNOWN')
+    with f.app.engine._operation_lock():f.app.engine._write_journal(j)
+    assert f.execute()['status']=='CONFIRMED_COMPLETE'
+    assert owned.read_bytes()==sdk_owned and owner.read_bytes()==sdk_owned
+    assert json.loads(f.state_file.read_text())['enable']==1
+
+
+def test_completed_effects_cannot_keep_or_restore_base_owner(fixture):
+    f=fixture
+    owner=f.app.registry_root/'owner/current.json';base_owner=owner.read_bytes()
+    interrupt_current_cas(f)
+    write(owner,base_owner)
+    before=f.parent.read_bytes()
+    with pytest.raises(tool.Refusal,match='OWNER_CURRENT_DRIFT'):f.execute()
+    assert f.parent.read_bytes()==before and json.loads(f.state_file.read_text())['enable']==1
 
 
 def test_enable_already_issued_outside_own_ledger_refuses(fixture):
