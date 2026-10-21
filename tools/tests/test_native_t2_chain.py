@@ -16,6 +16,7 @@ from native_build import images,pipeline
 from native_build.contracts import BuildRequest,canonical_json,sha256_file,NativeBuildError
 from native_build.docker import DockerAdapter
 from native_build.pipeline import NativeCandidateBuilder
+from native_build.transaction import NativeFileLock
 from runtime_release import artifact_proof as proof,material
 
 
@@ -66,7 +67,8 @@ class NativeT2ChainTests(unittest.TestCase):
         request=BuildRequest(source_commit=self.source,image_tag=name,output_directory=self.root/name,
             api_baseline_image='remote-ops/api:baseline',gateway_baseline_image='remote-ops/gateway:baseline',repository=self.repo,
             reuse_mode=mode,reuse_from=reference,reuse_from_sha256=sha256_file(reference/'result.json') if reference else None,resume_run=resume)
-        builder=NativeCandidateBuilder(request,docker=adapter);result=builder.execute()
+        builder=NativeCandidateBuilder(request,docker=adapter)
+        with NativeFileLock(self.root/'native-test.lock'):result=builder.execute()
         self.assertEqual(result['status'],'COMPLETE');self.assertEqual(result['cleanup_state'],'COMPLETE')
         self.assertEqual(result['input_digest'],proof.digest(canonical_json(result['input_snapshot'])))
         self.assertFalse(self.runner.containers)
