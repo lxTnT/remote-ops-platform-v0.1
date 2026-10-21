@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).parents[1]))
@@ -59,3 +61,39 @@ class GitIdentityTests(unittest.TestCase):
         self.assertEqual(proof.read_file(path),b'ordinary')
         link=self.root/'linked';os.link(path,link)
         with self.assertRaises(proof.ProofError):proof.read_file(path)
+
+    @unittest.skipUnless(os.name=='posix' and os.geteuid()==0,'real Linux private journal/process required')
+    def test_new_process_adopts_completed_owned_copy_without_digest_rewrite(self):
+        from native_build.reuse import ReuseSession
+        from native_build.receipt import ReceiptJournal
+        source=self.root/'source-bytes';source.write_bytes(b'proven copied bytes')
+        destination=self.root/'owned/copied';journal=ReceiptJournal(self.root/'journal.json',run_id='1'*32,source_commit='a'*40)
+        original_digest='b'*64;journal.data['input_digest']=original_digest
+        session=ReuseSession.__new__(ReuseSession);session.builder=SimpleNamespace(journal_required=journal)
+        session.original_files={str(source):proof.digest(source.read_bytes())}
+        session.original_identities={str(source):session._identity(source)}
+        original_write=ReceiptJournal.write
+        def lost(j):
+            result=original_write(j)
+            if j.data['artifacts'][-1].get('kind')=='t2-copy':raise OSError('LOST_COPY_RETURN')
+            return result
+        with patch.object(ReceiptJournal,'write',lost):
+            with self.assertRaises(OSError):session.copy(source,destination,session.original_files[str(source)],'FINITE_COPY')
+        binding=self.root/'copy-context.json'
+        binding.write_bytes(proof.canonical({'source':str(source),'target':str(destination),'journal':str(journal.path),
+            'digest':original_digest,'files':session.original_files,'identities':session.original_identities}))
+        code='''import json,sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0,sys.argv[1])
+from native_build.reuse import ReuseSession
+from native_build.receipt import ReceiptJournal
+v=json.loads(Path(sys.argv[2]).read_text());j=ReceiptJournal.load(Path(v['journal']))
+s=ReuseSession.__new__(ReuseSession);s.builder=SimpleNamespace(journal_required=j);s.original_files=v['files'];s.original_identities=v['identities']
+s.copy(Path(v['source']),Path(v['target']),v['files'][v['source']],'FINITE_COPY')
+assert j.data['input_digest']==v['digest'] and j.data['artifacts'][-1]['recovered_completed_copy'] is True
+print('NEW_PROCESS_OWNED_COPY_CONFIRMED')
+'''
+        result=subprocess.run([sys.executable,'-I','-B','-c',code,str(Path(__file__).parents[1]),str(binding)],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(destination.read_bytes(),source.read_bytes())
