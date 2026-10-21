@@ -86,6 +86,7 @@ _COMMANDS = {
     "deploy plan",
     "deploy apply",
     "deploy resume",
+    "deploy confirm",
     "deploy supersede",
     "pve status",
     "pve enable",
@@ -2638,6 +2639,15 @@ class RuntimeApplication:
         result = self.engine.resume(operation_id,restore_source=restore_source)
         return _redact_projection(result.__dict__ if isinstance(result, OwnerResult) else result.as_dict())
 
+    def confirm_deployment(self, operation_id: str, approval: Path) -> Mapping[str, Any]:
+        self._ensure_runtime()
+        from .deploy_confirmation import DeployConfirmation
+        try:
+            result = self.engine.confirm_deployment(operation_id, DeployConfirmation(self, approval))
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            _fail('DEPLOY_CONFIRM_INPUT_UNVERIFIED')
+        return _redact_projection(result.as_dict())
+
     def execute(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         command = request.get("command")
         if command not in _COMMANDS:
@@ -2705,6 +2715,8 @@ class RuntimeApplication:
             )
         if command == "deploy apply":
             return self.apply({"plan": str(request["plan"])})
+        if command == 'deploy confirm':
+            return self.confirm_deployment(str(request['operation_id']), Path(request['approval']))
         if command == "deploy resume":
             return self.resume(str(request["operation_id"]),
                 Path(request['maintenance_approval']) if request.get('maintenance_approval') else None,

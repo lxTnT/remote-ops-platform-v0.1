@@ -1997,6 +1997,27 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         return self.apply(candidate)
 
+    def confirm_deployment(self, operation_id, confirmation):
+        """Explicitly adopt proved native success; never dispatch an action."""
+        with self._operation_lock() as high:
+            context = self._read_journal(self._journal_path(operation_id))
+            if context.get('operation_id') != operation_id:
+                _raise('OPERATION_ID_MISMATCH')
+            plan = OperationPlan.from_value(context['plan'])
+            terminal = context.get('status') == 'COMPLETE'
+            proof = confirmation.verify(context, plan, high, terminal=terminal)
+            if terminal:
+                return self._result(context)
+            # This immutable witness precedes every mutation of the parent.
+            confirmation.persist(context, proof)
+            context['native_success_confirmation'] = confirmation.mark(proof)
+            context['external_effects_confirmed'] = True
+            context['status'] = 'IN_PROGRESS'
+            context['phase'] = 'FEATURES_RESTORED'
+            self._write_journal(context)
+            self._bind_target(context)
+            return self._resume_metadata(context, plan)
+
     def resume(self, operation_id: str, *, restore_source: bool = False) -> OperationResult:
         with self._operation_lock() as high:
             high.assert_valid()
@@ -2005,6 +2026,8 @@ class OperationEngine:
                 _raise('OPERATION_ID_MISMATCH')
             if context.get('kind') in {'config', 'deploy'} and context.get('status') in {'COMPLETE', 'COMMITTED'}:
                 return self._result(context)
+            if context.get('native_success_confirmation') is not None:
+                _raise('DEPLOY_CONFIRM_APPROVAL_REQUIRED')
             self._assert_no_pending(exclude=operation_id)
             return self._resume_locked(operation_id, high,restore_source=restore_source)
 
@@ -2016,6 +2039,8 @@ class OperationEngine:
         status = context.get("status")
         if context.get('kind') in {'config', 'deploy'} and status in {'COMPLETE', 'COMMITTED'}:
             return self._result(context)
+        if context.get('native_success_confirmation') is not None:
+            _raise('DEPLOY_CONFIRM_APPROVAL_REQUIRED')
         if context.get('plan',{}).get('metadata',{}).get('schema_transition'):
             from .schema_transition import SchemaTransition
             return SchemaTransition(self).run(context,high,restore_source=restore_source)
@@ -2604,6 +2629,11 @@ class OperationEngine:
                 or observed.inflight is not False
                 or observed.worker_state not in {"RUNNING", "ENABLED"}
             ):
+                reason = getattr(self.adapter, 'last_observation_evidence', {}).get('reason')
+                context['post_enable_observation'] = {
+                    'actual': self._observation_dict(observed),
+                    'reason': reason if isinstance(reason, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', reason) else None,
+                }
                 return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
         else:
             observed = self._with_admission(_observe(self.adapter.observe()))
