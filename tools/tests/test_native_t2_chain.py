@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -78,7 +79,7 @@ class NativeT2ChainTests(unittest.TestCase):
         request=BuildRequest(source_commit=self.source,image_tag=name,output_directory=self.root/name,
             api_baseline_image='remote-ops/api:baseline',gateway_baseline_image='remote-ops/gateway:baseline',repository=self.repo,
             reuse_mode=mode,reuse_from=reference,reuse_from_sha256=sha256_file(reference/'result.json') if reference else None,resume_run=resume)
-        builder=NativeCandidateBuilder(request,docker=adapter)
+        builder=NativeCandidateBuilder(request,docker=adapter);self.last_builder=builder
         with NativeFileLock(self.root/'native-test.lock'):result=builder.execute()
         self.assertEqual(result['status'],'COMPLETE');self.assertEqual(result['cleanup_state'],'COMPLETE')
         self.assertEqual(result['input_digest'],proof.digest(canonical_json(result['input_snapshot'])))
@@ -92,6 +93,28 @@ class NativeT2ChainTests(unittest.TestCase):
         self.source=subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True).strip()
         self.runner.source_commit=self.source
         for component in ('api','gateway'):self.runner.metadata.update(original._metadata_reference(self.repo,self.source,component))
+
+    def provenance(self,package):
+        folder=self.root/'provenance-tools';folder.mkdir(exist_ok=True)
+        data={'images':{k:{n:v for n,v in row.items() if not n.startswith('_')} for k,row in self.runner.inspect.items()},'ids':self.runner.ids}
+        (folder/'facts.json').write_bytes(canonical_json(data))
+        script='''#!PYTHON
+import json,re,sys
+from pathlib import Path
+f=json.loads(Path(__file__).with_name('facts.json').read_text());a=sys.argv[1:]
+if a[:2]!=['image','inspect'] or '-f' not in a:raise SystemExit('UNEXPECTED_DOCKER_EFFECT')
+t=a[a.index('-f')+1];name=a[-1];r=f['images'][name]
+if t in ('{{.Id}}','{{.Architecture}}','{{.Os}}'):print(r[t[3:-2]])
+elif '.RepoTags' in t:print('\\n'.join(k for k,v in f['ids'].items() if v==r['Id'] and not k.startswith('sha256:')))
+else:
+ m=re.search(r'Labels "([^"]+)"',t)
+ if not m:raise SystemExit('UNEXPECTED_TEMPLATE')
+ print(r['Config']['Labels'].get(m[1],''))
+'''.replace('PYTHON',sys.executable)
+        executable=folder/'docker';executable.write_text(script);executable.chmod(0o755)
+        env={**os.environ,'PATH':str(folder)+os.pathsep+os.environ['PATH']}
+        return subprocess.run(['/bin/bash',str(package/'scripts/validate-image-provenance.sh'),'loaded',
+            str(package/'offline-images/MANIFEST.json'),self.source],env=env,capture_output=True,text=True)
 
     def test_shadow_doc_auto_real_producer_material_no_git_consumers(self):
         shadow,first=self.build('shadow')
@@ -112,8 +135,16 @@ class NativeT2ChainTests(unittest.TestCase):
         self.assertEqual(proof.artifact_source(package,'frontend-image'),old_source)
         self.assertEqual(proof.artifact_source(package,'guacamole-extension-jar'),old_source)
         self.assertEqual(proof.artifact_source(package,'backend-image'),self.source)
+        loaded=self.provenance(package);self.assertEqual(loaded.returncode,0,loaded.stdout+loaded.stderr)
         cli=subprocess.run(['/bin/bash',str(package/'scripts/remoteops'),'--version-directory',str(package),'artifact','source','--role','frontend-image'],capture_output=True,text=True)
         self.assertEqual(cli.returncode,0,cli.stderr);self.assertEqual(json.loads(cli.stdout)['source_commit'],old_source)
+        export=os.environ.get('REMOTEOPS_T2_SYNTHETIC_EXPORT')
+        if export:
+            target=Path(export);target.mkdir(exist_ok=True)
+            with tarfile.open(target/'synthetic-flat.tar','w') as stream:
+                for p in sorted(package.rglob('*')):
+                    if p.is_file():stream.add(p,arcname=p.relative_to(package).as_posix(),recursive=False)
+            subprocess.run(['git','-C',str(self.repo),'bundle','create',str(target/'synthetic-source.bundle'),'--all'],check=True,capture_output=True)
         # Completed output mutation never passes just because PLAN matches.
         (self.root/'auto'/proof.JAR_PATH).write_bytes(b'changed')
         with self.assertRaises((NativeBuildError,proof.ProofError,ValueError,OSError)):
@@ -129,3 +160,43 @@ class NativeT2ChainTests(unittest.TestCase):
         (self.root/'legacy-auto'/proof.PROOF_FILE).write_bytes(b'{"schema_version":2,"schema_version":2}')
         with self.assertRaises(NativeBuildError):self.build('bad-source','auto',self.root/'legacy-auto')
         self.assertEqual(before,(self.runner.maven_builds,self.runner.frontend_builds))
+
+    def test_copy_receipt_loss_resumes_same_inputs_without_rebuild(self):
+        from native_build.receipt import ReceiptJournal
+        self.build('shadow');self.doc_child()
+        original_write=ReceiptJournal.write;fired=False
+        def lost_return(journal):
+            nonlocal fired
+            result=original_write(journal)
+            if not fired and any(a.get('kind')=='t2-copy' for a in journal.data['artifacts']):
+                fired=True;raise OSError('SYNTHETIC_COPY_RECEIPT_LOST_RETURN')
+            return result
+        with patch.object(ReceiptJournal,'write',lost_return):
+            with self.assertRaises(OSError):self.build('interrupted','auto',self.root/'shadow')
+        failed=self.last_builder;identity=failed.journal.data['input_digest'];counts=(self.runner.maven_builds,self.runner.frontend_builds)
+        completed,result=self.build('interrupted','auto',self.root/'shadow',resume=failed.run_id)
+        self.assertEqual(result['input_digest'],identity)
+        self.assertEqual(counts,(self.runner.maven_builds,self.runner.frontend_builds))
+
+    def test_real_proof_negative_group_and_revoked_reference(self):
+        import copy
+        self.build('shadow');self.doc_child();builder,result=self.build('auto','auto',self.root/'shadow')
+        doc=proof.decode((self.root/'auto'/proof.PROOF_FILE).read_bytes());rows=proof.decode((self.root/'auto/MANIFEST.json').read_bytes())
+        for kind in ('role','input','tool','extra','origin','image'):
+            with self.subTest(kind=kind):
+                value=copy.deepcopy(doc)
+                entry=next(e for e in value['artifacts'] if e['artifact_id']=='backend-image')
+                if kind=='role':entry['build_status']='REUSED'
+                if kind=='input':entry['input_files'][0]['blob']='a'*40
+                if kind=='tool':entry['toolchain_identity']['unexpected']=True
+                if kind=='extra':entry['unexpected']=True
+                if kind=='origin':entry['artifact_source_commit']='a'*40
+                if kind=='image':entry['image_id']='sha256:'+'a'*64
+                with self.assertRaises((proof.ProofError,TypeError,ValueError)):
+                    proof.validate_document(value,self.source,rows)
+        revocations=self.repo/'tools/artifact-revocations.json';value=proof.decode(revocations.read_bytes())
+        value['revoked_artifact_sha256'].append(rows[0]['sha256']);revocations.write_bytes(canonical_json(value))
+        subprocess.run(['git','-C',str(self.repo),'add',str(revocations)],check=True,capture_output=True)
+        subprocess.run(['git','-C',str(self.repo),'commit','-qm','revoke artifact'],check=True,capture_output=True)
+        self.source=subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True).strip()
+        with self.assertRaisesRegex(NativeBuildError,'T2_REVOKED'):self.build('revoked','auto',self.root/'auto')

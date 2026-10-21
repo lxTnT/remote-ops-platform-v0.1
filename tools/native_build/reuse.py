@@ -81,7 +81,7 @@ class ReuseSession:
     def __init__(self,builder,frozen,snapshot):
         self.builder,self.frozen,self.snapshot=builder,frozen,snapshot
         self.request=builder.request;self.reference=None;self.reference_doc=None;self.reference_images=None
-        self.entries={};self.copy_archives={};self.original_files={}
+        self.entries={};self.copy_archives={};self.original_files={};self.original_identities={}
         try:
             self.revocation_raw=proof.read_file(frozen.context/'tools/artifact-revocations.json')
             self.revoked=proof.revocations(self.revocation_raw)
@@ -91,9 +91,16 @@ class ReuseSession:
         except (OSError,ValueError,KeyError,TypeError,ReleaseError) as exc:raise rejected(exc) from None
 
     def _file(self,path):
-        raw=proof.read_file(path);key=str(path)
+        raw=proof.read_file(path);key=str(path);identity=self._identity(path)
+        if key in self.original_identities:proof.require(self.original_identities[key]==identity,'T2_REFERENCE_CHANGED')
         self.original_files[key]=proof.digest(raw)
+        self.original_identities[key]=identity
         return raw
+
+    @staticmethod
+    def _identity(path):
+        s=Path(path).lstat()
+        return [s.st_dev,s.st_ino,s.st_size,s.st_mode,s.st_uid,s.st_gid,s.st_nlink,s.st_mtime_ns]+([s.st_ctime_ns] if os.name=='posix' else [])
 
     def _load_reference(self):
         req=self.request
@@ -188,12 +195,14 @@ class ReuseSession:
             official[image]={'action':'COPY' if source else 'SAVE','source':str(source[0]) if source else None,'sha256':source[1] if source else None}
         return {'mode':self.request.reuse_mode,'reference':str(self.request.reuse_from) if self.request.reuse_from else None,
             'reference_result_sha256':self.request.reuse_from_sha256,'reference_files':dict(self.original_files),
+            'reference_identities':dict(self.original_identities),
             'components':self.components,'official_copy_policy':'SAME_ID_DIGEST_PLATFORM_VALIDATED_ARCHIVE',
             'official_archives':official,
             'archive_target_tag':self.request.image_tag,'revocation_blob':proof.blob(self.revocation_raw)}
 
     def assert_reference(self):
         for path,digest in self.original_files.items():
+            proof.require(self._identity(path)==self.original_identities[path],'T2_REFERENCE_CHANGED')
             proof.require(proof.digest(proof.read_file(Path(path)))==digest,'T2_REFERENCE_CHANGED')
 
     def assert_dependencies(self):
@@ -210,6 +219,13 @@ class ReuseSession:
     def copy(self,source,destination,expected,purpose):
         self.assert_reference();start=time.monotonic();destination.parent.mkdir(parents=True,exist_ok=True)
         journal=self.builder.journal_required
+        if destination.exists() or destination.is_symlink():
+            proof.require(any(x.get('kind')=='t2-copy-intent' and x.get('source')==str(source)
+                and x.get('target')==str(destination) and x.get('expected_sha256')==expected for x in journal.data['artifacts']),'T2_COPY_NOT_OWNED')
+            proof.require(proof.digest(proof.read_file(destination))==expected,'T2_COPY_CHANGED')
+            journal.record_artifact(kind='t2-copy',path=str(destination),sha256=expected,purpose=purpose,
+                recovered_completed_copy=True,wall_seconds=time.monotonic()-start)
+            return
         journal.record_artifact(kind='t2-copy-intent',source=str(source),target=str(destination),expected_sha256=expected,purpose=purpose)
         raw=proof.read_file(source);proof.require(proof.digest(raw)==expected,'T2_REFERENCE_CHANGED')
         with destination.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
