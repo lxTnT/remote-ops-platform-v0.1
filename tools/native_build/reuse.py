@@ -333,6 +333,10 @@ class ReuseSession:
                 'reused_from_package':ref,'input_files':plan['input_files'],'image_id':row['image_id'] if row else None})
         doc={'schema_version':2,'input_identity_algorithm':proof.ALGORITHM,'release_source_commit':self.request.source_commit,'artifacts':entries}
         proof.validate_document(doc,self.request.source_commit,manifest,root=stage,jar_path=stage/proof.JAR_PATH,inputs=self.inputs,revoked=self.revoked)
+        for entry in entries:
+            if proof.ROLES[entry['artifact_id']] is not None:
+                row=next(r for r in manifest if r['archive']==entry['artifact_path'])
+                proof.validate_image_source(stage/entry['artifact_path'],row['image'],entry['image_id'],entry['artifact_source_commit'])
         (stage/proof.PROOF_FILE).write_bytes(canonical_json(doc));(stage/proof.PROOF_FILE).chmod(0o644)
         (stage/proof.REVOCATIONS_FILE).write_bytes(self.revocation_raw);(stage/proof.REVOCATIONS_FILE).chmod(0o644)
         self.builder.journal_required.data['t2_manifest']={'path':proof.PROOF_FILE,'sha256':sha256_file(stage/proof.PROOF_FILE)}
