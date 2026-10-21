@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-21 S1资格接收及auto尚待事实
+
+S1真实shadow资格和清理已由66fa488c最小独立接收，三共享reader无failure，113.48秒实际native基线与182个真实JAR测试分列；原S0 native成功/资格BLOCKED不回填。旧/新safe CRLF-LF串行差异由各自index绑定，不冒原始字节相同。
+
+尚未执行auto/产品候选/维护，不以源码、少编译或shadow耗时预签收益；首版仍限定frontend/JAR/合格官方TAR，API/Gateway BUILT，日常full默认保持。可信ref固定S1及outer b9a6dd83，后续按原设计和已批准窗口绑定，R-045/原完整controller ABI及旧业务边界不变。见[接收](../reports/TOOL-BUILD-002-S1真实资格接收与auto准备-20261021.md)。
+
 ## 2026-10-21 真实OCI消费者修正关闭与资格边界
 
 S0原构建一次成功117.14秒，实际frontend含runtime+attestation，新reader单子项假设是实现/隔离覆盖遗漏，非VM/native故障。919经a884bb23窄审接受，共享唯一linux/amd64选择及发布前消费接线、真实三archive/retag验证关闭此源码缺口；不回填旧资格。

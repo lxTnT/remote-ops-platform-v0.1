@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-21 当前：S1资格独立接受，唯一auto候选待执行
+
+真实shadow S1/run6007一次COMPLETE/cleanup COMPLETE、QUALIFIED_FOR_AUTO，113.475665685秒为同修正代码基线。PM与独立66fa488c报告核同24文件、outer b9a6dd83/privatejournal、三共享reader/JAR182测试/原17与6保护/owned收尾；旧S0失败资格和全部原件保持。详[资格接收](../reports/TOOL-BUILD-002-S1真实资格接收与auto准备-20261021.md)。
+
+内部版本[v0.13.0-rc.4](../releases/v0.13.0-rc.4.md)已核无冲突，下一源仅非执行文档child，代码/组件输入与S1不变。auto、实际收益、完整候选和公司维护截至本记录均未执行，默认full未切；执行值由PM外置freeze绑定，非新增技术合同。公司原业务验收和R-045保持，以下为历史。
+
 ## 2026-10-21 当前：真实OCI修正接受，匹配新源资格
 
 原S0一次native COMPLETE117.14秒、cleanup COMPLETE，但资格因新T2 reader误拒runtime+attestation图而BLOCKED。PM已核原26和修正9封存；固定919共享reader/发布接线经a884bb23独立Spec/Standards PASS、mustfix0并入主线，真实三archive及retag副本三reader对照通过，旧成功/失败均保持。见[接收记录](../reports/TOOL-BUILD-002-真实shadow与OCI修正接收-20261021.md)。

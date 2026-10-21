@@ -116,6 +116,8 @@ reused_from_package（新构建时为空）
 
 ### 4.4 当前过渡边界
 
+2026-10-21适用状态记录：REL-001B原本机Manifest-v2阶段的native后续落地批次TOOL-BUILD-002已完成919源码双轴接收及S1真实shadow资格独立接收；当前仅首个受控auto试点待执行，范围是frontend/JAR与合格官方TAR，API/Gateway本轮BUILT。旧PowerShell REL-001B入口仍REUSE_DISABLED，原4.3全部自动校验/来源/撤销条件不变，未开放其它制品/来源或日常默认切换。此段记录工具落地和验收状态，不修改原摘要算法、命令或准入规则。见[真实资格](../reports/TOOL-BUILD-002-S1真实资格接收与auto准备-20261021.md)。
+
 在 Manifest v2、输入清单和 validator 自动校验落地前，现有“全部制品绑定同一冻结 HEAD”规则继续有效。任何人不得根据肉眼判断手工复用 JAR 或镜像。该限制只由后续 REL-001B 工具任务解除。
 
 ## 5. 测试和审查失效矩阵
