@@ -295,6 +295,14 @@ def validate_image_source(path, image, image_id, source):
         def member(name):
             require(name in by_name and by_name[name].isfile(),'T2_ARCHIVE_INVALID')
             return stream.extractfile(by_name[name]).read()
+        def descriptor_payload(descriptor):
+            require(type(descriptor) is dict,'T2_ARCHIVE_INVALID')
+            oid=descriptor.get('digest');size=descriptor.get('size')
+            require(type(oid) is str and re.fullmatch('sha256:[0-9a-f]{64}',oid)
+                    and type(size) is int and size>0,'T2_ARCHIVE_INVALID')
+            raw=member('blobs/sha256/'+oid[7:])
+            require(digest(raw)==oid[7:] and len(raw)==size,'T2_ARCHIVE_INVALID')
+            return raw
         legacy=decode(member('manifest.json'));require(type(legacy) is list and len(legacy)==1)
         row=legacy[0];require(row['RepoTags']==[image],'T2_ARCHIVE_INVALID')
         config_name=path_value(row['Config']);config_raw=member(config_name)
@@ -302,20 +310,25 @@ def validate_image_source(path, image, image_id, source):
         config=decode(config_raw);require(config.get('architecture')=='amd64' and config.get('os')=='linux')
         require(config.get('config',{}).get('Labels',{}).get('org.opencontainers.image.revision')==source,'T2_IMAGE_SOURCE_INVALID')
         index=decode(member('index.json'));descriptors=index.get('manifests')
+        require(index.get('schemaVersion')==2 and index.get('mediaType') in {
+            'application/vnd.oci.image.index.v1+json','application/vnd.oci.image.manifest.v1+json'},'T2_ARCHIVE_INVALID')
         if index.get('mediaType')=='application/vnd.oci.image.manifest.v1+json':descriptors=[index]
         require(type(descriptors) is list and len(descriptors)==1 and descriptors[0]['digest']==image_id,'T2_IMAGE_ID_INVALID')
         descriptor=descriptors[0]
         for _ in range(4):
-            oid=descriptor['digest'];require(re.fullmatch('sha256:[0-9a-f]{64}',oid))
-            payload=member('blobs/sha256/'+oid[7:]);require(digest(payload)==oid[7:] and len(payload)==descriptor['size'])
-            value=decode(payload)
+            value=decode(descriptor_payload(descriptor))
+            require(value.get('schemaVersion')==2 and value.get('mediaType')==descriptor.get('mediaType'),'T2_ARCHIVE_INVALID')
             if value.get('mediaType')=='application/vnd.oci.image.index.v1+json':
-                require(len(value.get('manifests',[]))==1);descriptor=value['manifests'][0];continue
+                children=value.get('manifests');require(type(children) is list,'T2_ARCHIVE_INVALID')
+                targets=[d for d in children if type(d) is dict and type(d.get('platform')) is dict
+                         and d['platform'].get('os')=='linux' and d['platform'].get('architecture')=='amd64']
+                require(len(targets)==1,'T2_ARCHIVE_INVALID');descriptor=targets[0];continue
+            require(value.get('mediaType')=='application/vnd.oci.image.manifest.v1+json','T2_ARCHIVE_INVALID')
             require(value.get('config',{}).get('digest')=='sha256:'+digest(config_raw),'T2_IMAGE_ID_INVALID')
+            require(descriptor_payload(value['config'])==config_raw,'T2_IMAGE_ID_INVALID')
             layers=value.get('layers');require(type(layers) is list and len(layers)==len(row['Layers']))
             for layer,name in zip(layers,row['Layers']):
-                require(name=='blobs/sha256/'+layer['digest'][7:]);raw=member(name)
-                require(digest(raw)==layer['digest'][7:] and len(raw)==layer['size'],'T2_ARCHIVE_INVALID')
+                require(name=='blobs/sha256/'+layer['digest'][7:]);descriptor_payload(layer)
             return
         raise ProofError('T2_ARCHIVE_INVALID')
 
