@@ -31,6 +31,17 @@ class Runner(original.ConnectedRunner):
         return identifier
     def __call__(self,args,**kwargs):
         command=tuple(args[1:])
+        if command and command[0]=='commit':
+            stage=str(command[-1]);component='api' if 'remote-ops/api' in stage else 'gateway'
+            baseline=self.inspect['remote-ops/'+component+':baseline'];labels=dict(baseline['Config']['Labels'])
+            labels.update({'org.opencontainers.image.revision':self.source_commit,'com.remoteops.build.mode':'offline-rebase',
+                'com.remoteops.build.baseline.image-id':self.baseline_ids[component],
+                'com.remoteops.build.baseline.revision':baseline['Config']['Labels']['org.opencontainers.image.revision'],
+                'com.remoteops.build.baseline.reference':'remote-ops/'+component+':baseline'})
+            self._make_inspect(stage,labels,working='/workspace/'+('backend' if component=='api' else 'gateway'),
+                entrypoint=['/usr/local/bin/remote-ops-'+('app' if component=='api' else 'gateway')+'-entrypoint'],cmd=[],
+                rootfs=list(baseline['RootFS']['Layers'])+['sha256:'+component+'f'*(63-len(component))])
+            return original.DockerResult(stdout='')
         if command[:2]==('image','tag') and command[-2] not in self.ids:
             self.ids[command[-2]]=command[-2]
         if command and command[0]=='buildx':self.frontend_builds+=1
