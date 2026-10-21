@@ -164,9 +164,8 @@ def test_normal_rebind_replay_and_exact_common_history(c3):
         assert result.status_code == 200, result.text
         first = result.json()
         assert not first["idempotent_replay"]
-        assert (
-            first["current"]["status"] == "MAINTENANCE"
-            and first["current"]["reuse_status"] == "CLEANUP_REQUIRED"
+        assert first["current"]["status"] == "MAINTENANCE" and first["current"]["reuse_status"] == (
+            "CLEANUP_REQUIRED" if c.instance.pool_id else "READY"
         )
         assert (
             first["current"]["vm_name"] == c.instance.vm_name and first["current"]["vm_ip"] is None
@@ -765,6 +764,44 @@ def test_snapshot_lookup_is_batched_bounded_and_rejects_altered_context(c3):
         record.change_summary = value
         session.commit()
         assert lease.id not in bindings.lease_binding_snapshots(session, [lease])
+
+
+def test_normal_refresh_review_and_opening_recover_each_assignment_type(c3):
+    from app.api.workspaces import get_guacamole_provider
+    from app.guacamole.provider import FakeGuacamoleProvider
+
+    c = c3
+    gateway = FakeGuacamoleProvider()
+    with _client(c.factory, user=c.user, admin=c.admin, proxmox_provider=c.provider) as client:
+        client.app.dependency_overrides[get_guacamole_provider] = lambda: gateway
+        assert client.post(c.path + "/rebindings", json=command(c)).status_code == 200
+        path = f"/api/v1/workspace-instances/{c.instance.id}"
+        assert client.patch(path, json={"status": "AVAILABLE"}).status_code == 409
+        refreshed = client.post(path + "/proxmox-refresh")
+        assert refreshed.status_code == 200, refreshed.text
+        if c.instance.pool_id:
+            assert client.patch(path, json={"status": "AVAILABLE"}).status_code == 409
+            opened = client.post(
+                path + "/reuse-verifications",
+                json={"idempotency_key": str(uuid4()), "confirmed": True},
+            )
+        else:
+            opened = client.patch(path, json={"status": "AVAILABLE"})
+        assert opened.status_code == 200 and opened.json()["status"] == "AVAILABLE", opened.text
+        if not c.instance.pool_id:
+            allocated = client.post(
+                f"/api/v1/remote-environments/{c.environment.id}/leases",
+                json={"idempotency_key": str(uuid4()), "reason": "normal C3 dedicated flow"},
+            )
+            assert allocated.status_code == 201, allocated.text
+            launched = client.post(
+                f"/api/v1/leases/{allocated.json()['id']}/launch",
+                json={"idempotency_key": str(uuid4())},
+            )
+            assert launched.status_code == 200, launched.text
+            assert gateway.calls[-1][0] == "c3-prepared-cid" and launched.json()[
+                "workspace_instance_id"
+            ] == str(c.instance.id)
 
 
 @pytest.mark.parametrize(

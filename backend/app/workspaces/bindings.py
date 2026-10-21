@@ -318,7 +318,14 @@ def rebind_instance(
         instance.registration_source_marker = source.marker
         instance.vm_ip = None
         invalidate_observation_binding(instance)
-        instance.reuse_status = WorkspaceReuseStatus.CLEANUP_REQUIRED
+        # Keep the normal registration contract for both assignment types.
+        # Dedicated members remain MAINTENANCE with an invalid observation,
+        # so READY here cannot bypass refresh and administrator opening.
+        instance.reuse_status = (
+            WorkspaceReuseStatus.CLEANUP_REQUIRED
+            if instance.pool_id is not None
+            else WorkspaceReuseStatus.READY
+        )
         instance.reuse_verified_at = None
         instance.reuse_verified_by = None
         instance.reuse_verification_key_hash = None
