@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-22 当前：C3运行与功能恢复完成
+
+公司已实际运行v0.14.0-rc.1/BusinessS06b35a5，Controller85300独立接受并完成原操作恢复；12角色健康，登记/onboarding/公司测试证书例外/PVE原意图true，PVE自然刷新eligible8/stale0，四DATA/B10/旧历史保持。实际升级窗口关闭，最终39文件已独立接受，无未解决缺证项；Git/知识库按本次凭证归档，详[本次公司接收](../reports/FE-013-C3-公司开发验收接收-20261022.md)。
+
+同S隔离111→112真实网页换绑、两次RDP/NLA、RECORDED历史及正常收尾已独立接受。生产C3空D-B/角色权限和旧历史UNKNOWN如实接收，本窗无生产换绑或新RDP；旧快照缺失不回填。当前配置c3-functions-restored-75360c6d；两测试实例MAINT/环境DISABLED，活动/预留/pending0。T2不采用/full、R-045及FE-012旧暂停/正式发布边界保持；以下为历史快照。
+
 ## 2026-10-21 当前：C3源码接受，full候选准备
 
 累计0aa92b1源码已合主线，独立37e4fa2b增量Spec/Standards PASS、两P2闭合，与原7ba94aa8其余范围合并接收，mustfix0。140/31原件核同；真实MySQL及未变算法证据继承，mypy原10诊断不冒PASS。详[源码接收](../reports/FE-013-C3-源码接收与候选准备-20261021.md)。
