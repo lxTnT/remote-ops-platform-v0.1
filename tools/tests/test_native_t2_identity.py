@@ -84,6 +84,34 @@ class GitIdentityTests(unittest.TestCase):
         link=self.root/'linked';os.link(path,link)
         with self.assertRaises(proof.ProofError):proof.read_file(path)
 
+    def test_actual_source_producer_blob_invalidates_both_reusable_identities(self):
+        repository=Path(__file__).parents[2]
+        roles=('frontend-image','guacamole-extension-jar')
+        # Actual production descriptors and their selected files, committed to
+        # a temporary Git tree. No hand-written selector or digest substitute.
+        for role in roles:
+            relative='tools/artifact-inputs/'+role+'.json'
+            descriptor=json.loads((repository/relative).read_text(encoding='utf-8'))
+            (self.root/relative).write_bytes((repository/relative).read_bytes())
+            for name in descriptor['tracked_files']:
+                path=self.root/name;path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes((repository/name).read_bytes())
+            for name in descriptor['tracked_roots']:
+                folder=self.root/name;folder.mkdir(parents=True,exist_ok=True)
+                (folder/'selector-fixture.txt').write_bytes(b'unchanged component input\n')
+        old=self.commit()
+        before={role:proof.git_inputs(self.root,old,role) for role in roles}
+        source=self.root/'tools/native_build/source.py'
+        source.write_bytes(source.read_bytes()+b'\n# changed build-attempt producer fixture\n')
+        new=self.commit()
+        for role in roles:
+            with self.subTest(role=role):
+                after=proof.git_inputs(self.root,new,role)
+                self.assertEqual([r['path'] for r in before[role]],[r['path'] for r in after])
+                changed=[a['path'] for a,b in zip(after,before[role]) if a!=b]
+                self.assertEqual(changed,['tools/native_build/source.py'])
+                self.assertNotEqual(proof.input_digest(before[role]),proof.input_digest(after))
+
     @unittest.skipUnless(os.name=='posix' and os.geteuid()==0,'real Linux private journal/process required')
     def test_new_process_adopts_completed_owned_copy_without_digest_rewrite(self):
         from native_build.reuse import ReuseSession

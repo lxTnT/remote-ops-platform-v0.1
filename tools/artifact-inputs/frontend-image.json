@@ -11,6 +11,7 @@
     "tools/build-p2-003-offline-images.ps1",
     "tools/build-native-candidate.py",
     "tools/native_build/pipeline.py",
+    "tools/native_build/source.py",
     "tools/native_build/images.py",
     "tools/native_build/archive.py",
     "tools/native_build/reuse.py",
