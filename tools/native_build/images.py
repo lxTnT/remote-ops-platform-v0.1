@@ -1044,6 +1044,11 @@ def export_archives(
         copy_source=reuse.archive_source(image,metadata) if reuse is not None else None
         if copy_source is not None:
             reuse.copy(copy_source[0],archive,copy_source[1],'FRONTEND_TAR' if custom else 'OFFICIAL_TAR')
+            if custom:
+                from .reuse import prepare_qualified_retag
+                old=next(r for r in reuse.reference_images if r['archive']==copy_source[0].name)
+                journal.record_artifact(kind='t2-retag-intent',path=str(archive),source_tag=old['image'],target_tag=image)
+                prepare_qualified_retag(archive,old['image'])
         else:
             docker.image_save(source, archive)
         if docker.image_id(source) != planned_id:

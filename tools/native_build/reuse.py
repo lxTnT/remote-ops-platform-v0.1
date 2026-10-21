@@ -6,6 +6,8 @@ import os
 import shutil
 import stat
 import time
+import io
+import tarfile
 from pathlib import Path
 
 from runtime_release import artifact_proof as proof
@@ -39,6 +41,40 @@ find /root/.m2 -type f \( -name '*.jar' -o -name '*.pom' -o -name '*.xml' -o -na
         # A timed out/unknown owned probe is never silently replayed.
         if getattr(docker,'pending_owned_containers',lambda:{})():raise
         return None
+
+
+def prepare_qualified_retag(archive, old_tag):
+    """Only an already validated owned copy; preserve every config/layer blob.
+
+    The old controlled helper deliberately accepts untagged saves only. Strip
+    precisely the proven source tag, then let that unchanged helper set the new
+    tag. A direct OCI descriptor is wrapped without changing its digest/blob.
+    """
+    temporary=archive.with_name(archive.name+'.qualified-untagged')
+    proof.require(not temporary.exists(),'T2_RETAG_STAGE_EXISTS')
+    try:
+        with tarfile.open(archive,'r:') as src,tarfile.open(temporary,'w:') as dst:
+            for member in src:
+                stream=src.extractfile(member) if member.isfile() else None
+                if member.name in {'manifest.json','index.json'}:
+                    proof.require(stream is not None,'T2_RETAG_INVALID');value=proof.decode(stream.read())
+                    if member.name=='manifest.json':
+                        proof.require(type(value) is list and len(value)==1 and value[0]['RepoTags']==[old_tag],'T2_RETAG_INVALID')
+                        value[0]['RepoTags']=[]
+                    else:
+                        if value.get('mediaType')=='application/vnd.oci.image.manifest.v1+json':
+                            value={'schemaVersion':2,'mediaType':'application/vnd.oci.image.index.v1+json','manifests':[value]}
+                        proof.require(len(value.get('manifests',[]))==1,'T2_RETAG_INVALID')
+                        descriptor=value['manifests'][0];annotations=dict(descriptor.get('annotations') or {})
+                        repo,tag=old_tag.rsplit(':',1)
+                        proof.require(annotations.get('org.opencontainers.image.ref.name')==tag
+                            and annotations.get('io.containerd.image.name') in {'docker.io/'+old_tag,'docker.io/library/'+old_tag},'T2_RETAG_INVALID')
+                        annotations.pop('org.opencontainers.image.ref.name');annotations.pop('io.containerd.image.name')
+                        descriptor['annotations']=annotations
+                    raw=json.dumps(value,separators=(',',':')).encode();member.size=len(raw);stream=io.BytesIO(raw)
+                dst.addfile(member,stream)
+        os.replace(temporary,archive)
+    finally:temporary.unlink(missing_ok=True)
 
 
 class ReuseSession:
@@ -206,6 +242,7 @@ class ReuseSession:
         else:
             path=self.builder.run_root_required/'reused-frontend'/row['archive']
             self.copy(self.request.reuse_from/row['archive'],path,row['sha256'],'FRONTEND_LOAD_COPY')
+            prepare_qualified_retag(path,row['image'])
             helper=self.frozen.context/'tools/rewrite-docker-archive-tag.py'
             result=docker.run_external([__import__('sys').executable,str(helper),'--archive',str(path),'--tag',stage_tag],purpose='T2_FRONTEND_STAGE_RETAG',timeout=600)
             proof.require(result.returncode==0,'T2_RETAG_FAILED')
