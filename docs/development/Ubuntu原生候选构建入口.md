@@ -1,5 +1,9 @@
 # Ubuntu 原生候选构建入口（TOOL-BUILD-001 T1）
 
+## 2026-10-21 当前采用状态：继续full
+
+T2试点真实auto192.536597487秒，对照同代码shadow113.475665685秒，性能目标未达；证据已独立接收。当前日常继续full，本批不部署rc.4、不追加工具优化或benchmark；原候选和资格依赖保留，来源/完整性门禁不变。详[实测裁定](../reports/TOOL-BUILD-002-auto实测与采用裁定-20261021.md)。下方shadow/auto待执行说明均为历史，不能据此续跑。
+
 ## 2026-10-21 当前真实格式适用说明
 
 S0真实shadow完整构建117.14秒后，T2来源reader误拒BuildKit runtime+attestation并存图；修正919已独立双轴及真实原archive/retag消费验证。原native COMPLETE和资格BLOCKED分别保留，见[实际接收](../reports/TOOL-BUILD-002-真实shadow与OCI修正接收-20261021.md)。
