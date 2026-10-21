@@ -1800,10 +1800,9 @@ def rebind_workspace_instance(
         provider=provider,
         source_ip=_source_ip(request),
     )
-    actor = session.get(User, record.actor_user_id) if record.actor_user_id else None
     return WorkspaceRebindResponse(
         current=serialize_workspace_instance_admin(session, instance),
-        record=bindings.record_projection(record, actor.name if actor else None),
+        record=bindings.record_projection(record),
         idempotent_replay=replay,
     )
 

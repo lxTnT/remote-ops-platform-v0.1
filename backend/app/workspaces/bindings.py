@@ -324,6 +324,9 @@ def rebind_instance(
         instance.reuse_verification_key_hash = None
         instance.status = WorkspaceInstanceStatus.MAINTENANCE
         after_snapshots = _snapshots(session, instance)
+        actor = session.get(User, actor_user_id)
+        if actor is None:
+            raise AppError("FORBIDDEN", "Administrator identity is unavailable", 403)
         record = AuditLog(
             actor_user_id=actor_user_id,
             action=ACTION,
@@ -333,6 +336,7 @@ def rebind_instance(
             source_ip=source_ip,
             change_summary={
                 "schema_version": 1,
+                "actor": {"id": str(actor.id), "name": actor.name},
                 "reason": REASON,
                 "key_hash": _digest(payload.idempotency_key),
                 "request_fingerprint": _request_fingerprint(payload),
@@ -488,12 +492,15 @@ def rebind_options(
     }
 
 
-def record_projection(record: AuditLog, actor_name: str | None = None) -> dict[str, Any]:
+def record_projection(record: AuditLog) -> dict[str, Any]:
     summary = record.change_summary or {}
+    # The directory name and FK may change later; replay the captured actor.
+    actor = summary.get("actor")
+    actor = actor if isinstance(actor, dict) else {}
     return {
         "id": record.id,
-        "actor_user_id": record.actor_user_id,
-        "actor_name": actor_name,
+        "actor_user_id": actor.get("id"),
+        "actor_name": actor.get("name"),
         "occurred_at": record.occurred_at,
         "reason": REASON,
         "before": {k: summary["before"].get(k) for k in _BINDING_FIELDS},
@@ -509,16 +516,15 @@ def binding_history(session: Session, instance_id: UUID, offset: int, limit: int
         AuditLog.result == "SUCCESS",
     )
     total = session.scalar(select(func.count(AuditLog.id)).where(*conditions)) or 0
-    rows = session.execute(
-        select(AuditLog, User.name)
-        .outerjoin(User, User.id == AuditLog.actor_user_id)
+    rows = session.scalars(
+        select(AuditLog)
         .where(*conditions)
         .order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
         .offset(offset)
         .limit(limit)
     ).all()
     return {
-        "items": [record_projection(row, actor) for row, actor in rows],
+        "items": [record_projection(row) for row in rows],
         "total": total,
         "offset": offset,
         "limit": limit,

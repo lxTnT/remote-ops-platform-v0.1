@@ -182,6 +182,9 @@ def test_normal_rebind_replay_and_exact_common_history(c3):
             ).status_code
             == 409
         )
+        with c.factory() as session:
+            session.get(User, c.admin.id).name = "Directory name changed after binding action"
+            session.commit()
         replay = client.post(c.path + "/rebindings", json=body)
         assert replay.status_code == 200, replay.text
         assert (
@@ -189,6 +192,7 @@ def test_normal_rebind_replay_and_exact_common_history(c3):
             and replay.json()["record"]["id"] == first["record"]["id"]
         )
         conflict = client.post(c.path + "/rebindings", json=body | {"proxmox_vm_id": 123})
+        assert replay.json()["record"] == first["record"]
         assert conflict.status_code == 409
         assert conflict.json()["error"]["code"] == "REBIND_IDEMPOTENCY_CONFLICT"
         history = client.get(c.path + "/binding-history", params={"limit": 1}).json()
