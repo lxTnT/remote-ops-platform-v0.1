@@ -544,6 +544,7 @@ class RuntimeApplication:
             migration_resolver=self._resolve_migration_config,
             migration_validator=self._validate_migration_target,
             source_adapter_factory=self._schema_source_adapter,
+            off_worker_factory=self._off_worker_runtime,
         )
         self._runtime_ready = True
 
@@ -552,6 +553,10 @@ class RuntimeApplication:
             return
         adapter, project = self._build_adapter()
         self._init_runtime(adapter, project=project)
+
+    def _off_worker_runtime(self, plan):
+        from .off_worker import OffWorkerRuntime
+        return OffWorkerRuntime(self, plan)
 
     def _select_version_root(self, requested: Path | None) -> Path:
         if requested is not None:
@@ -2598,8 +2603,16 @@ class RuntimeApplication:
 
     def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
                native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
-               enable_exec_continuation: Path | None = None) -> Mapping[str, Any]:
+               enable_exec_continuation: Path | None = None,
+               off_worker_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if off_worker_approval is not None:
+            if any((maintenance_approval, restore_source, native_controller_binding,
+                    enable_forward_approval, enable_exec_continuation)):
+                _fail('OFF_WORKER_SCOPE_INVALID')
+            from .off_worker import OffWorkerRecovery
+            result = OffWorkerRecovery(self, off_worker_approval).run(operation_id)
+            return _redact_projection(result.as_dict())
         if enable_forward_approval is not None and native_controller_binding is None:
             _fail('ENABLE_FORWARD_BINDING_REQUIRED')
         if enable_exec_continuation is not None and (native_controller_binding is None or enable_forward_approval is None):
@@ -2723,7 +2736,8 @@ class RuntimeApplication:
                 restore_source=bool(request.get('restore_source')),
                 native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
                 enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
-                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None)
+                enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None,
+                off_worker_approval=Path(request['off_worker_approval']) if request.get('off_worker_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),

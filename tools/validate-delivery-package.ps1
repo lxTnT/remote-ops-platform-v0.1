@@ -293,12 +293,15 @@ function Assert-FlatV2Package {
     }
     if ($hasStaticProfile) {
         if ($version.static_materials_profile -isnot [string] -or
-            $version.static_materials_profile -cnotin @('flat-v2-deploy-confirm-v1','flat-v2-artifacts-v2')) {
+            $version.static_materials_profile -cnotin @('flat-v2-deploy-confirm-v1','flat-v2-artifacts-v2','flat-v2-off-worker-v1')) {
             throw 'flat-v2 VERSION static material profile is invalid'
         }
         $expectedMaterials = @($expectedMaterials + 'scripts/runtime_release/deploy_confirmation.py' | Sort-Object)
-        if ($version.static_materials_profile -ceq 'flat-v2-artifacts-v2') {
+        if ($version.static_materials_profile -cin @('flat-v2-artifacts-v2','flat-v2-off-worker-v1')) {
             $expectedMaterials = @($expectedMaterials + @('scripts/runtime_release/artifact_proof.py','artifact-revocations.json') | Sort-Object)
+        }
+        if ($version.static_materials_profile -ceq 'flat-v2-off-worker-v1') {
+            $expectedMaterials = @($expectedMaterials + 'scripts/runtime_release/off_worker.py' | Sort-Object)
         }
     }
     $actualMaterials = @($version.static_materials | ForEach-Object { [string]$_ } | Sort-Object)

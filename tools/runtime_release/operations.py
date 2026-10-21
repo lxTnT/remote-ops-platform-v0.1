@@ -814,7 +814,7 @@ class SubprocessActionAdapter:
         self.last_service_receipt: dict[str, Any] | None = None
         self.service_intent_hook: Callable[[Mapping[str, Any]], Any] | None = None
 
-    def _run_service_action(self, argv: Sequence[str]) -> Any:
+    def _run_service_action(self, argv: Sequence[str], *, durable_result: Path | None = None) -> Any:
         """Run one fixed Compose action behind a durable release gate.
 
         The child starts as a tiny stdlib Python gate, which gives the host a stable
@@ -929,6 +929,12 @@ class SubprocessActionAdapter:
             "raise SystemExit(125) if not token else os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
         )
         gate_argv = [sys.executable, "-c", gate_source, str(read_fd), *target_argv]
+        if durable_result is not None:
+            # Only the bounded OFF-worker step uses a child-completed witness.
+            # All existing service actions keep their original exec gate.
+            from .off_worker import NATIVE_GATE
+            gate_argv = [sys.executable, '-I', '-B', '-c', NATIVE_GATE,
+                         str(read_fd), str(durable_result), *target_argv]
         process = None
         try:
             process = subprocess.Popen(
@@ -1764,6 +1770,7 @@ class OperationEngine:
         migration_resolver: Callable[..., Any] | None = None,
         migration_validator: Callable[..., Any] | None = None,
         source_adapter_factory: Callable[..., Any] | None = None,
+        off_worker_factory: Callable[..., Any] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -1797,6 +1804,7 @@ class OperationEngine:
         self.migration_resolver = migration_resolver
         self.migration_validator = migration_validator
         self.source_adapter_factory = source_adapter_factory
+        self.off_worker_factory = off_worker_factory
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 
@@ -2022,6 +2030,8 @@ class OperationEngine:
         with self._operation_lock() as high:
             high.assert_valid()
             context = self._read_journal(self._journal_path(operation_id))
+            if context.get('off_worker_recovery') is not None:
+                _raise('OFF_WORKER_APPROVAL_REQUIRED')
             if context.get('operation_id') != operation_id:
                 _raise('OPERATION_ID_MISMATCH')
             if context.get('kind') in {'config', 'deploy'} and context.get('status') in {'COMPLETE', 'COMMITTED'}:
@@ -2576,6 +2586,18 @@ class OperationEngine:
                 return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
         context["phase"] = "OLD_DRAINED"
         self._write_journal(context)
+        from .off_worker import needs_stage
+        off_worker = None
+        if admission_before is False and needs_stage(plan):
+            if self.off_worker_factory is None:
+                return self._unknown(context, 'OFF_WORKER_RUNTIME_REQUIRED')
+            try:
+                off_worker = self.off_worker_factory(plan)
+                with high.control(self.control_lock_path) as low:
+                    context['off_worker_before'] = off_worker.snapshot(low)
+                self._write_journal(context)
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+                return self._unknown(context, 'OFF_WORKER_SOURCE_UNVERIFIED')
         services = self._services_for_state(plan.services, admission_before)
         if services:
             with high.control(self.control_lock_path):
@@ -2592,6 +2614,11 @@ class OperationEngine:
             self._bind_target(context)
         except (ReleaseError, OSError, ValueError):
             return self._unknown(context, 'TARGET_ADAPTER_UNKNOWN')
+        if off_worker is not None:
+            try:
+                self._stage_off_worker(context, plan, high, off_worker)
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+                return self._unknown(context, 'OFF_WORKER_STAGE_UNCONFIRMED')
         validation = _outcome(self.adapter.validate_deployment(plan, 'after'))
         if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
                 ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
@@ -2649,6 +2676,12 @@ class OperationEngine:
         self._write_journal(context)
         if self._complete_effects(context, plan):
             self._publish_revision(context)
+
+    def _stage_off_worker(self, context, plan, high, runtime):
+        """The same single stopped-worker step for apply and explicit recovery."""
+        high.assert_valid()
+        with high.control(self.control_lock_path) as low:
+            runtime.stage(context, self, low)
 
     def _complete_effects(self, context: dict[str, Any], plan: OperationPlan) -> bool:
         self._assert_operation_lock()

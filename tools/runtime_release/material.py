@@ -81,7 +81,7 @@ _LEGACY_RUNTIME_RELEASE_FILES = tuple(
 _CONFIRM_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
     "tools/runtime_release/deploy_confirmation.py",
 )
-_RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + ("tools/runtime_release/artifact_proof.py",)
+_RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + ("tools/runtime_release/artifact_proof.py", "tools/runtime_release/off_worker.py")
 _LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
     "deploy/p2-003/scripts/resource-onboarding-install.sh",
@@ -140,8 +140,10 @@ _CONFIRM_MATERIALS_PROFILE = "flat-v2-deploy-confirm-v1"
 _CONFIRM_FIXED_STATIC_MATERIALS = _LEGACY_FIXED_STATIC_MATERIALS + (
     "scripts/runtime_release/deploy_confirmation.py",
 )
-_STATIC_MATERIALS_PROFILE = 'flat-v2-artifacts-v2'
-_FIXED_STATIC_MATERIALS = _CONFIRM_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
+_ARTIFACT_MATERIALS_PROFILE = 'flat-v2-artifacts-v2'
+_ARTIFACT_FIXED_STATIC_MATERIALS = _CONFIRM_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
+_STATIC_MATERIALS_PROFILE = 'flat-v2-off-worker-v1'
+_FIXED_STATIC_MATERIALS = _ARTIFACT_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/off_worker.py',)
 
 
 def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
@@ -150,6 +152,8 @@ def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
         return sorted(_LEGACY_FIXED_STATIC_MATERIALS)
     if record['static_materials_profile']==_CONFIRM_MATERIALS_PROFILE:
         return sorted(_CONFIRM_FIXED_STATIC_MATERIALS)
+    if record['static_materials_profile']==_ARTIFACT_MATERIALS_PROFILE:
+        return sorted(_ARTIFACT_FIXED_STATIC_MATERIALS)
     if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")

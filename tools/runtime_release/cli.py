@@ -103,6 +103,7 @@ def _parser() -> argparse.ArgumentParser:
     resume.add_argument('--native-controller-binding', type=Path)
     resume.add_argument('--enable-forward-approval', type=Path)
     resume.add_argument('--enable-exec-continuation', type=Path)
+    resume.add_argument('--off-worker-approval', type=Path)
     confirm = deploy.add_parser('confirm')
     confirm.add_argument('--operation-id', required=True)
     confirm.add_argument('--approval', type=Path, required=True)

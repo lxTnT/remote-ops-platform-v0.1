@@ -16,6 +16,7 @@ from runtime_release import material
 
 CONFIRM = 'scripts/runtime_release/deploy_confirmation.py'
 SUPPORT = ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
+OFF = 'scripts/runtime_release/off_worker.py'
 
 # Run the unmodified embedded bootstrap from the actual assembled entry. Only
 # Windows' unavailable POSIX mode bits are modeled; hashes, closed loader and
@@ -64,6 +65,19 @@ assert code==1,(out.getvalue(),err.getvalue())
 value=json.loads(err.getvalue());assert value['code'] in {'DEPLOY_CONFIRM_ISOLATED_ROOT_REQUIRED','REGISTRY_ROOT_INVALID','DEPLOY_CONFIRM_INPUT_UNVERIFIED'},value
 module=sys.modules['runtime_release.deploy_confirmation'];assert Path(module.__file__).resolve()==root/'scripts/runtime_release/deploy_confirmation.py'
 assert not approval.exists() and not (root/'never-created-registry').exists()
+if 'off_worker' in namespace['runtime_modules']:
+ out=io.StringIO();err=io.StringIO()
+ code=main(['--registry-root',str(root/'never-created-registry'),'--environment','synthetic','deploy','resume',
+  '--operation-id','11111111-1111-4111-8111-111111111111','--off-worker-approval',str(approval)],
+  application_factory=factory,stdout=out,stderr=err)
+ assert code==1,(out.getvalue(),err.getvalue())
+ value_off=json.loads(err.getvalue());assert value_off['code'] in {'OFF_WORKER_ISOLATED_ROOT_REQUIRED','REGISTRY_ROOT_INVALID'},value_off
+ assert Path(sys.modules['runtime_release.off_worker'].__file__).resolve()==root/'scripts/runtime_release/off_worker.py'
+ assert not approval.exists() and not (root/'never-created-registry').exists()
+else:
+ try:__import__('runtime_release.off_worker')
+ except ImportError:pass
+ else:raise AssertionError('OLD_PROFILE_REGISTRY_EXPANDED')
 print(json.dumps({'profile':'new','registered_modules':len(namespace['runtime_modules']),'confirm_module_loaded_from_package':True,
  'actual_cli_application_confirm_guard':value['code'],'runtime_effects':False,'posix_mode_bits_modeled':os.name=='nt'}))
 '''
@@ -90,7 +104,7 @@ Write-Output 'ACTUAL_FLAT_RECEIVER_PASS'
 class ConfirmMaterialClosureTests(unittest.TestCase):
     def legacy(self,record,rows):
         record.pop('static_materials_profile')
-        for relative in (CONFIRM,*SUPPORT):
+        for relative in (CONFIRM,*SUPPORT,OFF):
             for key in ('static_materials','static_material_roles'):record[key].remove(relative)
             rows.pop(relative);(self.root/relative).unlink(missing_ok=True)
         self.write_metadata(record,rows)
@@ -181,7 +195,7 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
         value=json.loads(result.stdout)
         self.assertTrue(value['confirm_module_loaded_from_package'])
         self.assertFalse(value['runtime_effects'])
-        self.assertEqual(value['registered_modules'],26)
+        self.assertEqual(value['registered_modules'],27)
 
     def test_bootstrap_legacy_registry_and_new_required_module(self):
         path=self.root/CONFIRM;original=path.read_bytes()
@@ -240,3 +254,35 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
         self.write_metadata(original, rows)
         with self.assertRaisesRegex(ReleaseError, 'MATERIAL_MANIFEST_SET_MISMATCH'):
             material.verify_release(self.root)
+
+    def test_off_profile_actual_assembly_and_all_old_exact_closures(self):
+        record,rows=self.record(),self.manifest()
+        self.assertEqual(record['static_materials_profile'],'flat-v2-off-worker-v1')
+        self.assertEqual((self.root/OFF).read_bytes(),(self.fixture.source_root/'tools/runtime_release/off_worker.py').read_bytes())
+        for profile,removed in [('flat-v2-off-worker-v1',()),('flat-v2-artifacts-v2',(OFF,)),
+                ('flat-v2-deploy-confirm-v1',SUPPORT)]:
+            for relative in removed:
+                for key in ('static_materials','static_material_roles'):record[key].remove(relative)
+                rows.pop(relative);(self.root/relative).unlink()
+            record['static_materials_profile']=profile;self.write_metadata(record,rows)
+            self.assertEqual(material.verify_release(self.root).status,'MATERIAL_READY')
+            result=self.receiver();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            result=self.bootstrap();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        record.pop('static_materials_profile')
+        for key in ('static_materials','static_material_roles'):record[key].remove(CONFIRM)
+        rows.pop(CONFIRM);(self.root/CONFIRM).unlink();self.write_metadata(record,rows)
+        self.assertEqual(material.verify_release(self.root).status,'MATERIAL_READY')
+        result=self.receiver();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_off_module_missing_bad_hash_extra_and_wrong_profile_receiver(self):
+        path=self.root/OFF;original=path.read_bytes();record,rows=self.record(),self.manifest()
+        path.write_bytes(original+b'\n# changed\n')
+        self.assertNotEqual(self.receiver().returncode,0)
+        self.assertNotEqual(self.bootstrap().returncode,0)
+        path.unlink();rows.pop(OFF);self.write_metadata(record,rows)
+        self.assertNotEqual(self.receiver().returncode,0)
+        with self.assertRaises(ReleaseError):material.verify_release(self.root)
+        path.write_bytes(original);rows[OFF]=hashlib.sha256(original).hexdigest()
+        record['static_materials_profile']='flat-v2-artifacts-v2';self.write_metadata(record,rows)
+        self.assertNotEqual(self.receiver().returncode,0)
+        with self.assertRaises(ReleaseError):material.verify_release(self.root)
