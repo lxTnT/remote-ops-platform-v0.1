@@ -1,5 +1,16 @@
 # 项目待办
 
+## 2026-10-21 当前：C3源码完成，候选与现场分列
+
+| 项目 | 状态 | 下一步 |
+| --- | --- | --- |
+| C3安全换绑/历史源码 | SOURCE_ACCEPTED，0aa/37e4fa2b，mustfix0 | 保受审来源，整合文档后一次freeze |
+| v0.14.0-rc.1 | FULL_CANDIDATE_PREPARATION | 正常main/VM同步、full、完整物料/STAGED配置，不维护业务 |
+| 新Windows正向目标 | INPUT_PENDING；当前D-B0 | 用户提供未登记Windows或明确先升级保留待补；不临时解绑/克隆 |
+| 公司换绑/Windows/loaded验证 | PENDING | 目标与串行维护条件具备后同任务接续，未答复不豁免 |
+
+[源码接收](../reports/FE-013-C3-源码接收与候选准备-20261021.md)/[当前任务](../tasks/FE-013-C3-已有资源维护准备-20261021.md)。T2不采用/full保持；以下为历史。
+
 ## 2026-10-21 当前：C3最小实现
 
 | 项目 | 状态 | 下一步 |

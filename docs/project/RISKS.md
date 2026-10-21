@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-21 C3两P2关闭与现场目标缺口
+
+HTTP兼容UUID和ABA历史误判已由37e4fa2b增量Spec/Standards接受，mustfix0；原mypy10诊断不冒通过，无新运行算法或设计风险待裁。源码受审不签full/部署/Windows现场，见[接收](../reports/FE-013-C3-源码接收与候选准备-20261021.md)。
+
+当前可见D-B0，无可信未登记Windows目标，正向换绑/RDP/loaded-provider待输入和串行窗口；不能选已绑定VM或把l26配置当Windows。v0.14.0-rc.1仅full准备，STAGED/CONFIGURED不签完整计划READY；公司仍rc.3，T2不采用及R-045保持，原失败与证据保留。
+
 ## 2026-10-21 C3设计风险接受与待实现验证
 
 最小设计经aea7d1be Spec/Standards接受、mustfix0。已明确旧新D与exact-set、GLOBAL/预留/完整活动、锁后新鲜读和幂等原结果、POOL环境指纹及历史可信/未知边界；不要求新发布或验证框架。当前没有设计阻塞，不把未实现本身列缺陷。
