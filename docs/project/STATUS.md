@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-21 当前：真实OCI修正接受，匹配新源资格
+
+原S0一次native COMPLETE117.14秒、cleanup COMPLETE，但资格因新T2 reader误拒runtime+attestation图而BLOCKED。PM已核原26和修正9封存；固定919共享reader/发布接线经a884bb23独立Spec/Standards PASS、mustfix0并入主线，真实三archive及retag副本三reader对照通过，旧成功/失败均保持。见[接收记录](../reports/TOOL-BUILD-002-真实shadow与OCI修正接收-20261021.md)。
+
+当前按[任务C1](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)冻结匹配919的新源做一次shadow/no reference资格，不重放原S0、不auto或业务部署、不增加产品rc。新source输入绑定完成后直接执行，无用户补充；实际提速须以后续同修正代码shadow/auto总wall证明。公司业务未由本批改变，以下为先前快照。
+
 ## 2026-10-21 当前：T2累计源码接受，开始真实shadow资格
 
 累计b637源码两P2经715e0120报告Spec/Standards接受、mustfix0，与原931313da其它已查范围合并接收，已无冲突合主线。原149、首失败、106/81和FE-013D公司验收继承，不重整轮。

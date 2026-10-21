@@ -1,5 +1,11 @@
 # Ubuntu 原生候选构建入口（TOOL-BUILD-001 T1）
 
+## 2026-10-21 当前真实格式适用说明
+
+S0真实shadow完整构建117.14秒后，T2来源reader误拒BuildKit runtime+attestation并存图；修正919已独立双轴及真实原archive/retag消费验证。原native COMPLETE和资格BLOCKED分别保留，见[实际接收](../reports/TOOL-BUILD-002-真实shadow与OCI修正接收-20261021.md)。
+
+当前[任务C1](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)只以匹配修正字节的新freeze做shadow/no reference资格，复用原窗口保护和已校正后验逻辑；不重放旧run、不开auto或业务维护。full默认兼容保持，真实shadow/auto收益和日常采用待后续结果，以下为原执行快照。
+
 ## 2026-10-21 TOOL-BUILD-002适用状态
 
 累计b637最小源码已独立Spec/Standards接受；当前只在[任务C](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)绑定真实shadow资格。沿下述原参数额外指定`--reuse-mode shadow`且不传reuse reference，完整四自建制品仍BUILT；full默认/T1兼容保持。资格是隔离builder材料，不是另一个产品候选，不改公司业务运行。
