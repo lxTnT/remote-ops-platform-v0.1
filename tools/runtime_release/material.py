@@ -52,7 +52,7 @@ _STATIC_RESERVED = {
 }
 _DYNAMIC_FILES = {".env", "docker-compose.yml"}
 _DYNAMIC_DIRS = {"config", "journal", "private", ".runtime", ".material"}
-_RUNTIME_RELEASE_FILES = tuple(
+_LEGACY_RUNTIME_RELEASE_FILES = tuple(
     f"tools/runtime_release/{name}.py"
     for name in (
         "__init__",
@@ -78,7 +78,10 @@ _RUNTIME_RELEASE_FILES = tuple(
         "source_material",
     )
 ) + ("backend/app/registration_source.py", "backend/app/catalog_inventory.py", "backend/app/onboarding_contract.py")
-_DEPLOY_SCRIPT_FILES = (
+_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
+    "tools/runtime_release/deploy_confirmation.py",
+)
+_LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
     "deploy/p2-003/scripts/resource-onboarding-install.sh",
     "deploy/p2-003/scripts/p2-003e-generate-catalog.py",
@@ -106,6 +109,7 @@ _DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/validate-nginx-browser.py",
     "deploy/p2-003/scripts/validate-egress-evidence.sh",
 )
+_DEPLOY_SCRIPT_FILES = _LEGACY_DEPLOY_SCRIPT_FILES
 _DEPLOY_STATIC_FILES = (
     "deploy/p2-003/systemd/remote-ops-resource-onboarding.service",
     "deploy/p2-003/docker-compose.yml",
@@ -117,10 +121,10 @@ _DEPLOY_STATIC_FILES = (
     "deploy/p2-003/nginx/remote-ops-p2-003.conf.template",
 )
 _FIXED_SOURCE_FILES = _RUNTIME_RELEASE_FILES + _DEPLOY_SCRIPT_FILES + _DEPLOY_STATIC_FILES
-_FIXED_STATIC_MATERIALS = tuple(
+_LEGACY_FIXED_STATIC_MATERIALS = tuple(
     [
-        *(f"scripts/{Path(relative).name}" for relative in _DEPLOY_SCRIPT_FILES),
-        *(f"scripts/runtime_release/{Path(relative).name}" for relative in _RUNTIME_RELEASE_FILES),
+        *(f"scripts/{Path(relative).name}" for relative in _LEGACY_DEPLOY_SCRIPT_FILES),
+        *(f"scripts/runtime_release/{Path(relative).name}" for relative in _LEGACY_RUNTIME_RELEASE_FILES),
         "templates/docker-compose.yml",
         "templates/.env.example",
         "systemd/remote-ops-resource-onboarding.service",
@@ -131,6 +135,20 @@ _FIXED_STATIC_MATERIALS = tuple(
         "nginx/remote-ops-p2-003.conf.template",
     ]
 )
+_STATIC_MATERIALS_PROFILE = "flat-v2-deploy-confirm-v1"
+_FIXED_STATIC_MATERIALS = _LEGACY_FIXED_STATIC_MATERIALS + (
+    "scripts/runtime_release/deploy_confirmation.py",
+)
+
+
+def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
+    """Two exact closures, never an arbitrary caller-supplied file list."""
+    if "static_materials_profile" not in record:
+        return sorted(_LEGACY_FIXED_STATIC_MATERIALS)
+    if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
+        return sorted(_FIXED_STATIC_MATERIALS)
+    _fail("VERSION_STATIC_MATERIALS_INVALID")
+    raise AssertionError
 
 
 def _fail(code: str) -> None:
@@ -1464,7 +1482,7 @@ def verify_release(
                     _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
                 seen.add(cursor)
                 cursor = graph[cursor]
-    expected_materials = sorted(_FIXED_STATIC_MATERIALS)
+    expected_materials = _expected_static_materials(record)
     roles = record.get("static_material_roles")
     materials = record.get("static_materials")
     if roles != expected_materials or materials != expected_materials:
@@ -1597,6 +1615,7 @@ def prepare_release(
         },
         "config_schema_version": 2,
         "required_db_schemas": db_schema_contract,
+        "static_materials_profile": _STATIC_MATERIALS_PROFILE,
         "static_material_roles": roles,
         "static_materials": sorted(static),
     }

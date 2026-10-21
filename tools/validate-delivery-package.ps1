@@ -273,11 +273,12 @@ function Assert-FlatV2Package {
     ) | Sort-Object
     # Preserve the exact received 0025 freezes. New feature materials use a
     # separately enumerated closure; neither branch trusts the supplied list.
+    $hasStaticProfile = @($version.PSObject.Properties.Name) -ccontains 'static_materials_profile'
     $backendSchemas = @($version.required_db_schemas | Where-Object { $_.service -ceq 'backend' })
     $legacy25 = ([string]$version.source_commit -cin @(
         '717538c9295cf525e7b9d0d679accbbc199860a7',
         '0d7fa3399c70799ebfd35daea284826e55264d05'
-    )) -and $backendSchemas.Count -eq 1 -and @($backendSchemas[0].heads).Count -eq 1 -and
+    )) -and (-not $hasStaticProfile) -and $backendSchemas.Count -eq 1 -and @($backendSchemas[0].heads).Count -eq 1 -and
         [string]$backendSchemas[0].heads[0] -ceq '20261016_0025'
     if (-not $legacy25) {
         $expectedMaterials = @($expectedMaterials + @(
@@ -289,6 +290,13 @@ function Assert-FlatV2Package {
             'scripts/runtime_release/schema_versions.py',
             'systemd/remote-ops-resource-onboarding.service'
         ) | Sort-Object)
+    }
+    if ($hasStaticProfile) {
+        if ($version.static_materials_profile -isnot [string] -or
+            $version.static_materials_profile -cne 'flat-v2-deploy-confirm-v1') {
+            throw 'flat-v2 VERSION static material profile is invalid'
+        }
+        $expectedMaterials = @($expectedMaterials + 'scripts/runtime_release/deploy_confirmation.py' | Sort-Object)
     }
     $actualMaterials = @($version.static_materials | ForEach-Object { [string]$_ } | Sort-Object)
     $actualRoles = @($version.static_material_roles | ForEach-Object { [string]$_ } | Sort-Object)
@@ -318,6 +326,22 @@ function Assert-FlatV2Package {
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $jar[0].File.FullName).Hash.ToLowerInvariant()
     if ($declared -ne $actual) { throw 'flat-v2 extension JAR checksum mismatch' }
     Assert-ExtensionJarSourceCommit -JarPath $jar[0].File.FullName -SourceCommit ([string]$version.source_commit)
+    # Same complete flat material set as the host reader. A manifested extra
+    # file is not permission to extend the static/runtime dependency closure.
+    $expectedFiles = @($expectedMaterials + @(
+        'VERSION.json', 'RELEASE-NOTES.md', 'SOURCE-COMMIT.txt', 'MANIFEST-SHA256.txt',
+        'offline-images/MANIFEST.json', 'offline-images/MANIFEST.sha256',
+        'offline-images/ARCHIVES.sha256', 'offline-images/SOURCE-COMMIT.txt',
+        'offline-images/PACKAGE-PROVENANCE.txt', 'extensions/remote-ops-guacamole.jar',
+        'extensions/remote-ops-guacamole.jar.sha256'
+    ) + @($imageManifest | ForEach-Object { 'offline-images/' + [string]$_.archive }))
+    if (@($PackageFiles | Where-Object { $_.Relative -ceq 'extensions/remote-ops-guacamole.jar.validation.json' }).Count -eq 1) {
+        $expectedFiles += 'extensions/remote-ops-guacamole.jar.validation.json'
+    }
+    $actualFiles = @($PackageFiles | ForEach-Object { [string]$_.Relative } | Sort-Object)
+    if (($actualFiles -join "`n") -cne (@($expectedFiles | Sort-Object) -join "`n")) {
+        throw 'flat-v2 package static file set is invalid'
+    }
 }
 
 try {
