@@ -432,12 +432,18 @@ def test_complete_activity_complement_blocks_without_normal_lease_slot(c3, fact)
     "condition,code",
     [
         ("disabled", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
+        ("missing_source", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
         ("staged", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
         ("missing_old", "REBIND_OLD_TARGET_NOT_DECLARED"),
         ("not_maintenance", "INSTANCE_NOT_IN_MAINTENANCE"),
         ("bound_target", "WORKSPACE_INSTANCE_CONFLICT"),
+        ("bound_vm_only", "WORKSPACE_INSTANCE_CONFLICT"),
+        ("bound_cid_only", "WORKSPACE_INSTANCE_CONFLICT"),
         ("same_vm", "REBIND_TARGET_NOT_APPROVED"),
+        ("same_vm_only", "REBIND_TARGET_NOT_APPROVED"),
+        ("same_cid_only", "REBIND_TARGET_NOT_APPROVED"),
         ("policy", "TARGET_CHANGED"),
+        ("old_policy", "TARGET_CHANGED"),
         ("fence", "WORKSPACE_CONFIGURATION_MAINTENANCE"),
     ],
 )
@@ -446,6 +452,8 @@ def test_source_policy_state_and_uniqueness_prerequisites(c3, monkeypatch, condi
     body = command(c)
     if condition == "disabled":
         monkeypatch.setenv("APP_REGISTRATION_ENABLED", "false")
+    elif condition == "missing_source":
+        monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", "")
     elif condition == "staged":
         monkeypatch.setenv(
             "APP_REGISTRATION_SOURCE_JSON", json.dumps(c.source | {"state": "STAGED"})
@@ -455,9 +463,11 @@ def test_source_policy_state_and_uniqueness_prerequisites(c3, monkeypatch, condi
             "APP_REGISTRATION_SOURCE_JSON",
             json.dumps(c.source | {"declarations": c.source["declarations"][1:]}),
         )
-    elif condition == "policy":
+    elif condition in {"policy", "old_policy"}:
         source = json.loads(json.dumps(c.source))
-        source["declarations"][1]["certificate_policy"] = "TEST_DEDICATED_EXCEPTION"
+        source["declarations"][1 if condition == "policy" else 0]["certificate_policy"] = (
+            "TEST_DEDICATED_EXCEPTION"
+        )
         monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", json.dumps(source))
     elif condition == "same_vm":
         body |= {
@@ -465,18 +475,26 @@ def test_source_policy_state_and_uniqueness_prerequisites(c3, monkeypatch, condi
             "proxmox_vm_id": c.instance.proxmox_vm_id,
             "guacamole_connection_id": c.instance.guacamole_connection_id,
         }
+    elif condition == "same_vm_only":
+        body |= {"proxmox_node": c.instance.proxmox_node, "proxmox_vm_id": c.instance.proxmox_vm_id}
+    elif condition == "same_cid_only":
+        body["guacamole_connection_id"] = c.instance.guacamole_connection_id
     get_settings.cache_clear()
     with c.factory() as session:
         if condition == "not_maintenance":
             session.get(WorkspaceInstance, c.instance.id).status = WorkspaceInstanceStatus.AVAILABLE
-        elif condition == "bound_target":
+        elif condition in {"bound_target", "bound_vm_only", "bound_cid_only"}:
             session.add(
                 WorkspaceInstance(
                     dedicated_environment_id=c.environment.id,
-                    proxmox_node=c.target.node,
+                    proxmox_node=c.target.node
+                    if condition != "bound_cid_only"
+                    else "another-occupied-node",
                     proxmox_vm_id=c.target.vm_id,
                     vm_name="Occupied target",
-                    guacamole_connection_id="c3-prepared-cid",
+                    guacamole_connection_id="c3-prepared-cid"
+                    if condition != "bound_vm_only"
+                    else "another-occupied-cid",
                     status=WorkspaceInstanceStatus.OFFLINE,
                 )
             )
@@ -491,6 +509,39 @@ def test_source_policy_state_and_uniqueness_prerequisites(c3, monkeypatch, condi
         response = client.post(c.path + "/rebindings", json=body)
         assert response.status_code == 409, response.text
         assert response.json()["error"]["code"] == code, response.text
+
+
+def test_source_change_during_unlocked_provider_io_has_no_partial_write(c3, monkeypatch):
+    c = c3
+    body = command(c)
+    original = c.provider.discover_vms
+
+    def changed_source():
+        monkeypatch.setenv(
+            "APP_REGISTRATION_SOURCE_JSON",
+            json.dumps(c.source | {"source_version_marker": str(uuid4())}),
+        )
+        get_settings.cache_clear()
+        return original()
+
+    monkeypatch.setattr(c.provider, "discover_vms", changed_source)
+    with _client(c.factory, user=c.user, admin=c.admin, proxmox_provider=c.provider) as client:
+        response = client.post(c.path + "/rebindings", json=body)
+        assert (
+            response.status_code == 409
+            and response.json()["error"]["code"] == "RESOURCE_REGISTRATION_SOURCE_CHANGED"
+        )
+    with c.factory() as session:
+        assert (
+            session.get(WorkspaceInstance, c.instance.id).guacamole_connection_id
+            == c.instance.guacamole_connection_id
+        )
+        assert (
+            session.scalar(
+                select(func.count(AuditLog.id)).where(AuditLog.action == bindings.ACTION)
+            )
+            == 0
+        )
 
 
 def test_pool_environment_fingerprint_and_unrelated_user_never_guess(c3):

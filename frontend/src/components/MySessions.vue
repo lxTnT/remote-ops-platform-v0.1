@@ -809,7 +809,7 @@ onBeforeUnmount(() => {
                 lease.binding_history_state === 'RECORDED'
                   ? '原目标已记录'
                   : '原目标未记录'
-              }}<small
+              }}<small class="status-code"
                 >当前业务名称：{{ lease.workspace_name || '工作空间' }}</small
               >
             </td>

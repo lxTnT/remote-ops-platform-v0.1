@@ -996,12 +996,13 @@ onBeforeUnmount(() => {
               </td>
               <td>
                 {{ lease.vm_name || '原目标未记录'
-                }}<small v-if="lease.historical_binding"
+                }}<small v-if="lease.historical_binding" class="status-code"
                   >{{ lease.historical_binding.proxmox_node }} / VM
                   {{ lease.historical_binding.proxmox_vm_id }} /
                   {{ lease.historical_binding.guacamole_connection_id }}</small
                 ><small
                   v-if="!lease.current_occupancy && lease.current_business_name"
+                  class="status-code"
                   >当前业务名称：{{ lease.current_business_name }}</small
                 >
               </td>
