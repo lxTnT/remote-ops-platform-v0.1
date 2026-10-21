@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -999,6 +1000,134 @@ class OffWorkerRecovery:
             )
         return original_raw, before
 
+    def verify_native_files(self, plan):
+        """The approved original native streams remain immutable at every prefix."""
+        from .deploy_confirmation import read
+
+        native_base = self.engine._journal_path(plan.operation_id).with_suffix("")
+        for relative, digest in self.a["native_files"].items():
+            path = Path(relative)
+            require(
+                not path.is_absolute()
+                and ".." not in path.parts
+                and sha256(read(native_base / path)) == digest,
+                "OFF_WORKER_NATIVE_CHANGED",
+            )
+
+    def verify_historical_completion(self, context, plan):
+        """Read the operation's immutable completion pair, never today's state."""
+        from .application import _trusted_file
+        from .config import CONTROLLED_CAPABILITY_KEY, parse_env
+
+        require(
+            context["status"] == context.get("phase") == "COMPLETE"
+            and all(
+                context.get(key) is True
+                for key in (
+                    "external_effects_confirmed",
+                    "effect_completed",
+                    "active_published",
+                    "current_published",
+                )
+            )
+            and isinstance(context.get("off_worker_staged"), dict)
+            and bool(context["off_worker_staged"]),
+            "OFF_WORKER_HISTORY_INVALID",
+        )
+        owned_path = (
+            self.app.registry_root / "owner" / f"owned-{plan.operation_id}.json"
+        )
+        effects_path = (
+            self.engine._journal_path(plan.operation_id).with_suffix("")
+            / "effects.json"
+        )
+        owned_raw = read_ordinary(
+            _trusted_file(owned_path), expected_uid=0, private=True
+        )
+        effects_raw = read_ordinary(
+            _trusted_file(effects_path), expected_uid=0, private=True
+        )
+        owned = json.loads(owned_raw)
+        env_raw = bytes.fromhex(owned["raw_hex"])
+        env_sha = sha256(env_raw)
+        values = parse_env(env_raw.decode("utf-8"))
+        capability = values.pop(CONTROLLED_CAPABILITY_KEY)
+        revision = self.app.store.read_revision(plan.target_revision)
+        require(
+            capability in {"true", "false"}
+            and values == dict(revision.values)
+            and values.get("COMPOSE_PROJECT_NAME") == plan.project
+            and revision.environment == plan.environment == self.app.environment
+            and revision.source.source_commit == plan.source_commit
+            and revision.source.version_root == plan.version_root
+            and env_sha
+            == owned["raw_sha256"]
+            == self.a["target_env"]["sha256"]
+            == plan.metadata["target_env_sha256"],
+            "OFF_WORKER_HISTORY_INVALID",
+        )
+        expected_owner = self.app._completion_owner_payload(
+            plan, Path(plan.version_root), env_raw, capability == "true"
+        )
+        require(
+            owned_raw == canonical_bytes(expected_owner), "OFF_WORKER_HISTORY_INVALID"
+        )
+        effects = json.loads(effects_raw)
+        identity_keys = {
+            "st_dev",
+            "st_ino",
+            "st_uid",
+            "st_gid",
+            "st_mode",
+            "st_nlink",
+            "st_size",
+            "st_mtime_ns",
+        }
+        for key in ("env_identity", "compose_identity"):
+            identity = effects[key]
+            require(
+                isinstance(identity, dict)
+                and set(identity) == identity_keys
+                and all(type(value) is int for value in identity.values())
+                and identity["st_uid"] == 0
+                and identity["st_gid"] >= 0
+                and identity["st_nlink"] == 1
+                and identity["st_ino"] > 0
+                and identity["st_size"] > 0
+                and identity["st_mtime_ns"] > 0
+                and stat.S_ISREG(identity["st_mode"])
+                and stat.S_IMODE(identity["st_mode"]) == 0o600,
+                "OFF_WORKER_HISTORY_INVALID",
+            )
+        require(
+            effects["env_identity"]["st_size"] == len(env_raw)
+            and self.a["target_compose"]["sha256"]
+            == plan.metadata["target_compose_sha256"],
+            "OFF_WORKER_HISTORY_INVALID",
+        )
+        expected_effects = {
+            "operation_id": plan.operation_id,
+            "source_commit": plan.source_commit,
+            "target_revision": plan.target_revision,
+            "version_root": plan.version_root,
+            "env_sha256": env_sha,
+            "compose_sha256": plan.metadata["target_compose_sha256"],
+            "status": "EFFECTS_CONFIRMED",
+            "env_identity": effects["env_identity"],
+            "compose_identity": effects["compose_identity"],
+            "control_observation": {
+                "env_enabled": capability == "true",
+                "db_enabled": False,
+                "worker_state": "STOPPED",
+                "admission": False,
+                "inflight": False,
+            },
+        }
+        require(
+            effects_raw == canonical_bytes(expected_effects),
+            "OFF_WORKER_HISTORY_INVALID",
+        )
+
     def run(self, operation_id):
         from .deploy_confirmation import directory, read
         from .operations import OperationPlan
@@ -1043,6 +1172,7 @@ class OffWorkerRecovery:
                 "original_sha256": a["parent"]["sha256"],
                 "business_source": plan.source_commit,
             }
+            self.verify_native_files(plan)
             if context.get("off_worker_recovery") is not None:
                 require(
                     context["off_worker_recovery"] == binding
@@ -1072,11 +1202,7 @@ class OffWorkerRecovery:
                 )
                 if context["status"] in {"COMMITTED", "COMPLETE"}:
                     # Historical success returns zero action, even after lawful ON.
-                    require(
-                        context.get("effect_completed")
-                        and context.get("off_worker_staged"),
-                        "OFF_WORKER_HISTORY_INVALID",
-                    )
+                    self.verify_historical_completion(context, plan)
                     folder = (
                         engine._journal_path(operation_id).with_suffix("")
                         / "off-worker-native"
@@ -1096,15 +1222,6 @@ class OffWorkerRecovery:
                         == sha256(read(folder / "result.json")),
                         "OFF_WORKER_HISTORY_INVALID",
                     )
-                    native_base = engine._journal_path(operation_id).with_suffix("")
-                    for relative, digest in a["native_files"].items():
-                        path = Path(relative)
-                        require(
-                            not path.is_absolute()
-                            and ".." not in path.parts
-                            and sha256(read(native_base / path)) == digest,
-                            "OFF_WORKER_HISTORY_INVALID",
-                        )
                     return engine._result(context)
             else:
                 engine._assert_no_pending(exclude=operation_id)

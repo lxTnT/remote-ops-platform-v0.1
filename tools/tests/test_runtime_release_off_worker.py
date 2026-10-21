@@ -256,6 +256,20 @@ class World(ExternalWorld):
 
         app._build_adapter = logged
         app.engine.adapter = logged(self.f.old)[0]
+        if self.fault in {"before-stage", "bound-before-stage"}:
+
+            def before_stage(*args, **kwargs):
+                if self.fault == "bound-before-stage":
+                    raise SystemExit(77)
+                raise OSError("synthetic before missing stage")
+
+            app.engine._stage_off_worker = before_stage
+        if self.fault == "metadata-before":
+
+            def before_metadata(*args, **kwargs):
+                raise SystemExit(77)
+
+            app.engine._resume_metadata = before_metadata
         if self.fault == "active-after":
             writer = app.store._writer
 
@@ -550,6 +564,21 @@ elif action=='observation':print('RESULT: PASS\\nCODE: STATUS_OK\\nOBSERVATION: 
         original_context = json.loads(original)
         if original_context.get("off_worker_before"):
             projection = original_context["off_worker_before"]
+            from runtime_release.legacy import container_identity
+
+            projection.setdefault(
+                "target_services",
+                {
+                    role: {
+                        **container_identity(self.world.row(role)),
+                        "created": self.world.row(role)["Created"],
+                        "host_config_sha256": sha256(
+                            canonical_bytes(self.world.row(role)["HostConfig"])
+                        ),
+                    }
+                    for role in ROLES
+                },
+            )
         else:
             from runtime_release.legacy import container_identity
 
@@ -824,6 +853,179 @@ elif action=='observation':print('RESULT: PASS\\nCODE: STATUS_OK\\nOBSERVATION: 
         self.command("repair", expect=1)
         self.assertEqual(self.parent.read_bytes(), self.original)
         self.assertEqual(self.world.state()["actions"], ["disable", "up"])
+
+
+class OffWorkerP2Tests(OrdinaryOffWorkerTests):
+    """Only the two review findings; inherited matrices are not selected here."""
+
+    def prefix(self, fault):
+        self.command("apply", fault="before-stage")
+        self.approval()
+        self.command("repair", fault=fault, expect=77)
+
+    def later_on(self):
+        # A later authorized configuration is an external fixture fact. Use the
+        # real revision/CAS store; do not call a live historical verifier.
+        from runtime_release.application import RuntimeApplication
+
+        revision = self.app.store.read_revision("r2")
+        values = dict(revision.values)
+        values["APP_FEISHU_SYNC_INTERVAL_SECONDS"] = "301"
+        later = config.ConfigRevision.from_values(
+            "later-r3",
+            "synthetic",
+            revision.source,
+            values,
+            role_values=revision.role_values,
+            capability_rules=revision.capability_rules,
+            pve_host_mapping=revision.pve_host_mapping,
+        )
+        self.app.store._write_immutable_revision(later)
+        env = config._render_env_text({**values, KEY: "true"}).encode()
+        (self.fixture.target / ".env").write_bytes(env)
+        owner = RuntimeApplication._completion_owner_payload(
+            replace(
+                self.plan,
+                target_revision="later-r3",
+                operation_id="22222222-2222-4222-8222-222222222222",
+            ),
+            self.fixture.target,
+            env,
+            True,
+        )
+        put(self.app.registry_root / "owner/current.json", owner)
+        self.app.store.publish(base_revision="r2", revision=later)
+        active = self.app.store.read_active_selection()
+        active["config_revision_at_selection"] = later.revision
+        self.app.store.write_active_selection(active)
+        state = self.world.state()
+        state.update(on=True, worker=True, activity=True)
+        put(self.root / "world.json", state)
+
+    def test_p2_terminal_requires_complete_immutable_pair(self):
+        self.prefix("metadata-before")
+        stage = json.loads(self.parent.read_bytes())
+        flags = (
+            "external_effects_confirmed",
+            "effect_completed",
+            "active_published",
+            "current_published",
+        )
+        corruptions = [("effect-type", value) for value in (1, "true", True)]
+        corruptions += [("publish-type", 1), ("phase", "COMMITTED")]
+        for kind, value in corruptions:
+            with self.subTest(stage_only=kind, value=value):
+                forged = {
+                    **stage,
+                    "status": "COMPLETE",
+                    "phase": "COMPLETE",
+                    **dict.fromkeys(flags, True),
+                }
+                if kind == "effect-type":
+                    forged["effect_completed"] = value
+                if kind == "publish-type":
+                    forged["active_published"] = value
+                if kind == "phase":
+                    forged["phase"] = value
+                put(self.parent, forged)
+                before = self.parent.read_bytes()
+                self.command("repair", expect=1)
+                self.assertEqual(self.parent.read_bytes(), before)
+                self.assertEqual(
+                    self.world.state()["actions"], ["disable", "up", "stage"]
+                )
+        put(self.parent, stage)
+        self.assertEqual(self.command("repair")["status"], "COMPLETE")
+        self.later_on()
+        self.assertEqual(self.command("repair")["status"], "COMPLETE")
+        owned = (
+            self.app.registry_root
+            / "owner"
+            / ("owned-" + self.plan.operation_id + ".json")
+        )
+        effects = self.parent.with_suffix("") / "effects.json"
+        original = {owned: owned.read_bytes(), effects: effects.read_bytes()}
+        cases = [
+            ("missing-owner", owned, None),
+            ("missing-effects", effects, None),
+            ("owner-type", owned, lambda x: x.update(completed=1)),
+            ("owner-raw", owned, lambda x: x.update(raw_sha256="0" * 64)),
+            ("effects-scope", effects, lambda x: x.update(target_revision="wrong")),
+            ("effects-digest", effects, lambda x: x.update(compose_sha256="0" * 64)),
+            (
+                "effects-off",
+                effects,
+                lambda x: x["control_observation"].update(db_enabled=True),
+            ),
+            (
+                "effects-capability",
+                effects,
+                lambda x: x["control_observation"].update(env_enabled=False),
+            ),
+        ]
+        for label, path, change in cases:
+            with self.subTest(completion_pair=label):
+                if change is None:
+                    path.unlink()
+                else:
+                    value = json.loads(original[path])
+                    change(value)
+                    put(path, value)
+                before = self.parent.read_bytes()
+                self.command("repair", expect=1)
+                self.assertEqual(self.parent.read_bytes(), before)
+                self.assertEqual(
+                    self.world.state()["actions"], ["disable", "up", "stage"]
+                )
+                path.write_bytes(original[path])
+        self.assertEqual(self.command("repair")["status"], "COMPLETE")
+
+    def test_p2_bound_native_drift_precedes_stage_and_metadata(self):
+        for fault, actions in [
+            ("bound-before-stage", ["disable", "up"]),
+            ("metadata-before", ["disable", "up", "stage"]),
+        ]:
+            with self.subTest(prefix=fault):
+                case = OffWorkerP2Tests(
+                    "test_p2_bound_native_drift_precedes_stage_and_metadata"
+                )
+                case.setUp()
+                try:
+                    case.prefix(fault)
+                    capture = next(
+                        p
+                        for p in (
+                            case.parent.with_suffix("") / "native-control-captures"
+                        ).iterdir()
+                    )
+                    path = capture / "stdout.private"
+                    path.write_bytes(path.read_bytes() + b"\nchanged\n")
+                    before = case.parent.read_bytes()
+                    case.command("repair", expect=1)
+                    self.assertEqual(case.parent.read_bytes(), before)
+                    self.assertEqual(case.world.state()["actions"], actions)
+                finally:
+                    case.doCleanups()
+
+    def test_p2_unchanged_bound_prefix_completes_once_and_later_on(self):
+        self.prefix("bound-before-stage")
+        self.assertEqual(self.command("repair")["status"], "COMPLETE")
+        self.later_on()
+        before = {
+            p: (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in self.app.registry_root.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(self.command("repair")["status"], "COMPLETE")
+        self.assertEqual(
+            before,
+            {
+                p: (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in self.app.registry_root.rglob("*")
+                if p.is_file()
+            },
+        )
+        self.assertEqual(self.world.state()["actions"], ["disable", "up", "stage"])
 
 
 def child(path):
