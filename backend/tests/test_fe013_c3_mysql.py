@@ -45,7 +45,9 @@ def mysql_c3(monkeypatch):
     assert url.drivername == "mysql+pymysql" and url.host in {"localhost", "127.0.0.1"}
     assert url.database and re.fullmatch(r"fe013c3_test_[a-z0-9_]+", url.database)
     assert url.query.get("unix_socket") == "/work/socket/mysqld.sock" and url.port is None
-    root = create_engine(url.set(database=None), pool_pre_ping=True)
+    # URL.set(None) preserves the old value; select the owned server's system
+    # schema while creating the otherwise nonexistent disposable test schema.
+    root = create_engine(url.set(database="mysql"), pool_pre_ping=True)
     with root.begin() as connection:
         version = connection.scalar(text("SELECT VERSION()"))
         assert version.startswith("8.4.")
