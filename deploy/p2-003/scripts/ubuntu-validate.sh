@@ -85,6 +85,10 @@ command -v nginx >/dev/null 2>&1 || fail "nginx is not installed"
 python3 "$ROOT_DIR/scripts/validate-browser-origin.py" "$ROOT_DIR/.env" || fail "browser-origin configuration contract is invalid"
 bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
   || fail "current package Guacamole extension JAR validation failed"
+if [[ -r "$ROOT_DIR/scripts/runtime_release/artifact_proof.py" ]]; then
+  jar_artifact_source="$(bash "$ROOT_DIR/scripts/remoteops" --version-directory "$ROOT_DIR" artifact source --role guacamole-extension-jar | python3 -c 'import json,sys;print(json.load(sys.stdin)["source_commit"])')" || fail 'JAR artifact proof rejected'
+  [[ "$jar_artifact_source" =~ ^[0-9a-f]{40}$ ]] || fail 'JAR artifact source is invalid'
+fi
 
 env_value() {
   layout_env_value "$1"
@@ -381,13 +385,17 @@ PY
 }
 
 assert_runtime_image_provenance() {
-  local service="$1" container_id="$2" image_key="$3" image_ref runtime_id runtime_revision expected_id
+  local service="$1" container_id="$2" image_key="$3" image_ref runtime_id runtime_revision expected_id expected_revision
   image_ref="$(env_value "$image_key")"
   [[ -n "$image_ref" ]] || fail "$image_key is empty in .env"
   runtime_id="$(docker inspect -f '{{.Image}}' "$container_id" | tr -d '\r')"
   [[ "$runtime_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "$service runtime image ID is unavailable"
   runtime_revision="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$container_id" | tr -d '\r')"
-  [[ "$runtime_revision" == "$source_commit" ]] || fail "$service runtime image revision differs from Manifest source commit"
+  expected_revision="$source_commit"
+  if [[ "$service" == frontend && -r "$ROOT_DIR/scripts/runtime_release/artifact_proof.py" ]]; then
+    expected_revision="$(bash "$ROOT_DIR/scripts/remoteops" --version-directory "$ROOT_DIR" artifact source --role frontend-image | python3 -c 'import json,sys;print(json.load(sys.stdin)["source_commit"])')" || fail 'frontend artifact proof rejected'
+  fi
+  [[ "$runtime_revision" == "$expected_revision" ]] || fail "$service runtime image revision differs from Manifest source commit"
   expected_id="$(manifest_image_id "$image_ref")" || fail "$service image is absent from Manifest"
   [[ "$runtime_id" == "$expected_id" ]] || fail "$service runtime image ID differs from Manifest"
 }

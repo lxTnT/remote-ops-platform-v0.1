@@ -7,7 +7,17 @@
   ],
   "tracked_files": [
     "tools/build-fe009-production-jar.ps1",
-    "tools/validate-fe009-production-jar.ps1"
+    "tools/validate-fe009-production-jar.ps1",
+    "tools/build-native-candidate.py",
+    "tools/native_build/pipeline.py",
+    "tools/native_build/jar.py",
+    "tools/native_build/reuse.py",
+    "tools/native_build/contracts.py",
+    "tools/native_build/docker.py",
+    "tools/native_build/receipt.py",
+    "tools/native_build/transaction.py",
+    "tools/runtime_release/artifact_proof.py",
+    "tools/artifact-revocations.json"
   ],
   "tracked_file_metadata": [
     {

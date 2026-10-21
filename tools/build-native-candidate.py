@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Build one complete, offline RemoteOps candidate on a Linux Docker host.
 
-T1 deliberately supports one narrow contract: a clean full source commit,
-three custom images, five fixed official images, a new output directory, and
-no pull/overwrite/reuse shortcuts.  The old PowerShell entry points remain the
-fallback during migration.
+Full remains the original narrow contract. Explicit shadow/auto modes add
+qualified frontend/JAR and fixed official archive reuse without pull/overwrite.
 """
 
 from __future__ import annotations
@@ -40,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--plan", action="store_true", help="read-only preflight and dependency plan")
     parser.add_argument("--resume-run", help="resume one matching incomplete run by its 32-character ID")
+    parser.add_argument('--reuse-mode',choices=['full','shadow','auto'],default='full')
+    parser.add_argument('--reuse-from',type=Path)
+    parser.add_argument('--reuse-from-sha256')
     return parser
 
 
@@ -55,6 +56,7 @@ def _request(args: argparse.Namespace) -> BuildRequest:
         resume_run=args.resume_run,
         legacy_reference=args.legacy_reference,
         legacy_reference_sha256=args.legacy_reference_sha256,
+        reuse_mode=getattr(args,'reuse_mode','full'),reuse_from=getattr(args,'reuse_from',None),reuse_from_sha256=getattr(args,'reuse_from_sha256',None),
     )
 
 

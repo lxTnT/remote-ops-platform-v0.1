@@ -72,6 +72,9 @@ class BuildRequest:
     resume_run: str | None = None
     legacy_reference: Path | None = None
     legacy_reference_sha256: str | None = None
+    reuse_mode: str = 'full'
+    reuse_from: Path | None = None
+    reuse_from_sha256: str | None = None
 
     @property
     def validation_profile(self) -> str:
@@ -100,6 +103,9 @@ class BuildRequest:
         value["validation_profile"] = self.validation_profile
         if value.get("legacy_reference") is not None:
             value["legacy_reference"] = str(value["legacy_reference"])
+        if value.get('reuse_from') is not None:value['reuse_from']=str(value['reuse_from'])
+        if self.reuse_mode=='full' and self.reuse_from is None:
+            for key in ('reuse_mode','reuse_from','reuse_from_sha256'):value.pop(key,None)
         return value
 
 
@@ -150,6 +156,16 @@ def validate_request(
     require_linux: bool = False,
     check_source: bool = True,
 ) -> BuildRequest:
+    if request.reuse_mode not in {'full','shadow','auto'}:
+        raise NativeBuildError('T2_MODE_INVALID','unknown reuse mode')
+    if request.reuse_mode!='full' and request.validation_profile!='native':
+        raise NativeBuildError('T2_PROFILE_INVALID','reuse requires the native profile')
+    if (request.reuse_from is None) != (request.reuse_from_sha256 is None):
+        raise NativeBuildError('T2_REFERENCE_PAIR_INVALID','reuse reference path and hash must be paired')
+    if request.reuse_from is not None and (not request.reuse_from.is_absolute()
+            or not re.fullmatch('[0-9a-f]{64}',request.reuse_from_sha256 or '')
+            or request.reuse_mode=='full'):
+        raise NativeBuildError('T2_REFERENCE_INVALID','invalid reuse reference')
     output = request.output_directory
     if not output.is_absolute():
         raise NativeBuildError(

@@ -293,10 +293,13 @@ function Assert-FlatV2Package {
     }
     if ($hasStaticProfile) {
         if ($version.static_materials_profile -isnot [string] -or
-            $version.static_materials_profile -cne 'flat-v2-deploy-confirm-v1') {
+            $version.static_materials_profile -cnotin @('flat-v2-deploy-confirm-v1','flat-v2-artifacts-v2')) {
             throw 'flat-v2 VERSION static material profile is invalid'
         }
         $expectedMaterials = @($expectedMaterials + 'scripts/runtime_release/deploy_confirmation.py' | Sort-Object)
+        if ($version.static_materials_profile -ceq 'flat-v2-artifacts-v2') {
+            $expectedMaterials = @($expectedMaterials + @('scripts/runtime_release/artifact_proof.py','artifact-revocations.json') | Sort-Object)
+        }
     }
     $actualMaterials = @($version.static_materials | ForEach-Object { [string]$_ } | Sort-Object)
     $actualRoles = @($version.static_material_roles | ForEach-Object { [string]$_ } | Sort-Object)
@@ -325,7 +328,18 @@ function Assert-FlatV2Package {
     $declared = ((Get-Content -Raw -LiteralPath $sidecar[0].File.FullName).Trim() -split '\s+')[0].ToLowerInvariant()
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $jar[0].File.FullName).Hash.ToLowerInvariant()
     if ($declared -ne $actual) { throw 'flat-v2 extension JAR checksum mismatch' }
-    Assert-ExtensionJarSourceCommit -JarPath $jar[0].File.FullName -SourceCommit ([string]$version.source_commit)
+    $jarSource = [string]$version.source_commit
+    $hasArtifactProof = @($version.PSObject.Properties.Name) -ccontains 'artifact_manifest'
+    if ($hasArtifactProof) {
+        $artifactHelper = Join-Path $Repository 'tools/runtime_release/artifact_proof.py'
+        if (-not (Test-Path -LiteralPath $artifactHelper -PathType Leaf)) { throw 'trusted artifact proof helper missing' }
+        $python = (Get-Command python3,python -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $python) { throw 'artifact proof Python unavailable' }
+        $origin = @(& $python -I -B $artifactHelper --root $Root --role guacamole-extension-jar 2>&1)
+        if ($LASTEXITCODE -ne 0 -or $origin.Count -ne 1 -or [string]$origin[0] -cnotmatch '^[0-9a-f]{40}$') { throw 'artifact proof rejected' }
+        $jarSource = [string]$origin[0]
+    }
+    Assert-ExtensionJarSourceCommit -JarPath $jar[0].File.FullName -SourceCommit $jarSource
     # Same complete flat material set as the host reader. A manifested extra
     # file is not permission to extend the static/runtime dependency closure.
     $expectedFiles = @($expectedMaterials + @(
@@ -335,6 +349,7 @@ function Assert-FlatV2Package {
         'offline-images/PACKAGE-PROVENANCE.txt', 'extensions/remote-ops-guacamole.jar',
         'extensions/remote-ops-guacamole.jar.sha256'
     ) + @($imageManifest | ForEach-Object { 'offline-images/' + [string]$_.archive }))
+    if ($hasArtifactProof) { $expectedFiles += 'ARTIFACT-MANIFEST-V2.json' }
     if (@($PackageFiles | Where-Object { $_.Relative -ceq 'extensions/remote-ops-guacamole.jar.validation.json' }).Count -eq 1) {
         $expectedFiles += 'extensions/remote-ops-guacamole.jar.validation.json'
     }

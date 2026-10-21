@@ -1018,6 +1018,7 @@ def export_archives(
     output_stage: Path,
     source_commit: str,
     journal: ReceiptJournal,
+    *, reuse=None,
 ) -> list[dict[str, Any]]:
     if not output_stage.exists():
         output_stage.mkdir(mode=0o755, parents=True, exist_ok=False)
@@ -1040,7 +1041,11 @@ def export_archives(
         if observed_id != planned_id:
             raise NativeBuildError("IMAGE_INPUT_DRIFT", f"image identity changed before save: {image}")
         archive = output_stage / _safe_archive_name(image)
-        docker.image_save(source, archive)
+        copy_source=reuse.archive_source(image,metadata) if reuse is not None else None
+        if copy_source is not None:
+            reuse.copy(copy_source[0],archive,copy_source[1],'FRONTEND_TAR' if custom else 'OFFICIAL_TAR')
+        else:
+            docker.image_save(source, archive)
         if docker.image_id(source) != planned_id:
             raise NativeBuildError("IMAGE_INPUT_DRIFT", f"image identity changed after save: {image}")
         if not archive.is_file() or archive.is_symlink() or archive.stat().st_size == 0:

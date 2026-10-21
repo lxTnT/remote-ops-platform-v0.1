@@ -15,6 +15,19 @@ gateway_tag=""
 frontend_tag=""
 
 fail() { echo "image provenance rejected: $*" >&2; exit 1; }
+t2_root="$(cd "$(dirname "$manifest")/.." && pwd)"
+artifact_commit="$source_commit"
+artifact_tags=""
+has_t2=0
+if [[ -r "$t2_root/VERSION.json" ]]; then
+  has_t2="$(python3 -c 'import json,sys;print(int("artifact_manifest" in json.load(open(sys.argv[1]))))' "$t2_root/VERSION.json")" || fail 'artifact declaration invalid'
+fi
+if [[ "$has_t2" == 1 || -r "$t2_root/ARTIFACT-MANIFEST-V2.json" ]]; then
+  artifact_reply="$(bash "$t2_root/scripts/remoteops" --version-directory "$t2_root" artifact source --role frontend-image)" || fail "artifact proof rejected"
+  artifact_commit="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["source_commit"])' <<< "$artifact_reply")" || fail "artifact source rejected"
+  artifact_reply="$(bash "$t2_root/scripts/remoteops" --version-directory "$t2_root" artifact source-tags --role frontend-image)" || fail "artifact proof rejected"
+  artifact_tags="$(python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)["source_image_tags"]))' <<< "$artifact_reply")" || fail "artifact aliases rejected"
+fi
 is_sha_id() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; }
 is_sha() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
 is_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
@@ -29,7 +42,9 @@ validate_loaded_archive() {
     command -v python >/dev/null 2>&1 || fail "loaded image archive metadata validator requires Python 3"
     python_bin=python
   fi
-  "$python_bin" - "$archive_path" "$image" "$image_id" "$build_mode" "$source_commit" <<'PY'
+  local expected_source="$source_commit"
+  if [[ "$image" == remote-ops/frontend:* ]]; then expected_source="$artifact_commit"; fi
+  "$python_bin" - "$archive_path" "$image" "$image_id" "$build_mode" "$expected_source" <<'PY'
 import hashlib
 import json
 import re
@@ -291,7 +306,9 @@ validate_loaded_image() {
     image_repository="${image%%:*}"
     actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
     actual_mode="$(docker image inspect -f '{{index .Config.Labels "com.remoteops.build.mode"}}' "$image")"
-    [[ "$actual_revision" == "$source_commit" ]] || fail "loaded custom image revision differs: $image"
+    expected_revision="$source_commit"
+    if [[ "$image" == remote-ops/frontend:* ]]; then expected_revision="$artifact_commit"; fi
+    [[ "$actual_revision" == "$expected_revision" ]] || fail "loaded custom image revision differs: $image"
     [[ "$actual_mode" == "${entry[build_mode]}" ]] || fail "loaded custom image build mode differs: $image"
     actual_tags="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$image")" || fail "loaded image tags unavailable: $image"
     grep -Fqx -- "$image" <<< "$actual_tags" || fail "loaded image final RepoTag is missing: $image"
@@ -300,6 +317,7 @@ validate_loaded_image() {
     while IFS= read -r actual_tag; do
       [[ -n "$actual_tag" ]] || continue
       [[ "$actual_tag" == "$image" ]] && continue
+      if [[ "$image" == remote-ops/frontend:* && -n "$artifact_tags" ]] && grep -Fqx -- "$actual_tag" <<< "$artifact_tags"; then continue; fi
       # A developer daemon can retain exactly one immutable source alias for
       # this image while a test loads a distinct target tag. Any other alias,
       # including a previous/old release tag or a same-suffix wrong-prefix

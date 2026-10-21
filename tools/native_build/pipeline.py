@@ -93,6 +93,7 @@ class NativeCandidateBuilder:
         self.legacy_reference: Any = None
         self._legacy_reference_identity: tuple[int, int, int, int, int] | None = None
         self._legacy_reference_digest: str | None = None
+        self.reuse_session = None
 
     @property
     def journal_required(self) -> ReceiptJournal:
@@ -731,6 +732,7 @@ class NativeCandidateBuilder:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest image identities are duplicated")
         file_hashes = exported.get("public_file_hashes")
         required_files = {"MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt", "jar/remote-ops-guacamole-extension-0.1.0.jar", "jar/validation.json", "jar/JAR.sha256"}
+        if self.request.reuse_mode!='full':required_files.update({'ARTIFACT-MANIFEST-V2.json','artifact-revocations.json'})
         if not isinstance(file_hashes, dict) or set(file_hashes) != required_files:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "private output integrity receipt is incomplete")
         for relative, expected in file_hashes.items():
@@ -789,7 +791,7 @@ class NativeCandidateBuilder:
             validation = json.loads(validation_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR validation is invalid") from exc
-        if not isinstance(validation, dict) or validation.get("source_commit") != self.request.source_commit or validation.get("sha256") != jar_digest:
+        if not isinstance(validation, dict) or validation.get('release_source_commit' if self.request.reuse_mode!='full' else 'source_commit') != self.request.source_commit or validation.get("sha256") != jar_digest:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR validation is not bound")
         if validation != exported.get("jar", {}).get("validation"):
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "JAR validation differs from private export receipt")
@@ -839,6 +841,8 @@ class NativeCandidateBuilder:
         return {"path": "jar/remote-ops-guacamole-extension-0.1.0.jar", "sha256": digest, "validation": document}
 
     def _stage_jar(self, row: Mapping[str, Any], stage: Path) -> dict[str, Any]:
+        if getattr(self,'reuse_session',None) is not None:
+            return self.reuse_session.stage_jar(row,stage)
         source = self._jar_source_path(row)
         expected = str(row.get("sha256", ""))
         if not source.is_file() or source.is_symlink() or sha256_file(source) != expected:
@@ -907,12 +911,21 @@ class NativeCandidateBuilder:
         try:
             if callable(bind_run):
                 bind_run(journal, self.run_root)
+            if request.reuse_mode!='full' and request.resume_run is not None:
+                unresolved=[name for name,row in journal.data.get('phase_results',{}).items() if row.get('state') in {'RUNNING','UNKNOWN'}]
+                if unresolved and unresolved!=['PUBLISH']:
+                    raise NativeBuildError('RESUME_UNKNOWN','unresolved external phase is confirm-only')
             current_phase = "SOURCE"
             frozen = self._create_or_load_source()
             api_baseline, gateway_baseline, official = self._preflight()
             if request.legacy_reference is not None or request.legacy_reference_sha256 is not None:
                 self.legacy_reference = self._load_reference()
             snapshot = self._input_snapshot(frozen, api_baseline, gateway_baseline, official)
+            if request.reuse_mode!='full':
+                from .reuse import ReuseSession
+                self.reuse_session=ReuseSession(self,frozen,snapshot)
+                snapshot['reuse']=self.reuse_session.plan()
+                snapshot['reuse_enabled']=request.reuse_mode=='auto'
             digest = digest_json(snapshot)
             if request.resume_run is not None:
                 journal.assert_resume_inputs(
@@ -1004,7 +1017,11 @@ class NativeCandidateBuilder:
                 jar_context = create_build_attempt(frozen, self.run_root_required, f"jar-{attempt_index}")
                 production_root = jar_context / "gateway/guacamole-extension/production"
                 journal.record_phase("JAR", "RUNNING", attempt=str(jar_context))
-                jar_result = MavenBuilder(self.docker, journal).build(production_root, request.source_commit, self.run_id)
+                if self.reuse_session is not None and self.reuse_session.components['guacamole-extension-jar']['action']=='REUSE':
+                    jar_result=self.reuse_session.jar()
+                    journal.record_artifact(kind='jar',**jar_result)
+                else:
+                    jar_result = MavenBuilder(self.docker, journal).build(production_root, request.source_commit, self.run_id)
                 journal.record_phase("JAR", "COMPLETE", artifact=jar_result, attempt=str(jar_context))
             current_phase = "IMAGES"
             if journal.phase_complete("IMAGES"):
@@ -1026,7 +1043,9 @@ class NativeCandidateBuilder:
                 pending_results = (
                     ("api", lambda: rebased.build_component("api", api_baseline, rebase_context, stage_tags["api"])),
                     ("gateway", lambda: rebased.build_component("gateway", gateway_baseline, rebase_context, stage_tags["gateway"])),
-                    ("frontend", lambda: FrontendImageBuilder(self.docker, journal, request.source_commit, legacy_reference=legacy_reference).build(frontend_context, stage_tags["frontend"])),
+                    ("frontend", lambda: self.reuse_session.frontend(stage_tags['frontend'])
+                        if self.reuse_session is not None and self.reuse_session.components['frontend-image']['action']=='REUSE'
+                        else FrontendImageBuilder(self.docker, journal, request.source_commit, legacy_reference=legacy_reference).build(frontend_context, stage_tags["frontend"])),
                 )
                 if request.resume_run is not None:
                     for old in journal.data.get("artifacts", []):
@@ -1080,8 +1099,11 @@ class NativeCandidateBuilder:
                     self.stage_output,
                     request.source_commit,
                     journal,
+                    **({'reuse':self.reuse_session} if self.reuse_session is not None else {}),
                 )
                 jar_export = self._stage_jar(jar_result, self.stage_output)
+                if self.reuse_session is not None:
+                    self.reuse_session.publish_proof(manifest,jar_export,self.stage_output)
                 journal.record_phase(
                     "EXPORT_VALIDATE",
                     "COMPLETE",
@@ -1091,13 +1113,13 @@ class NativeCandidateBuilder:
                     public_file_hashes={relative: sha256_file(self.stage_output / relative) for relative in (
                         "MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt",
                         "jar/remote-ops-guacamole-extension-0.1.0.jar", "jar/validation.json", "jar/JAR.sha256",
-                    )},
+                    )+ (('ARTIFACT-MANIFEST-V2.json','artifact-revocations.json') if self.reuse_session is not None else ())},
                 )
             if journal.phase_complete("EXPORT_VALIDATE"):
                 self._verify_staged_jar(self.stage_output_required)
                 exported = journal.data["phase_results"]["EXPORT_VALIDATE"]
                 hashes = exported.get("public_file_hashes")
-                if not isinstance(hashes, dict) or len(hashes) != 7:
+                if not isinstance(hashes, dict) or len(hashes) != (9 if self.reuse_session is not None else 7):
                     raise NativeBuildError("RESUME_EXPORT_INVALID", "private export integrity receipt is incomplete")
                 for relative, expected in hashes.items():
                     path = self.stage_output_required / relative

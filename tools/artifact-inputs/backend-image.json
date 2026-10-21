@@ -17,6 +17,14 @@
     "tools/P2OfflineImageHelpers.psm1",
     "tools/build-p2-003-offline-images.ps1",
     "tools/build-pure-python-wheel.py",
-    "tools/rewrite-docker-archive-tag.py"
+    "tools/rewrite-docker-archive-tag.py",
+    "tools/build-native-candidate.py",
+    "tools/native_build/pipeline.py",
+    "tools/native_build/images.py",
+    "tools/native_build/reuse.py",
+    "tools/native_build/expected.py",
+    "tools/native_build/contracts.py",
+    "tools/runtime_release/artifact_proof.py",
+    "tools/artifact-revocations.json"
   ]
 }
