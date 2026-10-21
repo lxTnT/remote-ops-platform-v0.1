@@ -420,6 +420,71 @@ export interface WorkspaceReuseVerificationInput {
   confirmed: true
 }
 
+export interface WorkspaceBinding {
+  proxmox_node: string
+  proxmox_vm_id: number
+  guacamole_connection_id: string | null
+  pool_id: string | null
+  dedicated_environment_id: string | null
+  compatibility_key: string | null
+  vm_name: string
+  registration_source_marker: string | null
+  observation_binding_revision: number
+}
+
+export interface WorkspaceBindingRecord {
+  id: string
+  actor_user_id: string | null
+  actor_name: string | null
+  occurred_at: string
+  reason: 'RESOURCE_REPLACEMENT'
+  before: WorkspaceBinding
+  after: WorkspaceBinding
+}
+
+export interface WorkspaceBindingHistory {
+  items: WorkspaceBindingRecord[]
+  offset: number
+  limit: number
+  total: number
+}
+
+export interface WorkspaceRebindOption {
+  proxmox_node: string
+  proxmox_vm_id: number
+  vm_name: string
+  guacamole_connection_id: string
+  pve_selection_marker: string
+}
+
+export interface WorkspaceRebindOptions {
+  current: WorkspaceInstanceAdmin
+  expected_binding_marker: string | null
+  source_version_marker: string | null
+  availability: 'AVAILABLE' | 'UNAVAILABLE'
+  reason: string | null
+  items: WorkspaceRebindOption[]
+  total: number
+  offset: number
+  limit: number
+}
+
+export interface WorkspaceRebindInput {
+  idempotency_key: string
+  expected_binding_marker: string
+  rdp_source_version_marker: string
+  pve_selection_marker: string
+  proxmox_node: string
+  proxmox_vm_id: number
+  guacamole_connection_id: string
+}
+
+export interface WorkspaceRebindResult {
+  current: WorkspaceInstanceAdmin
+  record: WorkspaceBindingRecord
+  idempotent_replay: boolean
+}
+
 export interface RegistrationVm {
   node: string
   vm_id: number
@@ -622,6 +687,8 @@ export interface WorkspaceLease {
   hospital_name?: string | null
   environment_name?: string | null
   workspace_name?: string | null
+  workspace_name_scope?: 'CURRENT_BUSINESS_NAME'
+  binding_history_state?: 'RECORDED' | 'UNKNOWN'
   file_upload_enabled?: boolean
   file_download_enabled?: boolean
   file_transfer_label?: FileTransferPolicyLabel
@@ -1113,6 +1180,18 @@ export interface PlatformApi {
     id: string,
     input: WorkspaceInstancePatchInput,
   ): Promise<WorkspaceInstanceAdmin>
+  getWorkspaceRebindOptions?(
+    id: string,
+    query?: { offset?: number; limit?: number },
+  ): Promise<WorkspaceRebindOptions>
+  rebindWorkspaceInstance?(
+    id: string,
+    input: WorkspaceRebindInput,
+  ): Promise<WorkspaceRebindResult>
+  getWorkspaceBindingHistory?(
+    id: string,
+    query?: { offset?: number; limit?: number },
+  ): Promise<WorkspaceBindingHistory>
   refreshWorkspaceInstance?(id: string): Promise<WorkspaceInstanceAdmin>
   verifyWorkspaceReuse?(
     id: string,
@@ -1419,6 +1498,29 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     request<WorkspaceInstanceAdmin>(
       `/api/v1/workspace-instances/${encodeURIComponent(id)}/proxmox-refresh`,
       { method: 'POST' },
+    ),
+
+  getWorkspaceRebindOptions: (id, query = {}) =>
+    request<WorkspaceRebindOptions>(
+      pathWithQuery(
+        `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/rebind-options`,
+        query,
+      ),
+    ),
+  rebindWorkspaceInstance: (id, input) =>
+    request<WorkspaceRebindResult>(
+      `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/rebindings`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+  getWorkspaceBindingHistory: (id, query = {}) =>
+    request<WorkspaceBindingHistory>(
+      pathWithQuery(
+        `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/binding-history`,
+        query,
+      ),
     ),
 
   verifyWorkspaceReuse: (id, input) =>

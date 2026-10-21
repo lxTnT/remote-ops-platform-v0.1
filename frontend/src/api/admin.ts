@@ -1,4 +1,9 @@
-import type { ApiFreshness, FileTransferSettings, WorkspaceLeaseStatus } from './platform'
+import type {
+  ApiFreshness,
+  FileTransferSettings,
+  WorkspaceBinding,
+  WorkspaceLeaseStatus,
+} from './platform'
 
 export type AdminSnapshotState = 'FRESH' | 'STALE' | 'MISSING' | 'ERROR'
 export type AdminConsistency =
@@ -37,7 +42,13 @@ export interface AdminWorkspaceLease {
   user_name: string
   hospital_name: string
   remote_environment_name: string
-  vm_name: string
+  vm_name: string | null
+  current_business_name?: string
+  binding_history_state?: 'RECORDED' | 'UNKNOWN'
+  historical_binding?: Pick<
+    WorkspaceBinding,
+    'proxmox_node' | 'proxmox_vm_id' | 'guacamole_connection_id'
+  > | null
   status: WorkspaceLeaseStatus
   started_at: string
   expected_end_at: string
@@ -48,7 +59,7 @@ export interface AdminWorkspaceLease {
   release_delivery_status?: string | null
   release_error_code?: string | null
   consistency: AdminConsistency
-  proxmox: AdminSnapshot
+  proxmox: AdminSnapshot | null
 }
 
 export interface AdminWorkspaceLeaseQuery {

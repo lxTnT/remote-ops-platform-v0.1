@@ -804,7 +804,15 @@ onBeforeUnmount(() => {
               {{ lease.hospital_name || '医院信息待同步' }} ·
               {{ lease.environment_name || '远程环境' }}
             </td>
-            <td>{{ lease.workspace_name || '工作空间' }}</td>
+            <td>
+              {{
+                lease.binding_history_state === 'RECORDED'
+                  ? '原目标已记录'
+                  : '原目标未记录'
+              }}<small
+                >当前业务名称：{{ lease.workspace_name || '工作空间' }}</small
+              >
+            </td>
             <td>{{ formatDate(lease.started_at) }}</td>
             <td>{{ formatDate(lease.released_at) }}</td>
           </tr>

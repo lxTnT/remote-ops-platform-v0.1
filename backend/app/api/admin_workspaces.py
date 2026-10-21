@@ -1,8 +1,8 @@
 """Administrator workspace dashboard and audit queries for P2-004.
 
-The read models in this module intentionally expose only de-identified
-workspace facts.  Connection parameters, VM addresses, Proxmox identifiers,
-request bodies and audit JSON are never returned by these endpoints.
+Summary and lifecycle facts remain de-identified. C3 adds only whitelisted,
+trusted binding identities to administrator lease history. Credentials, VM
+addresses, request bodies and general audit JSON are never returned.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     utcnow,
 )
+from app.workspaces.bindings import lease_binding_snapshots
 from app.workspaces.service import release_recovery_diagnostics, retry_release_revokes
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
@@ -81,6 +82,14 @@ class AdminSnapshotResponse(ApiModel):
     error_code: str | None
 
 
+class HistoricalTargetResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proxmox_node: str
+    proxmox_vm_id: int
+    guacamole_connection_id: str | None
+
+
 class AdminWorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -92,7 +101,10 @@ class AdminWorkspaceLeaseResponse(ApiModel):
     user_name: str
     hospital_name: str
     remote_environment_name: str
-    vm_name: str
+    vm_name: str | None
+    current_business_name: str
+    binding_history_state: Literal["RECORDED", "UNKNOWN"] = "UNKNOWN"
+    historical_binding: HistoricalTargetResponse | None = None
     status: WorkspaceLeaseStatus
     started_at: datetime
     expected_end_at: datetime
@@ -108,7 +120,7 @@ class AdminWorkspaceLeaseResponse(ApiModel):
         "INSTANCE_STATUS_MISMATCH",
         "ORPHAN_ACTIVE_SESSION",
     ]
-    proxmox: AdminSnapshotResponse
+    proxmox: AdminSnapshotResponse | None
 
 
 class AdminWorkspaceLeaseListResponse(ApiModel):
@@ -420,6 +432,7 @@ def _lease_response(
     settings: Settings,
     release_delivery_status: str | None = None,
     release_error_code: str | None = None,
+    historical_binding: dict[str, Any] | None = None,
 ) -> AdminWorkspaceLeaseResponse:
     is_active = lease.status in ACTIVE_LEASE_STATUSES
     current_occupancy = is_active or has_active_session
@@ -447,7 +460,21 @@ def _lease_response(
         user_name=user.name,
         hospital_name=hospital.name,
         remote_environment_name=environment.name,
-        vm_name=instance.vm_name,
+        vm_name=instance.vm_name
+        if is_active
+        else (f"VM {historical_binding['proxmox_vm_id']}" if historical_binding else None),
+        current_business_name=instance.vm_name,
+        binding_history_state="RECORDED" if historical_binding else "UNKNOWN",
+        historical_binding=(
+            HistoricalTargetResponse(
+                **{
+                    key: historical_binding[key]
+                    for key in ("proxmox_node", "proxmox_vm_id", "guacamole_connection_id")
+                }
+            )
+            if historical_binding
+            else None
+        ),
         status=lease.status,
         started_at=lease.started_at,
         expected_end_at=lease.expected_end_at,
@@ -458,7 +485,7 @@ def _lease_response(
         release_delivery_status=release_delivery_status,
         release_error_code=release_error_code,
         consistency=consistency,
-        proxmox=_snapshot_response(instance, settings),
+        proxmox=_snapshot_response(instance, settings) if is_active else None,
     )
 
 
@@ -496,6 +523,7 @@ def list_workspace_leases(
         .offset(offset)
         .limit(limit)
     ).all()
+    historical_bindings = lease_binding_snapshots(session, [row[0] for row in rows])
     items = [
         _lease_response(
             lease=lease,
@@ -506,6 +534,7 @@ def list_workspace_leases(
             slot=slot,
             has_active_session=bool(has_active_session),
             settings=settings,
+            historical_binding=historical_bindings.get(lease.id),
             **_release_delivery(
                 lease,
                 settings,

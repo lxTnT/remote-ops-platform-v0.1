@@ -51,6 +51,7 @@ from app.guacamole.service import (
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import invalidate_observation_binding, refresh_workspace_instance
+from app.workspaces import bindings
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
@@ -58,8 +59,8 @@ from app.workspaces.file_transfer import (
     derive_policy_label,
     policy_path_for_lease,
 )
-from app.workspaces.resource_evaluator import instance_has_active_facts
 from app.workspaces.onboarding import assert_new_activity_allowed
+from app.workspaces.resource_evaluator import instance_has_active_facts
 from app.workspaces.service import (
     acquire_lease_with_on_demand_refresh,
     disconnect_lease,
@@ -366,6 +367,86 @@ class WorkspaceInstancePatch(ApiModel):
         return self
 
 
+class WorkspaceRebindRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    expected_binding_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rdp_source_version_marker: UUID
+    pve_selection_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
+    proxmox_node: str = Field(min_length=1, max_length=128)
+    proxmox_vm_id: int = Field(ge=0)
+    guacamole_connection_id: str = Field(min_length=1, max_length=255)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_key(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("idempotency_key must not be blank")
+        return value.strip()
+
+
+class WorkspaceBindingResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proxmox_node: str
+    proxmox_vm_id: int
+    guacamole_connection_id: str | None
+    pool_id: UUID | None
+    dedicated_environment_id: UUID | None
+    compatibility_key: str | None
+    vm_name: str
+    registration_source_marker: str | None
+    observation_binding_revision: int
+
+
+class WorkspaceBindingRecordResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    actor_user_id: UUID | None
+    actor_name: str | None
+    occurred_at: datetime
+    reason: Literal["RESOURCE_REPLACEMENT"]
+    before: WorkspaceBindingResponse
+    after: WorkspaceBindingResponse
+
+
+class WorkspaceRebindResponse(ApiModel):
+    current: WorkspaceInstanceAdminResponse
+    record: WorkspaceBindingRecordResponse
+    idempotent_replay: bool
+
+
+class WorkspaceRebindOptionResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proxmox_node: str
+    proxmox_vm_id: int
+    vm_name: str
+    guacamole_connection_id: str
+    pve_selection_marker: str
+
+
+class WorkspaceRebindOptionsResponse(ApiModel):
+    current: WorkspaceInstanceAdminResponse
+    expected_binding_marker: str | None
+    source_version_marker: str | None
+    availability: Literal["AVAILABLE", "UNAVAILABLE"]
+    reason: str | None
+    items: list[WorkspaceRebindOptionResponse]
+    offset: int
+    limit: int
+    total: int
+
+
+class WorkspaceBindingHistoryResponse(ApiModel):
+    items: list[WorkspaceBindingRecordResponse]
+    offset: int
+    limit: int
+    total: int
+
+
 class LeaseAcquireRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -468,6 +549,8 @@ class WorkspaceLeaseResponse(ApiModel):
     hospital_name: str | None = None
     environment_name: str | None = None
     workspace_name: str | None = None
+    workspace_name_scope: Literal["CURRENT_BUSINESS_NAME"] = "CURRENT_BUSINESS_NAME"
+    binding_history_state: Literal["RECORDED", "UNKNOWN"] = "UNKNOWN"
     file_upload_enabled: bool = False
     file_download_enabled: bool = False
     file_transfer_label: str = "NO_FILE"
@@ -809,7 +892,11 @@ def _safe_lease_status(value: object) -> str:
     return "UNKNOWN"
 
 
-def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
+def _lease_response(
+    lease: WorkspaceLease,
+    *,
+    historical_binding: dict[str, Any] | None = None,
+) -> WorkspaceLeaseResponse:
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     label = derive_policy_label(upload, download)
@@ -819,6 +906,7 @@ def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
             "environment_name",
             "workspace_name",
             "workspace_policy",
+            "binding_history_state",
             "file_upload_enabled",
             "file_download_enabled",
             "file_transfer_label",
@@ -830,6 +918,7 @@ def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
     values["status"] = _safe_lease_status(getattr(lease, "status", None))
     return WorkspaceLeaseResponse(
         **values,
+        binding_history_state="RECORDED" if historical_binding else "UNKNOWN",
         hospital_name=(
             lease.remote_environment.hospital.name
             if lease.remote_environment is not None
@@ -892,6 +981,7 @@ def _lease_read_projections(
                 table.c.release_reason,
                 table.c.disconnect_requested_at,
                 table.c.version,
+                table.c.release_binding_fingerprint,
                 table.c.file_upload_enabled,
                 table.c.file_download_enabled,
                 table.c.transfer_directory_name,
@@ -940,6 +1030,7 @@ def _lease_read_projections(
             release_reason=row["release_reason"],
             disconnect_requested_at=row["disconnect_requested_at"],
             version=row["version"],
+            release_binding_fingerprint=row["release_binding_fingerprint"],
             file_upload_enabled=bool(row["file_upload_enabled"]),
             file_download_enabled=bool(row["file_download_enabled"]),
             transfer_directory_name=row["transfer_directory_name"],
@@ -1650,6 +1741,93 @@ def update_workspace_instance(
     return serialize_workspace_instance_admin(session, instance)
 
 
+@router.get(
+    "/admin/workspace-instances/{instance_id}/rebind-options",
+    response_model=WorkspaceRebindOptionsResponse,
+)
+def get_rebind_options(
+    instance_id: UUID,
+    session: DBSession,
+    _admin: AdminUser,
+    provider: ProxmoxProviderDependency,
+    response: Response,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> WorkspaceRebindOptionsResponse:
+    instance = session.get(WorkspaceInstance, instance_id)
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        options = bindings.rebind_options(session, instance, provider)
+    except AppError as exc:
+        options = {
+            "availability": "UNAVAILABLE",
+            "reason": exc.code,
+            "items": [],
+            "expected_binding_marker": None,
+            "source_version_marker": None,
+        }
+    items = options.pop("items")
+    return WorkspaceRebindOptionsResponse(
+        current=serialize_workspace_instance_admin(session, instance),
+        **options,
+        items=items[offset : offset + limit],
+        total=len(items),
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/admin/workspace-instances/{instance_id}/rebindings",
+    response_model=WorkspaceRebindResponse,
+)
+def rebind_workspace_instance(
+    instance_id: UUID,
+    payload: WorkspaceRebindRequest,
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+    provider: ProxmoxProviderDependency,
+) -> WorkspaceRebindResponse:
+    actor_id = admin.id
+    instance, record, replay = bindings.rebind_instance(
+        session,
+        instance_id=instance_id,
+        actor_user_id=actor_id,
+        payload=payload,
+        provider=provider,
+        source_ip=_source_ip(request),
+    )
+    actor = session.get(User, record.actor_user_id) if record.actor_user_id else None
+    return WorkspaceRebindResponse(
+        current=serialize_workspace_instance_admin(session, instance),
+        record=bindings.record_projection(record, actor.name if actor else None),
+        idempotent_replay=replay,
+    )
+
+
+@router.get(
+    "/admin/workspace-instances/{instance_id}/binding-history",
+    response_model=WorkspaceBindingHistoryResponse,
+)
+def get_binding_history(
+    instance_id: UUID,
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    offset: int = Query(default=0, ge=0, le=100),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> WorkspaceBindingHistoryResponse:
+    response.headers["Cache-Control"] = "no-store"
+    if session.get(WorkspaceInstance, instance_id) is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    return WorkspaceBindingHistoryResponse(
+        **bindings.binding_history(session, instance_id, offset, limit)
+    )
+
+
 @router.post(
     "/workspace-instances/{instance_id}/reuse-verifications",
     response_model=WorkspaceInstanceAdminResponse,
@@ -1834,8 +2012,12 @@ def list_my_leases(
             offset=offset,
             limit=limit,
         )
+    historical_bindings = bindings.lease_binding_snapshots(session, leases)
     return WorkspaceLeaseListResponse(
-        items=[_lease_response(lease) for lease in leases],
+        items=[
+            _lease_response(lease, historical_binding=historical_bindings.get(lease.id))
+            for lease in leases
+        ],
         offset=offset,
         limit=limit,
         total=int(total or 0),

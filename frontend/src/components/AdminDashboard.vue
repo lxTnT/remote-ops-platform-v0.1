@@ -106,7 +106,9 @@ async function toggleTransferKillSwitch(): Promise<void> {
   if (
     next &&
     typeof window !== 'undefined' &&
-    !window.confirm('开启后会立即取消活动文件传输，但不会关闭 RDP。确认开启吗？')
+    !window.confirm(
+      '开启后会立即取消活动文件传输，但不会关闭 RDP。确认开启吗？',
+    )
   ) {
     return
   }
@@ -150,7 +152,7 @@ function formatDuration(seconds: number): string {
 }
 
 function snapshotLabel(
-  stateValue: AdminWorkspaceLease['proxmox']['state'],
+  stateValue: NonNullable<AdminWorkspaceLease['proxmox']>['state'],
 ): string {
   return {
     FRESH: '正常',
@@ -992,7 +994,17 @@ onBeforeUnmount(() => {
               <td>
                 {{ lease.hospital_name }} / {{ lease.remote_environment_name }}
               </td>
-              <td>{{ lease.vm_name }}</td>
+              <td>
+                {{ lease.vm_name || '原目标未记录'
+                }}<small v-if="lease.historical_binding"
+                  >{{ lease.historical_binding.proxmox_node }} / VM
+                  {{ lease.historical_binding.proxmox_vm_id }} /
+                  {{ lease.historical_binding.guacamole_connection_id }}</small
+                ><small
+                  v-if="!lease.current_occupancy && lease.current_business_name"
+                  >当前业务名称：{{ lease.current_business_name }}</small
+                >
+              </td>
               <td>{{ lease.user_name }}</td>
               <td>
                 <span
@@ -1018,18 +1030,21 @@ onBeforeUnmount(() => {
               </td>
               <td>{{ formatDate(lease.last_activity_at) }}</td>
               <td>
-                <span
-                  :class="[
-                    'status-pill',
-                    { 'status-error': lease.proxmox.state !== 'FRESH' },
-                  ]"
-                  >{{ snapshotLabel(lease.proxmox.state) }}</span
-                >
-                <small class="status-code">{{ lease.proxmox.state }}</small>
-                <small>{{ formatDate(lease.proxmox.last_synced_at) }}</small>
-                <small v-if="lease.proxmox.error_code" class="form-error">{{
-                  lease.proxmox.error_code
-                }}</small>
+                <div v-if="lease.current_occupancy && lease.proxmox">
+                  <span
+                    :class="[
+                      'status-pill',
+                      { 'status-error': lease.proxmox.state !== 'FRESH' },
+                    ]"
+                    >{{ snapshotLabel(lease.proxmox.state) }}</span
+                  >
+                  <small class="status-code">{{ lease.proxmox.state }}</small>
+                  <small>{{ formatDate(lease.proxmox.last_synced_at) }}</small>
+                  <small v-if="lease.proxmox.error_code" class="form-error">{{
+                    lease.proxmox.error_code
+                  }}</small>
+                </div>
+                <span v-else class="muted">历史观察未记录 / 不适用</span>
               </td>
               <td>
                 <button

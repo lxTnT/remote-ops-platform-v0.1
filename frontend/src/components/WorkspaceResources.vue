@@ -36,6 +36,7 @@ import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
+import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -78,6 +79,19 @@ const poolDialog = ref(false)
 const instanceMode = ref<InstanceMode>(null)
 const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
 const reuseCandidate = ref<WorkspaceInstanceAdmin | null>(null)
+const bindingDialog = ref<{
+  instance: WorkspaceInstanceAdmin
+  tab: 'replace' | 'history'
+} | null>(null)
+function bindingUpdated(instance: WorkspaceInstanceAdmin): void {
+  mutationRevision += 1
+  instances.value = instances.value.map((item) =>
+    item.id === instance.id ? instance : item,
+  )
+  if (bindingDialog.value?.instance.id === instance.id)
+    bindingDialog.value.instance = instance
+  void load(true)
+}
 const modal = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
@@ -2385,6 +2399,21 @@ onBeforeUnmount(() => {
                   <button
                     class="secondary-button compact-button"
                     type="button"
+                    :disabled="requestInFlight || instanceSubmitting"
+                    @click="bindingDialog = { instance, tab: 'replace' }"
+                  >
+                    更换已准备目标
+                  </button>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    @click="bindingDialog = { instance, tab: 'history' }"
+                  >
+                    绑定历史
+                  </button>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
                     :disabled="
                       requestInFlight || refreshingInstanceId === instance.id
                     "
@@ -2416,6 +2445,14 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
+    <WorkspaceRebindDialog
+      v-if="bindingDialog"
+      :api="api"
+      :instance="bindingDialog.instance"
+      :initial-tab="bindingDialog.tab"
+      @close="bindingDialog = null"
+      @updated="bindingUpdated"
+    />
     <div
       v-if="poolDialog || instanceMode || reuseCandidate"
       class="modal-backdrop"
