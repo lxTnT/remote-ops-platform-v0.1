@@ -55,6 +55,28 @@ class GitIdentityTests(unittest.TestCase):
             with self.assertRaises(proof.ProofError):proof.input_digest(rows)
         self.assertTrue(proof.input_digest([dict(path='正常/x',**base)]).startswith('sha256:'))
 
+    def test_lock_nginx_pom_and_descriptor_change_only_selected_component(self):
+        jar=self.root/'gateway/guacamole-extension/production';jar.mkdir(parents=True)
+        (jar/'pom.xml').write_text('<project/>')
+        (self.root/'frontend/package-lock.json').write_text('{}')
+        (self.root/'frontend/nginx.conf').write_text('server {}')
+        descriptor=self.root/'tools/artifact-inputs/guacamole-extension-jar.json'
+        descriptor.write_text(json.dumps({'schema_version':1,'artifact_id':'guacamole-extension-jar','artifact_type':'jar',
+            'tracked_roots':['gateway/guacamole-extension/production'],'tracked_files':[]}));self.commit()
+        def current():
+            head=self.git('rev-parse','HEAD')
+            return {role:proof.git_inputs(self.root,head,role) for role in ('frontend-image','guacamole-extension-jar')}
+        for path,changed in ((self.root/'frontend/package-lock.json','frontend-image'),
+                (self.root/'frontend/nginx.conf','frontend-image'),(jar/'pom.xml','guacamole-extension-jar'),
+                (descriptor,'guacamole-extension-jar')):
+            before=current()
+            if path==descriptor:
+                value=json.loads(path.read_text());value['tracked_file_metadata']=[];path.write_text(json.dumps(value))
+            else:path.write_text(path.read_text()+'\nchanged\n')
+            self.commit();after=current()
+            self.assertNotEqual(after[changed],before[changed])
+            other=next(role for role in before if role!=changed);self.assertEqual(after[other],before[other])
+
     def test_strict_json_and_reference_stable_read(self):
         with self.assertRaisesRegex(proof.ProofError,'T2_JSON_DUPLICATE'):proof.decode(b'{"x":1,"x":2}')
         path=self.root/'ordinary';path.write_bytes(b'ordinary')

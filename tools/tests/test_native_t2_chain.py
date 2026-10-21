@@ -23,11 +23,11 @@ from runtime_release import artifact_proof as proof,material
 
 class Runner(original.ConnectedRunner):
     def __init__(self,*args,**kw):
-        super().__init__(*args,**kw);self.maven_builds=0;self.frontend_builds=0;self.saves=0
+        super().__init__(*args,**kw);self.maven_builds=0;self.frontend_builds=0;self.saves=0;self.cache_digest='b'*64
     def _handle_create(self,args):
         identifier=super()._handle_create(args)
         if any('remote-ops-t2-cache-' in str(x) for x in args):
-            self.container_outputs[identifier]='b'*64+'\n'
+            self.container_outputs[identifier]=self.cache_digest+'\n'
         if 'mvn' in args:self.maven_builds+=1
         return identifier
     def __call__(self,args,**kwargs):
@@ -200,3 +200,20 @@ else:
         subprocess.run(['git','-C',str(self.repo),'commit','-qm','revoke artifact'],check=True,capture_output=True)
         self.source=subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True).strip()
         with self.assertRaisesRegex(NativeBuildError,'T2_REVOKED'):self.build('revoked','auto',self.root/'auto')
+
+    def test_actual_cache_identity_change_builds_jar_only_and_lock_change_builds_frontend(self):
+        self.build('shadow');self.doc_child();self.runner.cache_digest='c'*64
+        builder,result=self.build('dependency-changed','auto',self.root/'shadow')
+        self.assertEqual(builder.reuse_session.components['guacamole-extension-jar']['reason'],'TOOLCHAIN_CHANGED')
+        self.assertEqual(builder.reuse_session.components['frontend-image']['action'],'REUSE')
+        self.assertEqual((self.runner.maven_builds,self.runner.frontend_builds),(2,1))
+        self.runner.cache_digest='b'*64
+        path=self.repo/'frontend/package-lock.json';path.write_bytes(path.read_bytes()+b'\n')
+        subprocess.run(['git','-C',str(self.repo),'add',str(path)],check=True,capture_output=True)
+        subprocess.run(['git','-C',str(self.repo),'commit','-qm','frontend input change'],check=True,capture_output=True)
+        self.source=subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True).strip();self.runner.source_commit=self.source
+        for component in ('api','gateway'):self.runner.metadata.update(original._metadata_reference(self.repo,self.source,component))
+        builder,result=self.build('lock-changed','auto',self.root/'shadow')
+        self.assertEqual(builder.reuse_session.components['frontend-image']['reason'],'INPUT_CHANGED')
+        self.assertEqual(builder.reuse_session.components['guacamole-extension-jar']['action'],'REUSE')
+        self.assertEqual((self.runner.maven_builds,self.runner.frontend_builds),(2,2))
