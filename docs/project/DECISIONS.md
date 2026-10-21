@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-21 TOOL-BUILD-002设计接受与实施边界
+
+用户已批准本工程批次。A2ed的标准源码/装配闭包已双轴接受并入主线，保原3fd完整ControllerSource ABI；新flat受控模块可加载，不外推其可直接作为完整controller成功confirm。B首版只复用frontend/JAR及合格官方归档，API/Gateway保持本轮BUILT，未变peer/PVE/schema/legacy身份不放宽。
+
+冻结设计daa4e03b的路径编码和事前input/事后result时序2项P2已由6d226e08窄报告闭合，当前实施授权见[任务](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)。full兼容、shadow资格、auto有限复用、真实无Git消费者和实际耗时共同验收；没有新的用户审批、缓存服务或旧业务全量。源码未完成前不预签T2可用或开启公司复用。
+
 ## 2026-10-20 共享发布/恢复共用证明与一次矩阵收口
 
 用户明确要求PM整链梳理，PM已核写者、共同消费者、持久写序和新进程接续；专用7d工具修正未进入标准SDK是之前范围遗漏，后续日常能力统一落标准共享边界，旧7d仅保原op历史用途。普通deploy、config及向导child共用完整owner/effects证明，config origin按合法部分写接续，active代码选择与current配置按各自含义校验；已证明效果只补原ID元数据，效果未知不重发，历史终态先核请求ID且不冒live。

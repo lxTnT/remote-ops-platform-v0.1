@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-21 TOOL-BUILD-002当前风险边界
+
+A源码/材料装配/bootstrap/receiver闭包已由3849d79f报告接受；旧格式仍为精确闭集。source CLI和原ControllerSource ABI保持，包内模块加载不等于flat直接成功confirm，本批不修改3fd批准/来源算法。
+
+B设计daa4e03b经6d226e08接受，路径串行歧义和输入摘要混入结果2项设计风险关闭；具体实现/真实资格/复用收益仍待验证，不能以设计PASS代签。首版API/Gateway不复用，保原peer/PVE/schema身份；frontend/JAR只能经完整双来源证明接受旧origin。R-045及FE-013D原边界保持，见[设计](../design/TOOL-BUILD-002-T2最小复用方案-20261021.md)，以下为历史。
+
 ## 2026-10-21 FE-013D公司使用链通过与保留边界
 
 Business5a9/rc.3部署及共享恢复、网页登记、真实WAIT和Windows/NLA/正常回收已现场闭合；原认证阻塞解除，原首失败/confirm漂移/UNKNOWN保留，不倒签旧Windows子因。原64/65及新29封存已由PM核同，见[最终接收](../reports/FE-013D-rc3公司开发验收接收-20261021.md)。

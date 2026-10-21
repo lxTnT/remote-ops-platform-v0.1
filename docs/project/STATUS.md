@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-21 TOOL-BUILD-002：A主线整合完成，B实现中
+
+标准confirm原3fd源码已保原提交集成，A装配闭包固定2ed550e0独立Spec/Standards PASS、mustfix0（报告3849d79f），已fast-forward主线。新/旧精确材料集合、实际受控module加载及receiver接线接受；原完整ControllerSource导出ABI保持，不将flat lazy import外推为flat直接成功confirm。原106/81继承，本批未切换公司运行。
+
+T2设计16044bytes/daa4e03b已独立增量Spec/Standards PASS、2项P2闭合（报告6d226e08），开发已在同一树/分支base2ed连续实施。首版仅frontend/JAR及合格官方TAR复用，api/gateway保持BUILT；允许定向本机/隔离Linux验证，最终native/产品候选和公司部署待固定源码接收后同任务绑定。详[当前任务](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)和[冻结设计](../design/TOOL-BUILD-002-T2最小复用方案-20261021.md)。FE-013D公司验收保持完成，以下为先前快照。
+
 ## 2026-10-21 最终：FE-013D公司开发验收接受
 
 本批部署启用、网页唯一维护登记、真实WAIT/同job接续、正常OPERATOR Windows/NLA及安全收尾均已接受，详[最终接收](../reports/FE-013D-rc3公司开发验收接收-20261021.md)。Business5a9/rc.3与独立Control3fd分列；原64/65与新29文件已由PM核同。实际10实例/10连接/2声明，旧九和四DATA保持，12服务/PVE ON；目标侧纠正密码后原平台配置一次新连接成功，未新CREDENTIAL_UPDATE/登记/构建。
