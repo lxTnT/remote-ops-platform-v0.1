@@ -429,6 +429,9 @@ def _native_image_tag(record: Mapping[str, Any]) -> str | None:
 
 
 def _native_jar_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    if record.get('t2_manifest') is not None:
+        exported=record.get('phase_results',{}).get('EXPORT_VALIDATE',{}).get('jar')
+        if isinstance(exported,Mapping):return exported
     direct = record.get("jar")
     if isinstance(direct, Mapping):
         return direct
