@@ -91,7 +91,8 @@ class ReuseSession:
         except (OSError,ValueError,KeyError,TypeError,ReleaseError) as exc:raise rejected(exc) from None
 
     def _file(self,path):
-        raw=proof.read_file(path);key=str(path);identity=self._identity(path)
+        identity=self._identity(path);raw=proof.read_file(path);key=str(path)
+        proof.require(self._identity(path)==identity,'T2_REFERENCE_CHANGED')
         if key in self.original_identities:proof.require(self.original_identities[key]==identity,'T2_REFERENCE_CHANGED')
         self.original_files[key]=proof.digest(raw)
         self.original_identities[key]=identity
@@ -150,6 +151,11 @@ class ReuseSession:
             for role,entry in self.entries.items():
                 proof.require(entry['input_files']==planned[role]['input_files'] and entry['toolchain_identity']==planned[role]['toolchain_identity'],'T2_REFERENCE_INPUT_CHANGED')
                 proof.require(entry['input_files']==proof.archive_inputs(source_archive,role),'T2_REFERENCE_SOURCE_CHANGED')
+                if proof.ROLES[role] is not None:
+                    row=next(r for r in images if r['archive']==entry['artifact_path'])
+                    proof.validate_image_source(root/row['archive'],row['image'],entry['image_id'],entry['artifact_source_commit'])
+                else:
+                    proof.validate_jar(root/proof.JAR_PATH,entry['artifact_source_commit'])
         from runtime_release.material import _validate_native
         _validate_native(doc,root,doc['source_commit'])
         expected=set(expected_hashes)|{'result.json'}|{row['archive'] for row in images}
@@ -227,8 +233,13 @@ class ReuseSession:
                 recovered_completed_copy=True,wall_seconds=time.monotonic()-start)
             return
         journal.record_artifact(kind='t2-copy-intent',source=str(source),target=str(destination),expected_sha256=expected,purpose=purpose)
-        raw=proof.read_file(source);proof.require(proof.digest(raw)==expected,'T2_REFERENCE_CHANGED')
-        with destination.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+        identity=self._identity(source);hasher=__import__('hashlib').sha256()
+        fd=os.open(source,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))
+        with os.fdopen(fd,'rb') as reader,destination.open('xb') as stream:
+            opened=os.fstat(reader.fileno());proof.require((opened.st_dev,opened.st_ino)==tuple(identity[:2]),'T2_REFERENCE_CHANGED')
+            for chunk in iter(lambda:reader.read(8*1024*1024),b''):hasher.update(chunk);stream.write(chunk)
+            stream.flush();os.fsync(stream.fileno())
+            proof.require(self._identity(source)==identity and hasher.hexdigest()==expected,'T2_REFERENCE_CHANGED')
         destination.chmod(0o644)
         proof.require(sha256_file(destination)==expected,'T2_COPY_CHANGED');self.assert_reference()
         journal.record_artifact(kind='t2-copy',path=str(destination),sha256=expected,purpose=purpose,wall_seconds=time.monotonic()-start)

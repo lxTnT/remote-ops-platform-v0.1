@@ -136,6 +136,13 @@ class NativeCandidateBuilder:
             "phases": list(PHASES),
         }
         checks["validation_profile"] = self.request.validation_profile
+        checks['reuse_mode']=self.request.reuse_mode
+        if self.request.reuse_mode!='full':
+            from runtime_release import artifact_proof
+            checks['reuse_evaluation']='QUALIFICATION_AND_OWNED_DEPENDENCY_PROBE_AT_EXECUTION'
+            checks['component_inputs']={role:{'input_files':rows,'artifact_source_digest':artifact_proof.input_digest(rows)}
+                for role in artifact_proof.ROLES for rows in [artifact_proof.git_inputs(self.request.repository,self.request.source_commit,role)]}
+            checks['reuse_reference']='REQUESTED_NOT_YET_QUALIFIED' if self.request.reuse_from else 'NO_REFERENCE'
         checks["native_validation"] = ["frozen-source-full-view", "git-executable-metadata", "effective-config-rootfs", "frontend-dist-config-full-view", "single-link-final-files"]
         if self.request.validation_profile == "native":
             checks["legacy_reference"] = {"status": "NOT_REQUESTED", "path": None, "record": None}
