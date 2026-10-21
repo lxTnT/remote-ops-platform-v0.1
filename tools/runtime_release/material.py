@@ -78,9 +78,10 @@ _LEGACY_RUNTIME_RELEASE_FILES = tuple(
         "source_material",
     )
 ) + ("backend/app/registration_source.py", "backend/app/catalog_inventory.py", "backend/app/onboarding_contract.py")
-_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
+_CONFIRM_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
     "tools/runtime_release/deploy_confirmation.py",
 )
+_RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + ("tools/runtime_release/artifact_proof.py",)
 _LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
     "deploy/p2-003/scripts/resource-onboarding-install.sh",
@@ -120,7 +121,7 @@ _DEPLOY_STATIC_FILES = (
     "deploy/p2-003/nginx/remote-ops-p2-003-http.conf.template",
     "deploy/p2-003/nginx/remote-ops-p2-003.conf.template",
 )
-_FIXED_SOURCE_FILES = _RUNTIME_RELEASE_FILES + _DEPLOY_SCRIPT_FILES + _DEPLOY_STATIC_FILES
+_FIXED_SOURCE_FILES = _RUNTIME_RELEASE_FILES + _DEPLOY_SCRIPT_FILES + _DEPLOY_STATIC_FILES + ('tools/artifact-revocations.json',)
 _LEGACY_FIXED_STATIC_MATERIALS = tuple(
     [
         *(f"scripts/{Path(relative).name}" for relative in _LEGACY_DEPLOY_SCRIPT_FILES),
@@ -135,16 +136,20 @@ _LEGACY_FIXED_STATIC_MATERIALS = tuple(
         "nginx/remote-ops-p2-003.conf.template",
     ]
 )
-_STATIC_MATERIALS_PROFILE = "flat-v2-deploy-confirm-v1"
-_FIXED_STATIC_MATERIALS = _LEGACY_FIXED_STATIC_MATERIALS + (
+_CONFIRM_MATERIALS_PROFILE = "flat-v2-deploy-confirm-v1"
+_CONFIRM_FIXED_STATIC_MATERIALS = _LEGACY_FIXED_STATIC_MATERIALS + (
     "scripts/runtime_release/deploy_confirmation.py",
 )
+_STATIC_MATERIALS_PROFILE = 'flat-v2-artifacts-v2'
+_FIXED_STATIC_MATERIALS = _CONFIRM_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
 
 
 def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
     """Two exact closures, never an arbitrary caller-supplied file list."""
     if "static_materials_profile" not in record:
         return sorted(_LEGACY_FIXED_STATIC_MATERIALS)
+    if record['static_materials_profile']==_CONFIRM_MATERIALS_PROFILE:
+        return sorted(_CONFIRM_FIXED_STATIC_MATERIALS)
     if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")
@@ -424,6 +429,9 @@ def _native_image_tag(record: Mapping[str, Any]) -> str | None:
 
 
 def _native_jar_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    if record.get('t2_manifest') is not None:
+        exported=record.get('phase_results',{}).get('EXPORT_VALIDATE',{}).get('jar')
+        if isinstance(exported,Mapping):return exported
     direct = record.get("jar")
     if isinstance(direct, Mapping):
         return direct
@@ -446,6 +454,22 @@ def _native_source_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _validate_native_jar_sidecar(record, validation, raw, output, jar_path, jar_hash, expected_source, rows):
+    if record.get('t2_manifest') is not None:
+        from . import artifact_proof as proof
+        try:
+            doc=proof.decode(_ordinary(output/proof.PROOF_FILE));entries=proof.validate_document(doc,expected_source,rows,
+                root=output,jar_path=jar_path,revoked=proof.revocations(_ordinary(output/proof.REVOCATIONS_FILE)))
+            proof.validate_native_binding(doc,record)
+            proof.validate_sidecar(validation,expected_source,entries['guacamole-extension-jar']['artifact_source_commit'],jar_hash,input_identity=record['input_digest'])
+            entry=entries['guacamole-extension-jar'];proof.require(validation['build_status']==entry['build_status'])
+            if entry['reused_from_package'] is not None:proof.require(validation['origin_validation_sha256']==entry['reused_from_package']['validation_sha256'])
+            exported=record['phase_results']['EXPORT_VALIDATE']
+            proof.require(exported['jar']=={'path':jar_path.relative_to(output).as_posix(),'sha256':jar_hash,'validation':validation})
+            proof.require(exported['manifest']==rows and record['status']=='COMPLETE' and record['cleanup_state']=='COMPLETE'
+                and record['input_digest']==proof.digest(canonical_bytes(record['input_snapshot'])))
+            for relative,digest in exported['public_file_hashes'].items():proof.require(sha256(_ordinary(output/relative))==digest)
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('NATIVE_T2_JAR_INVALID')
+        return
     """Consume NativeCandidateBuilder schema1, bound to its completed graph."""
     def require(value):
         if not value:
@@ -578,6 +602,19 @@ def _validate_native(
         "SOURCE-COMMIT.txt",
         "result.json",
     }
+    t2_entries=None;t2_doc=None;t2_revocation_raw=None
+    if 't2_manifest' in record:
+        from . import artifact_proof as proof
+        try:
+            summary=record['t2_manifest'];proof.exact(summary,{'path','sha256'});proof.require(summary['path']==proof.PROOF_FILE)
+            raw=proof.read_file(output/proof.PROOF_FILE);proof.require(proof.digest(raw)==summary['sha256'])
+            hashes=record['phase_results']['EXPORT_VALIDATE']['public_file_hashes'];proof.require(hashes[proof.PROOF_FILE]==summary['sha256'])
+            t2_doc=proof.decode(raw);t2_revocation_raw=proof.read_file(output/proof.REVOCATIONS_FILE)
+            proof.require(proof.digest(t2_revocation_raw)==hashes[proof.REVOCATIONS_FILE])
+            proof.require(record['input_snapshot']['reuse']['mode'] in {'shadow','auto'})
+            allowed_root_entries.update({proof.PROOF_FILE,proof.REVOCATIONS_FILE})
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('NATIVE_T2_PROOF_INVALID')
+    elif (output/'ARTIFACT-MANIFEST-V2.json').exists() or (output/'artifact-revocations.json').exists() or record.get('input_snapshot',{}).get('reuse') is not None:_fail('NATIVE_T2_UNDECLARED')
     for entry in output.iterdir():
         if (
             entry.is_symlink()
@@ -609,6 +646,9 @@ def _validate_native(
     actual_images = {str(row.get("image", "")) for row in rows}
     if actual_images != expected_images:
         _fail("NATIVE_MANIFEST_INVALID")
+    if t2_doc is not None:
+        try:t2_entries=proof.validate_document(t2_doc,expected_source,rows,root=output,revoked=proof.revocations(t2_revocation_raw))
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('NATIVE_T2_PROOF_INVALID')
     archives: set[str] = set()
     for row in rows:
         row_source = str(row.get("source_commit", ""))
@@ -705,7 +745,7 @@ def _validate_native(
             jar_manifest = archive.read(manifest_names[0]).decode("utf-8")
             if re.findall(
                 r"(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$", jar_manifest
-            ) != [expected_source]:
+            ) != [t2_entries['guacamole-extension-jar']['artifact_source_commit'] if t2_entries else expected_source]:
                 _fail("NATIVE_JAR_SOURCE_MISMATCH")
     except ReleaseError:
         raise
@@ -732,6 +772,7 @@ def _validate_native(
         "source_digest": source_digest,
         "archive_digest": archive_digest,
         "source_receipt": dict(source_receipt),
+        't2_document':t2_doc,'t2_revocation_raw':t2_revocation_raw,
     }
 
 
@@ -768,6 +809,7 @@ def _static_sources(
         return result
     if source_root is None:
         _fail("STATIC_SOURCE_ROOT_MISSING")
+    result['artifact-revocations.json']=(source_root/'tools/artifact-revocations.json',None,False)
     deploy = source_root / "deploy" / "p2-003"
     if not deploy.is_dir():
         _fail("STATIC_SOURCE_ROOT_MISSING")
@@ -1263,6 +1305,10 @@ def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -
 
 
 def _verify_jar(layout: Layout, expected_source: str) -> tuple[str, Path | None]:
+    if layout.version_record.get('artifact_manifest') is not None:
+        from . import artifact_proof as proof
+        try:expected_source=proof.artifact_source(layout.root,'guacamole-extension-jar')
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('MATERIAL_T2_PROOF_INVALID')
     extensions = layout.root / "extensions"
     jar = extensions / "remote-ops-guacamole.jar"
     sidecar = extensions / "remote-ops-guacamole.jar.sha256"
@@ -1295,7 +1341,11 @@ def _verify_jar(layout: Layout, expected_source: str) -> tuple[str, Path | None]
     validation = extensions / "remote-ops-guacamole.jar.validation.json"
     if validation.exists():
         value = _read_json(validation)
-        if not isinstance(value, dict) or value.get("source_commit") not in {
+        if isinstance(value,dict) and value.get('schema_version')==2:
+            if layout.version_record.get('artifact_manifest') is None:_fail('MATERIAL_T2_UNDECLARED')
+            try:proof.validate_sidecar(value,layout.source_commit,expected_source,jar_hash)
+            except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('MATERIAL_T2_PROOF_INVALID')
+        elif not isinstance(value, dict) or value.get("source_commit") not in {
             None,
             expected_source,
         }:
@@ -1517,6 +1567,11 @@ def verify_release(
     }
     if validation is not None:
         expected_manifest.add("extensions/remote-ops-guacamole.jar.validation.json")
+    if 'artifact_manifest' in record:
+        expected_manifest.add('ARTIFACT-MANIFEST-V2.json')
+        from . import artifact_proof as proof
+        try:proof.load_runtime(layout.root)
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('MATERIAL_T2_PROOF_INVALID')
     if set(layout.manifest) != expected_manifest:
         _fail("MATERIAL_MANIFEST_SET_MISMATCH")
     for relative in layout.manifest:
@@ -1581,6 +1636,14 @@ def prepare_release(
         native["archive_digest"],
         native["source_receipt"],
     )
+    if native['t2_document'] is not None:
+        from . import artifact_proof as proof
+        try:
+            expected_inputs={role:proof.archive_inputs(Path(native['source_receipt']['archive']),role) for role in proof.ROLES}
+            proof.validate_document(native['t2_document'],source_commit,native['manifest_rows'],root=native_root,
+                jar_path=native['jar_path'],inputs=expected_inputs,revoked=proof.revocations(native['t2_revocation_raw']))
+            proof.require(_ordinary(source_context/'tools/artifact-revocations.json')==native['t2_revocation_raw'])
+        except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('NATIVE_T2_INPUT_MISMATCH')
     db_schema_contract = _derive_db_schema_contract(source_context)
     static = _static_sources(source_context, None)
     for target, (source, payload, _executable) in static.items():
@@ -1619,6 +1682,8 @@ def prepare_release(
         "static_material_roles": roles,
         "static_materials": sorted(static),
     }
+    if native['t2_document'] is not None:
+        version_record['artifact_manifest']={'path':'ARTIFACT-MANIFEST-V2.json','sha256':sha256(_ordinary(native_root/'ARTIFACT-MANIFEST-V2.json'))}
     parent = Path(output_root).parent
     target = Path(output_root)
     if not target.is_absolute():
@@ -1630,6 +1695,8 @@ def prepare_release(
     _assert_safe_dir(stage, create=True, mode=0o700)
     try:
         _write_file(stage / "VERSION.json", canonical_bytes(version_record), 0o644)
+        if native['t2_document'] is not None:
+            _copy_file(native_root/'ARTIFACT-MANIFEST-V2.json',stage/'ARTIFACT-MANIFEST-V2.json',text=True,executable=False)
         _write_file(stage / "RELEASE-NOTES.md", notes, 0o644)
         _write_file(
             stage / "SOURCE-COMMIT.txt", (source_commit + "\n").encode("ascii"), 0o644

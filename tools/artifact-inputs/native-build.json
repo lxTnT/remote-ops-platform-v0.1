@@ -21,7 +21,9 @@
     "tools/artifact-inputs/backend-image.json",
     "tools/artifact-inputs/gateway-image.json",
     "tools/artifact-inputs/frontend-image.json",
-    "tools/artifact-inputs/guacamole-extension-jar.json"
+    "tools/artifact-inputs/guacamole-extension-jar.json",
+    "tools/runtime_release/artifact_proof.py",
+    "tools/artifact-revocations.json"
   ],
   "legacy_reference_contract": {
     "schema_version": 1,
@@ -57,6 +59,16 @@
   },
   "notes": [
     "The five official image IDs and repo digests are captured by the native plan and receipt from the existing daemon.",
-    "T2 component reuse remains disabled; every custom artifact is built from the frozen source commit."
-  ]
+    "Full remains the default. Shadow/auto use the explicit v2 proof; api/gateway are always built."
+  ],
+  "reuse_contract": {
+    "modes": ["full", "shadow", "auto"],
+    "default": "full",
+    "input_identity_algorithm": "git-path-mode-blob-v1",
+    "reusable_artifacts": ["frontend-image", "guacamole-extension-jar"],
+    "always_built": ["backend-image", "gateway-image"],
+    "official_archives": "same ID/digest/platform and validated immutable TAR only",
+    "proof": "ARTIFACT-MANIFEST-V2.json",
+    "input_digest": "pre-effect inputs only; output hashes belong to receipts"
+  }
 }

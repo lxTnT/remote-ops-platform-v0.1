@@ -8,6 +8,19 @@
   "tracked_files": [
     "tools/P2FrozenSource.psm1",
     "tools/P2OfflineImageHelpers.psm1",
-    "tools/build-p2-003-offline-images.ps1"
+    "tools/build-p2-003-offline-images.ps1",
+    "tools/build-native-candidate.py",
+    "tools/native_build/pipeline.py",
+    "tools/native_build/source.py",
+    "tools/native_build/images.py",
+    "tools/native_build/archive.py",
+    "tools/native_build/reuse.py",
+    "tools/native_build/expected.py",
+    "tools/native_build/contracts.py",
+    "tools/native_build/docker.py",
+    "tools/native_build/transaction.py",
+    "tools/runtime_release/artifact_proof.py",
+    "tools/artifact-revocations.json",
+    "tools/rewrite-docker-archive-tag.py"
   ]
 }

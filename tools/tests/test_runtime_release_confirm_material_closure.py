@@ -15,6 +15,7 @@ from runtime_release.core import ReleaseError, canonical_bytes
 from runtime_release import material
 
 CONFIRM = 'scripts/runtime_release/deploy_confirmation.py'
+SUPPORT = ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
 
 # Run the unmodified embedded bootstrap from the actual assembled entry. Only
 # Windows' unavailable POSIX mode bits are modeled; hashes, closed loader and
@@ -87,6 +88,12 @@ Write-Output 'ACTUAL_FLAT_RECEIVER_PASS'
 
 
 class ConfirmMaterialClosureTests(unittest.TestCase):
+    def legacy(self,record,rows):
+        record.pop('static_materials_profile')
+        for relative in (CONFIRM,*SUPPORT):
+            for key in ('static_materials','static_material_roles'):record[key].remove(relative)
+            rows.pop(relative);(self.root/relative).unlink(missing_ok=True)
+        self.write_metadata(record,rows)
     def setUp(self):
         self.fixture = fixture_module.MaterialTests()
         self.fixture.setUp()
@@ -152,9 +159,7 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
     def test_actual_receiver_new_and_legacy_exact_sets(self):
         result=self.receiver();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ACTUAL_FLAT_RECEIVER_PASS',result.stdout)
-        record,rows=self.record(),self.manifest();record.pop('static_materials_profile')
-        for key in ('static_materials','static_material_roles'):record[key].remove(CONFIRM)
-        rows.pop(CONFIRM);(self.root/CONFIRM).unlink();self.write_metadata(record,rows)
+        record,rows=self.record(),self.manifest();self.legacy(record,rows)
         result=self.receiver();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         record['static_materials_profile']=None;self.write_metadata(record,rows)
         result=self.receiver();self.assertNotEqual(result.returncode,0);self.assertIn('static material profile',result.stderr)
@@ -176,16 +181,14 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
         value=json.loads(result.stdout)
         self.assertTrue(value['confirm_module_loaded_from_package'])
         self.assertFalse(value['runtime_effects'])
-        self.assertEqual(value['registered_modules'],25)
+        self.assertEqual(value['registered_modules'],26)
 
     def test_bootstrap_legacy_registry_and_new_required_module(self):
         path=self.root/CONFIRM;original=path.read_bytes()
         path.write_bytes(original+b'\n# changed\n')
         result=self.bootstrap();self.assertEqual(result.returncode,1);self.assertIn('BOOTSTRAP_INPUT_INVALID',result.stderr)
         path.unlink();result=self.bootstrap();self.assertEqual(result.returncode,1);self.assertIn('BOOTSTRAP_INPUT_INVALID',result.stderr)
-        record,rows=self.record(),self.manifest();record.pop('static_materials_profile')
-        for key in ('static_materials','static_material_roles'):record[key].remove(CONFIRM)
-        rows.pop(CONFIRM);self.write_metadata(record,rows)
+        record,rows=self.record(),self.manifest();self.legacy(record,rows)
         result=self.bootstrap();self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertEqual(json.loads(result.stdout)['registered_modules'],24)
         record['static_materials_profile']=None;self.write_metadata(record,rows)
@@ -195,12 +198,7 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
         # Explicit old-format fixture: original exact set/metadata/manifest,
         # not permission to tolerate arbitrary missing modules.
         record, rows = self.record(), self.manifest()
-        record.pop('static_materials_profile')
-        for key in ('static_materials', 'static_material_roles'):
-            record[key].remove(CONFIRM)
-        rows.pop(CONFIRM)
-        (self.root / CONFIRM).unlink()
-        self.write_metadata(record, rows)
+        self.legacy(record,rows)
         self.assertEqual(material.verify_release(self.root).status, 'MATERIAL_READY')
         missing = 'scripts/runtime_release/core.py'
         for key in ('static_materials', 'static_material_roles'):

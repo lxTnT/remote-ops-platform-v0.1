@@ -7,7 +7,18 @@
   ],
   "tracked_files": [
     "tools/build-fe009-production-jar.ps1",
-    "tools/validate-fe009-production-jar.ps1"
+    "tools/validate-fe009-production-jar.ps1",
+    "tools/build-native-candidate.py",
+    "tools/native_build/pipeline.py",
+    "tools/native_build/source.py",
+    "tools/native_build/jar.py",
+    "tools/native_build/reuse.py",
+    "tools/native_build/contracts.py",
+    "tools/native_build/docker.py",
+    "tools/native_build/receipt.py",
+    "tools/native_build/transaction.py",
+    "tools/runtime_release/artifact_proof.py",
+    "tools/artifact-revocations.json"
   ],
   "tracked_file_metadata": [
     {
@@ -19,6 +30,61 @@
       "path": "tools/validate-fe009-production-jar.ps1",
       "purpose": "Validates the production JAR before it can enter a release package.",
       "summary": "Checks the Manifest source commit, required formal classes, POC exclusions, and Surefire test results."
+    },
+    {
+      "path": "tools/build-native-candidate.py",
+      "purpose": "Defines the native candidate command surface.",
+      "summary": "Parses the frozen source, full/shadow/auto mode, paired reference, and resume identity before dispatch."
+    },
+    {
+      "path": "tools/native_build/pipeline.py",
+      "purpose": "Sequences the native JAR and candidate production phases.",
+      "summary": "Freezes plan inputs, creates build attempts, stages validation receipts, and publishes complete owned output."
+    },
+    {
+      "path": "tools/native_build/source.py",
+      "purpose": "Produces frozen source and isolated build-attempt contexts.",
+      "summary": "Extracts the controlled Git archive and implements create_build_attempt with copied bytes, modes, and generated-output exclusions."
+    },
+    {
+      "path": "tools/native_build/jar.py",
+      "purpose": "Builds and validates the native production extension JAR.",
+      "summary": "Selects the offline Maven image/cache, runs clean tests/package, and checks production structure, source Manifest, and reports."
+    },
+    {
+      "path": "tools/native_build/reuse.py",
+      "purpose": "Controls native artifact qualification and finite reuse.",
+      "summary": "Binds current inputs and dependencies to the qualified reference and preserves JAR origin, owned copies, and v2 receipts."
+    },
+    {
+      "path": "tools/native_build/contracts.py",
+      "purpose": "Defines validated native build request identities.",
+      "summary": "Checks source and output parameters, fixed tool references, reuse modes, paired reference hashes, and canonical input serialization."
+    },
+    {
+      "path": "tools/native_build/docker.py",
+      "purpose": "Records controlled external tool and container execution.",
+      "summary": "Owns Maven command lifecycle, durable invocation evidence, exact container cleanup, and observed external results."
+    },
+    {
+      "path": "tools/native_build/receipt.py",
+      "purpose": "Persists native phase and artifact evidence.",
+      "summary": "Keeps frozen input identity, JAR build/export outcomes, completion and cleanup status, and finite resume checks."
+    },
+    {
+      "path": "tools/native_build/transaction.py",
+      "purpose": "Protects owned native filesystem transactions.",
+      "summary": "Provides locking, owner markers, stable path checks, no-replace publication, and durability handling."
+    },
+    {
+      "path": "tools/runtime_release/artifact_proof.py",
+      "purpose": "Defines the shared T2 input and artifact proof ABI.",
+      "summary": "Validates Git path/mode/blob identity, strict schemas, artifact origin, JAR structure/receipts, and sealed runtime source reads."
+    },
+    {
+      "path": "tools/artifact-revocations.json",
+      "purpose": "Tracks withdrawn artifact and source-package identities.",
+      "summary": "Binds the current revocation lists into selected inputs and prevents reuse of revoked JARs or qualification sources."
     }
   ]
 }

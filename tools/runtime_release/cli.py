@@ -31,6 +31,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--environment")
     parser.add_argument("--version-directory", type=Path)
     commands = parser.add_subparsers(dest="family", required=True, parser_class=_Parser)
+    artifact = commands.add_parser('artifact').add_subparsers(dest='action',required=True,parser_class=_Parser)
+    for action in ('source','source-tags'):
+        request=artifact.add_parser(action)
+        request.add_argument('--role',choices=['backend-image','gateway-image','frontend-image','guacamole-extension-jar'],required=True)
     release = commands.add_parser("release").add_subparsers(
         dest="action", required=True, parser_class=_Parser
     )
@@ -224,6 +228,20 @@ def main(
     stderr = stderr or sys.stderr
     try:
         args = _parser().parse_args(argv)
+        if args.family=='artifact':
+            if args.version_directory is None:raise _InputError()
+            from . import artifact_proof
+            try:
+                version,entries=artifact_proof.load_runtime(args.version_directory)
+                entry=entries[args.role] if entries is not None else None
+                if args.action=='source':
+                    payload={'source_commit':entry['artifact_source_commit'] if entry else version['source_commit']}
+                else:
+                    payload={'source_image_tags':entry['reused_from_package']['source_image_tags']
+                        if entry and entry['reused_from_package'] else []}
+                print(json.dumps(payload,sort_keys=True),file=stdout);return 0
+            except (artifact_proof.ProofError,OSError,ValueError,KeyError,TypeError):
+                raise ReleaseError('ARTIFACT_PROOF_INVALID') from None
         if (args.family=='deploy' and args.action=='plan'
                 and args.profile=='ordinary' and not args.services):
             raise _InputError()
