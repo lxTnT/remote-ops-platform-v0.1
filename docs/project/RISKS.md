@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-21 T2源码缺口关闭与实际构建余项
+
+b637 recipe漏项/旧JAR metadata回归经715e0120报告关闭，原931313da其它范围/149隔离证据继承。此前构建IO均合成，实际M2资格/编译耗时、auto候选/公司部署未执行，不预签收益。
+
+当前只开放隔离builder真实shadow，保护固定源、离线依赖/owned资源及原daemon投影；UNKNOWN不重放、业务不为构建排空。资格接收后再绑定auto候选和维护，R-045/原完整controller ABI及已验收业务边界保持，见[任务](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)。
+
 ## 2026-10-21 TOOL-BUILD-002当前风险边界
 
 A源码/材料装配/bootstrap/receiver闭包已由3849d79f报告接受；旧格式仍为精确闭集。source CLI和原ControllerSource ABI保持，包内模块加载不等于flat直接成功confirm，本批不修改3fd批准/来源算法。

@@ -1,5 +1,11 @@
 # Ubuntu 原生候选构建入口（TOOL-BUILD-001 T1）
 
+## 2026-10-21 TOOL-BUILD-002适用状态
+
+累计b637最小源码已独立Spec/Standards接受；当前只在[任务C](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)绑定真实shadow资格。沿下述原参数额外指定`--reuse-mode shadow`且不传reuse reference，完整四自建制品仍BUILT；full默认/T1兼容保持。资格是隔离builder材料，不是另一个产品候选，不改公司业务运行。
+
+实际资格/耗时及后续auto收益尚未通过，不把CLI支持或合成IO测试视为日常已启用。后续auto需真实资格result SHA与明确来源目录成对绑定，由PM冻结唯一产品来源；不反造旧T1资格、pull或手工拼包。以下T1状态为历史，首版合同见[设计](../design/TOOL-BUILD-002-T2最小复用方案-20261021.md)。
+
 ## 2026-10-08适用说明
 
 T1已完成真实验收并作为日常默认：同一固定clean源码native一次，无legacy前置；A0历史源码无native时只用其原入口。T2跨提交组件复用仍未启用。下方描述的实现初始状态仅历史；当前工具验证边界仍见原真实接收报告。

@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-21 T2源码接收及首次真实资格窗口
+
+累计b637已合主线，首版仍仅frontend/JAR及合格官方TAR复用，api/gateway BUILT。当前按[任务C](../tasks/TOOL-BUILD-002-标准控制入口与T2构建复用-20261021.md)先做一次真实shadow全构建资格和计时，不开放auto/业务维护、不生成第二产品版本。
+
+资格通过后PM按既有用户批准记录非执行文档child、冻结一次auto产品来源并接后续维护；源码未变证据继承，无新增用户逐参数批准/人为短截止。公司运行和原FAIL/UNKNOWN不反向改标。
+
 ## 2026-10-21 TOOL-BUILD-002设计接受与实施边界
 
 用户已批准本工程批次。A2ed的标准源码/装配闭包已双轴接受并入主线，保原3fd完整ControllerSource ABI；新flat受控模块可加载，不外推其可直接作为完整controller成功confirm。B首版只复用frontend/JAR及合格官方归档，API/Gateway保持本轮BUILT，未变peer/PVE/schema/legacy身份不放宽。
