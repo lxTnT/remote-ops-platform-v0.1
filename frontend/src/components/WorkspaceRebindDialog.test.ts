@@ -86,13 +86,11 @@ function api(overrides: Partial<PlatformApi> = {}): PlatformApi {
     getWorkspaceBindingHistory: vi
       .fn()
       .mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 }),
-    rebindWorkspaceInstance: vi
-      .fn()
-      .mockResolvedValue({
-        current: { ...instance, ...target, vm_name: instance.vm_name },
-        record,
-        idempotent_replay: false,
-      }),
+    rebindWorkspaceInstance: vi.fn().mockResolvedValue({
+      current: { ...instance, ...target, vm_name: instance.vm_name },
+      record,
+      idempotent_replay: false,
+    }),
     ...overrides,
   } as unknown as PlatformApi
 }
@@ -111,9 +109,51 @@ function render(
 afterEach(() => {
   mounted.splice(0).forEach((x) => x.unmount())
   document.body.innerHTML = ''
+  vi.unstubAllGlobals()
 })
 
 describe('C3 prepared-target replacement', () => {
+  it('loads and retries the same command with getRandomValues but no randomUUID', async () => {
+    const originalCrypto = globalThis.crypto
+    const getRandomValues = vi.fn((bytes: Uint8Array<ArrayBuffer>) =>
+      originalCrypto.getRandomValues(bytes),
+    )
+    vi.stubGlobal('crypto', { getRandomValues })
+    const client = api({
+      rebindWorkspaceInstance: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('unconfirmed result'))
+        .mockResolvedValue({
+          current: instance,
+          record,
+          idempotent_replay: true,
+        }),
+    })
+    const wrapper = render(client)
+    await flushPromises()
+    expect(client.getWorkspaceRebindOptions).toHaveBeenCalledTimes(1)
+    await wrapper.get('select').setValue('prepared-cid')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect((wrapper.get('select').element as HTMLSelectElement).value).toBe(
+      'prepared-cid',
+    )
+    expect((wrapper.get('input').element as HTMLInputElement).checked).toBe(
+      true,
+    )
+    expect(wrapper.text()).toContain('保留本次选择')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const calls = vi.mocked(client.rebindWorkspaceInstance!).mock.calls
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.[1]).toEqual(calls[0]?.[1])
+    expect(calls[0]?.[1].idempotency_key).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(getRandomValues.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(wrapper.text()).toContain('原记录不代表当前就绪')
+  })
   it('requires difference confirmation and posts only the fixed command', async () => {
     const client = api()
     const wrapper = render(client)
@@ -257,14 +297,12 @@ describe('C3 prepared-target replacement', () => {
     document.body.append(trigger)
     trigger.focus()
     const client = api({
-      getWorkspaceBindingHistory: vi
-        .fn()
-        .mockResolvedValue({
-          items: [{ ...record, password: 'must-not-render' }],
-          total: 1,
-          offset: 0,
-          limit: 20,
-        }),
+      getWorkspaceBindingHistory: vi.fn().mockResolvedValue({
+        items: [{ ...record, password: 'must-not-render' }],
+        total: 1,
+        offset: 0,
+        limit: 20,
+      }),
     })
     const wrapper = render(client, 'history')
     await flushPromises()

@@ -10,6 +10,7 @@ import {
   type WorkspaceRebindOptions,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { createUuid } from '@/uuid'
 
 const props = defineProps<{
   api: PlatformApi
@@ -32,7 +33,7 @@ const saving = ref(false)
 const error = ref('')
 const historyError = ref('')
 const notice = ref('')
-let key = crypto.randomUUID()
+let key = createUuid()
 let generation = 0
 let historyGeneration = 0
 let alive = true
@@ -82,7 +83,7 @@ async function loadOptions(offset = 0): Promise<void> {
     options.value = result
     selection.value = ''
     confirmed.value = false
-    key = crypto.randomUUID()
+    key = createUuid()
   } catch (value) {
     if (alive && token === generation) {
       options.value = null
@@ -127,7 +128,7 @@ watch(
 )
 watch(selection, () => {
   confirmed.value = false
-  key = crypto.randomUUID()
+  key = createUuid()
 })
 async function save(): Promise<void> {
   const target = selected.value

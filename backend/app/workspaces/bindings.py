@@ -539,7 +539,12 @@ def binding_history(session: Session, instance_id: UUID, offset: int, limit: int
 
 
 def lease_binding_snapshots(session: Session, leases: list[Any]) -> dict[UUID, dict[str, Any]]:
-    """One bounded batch, exact instance/environment/acquire-fingerprint match only."""
+    """Resolve technical identity by exact instance/environment/acquire fingerprint.
+
+    Observation revisions, source markers and display names describe the later
+    rebind action, not the lease's acquisition. Never project those as lease
+    facts or treat their differences after an A/B/A round trip as a new target.
+    """
     wanted = {x.release_binding_fingerprint for x in leases if x.release_binding_fingerprint}
     if not wanted:
         return {}
@@ -612,7 +617,7 @@ def lease_binding_snapshots(session: Session, leases: list[Any]) -> dict[UUID, d
                 continue
             key = (str(snap["instance_id"]), str(snap["environment_id"]), str(snap["fingerprint"]))
             if snap.get("fingerprint") in wanted:
-                projection = {k: binding.get(k) for k in _BINDING_FIELDS}
+                projection = {k: binding.get(k) for k in identity_fields}
                 if key in candidates and candidates[key] != projection:
                     candidates[key] = None  # Conflicting evidence is unknown, never latest-wins.
                 else:

@@ -229,6 +229,92 @@ def test_normal_rebind_replay_and_exact_common_history(c3):
         )
 
 
+def test_normal_api_round_trip_keeps_old_lease_technical_identity(c3):
+    c = c3
+    old = add_old_lease(c)
+    unknown = add_old_lease(c, fingerprint=False)
+    original = ProxmoxVmSnapshot(
+        c.instance.proxmox_node,
+        c.instance.proxmox_vm_id,
+        "Original provider display name",
+        ProxmoxStatus.RUNNING,
+        None,
+        None,
+        None,
+        None,
+        utcnow(),
+    )
+    c.provider.snapshots[(original.node, original.vm_id)] = original
+    with c.factory() as session:
+        lease_before = {
+            col.key: getattr(session.get(WorkspaceLease, old.id), col.key)
+            for col in WorkspaceLease.__table__.columns
+        }
+    with _client(c.factory, user=c.user, admin=c.admin, proxmox_provider=c.provider) as client:
+        first = client.post(c.path + "/rebindings", json=command(c))
+        assert first.status_code == 200, first.text
+        with c.factory() as session:
+            record = session.scalar(select(AuditLog).where(AuditLog.action == bindings.ACTION))
+            first_summary = json.loads(json.dumps(record.change_summary))
+        options = client.get(c.path + "/rebind-options")
+        assert options.status_code == 200, options.text
+        payload = options.json()
+        target = next(x for x in payload["items"] if x["proxmox_vm_id"] == original.vm_id)
+        body = {
+            "idempotency_key": str(uuid4()),
+            "expected_binding_marker": payload["expected_binding_marker"],
+            "rdp_source_version_marker": payload["source_version_marker"],
+            **{
+                k: target[k]
+                for k in (
+                    "proxmox_node",
+                    "proxmox_vm_id",
+                    "guacamole_connection_id",
+                    "pve_selection_marker",
+                )
+            },
+        }
+        second = client.post(c.path + "/rebindings", json=body)
+        assert second.status_code == 200, second.text
+        assert second.json()["current"]["status"] == "MAINTENANCE"
+        assert first.json()["record"]["before"]["observation_binding_revision"] == 0
+        assert second.json()["record"]["after"]["observation_binding_revision"] == 2
+        mine = client.get("/api/v1/leases/mine", params={"scope": "history"})
+        assert mine.status_code == 200, mine.text
+        own = {row["id"]: row for row in mine.json()["items"]}
+        assert own[str(old.id)]["binding_history_state"] == "RECORDED"
+        assert own[str(unknown.id)]["binding_history_state"] == "UNKNOWN"
+        assert "proxmox_node" not in json.dumps(mine.json())
+        history = client.get("/api/v1/admin/workspace-leases")
+        assert history.status_code == 200, history.text
+        rows = {row["lease_id"]: row for row in history.json()["items"]}
+        assert rows[str(old.id)]["historical_binding"] == {
+            "proxmox_node": original.node,
+            "proxmox_vm_id": original.vm_id,
+            "guacamole_connection_id": c.instance.guacamole_connection_id,
+        }
+    with c.factory() as session:
+        resolved = bindings.lease_binding_snapshots(session, [old])
+        assert set(resolved[old.id]) == {
+            "proxmox_node",
+            "proxmox_vm_id",
+            "guacamole_connection_id",
+            "pool_id",
+            "dedicated_environment_id",
+            "compatibility_key",
+        }
+        assert lease_before == {
+            col.key: getattr(session.get(WorkspaceLease, old.id), col.key)
+            for col in WorkspaceLease.__table__.columns
+        }
+        first_record = session.scalar(
+            select(AuditLog)
+            .where(AuditLog.action == bindings.ACTION)
+            .order_by(AuditLog.occurred_at, AuditLog.id)
+        )
+        assert first_record.change_summary == first_summary
+
+
 @pytest.mark.parametrize(
     "change,code",
     [
@@ -727,6 +813,24 @@ def test_old_observation_terminal_release_event_and_outbox_keep_old_identity(c3)
             fresh.guacamole_connection_id,
             fresh.status,
         ) == current
+
+
+@pytest.mark.parametrize("field", ["proxmox_node", "proxmox_vm_id", "guacamole_connection_id"])
+def test_snapshot_rejects_binding_that_contradicts_acquire_context(c3, field):
+    c = c3
+    lease = add_old_lease(c)
+    with _client(c.factory, user=c.user, admin=c.admin, proxmox_provider=c.provider) as client:
+        result = client.post(c.path + "/rebindings", json=command(c))
+        assert result.status_code == 200, result.text
+    with c.factory() as session:
+        record = session.scalar(select(AuditLog).where(AuditLog.action == bindings.ACTION))
+        summary = json.loads(json.dumps(record.change_summary))
+        altered = 123456 if field == "proxmox_vm_id" else "altered-target"
+        summary["before"][field] = altered
+        summary["snapshots"][0]["binding"][field] = altered
+        record.change_summary = summary  # Deliberately corrupt the isolated audit fixture only.
+        session.commit()
+        assert lease.id not in bindings.lease_binding_snapshots(session, [lease])
 
 
 def test_snapshot_lookup_is_batched_bounded_and_rejects_altered_context(c3):
