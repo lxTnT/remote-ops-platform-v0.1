@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -84,6 +85,7 @@ _COMMANDS = {
     "config plan",
     "config apply",
     "config continue",
+    "config resume-preflight",
     "config reconcile",
     "deploy plan",
     "deploy apply",
@@ -2685,6 +2687,10 @@ class RuntimeApplication:
         if command == 'registration-source prepare':
             return self.registration_source_prepare(declarations=Path(str(request['declarations'])),
                 state=str(request['state']),output=Path(str(request['output'])))
+        if command == 'config resume-preflight':
+            self._ensure_runtime()
+            return _redact_projection(_ConfigPreflightResume(
+                self, str(request['operation_id']), Path(str(request['approval']))).run().as_dict())
         if command == 'config continue':
             self._ensure_runtime()
             from .config_continuation import ConfigContinuation
@@ -2891,7 +2897,7 @@ class RuntimeApplication:
         )
         return any(str(field).startswith(prefixes) for field in fields)
 
-    def _operation_config_plan(self, config_plan: ConfigPlan) -> OperationPlan:
+    def _operation_config_plan(self, config_plan: ConfigPlan, *, _preflight_permit=None) -> OperationPlan:
         self._ensure_renderer()
         base = self.store.read_revision(config_plan.base_revision)
         target = self.store.read_revision(config_plan.target_revision)
@@ -2964,6 +2970,7 @@ class RuntimeApplication:
         )
         return self.engine.plan_config(
             config_plan=config_plan,
+            _preflight_permit=_preflight_permit,
             services=services,
             need_drain=need_drain,
             project=self._project_for_revision(target),
@@ -3815,6 +3822,218 @@ class RuntimeApplication:
             return ActionOutcome('PASS', 'CONTROL_SOURCE_REGISTERED')
         except (OSError, KeyError, ValueError, TypeError, ReleaseError):
             return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
+
+
+class _ConfigPreflightResume:
+    """One PM-bound, same-ID replan of an archived no-effect config failure."""
+
+    CONTRACT = 'CONFIG_PREFLIGHT_RESUME_V1'
+    APPROVAL_KEYS = {'version','contract','approved_by','operation_id','environment','project',
+                     'source','base_revision','target_revision','target_fingerprint','allowed_fields',
+                     'original_journal','original_plan_sha256','baseline'}
+
+    def __init__(self, app, operation_id, approval_path):
+        self.app, self.engine = app, app.engine
+        try:
+            if str(uuid.UUID(operation_id)) != operation_id:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+        self.operation_id = operation_id
+        self.approval_path = Path(approval_path)
+        self.directory = self.engine.journal_dir / operation_id / 'preflight-resume'
+
+    @staticmethod
+    def _decode(raw):
+        def unique(pairs):
+            if len({key for key,_ in pairs}) != len(pairs):
+                raise ValueError()
+            return dict(pairs)
+        try:
+            if len(raw) > 256 * 1024:
+                raise ValueError()
+            value = json.loads(raw, object_pairs_hook=unique,
+                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            if not isinstance(value, dict):
+                raise ValueError()
+            return value
+        except (ValueError, TypeError, UnicodeError):
+            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+
+    @staticmethod
+    def _reference(path, raw):
+        return {'path':str(path),'bytes':len(raw),'sha256':sha256(raw)}
+
+    def _containers(self, project):
+        """Complete stable all/running projections; values stay private."""
+        self.app._ensure_renderer()
+        executable = self.app.renderer.executable
+        command_env = {'PATH':os.pathsep.join(self.app.renderer.command_path),
+                       'HOME':'/root','LANG':'C.UTF-8'}
+        def run(args):
+            result = subprocess.run([executable,*args],capture_output=True,timeout=30,env=command_env)
+            if result.returncode:
+                _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+            return result.stdout
+        def ids(running):
+            args = ['ps','-q' if running else '-aq','--no-trunc',
+                    '--filter','label=com.docker.compose.project='+project]
+            values = run(args).decode('ascii').split()
+            if len(values) != len(set(values)) or any(not re.fullmatch('[0-9a-f]{64}',x) for x in values):
+                _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+            return sorted(values)
+        all_ids, running = ids(False), ids(True)
+        if not all_ids or not set(running) <= set(all_ids):
+            _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+        try:
+            rows = json.loads(run(['inspect',*all_ids]))
+            if {row['Id'] for row in rows} != set(all_ids) or len(rows) != len(all_ids):
+                raise ValueError()
+            projection = {}
+            for row in rows:
+                if row['Config'].get('Labels',{}).get('com.docker.compose.project') != project:
+                    raise ValueError()
+                projection[row['Id']] = {
+                    'image':row['Image'],'running':row['State']['Running'],'status':row['State']['Status'],
+                    'process':{key:row['State'][key] for key in
+                               ('Pid','StartedAt','FinishedAt','Paused','Restarting','OOMKilled','Dead','ExitCode')},
+                    'restart_count':row['RestartCount'],'config':row['Config'],'host_config':row['HostConfig'],
+                    'mounts':sorted(row['Mounts'],key=lambda x:canonical_bytes(x)),
+                    'networks':row['NetworkSettings']['Networks'],
+                }
+        except (ValueError,TypeError,KeyError):
+            _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+        if (ids(False),ids(True)) != (all_ids,running):
+            _fail('CONFIG_PREFLIGHT_BASELINE_CHANGED')
+        if sorted(k for k,v in projection.items() if v['running']) != running:
+            _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+        return {'all_ids':all_ids,'running_ids':running,'sha256':sha256(canonical_bytes(projection))}
+
+    def baseline(self, project, extra_files=()):
+        """Read-only approval input. It never authorizes or claims an operation."""
+        root, registry = self.app.version_root, self.app.registry_root
+        paths = [registry/'current-config.json',registry/'active-deployment.json',
+                 registry/'owner/current.json',registry/'host-runtime.json',root/'.env',
+                 root/'docker-compose.yml',root/'VERSION.json',root/'SOURCE-COMMIT.txt',
+                 root/'MANIFEST-SHA256.txt']
+        extra = sorted(set(str(Path(x)) for x in extra_files))
+        paths.extend(Path(x) for x in extra)
+        files = {}
+        for path in paths:
+            if not path.is_absolute() or path.resolve() != path:
+                _fail('CONFIG_PREFLIGHT_BASELINE_UNAVAILABLE')
+            if not path.exists() and not path.is_symlink():
+                files[str(path)] = {'absent':True}
+                continue
+            identity = content_file_identity(path.lstat())
+            raw = read_ordinary(path,expected_identity=identity)
+            files[str(path)] = {'bytes':len(raw),'sha256':sha256(raw),'identity':identity}
+        return {'files':files,'containers':self._containers(project),'extra_files':extra}
+
+    def _persist(self, name, raw):
+        path = self.directory/name
+        if path.exists() or path.is_symlink():
+            if read_ordinary(path,private=True) != raw:
+                _fail('CONFIG_PREFLIGHT_RECORD_CHANGED')
+        else:
+            atomic_write(path,raw,replace=False)
+
+    def run(self):
+        from .operations import _ConfigPreflightPermit, _config_preflight_candidate, _config_preflight_records
+        approval_raw = read_ordinary(_trusted_file(self.approval_path),private=True)
+        approval = self._decode(approval_raw)
+        if (set(approval) != self.APPROVAL_KEYS or type(approval['version']) is not int
+                or approval['version'] != 1 or approval['contract'] != self.CONTRACT
+                or approval['approved_by'] != 'PM' or approval['operation_id'] != self.operation_id
+                or approval['environment'] != self.app.environment
+                or type(approval['allowed_fields']) is not list
+                or not all(isinstance(x,str) for x in approval['allowed_fields'])
+                or approval['allowed_fields'] != sorted(set(approval['allowed_fields']))):
+            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+        path = self.engine._journal_path(self.operation_id)
+        with self.engine._operation_lock() as high:
+            high.assert_valid()
+            # Bind the actual file, not an approval dict cached before the lock.
+            if read_ordinary(self.approval_path,private=True) != approval_raw:
+                _fail('CONFIG_PREFLIGHT_APPROVAL_CHANGED')
+            original_raw = read_ordinary(path,private=True)
+            context = json.loads(original_raw)
+            lineage_path = self.directory/'lineage.json'
+            if lineage_path.exists() or lineage_path.is_symlink():
+                lineage = read_private_json(lineage_path)
+                if lineage.get('approval_sha256') != sha256(approval_raw):
+                    _fail('CONFIG_PREFLIGHT_APPROVAL_CHANGED')
+                if sha256(original_raw) != lineage.get('original_journal_sha256'):
+                    _config_preflight_records(self.engine,context)
+                    if context.get('status') not in {'COMMITTED','COMPLETE'}:
+                        self.engine._assert_no_pending(exclude=self.operation_id)
+                    return self.engine._resume_locked(self.operation_id,high)
+            _config_preflight_candidate(self.engine,context,self.operation_id)
+            reference = self._reference(path,original_raw)
+            old_plan = context['plan']
+            if (approval['original_journal'] != reference
+                    or approval['original_plan_sha256'] != sha256(canonical_bytes(old_plan))
+                    or old_plan['environment'] != approval['environment']
+                    or context['environment'] != approval['environment']
+                    or old_plan['operation_id'] != self.operation_id
+                    or old_plan['project'] != approval['project']
+                    or old_plan['version_root'] != approval['source']['version_root']
+                    or old_plan['source_commit'] != approval['source']['source_commit']
+                    or old_plan['base_revision'] != approval['base_revision']
+                    or old_plan['metadata']['config_plan']['source'] != approval['source']):
+                _fail('CONFIG_PREFLIGHT_ORIGINAL_CHANGED')
+            self.engine._assert_no_pending(exclude=self.operation_id)
+            current = self.app.store.current()
+            base = self.app.store.read_revision(approval['base_revision'])
+            target = self.app.store.read_revision(approval['target_revision'])
+            if (current is None or current.revision != base.revision or target.environment != base.environment
+                    or base.source.to_mapping() != approval['source'] or target.source != base.source
+                    or target.fingerprint != approval['target_fingerprint']
+                    or self.app._project_for_revision(target) != approval['project']):
+                _fail('CONFIG_PREFLIGHT_TARGET_CHANGED')
+            expected_baseline = approval['baseline']
+            if (not isinstance(expected_baseline,dict) or set(expected_baseline) != {'files','containers','extra_files'}
+                    or not isinstance(expected_baseline['extra_files'],list)
+                    or not all(isinstance(x,str) for x in expected_baseline['extra_files'])
+                    or canonical_bytes(self.baseline(approval['project'],expected_baseline['extra_files']))
+                       != canonical_bytes(expected_baseline)):
+                _fail('CONFIG_PREFLIGHT_BASELINE_CHANGED')
+            self.app._validate_target_layout(target,self.app.version_root)
+            from .c2_config import validate_proof
+            validate_proof(target.values,environment=self.app.environment,version_root=self.app.version_root,
+                           source_commit=target.source.source_commit,live=True,pve_host_mapping=target.pve_host_mapping)
+            validate_browser_target(target.values)
+            permit = _ConfigPreflightPermit(self.engine,self.operation_id,sha256(original_raw),
+                approval['environment'],approval['project'],approval['source'],base.revision,target.revision,
+                target.content_fingerprint,tuple(approval['allowed_fields']))
+            config_plan = self.app._make_config_plan(base_revision=base.revision,target_revision=target.revision,
+                allowed_fields=approval['allowed_fields'],plan_id=self.operation_id.replace('-',''))
+            operation = self.app._operation_config_plan(config_plan,_preflight_permit=permit)
+            if operation.project != approval['project']:
+                _fail('CONFIG_PREFLIGHT_TARGET_CHANGED')
+            envelope = {'config_plan':config_plan.to_mapping(),'operation_plan':operation.as_dict()}
+            encoded_plan = canonical_bytes(envelope)
+            lineage = {'contract':self.CONTRACT,'operation_id':self.operation_id,
+                       'original_journal_sha256':sha256(original_raw),
+                       'original_plan_sha256':sha256(canonical_bytes(old_plan)),
+                       'approval_sha256':sha256(approval_raw),'new_plan_sha256':sha256(encoded_plan)}
+            for directory in (self.directory.parent,self.directory):
+                directory.mkdir(mode=0o700,exist_ok=True)
+                _trusted_directory(directory)
+            if any(p.name not in {'original-journal.json','original-plan.json','approval.json','plan.json','lineage.json'}
+                   for p in self.directory.iterdir()):
+                _fail('CONFIG_PREFLIGHT_RECORD_CHANGED')
+            self._persist('original-journal.json',original_raw)
+            self._persist('original-plan.json',canonical_bytes(old_plan))
+            self._persist('approval.json',approval_raw)
+            self._persist('plan.json',encoded_plan)
+            self._persist('lineage.json',canonical_bytes(lineage))
+            # Recheck the no-effect baseline after all read-only derivation and
+            # before the durable one-way bind to the normal effects chain.
+            if (canonical_bytes(self.baseline(approval['project'],expected_baseline['extra_files']))
+                    != canonical_bytes(expected_baseline)):
+                _fail('CONFIG_PREFLIGHT_BASELINE_CHANGED')
+            return self.engine._apply_config_preflight(operation,lineage,permit,high)
 
 
 __all__ = ["RuntimeApplication"]

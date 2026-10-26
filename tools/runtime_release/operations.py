@@ -1869,6 +1869,7 @@ class OperationEngine:
         final_state: str = "preserve",
         metadata: Mapping[str, Any] | None = None,
         project: str | None = None,
+        _preflight_permit: _ConfigPreflightPermit | None = None,
     ) -> OperationPlan:
         if config_plan is not None:
             if target_revision != config_plan.target_revision and target_revision != "":
@@ -1884,12 +1885,18 @@ class OperationEngine:
             version_root = config_plan.source.version_root
             source_commit = config_plan.source.source_commit
         drains = self._normalize_drain(need_drain)
-        self._assert_no_pending()
+        if _preflight_permit is None:
+            self._assert_no_pending()
+        else:
+            if not isinstance(_preflight_permit, _ConfigPreflightPermit):
+                _raise('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+            _preflight_permit.validate(self, config_plan)
+            self._assert_no_pending(exclude=_preflight_permit.operation_id)
         if metadata and metadata.get("controlled_field_drift"):
             _raise("CONTROL_FIELD_ADOPT_UNSUPPORTED")
         self._validate_runtime_identity(version_root, source_commit)
         return OperationPlan(
-            operation_id=str(uuid.uuid4()),
+            operation_id=_preflight_permit.operation_id if _preflight_permit else str(uuid.uuid4()),
             kind="config",
             environment=self.environment,
             project=self._validate_project(project or self.project),
@@ -1966,29 +1973,52 @@ class OperationEngine:
             self.journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             context = self._initial_context(plan)
             atomic_write(path, canonical_bytes(context), mode=0o600, replace=False)
-            if self.input_validator is not None:
-                evidence = _outcome(self.input_validator(plan))
-                if evidence.status != 'PASS':
-                    self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
-                    return self._result(context)
-            if self._shared_metadata_plan(plan):
-                try:
-                    self._capture_metadata_base(context, plan)
-                    self._write_journal(context)
-                except (ReleaseError, OSError, KeyError, ValueError, TypeError):
-                    self._unknown(context, 'METADATA_BASE_UNVERIFIED')
-                    return self._result(context)
-            if plan.kind == "config":
-                self._bind_target(context)
-                self._apply_config(context, high)
-            elif plan.kind == "deploy":
-                if plan.metadata.get('profile') == 'legacy-migrate':
-                    from .legacy import FirstMigration
-                    FirstMigration(self).run(context, high)
-                else:
-                    self._apply_deployment(context, high)
+            self._execute_claimed(context, plan, high)
+        return self._result(context)
+
+    def _execute_claimed(self, context, plan, high):
+        """The normal input, staging, effects and completion chain."""
+        if self.input_validator is not None:
+            evidence = _outcome(self.input_validator(plan))
+            if evidence.status != 'PASS':
+                self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
+                return
+        if self._shared_metadata_plan(plan):
+            try:
+                self._capture_metadata_base(context, plan)
+                self._write_journal(context)
+            except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+                self._unknown(context, 'METADATA_BASE_UNVERIFIED')
+                return
+        if plan.kind == 'config':
+            self._bind_target(context)
+            self._apply_config(context, high)
+        elif plan.kind == 'deploy':
+            if plan.metadata.get('profile') == 'legacy-migrate':
+                from .legacy import FirstMigration
+                FirstMigration(self).run(context, high)
             else:
-                _raise("OPERATION_KIND_INVALID")
+                self._apply_deployment(context, high)
+        else:
+            _raise('OPERATION_KIND_INVALID')
+
+    def _apply_config_preflight(self, plan, lineage, permit, high):
+        """Bind an archived no-effect predecessor before issuing normal effects."""
+        high.assert_valid()
+        # The permit was checked while deriving this exact plan under this lock.
+        self._assert_operation_lock()
+        if (permit.engine is not self or plan.operation_id != permit.operation_id
+                or sha256(read_ordinary(self._journal_path(plan.operation_id), private=True)) != permit.journal_sha256):
+            _raise('CONFIG_PREFLIGHT_ORIGINAL_CHANGED')
+        _config_preflight_candidate(self, self._read_journal(self._journal_path(plan.operation_id)), plan.operation_id)
+        self._assert_no_pending(exclude=plan.operation_id)
+        self._validate_plan(plan)
+        context = self._initial_context(plan)
+        context['preflight_replan'] = dict(lineage)
+        context['phase'] = 'PREFLIGHT_REPLAN_BOUND'
+        _config_preflight_records(self,context)
+        self._write_journal(context)
+        self._execute_claimed(context, plan, high)
         return self._result(context)
 
     def apply_config(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
@@ -3426,6 +3456,8 @@ class OperationEngine:
             raise OperationError(exc.code) from exc
         if not isinstance(payload, dict):
             _raise("INVALID_JOURNAL")
+        if 'preflight_replan' in payload:
+            _config_preflight_records(self,payload)
         return dict(payload)
 
     def _latest_journal(self) -> dict[str, Any] | None:
@@ -3530,6 +3562,129 @@ Operations = OperationEngine
 OperationManager = OperationEngine
 RealActionAdapter = SubprocessActionAdapter
 LegacyActionAdapter = LegacySubprocessActionAdapter
+
+
+def _config_preflight_records(engine, context):
+    """Shared reader gate for explicit, ordinary and historical continuation."""
+    try:
+        lineage = context['preflight_replan']
+        operation_id = context['operation_id']
+        directory = engine.journal_dir / operation_id / 'preflight-resume'
+        import stat
+        for parent in (directory.parent,directory):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or parent.resolve() != parent
+                    or os.name == 'posix' and (info.st_uid != 0 or info.st_mode & 0o022)):
+                raise ValueError()
+        expected_keys = {'contract','operation_id','original_journal_sha256','original_plan_sha256',
+                         'approval_sha256','new_plan_sha256'}
+        if (not isinstance(lineage,dict) or set(lineage) != expected_keys
+                or lineage['contract'] != 'CONFIG_PREFLIGHT_RESUME_V1'
+                or lineage['operation_id'] != operation_id
+                or read_private_json(directory/'lineage.json') != lineage):
+            raise ValueError()
+        values = {}
+        for name,key in [('original-journal.json','original_journal_sha256'),
+                         ('original-plan.json','original_plan_sha256'),
+                         ('approval.json','approval_sha256'),('plan.json','new_plan_sha256')]:
+            raw = read_ordinary(directory/name,private=True)
+            if sha256(raw) != lineage[key]:
+                raise ValueError()
+            values[name] = (raw,json.loads(raw))
+        original_raw,original = values['original-journal.json']
+        approval = values['approval.json'][1]
+        envelope = values['plan.json'][1]
+        plan = envelope['operation_plan']
+        config = envelope['config_plan']
+        if (original['plan'] != values['original-plan.json'][1]
+                or approval['original_journal'] != {'path':str(engine._journal_path(operation_id)),
+                    'bytes':len(original_raw),'sha256':lineage['original_journal_sha256']}
+                or approval['contract'] != lineage['contract'] or approval['approved_by'] != 'PM'
+                or approval['operation_id'] != operation_id
+                or approval['original_plan_sha256'] != lineage['original_plan_sha256']
+                or canonical_bytes(context['plan']) != canonical_bytes(plan) or plan['operation_id'] != operation_id
+                or plan['kind'] != 'config' or canonical_bytes(config) != canonical_bytes(plan['metadata']['config_plan'])
+                or context['kind'] != 'config' or context['target_revision'] != plan['target_revision']
+                or plan['environment'] != approval['environment'] or plan['project'] != approval['project']
+                or plan['version_root'] != approval['source']['version_root']
+                or plan['source_commit'] != approval['source']['source_commit']
+                or plan['base_revision'] != approval['base_revision']
+                or plan['target_revision'] != approval['target_revision']
+                or config['source'] != approval['source']
+                or config['base_revision'] != approval['base_revision']
+                or config['target_revision'] != approval['target_revision']
+                or config['allowed_fields'] != approval['allowed_fields']):
+            raise ValueError()
+        target = engine.revision_store.read_revision(plan['target_revision'])
+        if target.fingerprint != approval['target_fingerprint']:
+            raise ValueError()
+        if context.get('status') in {'COMMITTED','COMPLETE'} and (
+                context.get('effect_completed') is not True or context.get('external_effects_confirmed') is not True):
+            _raise('CONFIG_PREFLIGHT_TERMINAL_UNPROVEN')
+    except (OSError,KeyError,ValueError,TypeError,ReleaseError):
+        _raise('CONFIG_PREFLIGHT_RECORD_CHANGED')
+
+
+def _config_preflight_candidate(engine, context, operation_id):
+    allowed = {'version','operation_id','kind','environment','status','phase','high_lock_path',
+               'plan','target_revision','need_drain','external_effects_confirmed','effect_completed',
+               'effect_receipt','admission_before','detail','completion_base_owner','observation_target'}
+    if (not isinstance(context,dict) or set(context)-allowed or context.get('operation_id') != operation_id
+            or context.get('kind') != 'config' or context.get('status') != 'UNKNOWN'
+            or context.get('phase') != 'UNKNOWN' or context.get('detail') != 'FILES_STAGE_UNKNOWN'
+            or context.get('effect_completed') is not False
+            or context.get('external_effects_confirmed') is not False
+            or context.get('effect_receipt') is not None or context.get('admission_before') is not None
+            or not isinstance(context.get('plan'),dict)
+            or context.get('plan',{}).get('kind') != 'config'):
+        _raise('CONFIG_PREFLIGHT_EFFECT_POSSIBLE')
+    metadata = context['plan'].get('metadata')
+    normal_config_metadata = {'requires_file_publish','config_plan','secret_recreate_services',
+                              'before_env_sha256','before_compose_sha256','target_compose_fingerprint',
+                              'base_pve_host_mapping','target_pve_host_mapping'}
+    if (not isinstance(metadata,dict) or set(metadata)-normal_config_metadata
+            or metadata.get('requires_file_publish') is not True
+            or not isinstance(metadata.get('config_plan'),dict)):
+        _raise('CONFIG_PREFLIGHT_EFFECT_POSSIBLE')
+    directory = engine.journal_dir / operation_id
+    if (directory/'files').exists() or (directory/'files').is_symlink():
+        _raise('CONFIG_PREFLIGHT_EFFECT_POSSIBLE')
+    if directory.exists():
+        if (not directory.is_dir() or directory.is_symlink()
+                or any(p.name != 'preflight-resume' for p in directory.iterdir())):
+            _raise('CONFIG_PREFLIGHT_EFFECT_POSSIBLE')
+
+
+@dataclass(frozen=True)
+class _ConfigPreflightPermit:
+    engine: Any = field(repr=False)
+    operation_id: str
+    journal_sha256: str
+    environment: str
+    project: str
+    source: Mapping[str, Any]
+    base_revision: str
+    target_revision: str
+    target_content_fingerprint: str
+    allowed_fields: tuple[str, ...]
+
+    def validate(self, engine, config_plan):
+        engine._assert_operation_lock()
+        if self.engine is not engine or config_plan is None:
+            _raise('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+        raw = read_ordinary(engine._journal_path(self.operation_id), private=True)
+        if sha256(raw) != self.journal_sha256:
+            _raise('CONFIG_PREFLIGHT_ORIGINAL_CHANGED')
+        original = json.loads(raw)
+        _config_preflight_candidate(engine, original, self.operation_id)
+        if (config_plan.environment != self.environment
+                or config_plan.base_revision != self.base_revision
+                or config_plan.target_revision != self.target_revision
+                or config_plan.source.to_mapping() != self.source
+                or config_plan.target_fingerprint != self.target_content_fingerprint
+                or tuple(config_plan.allowed_fields) != self.allowed_fields
+                or original['plan']['project'] != self.project):
+            _raise('CONFIG_PREFLIGHT_APPROVAL_INVALID')
 
 
 __all__ = [

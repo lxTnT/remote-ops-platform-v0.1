@@ -80,6 +80,9 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--plan", required=True)
     continuation = config.add_parser('continue')
     continuation.add_argument('--approval', required=True)
+    preflight = config.add_parser('resume-preflight')
+    preflight.add_argument('--operation-id', required=True)
+    preflight.add_argument('--approval', required=True)
     reconcile = config.add_parser("reconcile")
     reconcile.add_argument(
         "--action-choice", choices=["adopt", "restore"], required=True
