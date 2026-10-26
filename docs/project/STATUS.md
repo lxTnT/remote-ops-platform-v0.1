@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-26 当前：HTTPS、正常API与PVE恢复接收，浏览器/RDP待桌面
+
+OPS-HTTPS-001服务器入口已激活，严格批准CA/hostname的health与SPA200、HTTP308精确跳转通过；正常ADMIN/OP身份/权限、Secure Cookie、CSRF及退出通过。原178f配置COMMITTED、D10/catalog10一致，原2dc正常PASS/COMPLETE，PVE env/DB/admission ON、worker健康。当前环境/实例0，WAITING/NO_ELIGIBLE_TARGET为正常空目标报告，不代签VM刷新。详[分层接收](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。
+
+Business06b/v0.14.0-rc.1及八镜像/JAR/schema保持，独立Controller7d已审查并实际执行，owner源码同步7d；纯凭证提交不反标SOURCE。初始化遗漏的原8连接未绑定声明已通过正常producer补齐，目录/凭据/NLA保留。当前仅真实浏览器安全上下文/Clipboard/WebSocket及RDP双向文本/重连/释放PENDING，待公司交互桌面解锁；没有新测试资源。整任务未完成、未开放试用，不重做已完成配置或停PVE。以下为历史时点。
+
 ## 2026-10-23 当前：试用前数据初始化完成，资源待按需建立
 
 OPS-DATA-001已PM接收：14环境/10实例及关联测试行共631删除，16表清零，按用户要求无历史备份。账号、医院主数据、资源池配置和原audit保留；正常ADMIN/OP认证、空列表及403、两VM重新可登记通过。原PVE ON与17/12服务恢复，空资源eligible0/stale0正常。详[初始化结果](../reports/OPS-DATA-001-试用前测试业务数据初始化结果-20261023.md)。

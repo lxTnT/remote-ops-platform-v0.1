@@ -1,5 +1,17 @@
 # 项目待办
 
+## 2026-10-26 当前：先补实际浏览器/RDP验证
+
+| 项目 | 优先级/状态 | 下一步 |
+| --- | --- | --- |
+| OPS-HTTPS-001 服务器HTTPS、正常API、PVE ON | P0 / LAYER_ACCEPTED | [原ID与严格TLS/权限凭证](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)已接受，保正常运行 |
+| 同任务真实浏览器/剪贴板/RDP | P0 / PENDING_INTERACTIVE_DESKTOP | 桌面解锁后续secure context、Clipboard API、Guacamole WS、真实双向文本/重连/释放；不重签已完成层 |
+| 首批运维受限试用 | P0 / PREPARING_RESOURCES_EMPTY | 浏览器/RDP结论完成后按需建环境/资源并确认人员范围；当前未开放 |
+| 后续正常业务版本装入Controller增量 | P2 / NEXT_NORMAL_BUILD | 带入6a/250a/7d公共修复，不为本次纯凭证新建rc或全量构建 |
+| 其他终端/换服务器信任与配置 | P2 / 按实际范围 | 当前只信任已批准本机当前用户；各端重新核PKI/来源/Secret/消费者，不自动扩大根信任 |
+
+原暂停专项、T2/full默认及其他P2不自动恢复；初始化与原ID保护凭证持续保留。下文为此前时点。
+
 ## 2026-10-23 当前：初始化完成，优先试用准备
 
 | 项目 | 优先级/状态 | 下一步 |

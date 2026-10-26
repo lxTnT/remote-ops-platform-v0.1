@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-26 HTTPS信任范围与无效果原ID恢复
+
+用户批准固定私有HTTPS入口与专用CA，仅当前公司Windows当前用户Root信任，不扩大设备、LocalMachine或内部TLS。服务器先完成一致MODE/Origin/Cookie配置及Nginx激活，之后恢复PVE；不能按错误顺序让host前检面对半套HTTP/HTTPS。当前Windows默认Schannel撤销错误和不可访问交互桌面不通过关闭验证解决，真实浏览器/RDP继续PENDING。
+
+普通配置stage前和PVE host前检明确无效果的失败，采用准确批准、完整原件/运行基线、原ID不可变前件与一次绑定接续；未知作用不重发，已证完成仅补元数据。不得通用豁免pending或套用其他恢复合同。Business06b与独立Controller7d分别追溯，旧SDK实际合法终态兼容已验；本次初始化的B0/D10/catalog10保持，不为修来源回灌业务数据或删除连接。详[集中记录](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。
+
 ## 2026-10-22 C3实际接收与独立控制来源
 
 C3采用同源隔离验收复用既有Windows，保正常认证、真实来源、RDP和正常回收；实际生产升级只做受影响入口/保护验证，D-B为空或旧快照缺失如实呈现。生产不改绑定造正向、不把UNKNOWN补为当前目标；正向与运行层证据分别接收，详[最终记录](../reports/FE-013-C3-公司开发验收接收-20261022.md)。
