@@ -36,6 +36,7 @@ from .config import (
     parse_env,
     reconcile_config,
     render_role_expectations,
+    browser_mode_template_transition,
     project_generated_material_role_expectations,
     validate_pve_host_projection,
     validate_plan,
@@ -1490,6 +1491,17 @@ class RuntimeApplication:
                 },
                 role_values=planned_roles,
             )
+        current = self.store.current()
+        if current is not None:
+            base = self.store.read_revision(current.revision)
+            if (base.source == draft.source
+                    and base.values.get('BROWSER_TRANSPORT_MODE') != draft.values.get('BROWSER_TRANSPORT_MODE')):
+                selector = browser_mode_template_transition(
+                    base.values, draft.values, source=draft.source,
+                    approved_fields=('BROWSER_TRANSPORT_MODE', 'BROWSER_NGINX_TEMPLATE'))
+                # Only a new, validated mode import is canonicalized. Historical
+                # ConfigRevision/ConfigPlan mappings and their digests are intact.
+                draft = replace(draft, values={**draft.values, 'BROWSER_NGINX_TEMPLATE': selector})
         result = ConfigRevision.from_draft(revision, draft)
         self._validate_target_layout(result, self.version_root)
         validate_proof(result.values,environment=self.environment,version_root=self.version_root,
@@ -2893,7 +2905,7 @@ class RuntimeApplication:
             actual_values,
             role_values=render_role_expectations(self._roles_for_revision(base),
                 base_values=base.values, target_values=actual_values,
-                approved_fields=config_plan.allowed_fields),
+                approved_fields=config_plan.allowed_fields, source=base.source),
             capability_rules=base.capability_rules,
             pve_host_mapping=base.pve_host_mapping,
         )
@@ -2907,7 +2919,7 @@ class RuntimeApplication:
             template, target, renderer=self.renderer, capability_resolver=self.resolver,
             role_expectations=render_role_expectations(self._roles_for_revision(base),
                 base_values=base.values, target_values=target.values,
-                approved_fields=config_plan.allowed_fields),
+                approved_fields=config_plan.allowed_fields, source=base.source),
         )
         services_before = before.compose_json.get("services", {})
         services_after = after.compose_json.get("services", {})
@@ -3044,6 +3056,7 @@ class RuntimeApplication:
                     base_values=self.store.read_revision(plan.base_revision).values,
                     target_values=revision.values,
                     approved_fields=plan.metadata['config_plan']['allowed_fields'],
+                    source=revision.source,
                 ),
             )
             stage_dir.mkdir(parents=True, exist_ok=True)

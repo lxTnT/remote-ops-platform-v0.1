@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Protocol, Sequence, runtime_checkable
 
 from .core import (
@@ -1929,6 +1929,84 @@ _ROLE_DATABASE_TARGETS = {
 }
 
 
+_BROWSER_TEMPLATES = {
+    "http": "remote-ops-p2-003-http.conf.template",
+    "https": "remote-ops-p2-003.conf.template",
+}
+_BROWSER_MODE_FIELDS = frozenset({"BROWSER_TRANSPORT_MODE", "BROWSER_NGINX_TEMPLATE"})
+
+
+def browser_mode_template_transition(
+    base: Mapping[str, str], target: Mapping[str, str], *,
+    source: SourceIdentity | None, approved_fields: Sequence[str],
+) -> str | None:
+    """Allow only a mode-driven selector for the accepted source's sealed files.
+
+    This does not change generated ownership or normalize stored revisions.
+    The importer may use the returned basename for a *new* mode revision,
+    because the original native browser validator consumes that selector.
+    """
+    old_mode, new_mode = base.get("BROWSER_TRANSPORT_MODE"), target.get("BROWSER_TRANSPORT_MODE")
+    old_template, new_template = base.get("BROWSER_NGINX_TEMPLATE"), target.get("BROWSER_NGINX_TEMPLATE")
+    if old_mode == new_mode:
+        return None  # A template-only change retains the generated-field denial.
+    if (old_mode not in _BROWSER_TEMPLATES or new_mode not in _BROWSER_TEMPLATES
+            or old_template == new_template):
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
+    if not _BROWSER_MODE_FIELDS.issubset(approved_fields):
+        raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+    if source is None:
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
+    try:
+        root = Path(source.version_root)
+        if (not root.is_absolute() or str(root) != source.version_root or root.resolve(strict=True) != root
+                or not re.fullmatch(r"[0-9a-f]{40}", source.source_commit)):
+            raise ValueError()
+        for directory in (root, root / "nginx"):
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or directory.resolve(strict=True) != directory
+                    or os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o022)):
+                raise ValueError()
+        for mode, raw in ((old_mode, old_template), (new_mode, new_template)):
+            name = _BROWSER_TEMPLATES[mode]
+            # Accept the logical selector or exact canonical same-root layout,
+            # never an external same-basename file or a normalized traversal.
+            if raw not in {name, "nginx/" + name, str(root / "nginx" / name)}:
+                raise ValueError()
+        manifest_path = root / "MANIFEST-SHA256.txt"
+        if os.name == "posix" and manifest_path.lstat().st_mode & 0o022:
+            raise ValueError()
+        manifest = {}
+        for line in read_ordinary(manifest_path).decode("utf-8").splitlines():
+            digest, separator, name = line.partition("  ")
+            relative = PurePosixPath(name)
+            if (not separator or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not name or relative.is_absolute() or ".." in relative.parts
+                    or "\\" in name or name in manifest):
+                raise ValueError()
+            manifest[name] = digest
+        material = {}
+        names = ("VERSION.json", "SOURCE-COMMIT.txt",
+                 *("nginx/" + name for name in _BROWSER_TEMPLATES.values()))
+        for name in names:
+            path = root / name
+            if os.name == "posix" and path.lstat().st_mode & 0o022:
+                raise ValueError()
+            material[name] = read_ordinary(path)
+            if sha256(material[name]) != manifest.get(name):
+                raise ValueError()
+        version = json.loads(material["VERSION.json"])
+        if (not isinstance(version, dict) or version.get("schema_version") != 2 or version.get("layout") != "flat-v2"
+                or version.get("source_commit") != source.source_commit
+                or material["SOURCE-COMMIT.txt"].decode("ascii").strip() != source.source_commit
+                or source.material_digest is not None
+                and sha256(canonical_bytes(version)) != source.material_digest):
+            raise ValueError()
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, ReleaseError):
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED") from None
+    return _BROWSER_TEMPLATES[new_mode]
+
+
 def render_role_expectations(
     actual_roles: Mapping[str, RoleSnapshot],
     *,
@@ -1936,6 +2014,7 @@ def render_role_expectations(
     target_values: Mapping[str, Any],
     approved_fields: Sequence[str],
     role_overrides: Mapping[str, RoleSnapshot] | None = None,
+    source: SourceIdentity | None = None,
     schema: ConfigSchema = DEFAULT_SCHEMA,
 ) -> dict[str, RoleSnapshot]:
     """Project an approved target onto complete actual role facts."""
@@ -1947,11 +2026,14 @@ def render_role_expectations(
         for key in set(base) | set(target)
         if str(base.get(key)) != str(target.get(key))
     }
+    browser_template = browser_mode_template_transition(
+        base, target, source=source, approved_fields=approved_fields)
     unsupported = {
         key
         for key in changed
         if schema.field(key) is None
-        or schema.field(key).ownership in {"generated", "controlled_capability"}
+        or (schema.field(key).ownership in {"generated", "controlled_capability"}
+            and not (key == "BROWSER_NGINX_TEMPLATE" and browser_template is not None))
     }
     if unsupported:
         raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
@@ -1993,6 +2075,23 @@ def render_role_expectations(
                 environment = dict(snapshot.environment)
                 environment[key] = target[key]
                 expectations[role] = replace(snapshot, environment=environment)
+    # MODE is a global selector, while the unchanged Compose contract uses
+    # prefixed consumer keys. Derive the mode even for a later ordinary change
+    # whose stored actual role facts predate the HTTPS baseline.
+    mode = target.get("BROWSER_TRANSPORT_MODE")
+    mode_consumers = {
+        **{role: "APP_BROWSER_TRANSPORT_MODE" for role in
+           (*APP_DATABASE_CLIENTS, *APP_DATABASE_INIT_CLIENTS, "p2-003e-readiness-gate")},
+        **{role: "GATEWAY_BROWSER_TRANSPORT_MODE" for role in
+           (*GATEWAY_DATABASE_CLIENTS, *GATEWAY_DATABASE_INIT_CLIENTS)},
+    }
+    for role, key in mode_consumers.items():
+        snapshot = expectations.get(role)
+        if mode in _BROWSER_TEMPLATES and snapshot is not None:
+            environment = dict(snapshot.environment)
+            if key in environment:
+                environment[key] = mode
+            expectations[role] = replace(snapshot, environment=environment)
     for role, override in (role_overrides or {}).items():
         current = expectations.get(role)
         if current is None:
@@ -2946,6 +3045,15 @@ def create_plan(
         for key in set(left) | set(right)
         if str(left.get(key)) != str(right.get(key))
     }
+    browser_template = browser_mode_template_transition(
+        base.values, target.values, source=base.source, approved_fields=fields)
+    # Ordinary observed drift must satisfy the same bounded transition, rather
+    # than using a legal base/target pair to admit an unrelated template.
+    if browser_template is not None:
+        def browser_pair(values):
+            return tuple(values.get(key) for key in ("BROWSER_TRANSPORT_MODE", "BROWSER_NGINX_TEMPLATE"))
+        if browser_pair(observed.values) not in {browser_pair(base.values), browser_pair(target.values)}:
+            raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
     if base.pve_host_mapping != target.pve_host_mapping:
         if PVE_HOST_MAPPING_FIELD not in fields:
             raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
@@ -2953,7 +3061,8 @@ def create_plan(
         key
         for key in changed_fields
         if schema.field(key) is None
-        or schema.field(key).ownership in {"generated", "controlled_capability"}
+        or (schema.field(key).ownership in {"generated", "controlled_capability"}
+            and not (key == "BROWSER_NGINX_TEMPLATE" and browser_template is not None))
     }
     if unsupported:
         raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
@@ -4032,6 +4141,7 @@ __all__ = [
     "TEMPLATE_KEYS",
     "VolumeReference",
     "build_compose_render",
+    "browser_mode_template_transition",
     "create_plan",
     "decode_compose_serialized_value",
     "import_actual",
