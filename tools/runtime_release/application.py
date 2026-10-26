@@ -37,6 +37,7 @@ from .config import (
     reconcile_config,
     render_role_expectations,
     browser_mode_template_transition,
+    validate_browser_target,
     project_generated_material_role_expectations,
     validate_pve_host_projection,
     validate_plan,
@@ -3029,6 +3030,10 @@ class RuntimeApplication:
         if not isinstance(config_payload, Mapping):
             return ActionOutcome("UNKNOWN", "CONFIG_PLAN_MISSING")
         revision = self.store.read_revision(str(config_payload["target_revision"]))
+        if "BROWSER_TRANSPORT_MODE" in config_payload.get("allowed_fields", ()):
+            # Also reject a retained pre-fix plan before stage IO or a persisted
+            # stage is published. Never normalize an old revision at this point.
+            validate_browser_target(revision.values)
         compose_path = self.version_root / "docker-compose.yml"
         env_path = self.version_root / ".env"
         stage_dir = self.registry_root / "journal" / plan.operation_id / "files"

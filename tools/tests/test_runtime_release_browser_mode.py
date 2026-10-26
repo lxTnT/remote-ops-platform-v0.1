@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ast
 import importlib.util
 import io
 import json
@@ -21,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from runtime_release.config import (
     APP_DATABASE_CLIENTS, APP_DATABASE_INIT_CLIENTS, CONTROLLED_CAPABILITY_KEY,
     GATEWAY_DATABASE_CLIENTS, GATEWAY_DATABASE_INIT_CLIENTS, SECRET_BINDINGS,
-    ConfigRevision, SourceIdentity, create_plan, render_role_expectations,
+    ConfigPlan, ConfigRevision, SourceIdentity, create_plan, render_role_expectations,
+    browser_mode_template_transition, validate_browser_target,
     render_env, parse_env, reconcile_config, project_generated_material_role_expectations,
 )
 from runtime_release.core import canonical_bytes, ReleaseError
@@ -113,6 +115,81 @@ class BrowserModeTests(unittest.TestCase):
             self.assertEqual(plan.source, source)
             self.assertEqual(ConfigRevision.from_mapping(target.to_mapping()), target)
 
+    def test_retained_absolute_target_and_http_origins_cannot_execute(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = seal_browser_material(root)
+            base = browser_revision(source, "base", "http")
+            absolute = browser_revision(source, "retained", "https", roles=base.role_values,
+                template=str(root / "nginx" / HTTPS_TEMPLATE))
+            retained = ConfigRevision.from_mapping(absolute.to_mapping())
+            self.assertEqual(retained.to_mapping(), absolute.to_mapping())
+            mismatched = ConfigRevision.from_values("origins-http", "synthetic", source,
+                {**base.values, "BROWSER_TRANSPORT_MODE": "https", "BROWSER_NGINX_TEMPLATE": HTTPS_TEMPLATE},
+                role_values=base.role_values, capability_rules=base.capability_rules)
+            for target, fields in ((retained, FIELDS), (mismatched, FIELDS[:2])):
+                with self.subTest(target=target.revision):
+                    self.assertEqual(browser_mode_template_transition(base.values,target.values,
+                        source=source,approved_fields=fields),HTTPS_TEMPLATE)
+                    with self.assertRaisesRegex(ReleaseError, "CONFIG_BROWSER_TARGET_INVALID"):
+                        create_plan(base, target, allowed_fields=fields)
+                    with self.assertRaisesRegex(ReleaseError, "CONFIG_BROWSER_TARGET_INVALID"):
+                        render_role_expectations(base.role_values, base_values=base.values,
+                            target_values=target.values, approved_fields=fields, source=source)
+
+    def test_target_pure_rules_match_unchanged_native_validator(self):
+        from urllib.parse import urlsplit
+        path = Path(__file__).parents[2]/'deploy/p2-003/scripts/validate-browser-origin.py'
+        parsed = ast.parse(path.read_bytes())
+        functions = {'validate_transport_mode','validate_nginx_template','validate_origin','validate'}
+        constants = {'ORIGIN_KEYS','TRANSPORT_MODE_KEY','TRANSPORT_MODES','NGINX_TEMPLATE_KEY',
+                     'NGINX_CONFIG_KEY','NGINX_TEMPLATES','PLACEHOLDER_MARKERS'}
+        nodes = [node for node in parsed.body if
+                 isinstance(node, ast.FunctionDef) and node.name in functions or
+                 isinstance(node, ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants
+                                                       for t in node.targets)]
+        native = {'json':json,'urlsplit':urlsplit,'Path':Path}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(path),'exec'),native)
+        base = browser_revision(SourceIdentity('/synthetic','a'*40),'base','https').values
+        cases = [('valid-https',dict(base))]
+        def with_origin(origin):
+            return {**base,'APP_CORS_ORIGINS':json.dumps([origin]),
+                    'GATEWAY_BROWSER_ALLOWED_ORIGINS':json.dumps([origin]),
+                    'GATEWAY_GUACAMOLE_BROWSER_ORIGIN':origin}
+        cases.append(('valid-ipv6-port',with_origin('https://[2001:db8::1]:8443')))
+        http = browser_revision(SourceIdentity('/synthetic','a'*40),'http','http').values
+        cases.append(('valid-http',dict(http)))
+        for label,origin in (
+            ('scheme','http://portal.example.invalid'),('path','https://portal.example.invalid/'),
+            ('credentials','https://user:pass@portal.example.invalid'),
+            ('query','https://portal.example.invalid?a=1'),('fragment','https://portal.example.invalid#x'),
+            ('whitespace',' https://portal.example.invalid'),('placeholder','https://<approved-browser-origin>'),
+            ('port-zero','https://portal.example.invalid:0'),('port-large','https://portal.example.invalid:65536'),
+            ('port-text','https://portal.example.invalid:no'),('ipv6','https://[invalid]')):
+            cases.append((label,with_origin(origin)))
+        for label,patch_values in (
+            ('absolute-template',{'BROWSER_NGINX_TEMPLATE':'/synthetic/nginx/'+HTTPS_TEMPLATE}),
+            ('wrong-template',{'BROWSER_NGINX_TEMPLATE':HTTP_TEMPLATE}),
+            ('mode',{'BROWSER_TRANSPORT_MODE':'HTTP'}),('config-path',{'BROWSER_NGINX_CONFIG_FILE':''}),
+            ('json',{'APP_CORS_ORIGINS':'['}),('json-scalar',{'APP_CORS_ORIGINS':'"https://portal.example.invalid"'}),
+            ('array-empty',{'GATEWAY_BROWSER_ALLOWED_ORIGINS':'[]'}),
+            ('array-many',{'APP_CORS_ORIGINS':'["https://portal.example.invalid","https://other.example.invalid"]'}),
+            ('array-type',{'APP_CORS_ORIGINS':'[1]'}),
+            ('different-origin',{'GATEWAY_GUACAMOLE_BROWSER_ORIGIN':'https://other.example.invalid'}),
+            ('different-spelling',{'GATEWAY_GUACAMOLE_BROWSER_ORIGIN':'https://portal.example.invalid:443'})):
+            cases.append((label,{**base,**patch_values}))
+        missing = dict(base);missing.pop('GATEWAY_GUACAMOLE_BROWSER_ORIGIN')
+        cases.append(('missing',missing))
+        for label,values in cases:
+            with self.subTest(case=label):
+                native['load_env'] = lambda _path:values
+                try: native['validate'](Path('/unused')); expected = True
+                except (KeyError,TypeError,ValueError): expected = False
+                try: validate_browser_target(values); actual = True
+                except ReleaseError: actual = False
+                self.assertEqual(actual,expected)
+                self.assertEqual(actual,label.startswith('valid-'))
+
     def test_real_mode_consumers_and_https_followup(self):
         with TemporaryDirectory() as directory:
             source = seal_browser_material(Path(directory))
@@ -141,14 +218,17 @@ class BrowserModeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             source = seal_browser_material(root)
-            http = browser_revision(source, "http", "http")
-            https = browser_revision(source, "https", "https", roles=http.role_values,
-                template=str(root / "nginx" / HTTPS_TEMPLATE))
+            http = browser_revision(source, "http", "http",
+                template=str(root / "nginx" / HTTP_TEMPLATE))
+            https = browser_revision(source, "https", "https", roles=http.role_values)
             create_plan(http, https, allowed_fields=FIELDS)
             self.assertEqual(ConfigRevision.from_mapping(https.to_mapping()).to_mapping(), https.to_mapping())
-            create_plan(https, http, allowed_fields=FIELDS)
+            # A canonical historical base can prove candidate provenance;
+            # execution always requires the native logical target selector.
+            http_target = browser_revision(source, "http-target", "http", roles=https.role_values)
+            create_plan(https, http_target, allowed_fields=FIELDS)
             projected = render_role_expectations(https.role_values, base_values=https.values,
-                target_values=http.values, approved_fields=FIELDS, source=source)
+                target_values=http_target.values, approved_fields=FIELDS, source=source)
             self.assertEqual(projected['gateway'].environment['GATEWAY_BROWSER_TRANSPORT_MODE'], 'http')
 
     def test_invalid_mode_template_authorization_and_source_cases(self):
@@ -290,7 +370,7 @@ class ModeComposeRenderer:
 
 @unittest.skipUnless(os.name=='posix', 'Root-owned normal CLI publication uses POSIX filesystem')
 class BrowserModeCliTests(unittest.TestCase):
-    def test_public_import_plan_apply_preparation_stage_and_new_process_publish(self):
+    def test_public_import_plan_apply_preparation_stage_and_new_facade_instance_publish(self):
         from runtime_release.application import RuntimeApplication
         from runtime_release.cli import main
         from runtime_release.operations import FakeActionAdapter
@@ -311,6 +391,28 @@ class BrowserModeCliTests(unittest.TestCase):
             common=['--registry-root',str(registry),'--environment','synthetic','--version-directory',str(version)]
             desired=browser_revision(source,'https','https',roles=base.role_values,
                 template=str(version/'nginx'/HTTPS_TEMPLATE))
+            # Retained pre-fix revisions/plans remain readable, but the normal
+            # publisher rejects their target before renderer/live/stage IO.
+            invalid_targets = [replace(desired,revision='retained-absolute'), ConfigRevision.from_values('origins-http','synthetic',source,
+                {**base.values,'BROWSER_TRANSPORT_MODE':'https','BROWSER_NGINX_TEMPLATE':HTTPS_TEMPLATE},
+                role_values=base.role_values,capability_rules=base.capability_rules)]
+            for invalid in invalid_targets:
+                fields = FIELDS if invalid.revision == 'retained-absolute' else FIELDS[:2]
+                app.store._write_immutable_revision(invalid)
+                retained = ConfigPlan('retained-pre-fix','synthetic',base.revision,invalid.revision,
+                    source,tuple(sorted(fields)),base.content_fingerprint,invalid.content_fingerprint,'0'*64)
+                body = retained.to_mapping()
+                body.pop('plan_id');body.pop('plan_fingerprint')
+                retained = replace(retained,plan_fingerprint=hashlib.sha256(canonical_bytes(body)).hexdigest())
+                operation = app.engine.plan_config(config_plan=retained,project='synthetic',
+                    metadata={'config_plan':retained.to_mapping(),'requires_file_publish':True})
+                before = (version/'.env').read_bytes()
+                with patch.object(app,'_ensure_renderer',side_effect=AssertionError('target must reject before IO')):
+                    with self.assertRaisesRegex(ReleaseError,'CONFIG_BROWSER_TARGET_INVALID'):
+                        app._publish_config_files(operation,'stage')
+                self.assertEqual((version/'.env').read_bytes(),before)
+                self.assertEqual(app.store.read_revision(invalid.revision).to_mapping(),invalid.to_mapping())
+                self.assertFalse((app.registry_root/'journal'/operation.operation_id/'files').exists())
             snapshot=top/'snapshot.json';snapshot.write_bytes(canonical_bytes({'environment':'synthetic',
                 'source':source.to_mapping(),'values':{**desired.values,CONTROLLED_CAPABILITY_KEY:'false'},
                 'role_values':{k:v.to_mapping() for k,v in base.role_values.items()}}));snapshot.chmod(0o600)

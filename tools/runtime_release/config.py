@@ -1936,6 +1936,49 @@ _BROWSER_TEMPLATES = {
 _BROWSER_MODE_FIELDS = frozenset({"BROWSER_TRANSPORT_MODE", "BROWSER_NGINX_TEMPLATE"})
 
 
+def validate_browser_target(values: Mapping[str, str]) -> None:
+    """Check the native browser consumer's pure contract before a mode effect.
+
+    A proven candidate selector is not yet an executable target. In particular,
+    historical paths remain readable but are never rewritten here. These rules
+    mirror validate-browser-origin.py without loading code from the material.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        mode = values["BROWSER_TRANSPORT_MODE"]
+        if (mode not in _BROWSER_TEMPLATES
+                or values["BROWSER_NGINX_TEMPLATE"] != _BROWSER_TEMPLATES[mode]
+                or not values.get("BROWSER_NGINX_CONFIG_FILE")):
+            raise ValueError()
+        origins = []
+        for key in ("APP_CORS_ORIGINS", "GATEWAY_BROWSER_ALLOWED_ORIGINS",
+                    "GATEWAY_GUACAMOLE_BROWSER_ORIGIN"):
+            value = values[key]
+            if key != "GATEWAY_GUACAMOLE_BROWSER_ORIGIN":
+                decoded = json.loads(value)
+                if (not isinstance(decoded, list) or len(decoded) != 1
+                        or not isinstance(decoded[0], str)):
+                    raise ValueError()
+                value = decoded[0]
+            if (not isinstance(value, str) or not value or value != value.strip()
+                    or any(marker in value for marker in
+                           ("<", ">", "REPLACE_WITH", "approved-browser-origin"))):
+                raise ValueError()
+            parsed = urlsplit(value)
+            if (parsed.scheme != mode or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.path or parsed.query or parsed.fragment):
+                raise ValueError()
+            port = parsed.port
+            if port is not None and not 1 <= port <= 65_535:
+                raise ValueError()
+            origins.append(value)
+        if len(set(origins)) != 1:
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        raise _error("CONFIG_BROWSER_TARGET_INVALID") from None
+
+
 def browser_mode_template_transition(
     base: Mapping[str, str], target: Mapping[str, str], *,
     source: SourceIdentity | None, approved_fields: Sequence[str],
@@ -2028,6 +2071,8 @@ def render_role_expectations(
     }
     browser_template = browser_mode_template_transition(
         base, target, source=source, approved_fields=approved_fields)
+    if browser_template is not None:
+        validate_browser_target(target)
     unsupported = {
         key
         for key in changed
@@ -3047,6 +3092,8 @@ def create_plan(
     }
     browser_template = browser_mode_template_transition(
         base.values, target.values, source=base.source, approved_fields=fields)
+    if browser_template is not None:
+        validate_browser_target(target.values)
     # Ordinary observed drift must satisfy the same bounded transition, rather
     # than using a legal base/target pair to admit an unrelated template.
     if browser_template is not None:
@@ -4142,6 +4189,7 @@ __all__ = [
     "VolumeReference",
     "build_compose_render",
     "browser_mode_template_transition",
+    "validate_browser_target",
     "create_plan",
     "decode_compose_serialized_value",
     "import_actual",
