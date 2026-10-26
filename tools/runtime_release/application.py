@@ -2619,8 +2619,14 @@ class RuntimeApplication:
     def resume(self, operation_id: str, maintenance_approval: Path | None = None, *, restore_source: bool = False,
                native_controller_binding: Path | None = None, enable_forward_approval: Path | None = None,
                enable_exec_continuation: Path | None = None,
-               off_worker_approval: Path | None = None) -> Mapping[str, Any]:
+               off_worker_approval: Path | None = None,
+               pve_preflight_approval: Path | None = None) -> Mapping[str, Any]:
         self._ensure_runtime()
+        if pve_preflight_approval is not None:
+            if any((maintenance_approval,restore_source,native_controller_binding,enable_forward_approval,
+                    enable_exec_continuation,off_worker_approval)):
+                _fail('PVE_PREFLIGHT_SCOPE_INVALID')
+            return _redact_projection(_PveEnablePreflightResume(self,operation_id,pve_preflight_approval).run().as_dict())
         if off_worker_approval is not None:
             if any((maintenance_approval, restore_source, native_controller_binding,
                     enable_forward_approval, enable_exec_continuation)):
@@ -2756,7 +2762,8 @@ class RuntimeApplication:
                 native_controller_binding=Path(request['native_controller_binding']) if request.get('native_controller_binding') else None,
                 enable_forward_approval=Path(request['enable_forward_approval']) if request.get('enable_forward_approval') else None,
                 enable_exec_continuation=Path(request['enable_exec_continuation']) if request.get('enable_exec_continuation') else None,
-                off_worker_approval=Path(request['off_worker_approval']) if request.get('off_worker_approval') else None)
+                off_worker_approval=Path(request['off_worker_approval']) if request.get('off_worker_approval') else None,
+                pve_preflight_approval=Path(request['pve_preflight_approval']) if request.get('pve_preflight_approval') else None)
         if command == "deploy supersede":
             return self.supersede(
                 operation_id=str(request["operation_id"]),
@@ -3824,45 +3831,8 @@ class RuntimeApplication:
             return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
 
 
-class _ConfigPreflightResume:
-    """One PM-bound, same-ID replan of an archived no-effect config failure."""
-
-    CONTRACT = 'CONFIG_PREFLIGHT_RESUME_V1'
-    APPROVAL_KEYS = {'version','contract','approved_by','operation_id','environment','project',
-                     'source','base_revision','target_revision','target_fingerprint','allowed_fields',
-                     'original_journal','original_plan_sha256','baseline'}
-
-    def __init__(self, app, operation_id, approval_path):
-        self.app, self.engine = app, app.engine
-        try:
-            if str(uuid.UUID(operation_id)) != operation_id:
-                raise ValueError()
-        except (ValueError, TypeError, AttributeError):
-            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
-        self.operation_id = operation_id
-        self.approval_path = Path(approval_path)
-        self.directory = self.engine.journal_dir / operation_id / 'preflight-resume'
-
-    @staticmethod
-    def _decode(raw):
-        def unique(pairs):
-            if len({key for key,_ in pairs}) != len(pairs):
-                raise ValueError()
-            return dict(pairs)
-        try:
-            if len(raw) > 256 * 1024:
-                raise ValueError()
-            value = json.loads(raw, object_pairs_hook=unique,
-                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-            if not isinstance(value, dict):
-                raise ValueError()
-            return value
-        except (ValueError, TypeError, UnicodeError):
-            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
-
-    @staticmethod
-    def _reference(path, raw):
-        return {'path':str(path),'bytes':len(raw),'sha256':sha256(raw)}
+class _RuntimePreflightBaseline:
+    """Read-only file/container observations shared by bounded approvals."""
 
     def _containers(self, project):
         """Complete stable all/running projections; values stay private."""
@@ -3929,6 +3899,48 @@ class _ConfigPreflightResume:
             raw = read_ordinary(path,expected_identity=identity)
             files[str(path)] = {'bytes':len(raw),'sha256':sha256(raw),'identity':identity}
         return {'files':files,'containers':self._containers(project),'extra_files':extra}
+
+
+class _ConfigPreflightResume(_RuntimePreflightBaseline):
+    """One PM-bound, same-ID replan of an archived no-effect config failure."""
+
+    CONTRACT = 'CONFIG_PREFLIGHT_RESUME_V1'
+    APPROVAL_KEYS = {'version','contract','approved_by','operation_id','environment','project',
+                     'source','base_revision','target_revision','target_fingerprint','allowed_fields',
+                     'original_journal','original_plan_sha256','baseline'}
+
+    def __init__(self, app, operation_id, approval_path):
+        self.app, self.engine = app, app.engine
+        try:
+            if str(uuid.UUID(operation_id)) != operation_id:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+        self.operation_id = operation_id
+        self.approval_path = Path(approval_path)
+        self.directory = self.engine.journal_dir / operation_id / 'preflight-resume'
+
+    @staticmethod
+    def _decode(raw):
+        def unique(pairs):
+            if len({key for key,_ in pairs}) != len(pairs):
+                raise ValueError()
+            return dict(pairs)
+        try:
+            if len(raw) > 256 * 1024:
+                raise ValueError()
+            value = json.loads(raw, object_pairs_hook=unique,
+                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            if not isinstance(value, dict):
+                raise ValueError()
+            return value
+        except (ValueError, TypeError, UnicodeError):
+            _fail('CONFIG_PREFLIGHT_APPROVAL_INVALID')
+
+    @staticmethod
+    def _reference(path, raw):
+        return {'path':str(path),'bytes':len(raw),'sha256':sha256(raw)}
+
 
     def _persist(self, name, raw):
         path = self.directory/name
@@ -4034,6 +4046,475 @@ class _ConfigPreflightResume:
                     != canonical_bytes(expected_baseline)):
                 _fail('CONFIG_PREFLIGHT_BASELINE_CHANGED')
             return self.engine._apply_config_preflight(operation,lineage,permit,high)
+
+
+class _PveEnablePreflightResume(_RuntimePreflightBaseline):
+    """One ordinary enable after a fully proved pre-admin host rejection."""
+    CONTRACT = 'PVE_ENABLE_PREFLIGHT_RESUME_V1'
+    NATIVE_BASE = Path('/var/lib/remote-ops/native-control-captures')
+    APPROVAL_KEYS = {'version','contract','approved_by','operation_id','original_journal',
+                     'environment','project','source','current_revision','revision_fingerprint',
+                     'native_capture','sdk_capture','evidence','baseline'}
+    _decode = staticmethod(_ConfigPreflightResume._decode)
+    _reference = staticmethod(_ConfigPreflightResume._reference)
+
+    def __init__(self, app, operation_id, approval_path):
+        self.app,self.engine = app,app.engine
+        self.operation_id = str(operation_id)
+        self.engine._journal_path(self.operation_id)
+        self.approval_path = Path(approval_path)
+        self.directory = self.engine.journal_dir/self.operation_id/'pve-enable-preflight'
+
+    @staticmethod
+    def _directory(path):
+        _trusted_directory(path)
+        if path.resolve() != path:
+            _fail('PVE_PREFLIGHT_EVIDENCE_INVALID')
+
+    @staticmethod
+    def _stdout_fields(raw):
+        fields = {}
+        for line in raw.decode('ascii').splitlines():
+            key,separator,value = line.partition(':')
+            key,value = key.strip(),value.strip()
+            if not separator or key in fields:
+                _fail('PVE_PREFLIGHT_EVIDENCE_INVALID')
+            fields[key] = value
+        return fields
+
+    @classmethod
+    def failure_evidence(cls, engine, original, native, sdk):
+        """Validate all original bytes, including the hash-proved parent image.
+
+        PVE's ordinary SDK intent legitimately has source_commit=None and an
+        empty plan hash. The material/native producer supplies the business S.
+        """
+        try:
+            operation = original['operation_id']
+            if (original['kind'] != 'pve' or original['action'] != 'enable'
+                    or original['status'] != 'FAIL' or original['phase'] != 'FAIL'
+                    or original['control_code'] != 'CONTROL_HOST_PREFLIGHT_FAILED'
+                    or 'pve_preflight_retry' in original):
+                raise ValueError()
+            expected_keys = {'version','operation_id','kind','environment','status','phase','action',
+                'project','version_root','high_lock_path','config_revision','revision_fingerprint',
+                'source_commit','before_env_hex','control_receipt','control_code'}
+            if set(original) != expected_keys:
+                raise ValueError()
+            material = Path(original['version_root'])
+            native,sdk = Path(native),Path(sdk)
+            if (native.parent != cls.NATIVE_BASE or str(uuid.UUID(native.name)) != native.name
+                    or sdk.parent != engine.journal_dir/operation/'native-control-captures'
+                    or str(uuid.UUID(sdk.name)) != sdk.name):
+                raise ValueError()
+            cls._directory(native);cls._directory(sdk)
+            records = {}
+            def read(key,path):
+                raw = read_ordinary(path,private=True)
+                records[key] = (path,raw)
+                return raw
+            intent=json.loads(read('sdk/intent.json',sdk/'intent.json'))
+            outcome=json.loads(read('sdk/outcome.json',sdk/'outcome.json'))
+            stdout=read('sdk/stdout.private',sdk/'stdout.private')
+            stderr=read('sdk/stderr.private',sdk/'stderr.private')
+            n=json.loads(read('native/native-return.json',native/'native-return.json'))
+            failure={'RESULT':'FAIL','CODE':'CONTROL_HOST_PREFLIGHT_FAILED','CONTROL_CODE':'NOT_ATTEMPTED',
+                     'FENCE_STATE':'UNKNOWN','DRAIN_STATE':'NOT_ATTEMPTED','RESIDUAL_PRESENT':'false'}
+            if (cls._stdout_fields(stdout) != failure or stderr or original['control_receipt'] != failure
+                    or outcome['fields'] != failure or outcome['status'] != 'FAIL'
+                    or outcome['code'] != failure['CODE'] or outcome['exit'] != 1
+                    or outcome['timeout'] is not False or outcome['exec_continuation'] is not None
+                    or outcome['stdout_sha256'] != sha256(stdout) or outcome['stderr_sha256'] != sha256(stderr)
+                    or outcome['stdout_path'] != str(sdk/'stdout.private') or outcome['stderr_path'] != str(sdk/'stderr.private')):
+                raise ValueError()
+            before={k:v for k,v in original.items() if k not in {'control_code','control_receipt'}}
+            before.update(status='IN_PROGRESS',phase='PREPARED')
+            before_raw=canonical_bytes(before);parent_hash=sha256(before_raw)
+            parent_path=str(engine._journal_path(operation));plan_hash=sha256(canonical_bytes({}))
+            script=material/'scripts/proxmox-refresh-control.sh'
+            if (intent['parent_journal'] != parent_path or outcome['parent_journal'] != parent_path
+                    or intent['parent_sha256'] != parent_hash or intent['plan_sha256'] != plan_hash
+                    or intent['phase'] != 'PREPARED' or intent['action'] != 'enable'
+                    or intent['source_commit'] is not None or intent['exec_continuation'] is not None
+                    or intent['native_controller_binding'] != '' or intent['interpreter'] is not None
+                    or intent['root'] != str(material) or intent['actual_script'] != str(script)
+                    or intent['host_runtime'] != outcome['host_runtime'] or outcome['interpreter'] is not None
+                    or intent['high_lock_path'] != original['high_lock_path']
+                    or n['contract'] != 'C2_NATIVE_CAPTURE_CHAIN_V1' or n['operation_id'] != operation
+                    or n['native_invocation_id'] != native.name or n['action'] != 'enable'
+                    or n['result'] != 'FAIL' or n['code'] != failure['CODE']
+                    or n['control_code'] != 'NOT_ATTEMPTED' or n['fence_state'] != 'UNKNOWN'
+                    or n['parent_sha256'] != parent_hash or n['parent_journal'] != parent_path
+                    or n['plan_sha256'] != plan_hash or n['material_root'] != str(material)
+                    or n['source_commit'] != original['source_commit'] or n['actual_script_path'] != str(script)
+                    or any(n[key] is not None for key in ('binding_path','binding_sha256','controller_source'))):
+                raise ValueError()
+            version=json.loads(read_ordinary(material/'VERSION.json'))
+            manifest={name:digest for digest,name in (line.split('  ',1)
+                for line in read_ordinary(material/'MANIFEST-SHA256.txt').decode().splitlines())}
+            if (version['source_commit'] != original['source_commit']
+                    or sha256(read_ordinary(script)) != manifest['scripts/proxmox-refresh-control.sh']
+                    or n['actual_script_sha256'] != manifest['scripts/proxmox-refresh-control.sh']
+                    or intent['actual_script_sha256'] != n['actual_script_sha256']
+                    or sha256(read_ordinary(material/'scripts/ubuntu-preflight.sh')) != manifest['scripts/ubuntu-preflight.sh']):
+                raise ValueError()
+            expected_sdk_argv=[str(script),'enable','--reason','ACTIVATION_BEGIN','--parent-fd',
+                               str(intent['parent_fd']),'--parent-journal',parent_path]
+            if intent['argv'] != expected_sdk_argv or set(p.name for p in sdk.iterdir()) != {'intent.json','outcome.json','stdout.private','stderr.private'}:
+                raise ValueError()
+            prefix=['docker','compose','--project-name',original['project'],'--project-directory',str(material),
+                    '--env-file',str(material/'.env'),'-f',str(material/'docker-compose.yml')]
+            image='remote-ops/api:'+version['image_tag']
+            commands=[prefix+['--profile','admin','config','--format','json'],
+                      ['docker','image','inspect','--format','{{.Id}}',image],
+                      ['docker','image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',image],
+                      prefix+['ps','-aq','proxmox-refresh-worker'],None,['bash',str(material/'scripts/ubuntu-preflight.sh')]]
+            if [x['sequence'] for x in n['children']] != list(range(1,7)):
+                raise ValueError()
+            child_outputs=[];native_names={'native-return.json'}
+            for number,child in enumerate(n['children'],1):
+                if set(child) != {'sequence','files'} or set(child['files']) != {'intent','result','stdout','stderr'}:
+                    raise ValueError()
+                values={}
+                for kind,suffix in [('intent','.intent.json'),('result','.result.json'),('stdout',''),('stderr','.stderr')]:
+                    name='out.'+str(number)+suffix;ref=child['files'][kind]
+                    data=read('native/'+name,native/name);native_names.add(name)
+                    if ref != {'name':name,'bytes':len(data),'sha256':sha256(data)}:
+                        raise ValueError()
+                    values[kind]=data
+                ci,cr=json.loads(values['intent']),json.loads(values['result'])
+                if number==5:
+                    workers=child_outputs[3].decode().split()
+                    if len(workers)!=1 or not re.fullmatch('[0-9a-f]{64}',workers[0]):raise ValueError()
+                    commands[4]=['docker','inspect',workers[0]]
+                if (ci['argv'] != commands[number-1] or ci['native_invocation_id'] != native.name
+                        or ci['action'] != 'enable' or ci['material_root'] != str(material)
+                        or ci['source_commit'] != original['source_commit'] or ci['phase'] != 'enable'
+                        or ci['parent_phase'] != 'PREPARED' or ci['protocol_kind'] != '' or ci['protocol_mode'] != ''
+                        or ci['parent_journal'] != parent_path or ci['plan_sha256'] != plan_hash
+                        or ci['parent_fd'] != intent['parent_fd'] or ci['high_lock_path'] != intent['high_lock_path']
+                        or ci['control_lock_path'] != intent['control_lock_path'] or ci['control_fd'] != 9
+                        or cr['timeout'] is not False or cr.get('started',True) is not True
+                        or cr['exit'] != (1 if number==6 else 0)
+                        or cr['stdout'] != str(native/('out.'+str(number))) or cr['stderr'] != str(native/('out.'+str(number)+'.stderr'))
+                        or cr['stdout_sha256'] != sha256(values['stdout']) or cr['stderr_sha256'] != sha256(values['stderr'])
+                        or type(ci['issued_at_ns']) is not int or type(cr['ended_at_ns']) is not int
+                        or not intent['issued_at_ns'] <= ci['issued_at_ns'] <= cr['ended_at_ns'] <= outcome['ended_at_ns']):
+                    raise ValueError()
+                child_outputs.append(values['stdout'])
+            if set(p.name for p in native.iterdir()) != native_names:
+                raise ValueError()
+            worker=json.loads(child_outputs[4])
+            if len(worker)!=1 or worker[0]['Id'] != child_outputs[3].decode().strip() or worker[0]['State']['Running'] is not False:
+                raise ValueError()
+            return records,before_raw
+        except (OSError,KeyError,TypeError,ValueError,ReleaseError):
+            _fail('PVE_PREFLIGHT_EVIDENCE_INVALID')
+
+    def _persist(self, name, raw):
+        path=self.directory/name
+        path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self._directory(path.parent)
+        if path.exists() or path.is_symlink():
+            if read_ordinary(path,private=True) != raw:_fail('PVE_PREFLIGHT_RECORD_CHANGED')
+        else:atomic_write(path,raw,replace=False)
+
+    def _activity(self):
+        self.app._ensure_renderer()
+        docker=self.app.renderer.executable
+        environment={'PATH':os.pathsep.join(self.app.renderer.command_path),'HOME':'/root','LANG':'C.UTF-8'}
+        ids=subprocess.run([docker,'ps','-q','--no-trunc','--filter',
+            'label=com.docker.compose.project='+self.engine.project,'--filter','label=com.docker.compose.service=api'],
+            env=environment,capture_output=True,timeout=15)
+        identifiers=ids.stdout.decode().split()
+        if ids.returncode or len(identifiers)!=1 or not re.fullmatch('[0-9a-f]{64}',identifiers[0]):
+            _fail('PVE_PREFLIGHT_ACTIVITY_UNAVAILABLE')
+        code="""import json,os
+from sqlalchemy import create_engine,text
+engine=create_engine(os.environ['APP_DATABASE_URL'])
+queries={
+'leases':"SELECT COUNT(*) FROM workspace_leases WHERE status IN ('LEASED','IN_USE','DISCONNECTED','RELEASING')",
+'sessions':'SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL',
+'slots':'SELECT COUNT(*) FROM workspace_lease_slots',
+'transfers':"SELECT COUNT(*) FROM file_transfer_records WHERE status='STARTED'",
+'launch':"SELECT COUNT(*) FROM guacamole_launch_intents WHERE status IN ('PENDING','CONNECTED')",
+'claims':"SELECT COUNT(*) FROM guacamole_launch_claims WHERE state NOT IN ('CONSUMED','CANCELLED','CANCELED','EXPIRED','REJECTED','FAILED','RELEASED')",
+'reserved':'SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1',
+'fence':"SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL"}
+with engine.connect() as connection:
+ connection.exec_driver_sql('START TRANSACTION READ ONLY')
+ values={k:connection.execute(text(q)).scalar_one() for k,q in queries.items()}
+ connection.rollback()
+engine.dispose();print(json.dumps(values))
+"""
+        result=subprocess.run([docker,'exec','-i',identifiers[0],'/usr/local/bin/remote-ops-runtime-env','python','-c',code],
+            env=environment,capture_output=True,timeout=30)
+        try:
+            values=json.loads(result.stdout)
+            if (result.returncode or set(values) != {'leases','sessions','slots','transfers','launch','claims','reserved','fence'}
+                    or any(type(x) is not int or x != 0 for x in values.values())):
+                raise ValueError()
+        except (ValueError,TypeError):_fail('PVE_PREFLIGHT_ACTIVITY_PRESENT_OR_UNKNOWN')
+        return values
+
+    def _fresh(self, approval):
+        current=self.app.store.current()
+        revision=self.app.store.read_revision(approval['current_revision'])
+        if (current is None or current.revision != revision.revision
+                or revision.fingerprint != approval['revision_fingerprint']
+                or revision.source.to_mapping() != approval['source']
+                or self.app._project_for_revision(revision) != approval['project']
+                or Path(revision.source.version_root) != self.app.version_root):
+            _fail('PVE_PREFLIGHT_SCOPE_CHANGED')
+        self.app._validate_target_layout(revision,self.app.version_root)
+        observed=self.app.adapter.observe()
+        if (observed.env_enabled is not True or observed.db_enabled is not False
+                or observed.admission is not False or observed.inflight is not False
+                or observed.worker_state not in {'STOPPED','NONE'}):
+            _fail('PVE_PREFLIGHT_OFF_BASELINE_CHANGED')
+        self._activity()
+        baseline=approval['baseline']
+        if canonical_bytes(self.baseline(approval['project'],baseline['extra_files'])) != canonical_bytes(baseline):
+            _fail('PVE_PREFLIGHT_BASELINE_CHANGED')
+
+    def _host_preflight(self):
+        descriptor=read_private_json(self.app.registry_root/'host-runtime.json')
+        env={'PATH':str(Path(descriptor['python']).parent)+':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+             'HOME':'/root','LANG':'C.UTF-8','PYTHONNOUSERSITE':'1','PYTHONDONTWRITEBYTECODE':'1'}
+        result=subprocess.run(['/usr/bin/bash',str(self.app.version_root/'scripts/ubuntu-preflight.sh')],
+            env=env,capture_output=True,timeout=300)
+        if result.returncode:_fail('PVE_PREFLIGHT_HOST_STILL_REJECTS')
+
+    def run(self):
+        approval_raw=read_ordinary(_trusted_file(self.approval_path),private=True)
+        approval=self._decode(approval_raw)
+        if (set(approval) != self.APPROVAL_KEYS or type(approval['version']) is not int or approval['version']!=1
+                or approval['contract']!=self.CONTRACT or approval['approved_by']!='PM'
+                or approval['operation_id']!=self.operation_id or approval['environment']!=self.app.environment):
+            _fail('PVE_PREFLIGHT_APPROVAL_INVALID')
+        journal=self.engine._journal_path(self.operation_id)
+        with self.engine._operation_lock() as high:
+            high.assert_valid()
+            if read_ordinary(self.approval_path,private=True)!=approval_raw:_fail('PVE_PREFLIGHT_APPROVAL_CHANGED')
+            raw=read_ordinary(journal,private=True);context=json.loads(raw)
+            lineage_path=self.directory/'lineage.json'
+            if lineage_path.exists() or lineage_path.is_symlink():
+                lineage=read_private_json(lineage_path)
+                if lineage['approval_sha256']!=sha256(approval_raw):_fail('PVE_PREFLIGHT_APPROVAL_CHANGED')
+                if sha256(raw)!=lineage['original_journal_sha256']:
+                    self.records(self.engine,context)
+                    if context['status']!='PASS':self.engine._assert_no_pending(exclude=self.operation_id)
+                    return self.resume_bound(self.engine,context,high)
+            if self._reference(journal,raw)!=approval['original_journal']:_fail('PVE_PREFLIGHT_ORIGINAL_CHANGED')
+            records,parent=self.failure_evidence(self.engine,context,approval['native_capture'],approval['sdk_capture'])
+            index={key:self._reference(path,value) for key,(path,value) in records.items()}
+            if index != approval['evidence']:_fail('PVE_PREFLIGHT_EVIDENCE_CHANGED')
+            if (context['environment']!=approval['environment'] or context['project']!=approval['project']
+                    or context['config_revision']!=approval['current_revision']
+                    or context['revision_fingerprint']!=approval['revision_fingerprint']
+                    or context['source_commit']!=approval['source']['source_commit']
+                    or context['version_root']!=approval['source']['version_root']
+                    or bytes.fromhex(context['before_env_hex'])!=read_ordinary(self.app.version_root/'.env',private=True)):
+                _fail('PVE_PREFLIGHT_SCOPE_CHANGED')
+            self.engine._assert_no_pending(exclude=self.operation_id)
+            self._fresh(approval);self._host_preflight()
+            self._persist('original-journal.json',raw)
+            self._persist('parent-before-image.json',parent)
+            self._persist('approval.json',approval_raw)
+            for key,(_path,data) in records.items():self._persist('original/'+key,data)
+            self._persist('evidence-index.json',canonical_bytes(index))
+            lineage={'contract':self.CONTRACT,'operation_id':self.operation_id,
+                     'original_journal_sha256':sha256(raw),'approval_sha256':sha256(approval_raw),
+                     'evidence_index_sha256':sha256(canonical_bytes(index)),
+                     'parent_before_image_sha256':sha256(parent)}
+            if lineage_path.exists():
+                existing=read_private_json(lineage_path)
+                if {k:existing[k] for k in lineage}!=lineage:_fail('PVE_PREFLIGHT_RECORD_CHANGED')
+                lineage=existing
+            else:
+                lineage['sdk_attempt_id']=str(uuid.uuid4())
+                self._persist('lineage.json',canonical_bytes(lineage))
+            self._fresh(approval)
+            new={k:v for k,v in context.items() if k not in {'control_code','control_receipt'}}
+            new.update(status='IN_PROGRESS',phase='PVE_PREFLIGHT_BOUND',pve_preflight_retry=lineage)
+            self.engine._write_journal(new)
+            # Both durable markers precede the only native dispatch. A new
+            # process never executes this branch after the journal is bound.
+            new['phase']='PVE_PREFLIGHT_ISSUING'
+            self._persist('attempt.json',canonical_bytes({'sdk_attempt_id':lineage['sdk_attempt_id'],
+                'parent_sha256':sha256(canonical_bytes(new)),'operation_id':self.operation_id}))
+            self.engine._write_journal(new)
+            self.app.adapter.native_capture_id=lineage['sdk_attempt_id']
+            outcome=self.engine._control_call('enable',high,journal)
+            if outcome.status=='PASS':
+                if self._pass_evidence(self.engine,new) is None:
+                    self.engine._unknown(new,'PVE_PREFLIGHT_PASS_EVIDENCE_MISSING')
+                    return self.engine._result(new)
+            self.engine._finish_control(new,outcome,high)
+            return self.engine._result(new)
+
+    @classmethod
+    def records(cls, engine, context):
+        """Immutable retry lineage gate shared by every new journal reader."""
+        try:
+            marker=context['pve_preflight_retry'];op=context['operation_id']
+            directory=engine.journal_dir/op/'pve-enable-preflight'
+            cls._directory(directory);cls._directory(directory.parent)
+            if read_private_json(directory/'lineage.json')!=marker or marker['contract']!=cls.CONTRACT or marker['operation_id']!=op:
+                raise ValueError()
+            original=read_ordinary(directory/'original-journal.json',private=True)
+            approval_raw=read_ordinary(directory/'approval.json',private=True)
+            index_raw=read_ordinary(directory/'evidence-index.json',private=True)
+            parent=read_ordinary(directory/'parent-before-image.json',private=True)
+            if (sha256(original)!=marker['original_journal_sha256'] or sha256(approval_raw)!=marker['approval_sha256']
+                    or sha256(index_raw)!=marker['evidence_index_sha256'] or sha256(parent)!=marker['parent_before_image_sha256']):
+                raise ValueError()
+            approval=cls._decode(approval_raw);old=json.loads(original);index=json.loads(index_raw)
+            if (set(approval)!=cls.APPROVAL_KEYS or approval['approved_by']!='PM' or approval['contract']!=cls.CONTRACT
+                    or approval['operation_id']!=op or approval['original_journal']!=cls._reference(engine._journal_path(op),original)
+                    or index!=approval['evidence'] or json.loads(parent)['operation_id']!=op):
+                raise ValueError()
+            for key,reference in index.items():
+                relative=Path(key)
+                if relative.is_absolute() or '..' in relative.parts:raise ValueError()
+                raw=read_ordinary(directory/'original'/relative,private=True)
+                if len(raw)!=reference['bytes'] or sha256(raw)!=reference['sha256']:raise ValueError()
+            if (context['kind']!='pve' or context['action']!='enable' or old['source_commit']!=context['source_commit']
+                    or context['config_revision']!=approval['current_revision']
+                    or context['revision_fingerprint']!=approval['revision_fingerprint']
+                    or context['environment']!=approval['environment'] or context['project']!=approval['project']
+                    or context['version_root']!=approval['source']['version_root']
+                    or context['source_commit']!=approval['source']['source_commit']):raise ValueError()
+            revision=engine.revision_store.read_revision(context['config_revision'])
+            if revision.fingerprint!=approval['revision_fingerprint']:raise ValueError()
+            if context['status']=='PASS' and (context['phase']!='COMPLETE' or context.get('control_code')!='ENABLE_CONFIRMED'):
+                raise ValueError()
+            if context['status']=='PASS':
+                witness=read_private_json(directory/'pass-evidence.json')
+                sdk=engine.journal_dir/op/'native-control-captures'/marker['sdk_attempt_id']
+                native=cls.NATIVE_BASE/witness['native_invocation_id']
+                if (witness['sdk_attempt_id']!=marker['sdk_attempt_id'] or str(native)==approval['native_capture']
+                        or sha256(read_ordinary(sdk/'outcome.json',private=True))!=witness['sdk_outcome_sha256']
+                        or sha256(read_ordinary(native/'native-return.json',private=True))!=witness['native_return_sha256']
+                        or context['control_receipt']!=read_private_json(sdk/'outcome.json')['fields']
+                        or context['control_receipt'].get('RESULT')!='PASS'
+                        or context['control_receipt'].get('CODE')!='ENABLE_CONFIRMED'
+                        or 'target_env_identity' not in context or 'target_env_sha256' not in context):
+                    raise ValueError()
+                for child in read_private_json(native/'native-return.json')['children']:
+                    for reference in child['files'].values():
+                        name=reference['name']
+                        if Path(name).name!=name:raise ValueError()
+                        raw=read_ordinary(native/name,private=True)
+                        if len(raw)!=reference['bytes'] or sha256(raw)!=reference['sha256']:raise ValueError()
+            return approval,directory
+        except (OSError,KeyError,TypeError,ValueError,ReleaseError):
+            _fail('PVE_PREFLIGHT_RECORD_CHANGED')
+
+    @classmethod
+    def _pass_evidence(cls, engine, context):
+        """Read a returned successful attempt; never redispatch native enable."""
+        approval,directory=cls.records(engine,context)
+        attempt=read_private_json(directory/'attempt.json')
+        token=context['pve_preflight_retry']['sdk_attempt_id']
+        if attempt['sdk_attempt_id']!=token or attempt['operation_id']!=context['operation_id']:
+            _fail('PVE_PREFLIGHT_RECORD_CHANGED')
+        sdk=engine.journal_dir/context['operation_id']/'native-control-captures'/token
+        if not (sdk/'outcome.json').exists():return None
+        try:
+            cls._directory(sdk)
+            intent=read_private_json(sdk/'intent.json');outcome=read_private_json(sdk/'outcome.json')
+            stdout=read_ordinary(sdk/'stdout.private',private=True);stderr=read_ordinary(sdk/'stderr.private',private=True)
+            fields=cls._stdout_fields(stdout)
+            script=Path(context['version_root'])/'scripts/proxmox-refresh-control.sh'
+            manifest={name:digest for digest,name in (line.split('  ',1)
+                for line in read_ordinary(Path(context['version_root'])/'MANIFEST-SHA256.txt').decode().splitlines())}
+            if (outcome['status']!='PASS' or outcome['code']!='ENABLE_CONFIRMED' or outcome['exit']!=0
+                    or outcome['timeout'] is not False or outcome['fields']!=fields or stderr
+                    or fields['RESULT']!='PASS' or fields['CODE']!='ENABLE_CONFIRMED'
+                    or fields['FENCE_STATE']!='CONFIRMED_TRUE' or fields['RESIDUAL_PRESENT']!='false'
+                    or fields['CONTROL_CODE'] not in {'CONTROL_CHANGED','CONTROL_NOOP','CONTROL_ALREADY_ENABLED'}
+                    or outcome['stdout_sha256']!=sha256(stdout) or outcome['stderr_sha256']!=sha256(stderr)
+                    or outcome['stdout_path']!=str(sdk/'stdout.private') or outcome['stderr_path']!=str(sdk/'stderr.private')
+                    or outcome['parent_journal']!=str(engine._journal_path(context['operation_id']))
+                    or intent['parent_sha256']!=attempt['parent_sha256'] or intent['action']!='enable'
+                    or intent['parent_journal']!=outcome['parent_journal'] or intent['exec_continuation'] is not None
+                    or intent['native_controller_binding']!='' or intent['interpreter'] is not None
+                    or intent['root']!=context['version_root'] or intent['actual_script']!=str(script)
+                    or intent['actual_script_sha256']!=manifest['scripts/proxmox-refresh-control.sh']
+                    or sha256(read_ordinary(script))!=intent['actual_script_sha256']
+                    or intent['source_commit'] is not None or intent['phase']!='PVE_PREFLIGHT_ISSUING'
+                    or intent['plan_sha256']!=sha256(canonical_bytes({}))
+                    or intent['high_lock_path']!=context['high_lock_path']
+                    or intent['host_runtime']!=outcome['host_runtime'] or outcome['interpreter'] is not None
+                    or outcome['exec_continuation'] is not None
+                    or intent['argv']!=[str(script),'enable','--reason','ACTIVATION_BEGIN','--parent-fd',
+                                        str(intent['parent_fd']),'--parent-journal',intent['parent_journal']]):return None
+            matched=[]
+            for root in cls.NATIVE_BASE.iterdir():
+                path=root/'native-return.json'
+                if root.is_symlink() or not root.is_dir() or not path.exists():continue
+                if path.stat().st_mtime_ns < intent['issued_at_ns']:continue
+                try:value=read_private_json(path)
+                except (OSError,ReleaseError):continue
+                if value.get('operation_id')==context['operation_id'] and value.get('parent_sha256')==attempt['parent_sha256']:
+                    matched.append((root,value))
+            if len(matched)!=1:return None
+            root,n=matched[0];cls._directory(root)
+            if (str(root)==approval['native_capture'] or n['native_invocation_id']!=root.name
+                    or n['contract']!='C2_NATIVE_CAPTURE_CHAIN_V1' or n['action']!='enable'
+                    or n['result']!='PASS' or n['code']!='ENABLE_CONFIRMED'
+                    or n['control_code']!=fields['CONTROL_CODE'] or n['fence_state']!='CONFIRMED_TRUE'
+                    or n['source_commit']!=context['source_commit'] or n['material_root']!=context['version_root']
+                    or n['actual_script_path']!=intent['actual_script'] or n['actual_script_sha256']!=intent['actual_script_sha256']
+                    or n['parent_journal']!=intent['parent_journal'] or n['plan_sha256']!=intent['plan_sha256']
+                    or any(n[key] is not None for key in ('binding_path','binding_sha256','controller_source'))):return None
+            names={'native-return.json'}
+            if [x['sequence'] for x in n['children']]!=list(range(1,len(n['children'])+1)) or len(n['children'])<7:return None
+            for child in n['children']:
+                number=child['sequence'];values={}
+                for kind,suffix in [('intent','.intent.json'),('result','.result.json'),('stdout',''),('stderr','.stderr')]:
+                    name='out.'+str(number)+suffix;raw=read_ordinary(root/name,private=True);names.add(name)
+                    if child['files'][kind]!={'name':name,'bytes':len(raw),'sha256':sha256(raw)}:return None
+                    values[kind]=raw
+                ci,cr=json.loads(values['intent']),json.loads(values['result'])
+                if (ci['native_invocation_id']!=root.name or ci['parent_journal']!=intent['parent_journal']
+                        or ci['parent_phase']!='PVE_PREFLIGHT_ISSUING' or ci['action']!='enable'
+                        or ci['source_commit']!=context['source_commit'] or ci['material_root']!=context['version_root']
+                        or ci['plan_sha256']!=intent['plan_sha256'] or ci['parent_fd']!=intent['parent_fd']
+                        or ci['high_lock_path']!=intent['high_lock_path'] or ci['control_lock_path']!=intent['control_lock_path']
+                        or ci['control_fd']!=9
+                        or cr['exit']!=0 or cr['timeout'] is not False
+                        or cr['stdout']!=str(root/('out.'+str(number)))
+                        or cr['stderr']!=str(root/('out.'+str(number)+'.stderr'))
+                        or not intent['issued_at_ns']<=ci['issued_at_ns']<=cr['ended_at_ns']<=outcome['ended_at_ns']
+                        or cr['stdout_sha256']!=sha256(values['stdout']) or cr['stderr_sha256']!=sha256(values['stderr'])):return None
+            if set(x.name for x in root.iterdir())!=names:return None
+            proof={'sdk_attempt_id':token,'native_invocation_id':root.name,
+                   'sdk_outcome_sha256':sha256(read_ordinary(sdk/'outcome.json',private=True)),
+                   'native_return_sha256':sha256(read_ordinary(root/'native-return.json',private=True))}
+            path=directory/'pass-evidence.json';encoded=canonical_bytes(proof)
+            if path.exists():
+                if read_ordinary(path,private=True)!=encoded:_fail('PVE_PREFLIGHT_RECORD_CHANGED')
+            else:atomic_write(path,encoded,replace=False)
+            return ActionOutcome('PASS','ENABLE_CONFIRMED',fields=fields)
+        except (OSError,KeyError,TypeError,ValueError):return None
+
+    @classmethod
+    def resume_bound(cls, engine, context, high):
+        cls.records(engine,context);high.assert_valid()
+        if context['status']=='PASS' and context['phase']=='COMPLETE':return engine._result(context)
+        if not (engine.journal_dir/context['operation_id']/'pve-enable-preflight/attempt.json').exists():
+            engine._unknown(context,'PVE_PREFLIGHT_ATTEMPT_OUTCOME_UNKNOWN')
+            return engine._result(context)
+        outcome=cls._pass_evidence(engine,context)
+        if outcome is None:
+            engine._unknown(context,'PVE_PREFLIGHT_ATTEMPT_OUTCOME_UNKNOWN')
+            return engine._result(context)
+        if context.get('control_code')=='ENABLE_CONFIRMED' and 'target_env_identity' in context:
+            engine._complete_control_metadata(context,high)
+        else:engine._finish_control(context,outcome,high)
+        return engine._result(context)
 
 
 __all__ = ["RuntimeApplication"]

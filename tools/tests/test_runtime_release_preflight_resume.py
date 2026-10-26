@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -84,10 +85,10 @@ class Renderer(ModeComposeRenderer):
 def facade(top):
     top=Path(top);state=json.loads((top/'state.json').read_bytes())
     roles={k:RoleSnapshot.from_mapping(k,v) for k,v in state['initial_roles'].items()}
-    adapter=FakeActionAdapter(db_enabled=False,env_enabled=False)
+    adapter=FakeActionAdapter(db_enabled=False,env_enabled=state.get('capability',False))
     app=application.RuntimeApplication(Path(state['registry']),'synthetic',Path(state['version']),
         adapter=adapter,renderer=Renderer(roles),material_verifier=app_fixtures._layout_result)
-    app.resolver=Resolver(False)
+    app.resolver=Resolver(state.get('capability',False))
     app.engine.high_lock_path=top/'high.lock';app.engine.control_lock_path=top/'control.lock'
     with patch.object(c2_producer,'DockerSourceReader',side_effect=lambda *a,**kw:Reader(top)):
         if Preflight is None:
@@ -101,14 +102,26 @@ def private(path,value):
     path.write_bytes(value if isinstance(value,bytes) else canonical_bytes(value));path.chmod(0o600)
 
 
-def prepare(top):
+def prepare(top, *, capability=False, native_material=False):
     top=Path(top);registry,version=app_fixtures.RuntimeApplicationTests()._fixture(top)
     template=version/'templates/docker-compose.yml'
     template.write_text('services:\n  api:\n    environment:\n      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}\n  p2-003e-readiness:\n    environment:\n      SYNTHETIC: fixed\n  p2-003e-readiness-gate:\n    environment:\n      SYNTHETIC: fixed\n')
     entries=dict(line.split('  ',1)[::-1] for line in (version/'MANIFEST-SHA256.txt').read_text().splitlines())
     entries['templates/docker-compose.yml']=sha256(template.read_bytes())
     (version/'MANIFEST-SHA256.txt').write_text(''.join(v+'  '+k+'\n' for k,v in entries.items()))
-    source=seal_browser_material(version);initial=browser_revision(source,'base','http')
+    source=seal_browser_material(version)
+    if native_material:
+        record=json.loads((version/'VERSION.json').read_bytes());record['image_tag']='v2'
+        private(version/'VERSION.json',record)
+        for name in ('proxmox-refresh-control.sh','ubuntu-preflight.sh'):
+            (version/'scripts'/name).write_bytes((Path(__file__).parents[2]/'deploy/p2-003/scripts'/name).read_bytes())
+            (version/'scripts'/name).chmod(0o755)
+        entries=dict(line.split('  ',1)[::-1] for line in (version/'MANIFEST-SHA256.txt').read_text().splitlines())
+        for name in ('VERSION.json','scripts/proxmox-refresh-control.sh','scripts/ubuntu-preflight.sh'):
+            entries[name]=sha256((version/name).read_bytes())
+        (version/'MANIFEST-SHA256.txt').write_text(''.join(value+'  '+key+'\n' for key,value in entries.items()))
+        source=replace(source,material_digest=sha256(canonical_bytes(record)))
+    initial=browser_revision(source,'base','http')
     private(top/'token',b'synthetic-token')
     ca=Path(ssl.get_default_verify_paths().cafile).read_bytes();(top/'public-ca.pem').write_bytes(ca)
     (top/'public-ca.pem').chmod(0o644)
@@ -119,7 +132,7 @@ def prepare(top):
     values={**initial.values,'COMPOSE_PROJECT_NAME':'synthetic','PROXMOX_API_TOKEN_FILE':str(top/'token'),
         'PROXMOX_CA_CERT_HOST_PATH':str(top/'public-ca.pem'),
         'GUACAMOLE_CONNECTION_CATALOG_HOST_PATH':str(top/'catalog.properties')}
-    state={'registry':str(registry),'version':str(version),'provider_values':values,
+    state={'registry':str(registry),'version':str(version),'provider_values':values,'capability':capability,
            'initial_roles':{k:v.to_mapping() for k,v in initial.role_values.items()}}
     private(top/'state.json',state)
     private(top/'bindings.json',[{'proxmox_node':'synthetic-node','proxmox_vm_id':i,
@@ -140,12 +153,12 @@ def prepare(top):
         role_values=initial.role_values,capability_rules=initial.capability_rules)
     state['initial_roles']={k:v.to_mapping() for k,v in base.role_values.items()};private(top/'state.json',state)
     with facade(top) as app:
-        app.store.bootstrap(base);private(version/'.env',render_env(base,capability_resolver=Resolver(False)).encode())
+        app.store.bootstrap(base);private(version/'.env',render_env(base,capability_resolver=Resolver(capability)).encode())
         app.store.write_active_selection({'environment_ref':'synthetic','project':'synthetic',
             'version_root':str(version),'source_commit':source.source_commit,
             'config_revision_at_selection':'base','previous_version_root':None,'operation_id':str(uuid4())})
         owner=app.registry_root/'owner';owner.mkdir(mode=0o700)
-        private(owner/'current.json',{'key':'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED','value':False,
+        private(owner/'current.json',{'key':'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED','value':capability,
             'raw_hex':(version/'.env').read_bytes().hex(),'version_root':str(version),
             'source_commit':source.source_commit,'config_revision':'base','trusted':True,'completed':True,
             'producer':'initial_import','accepted':True,'owner_uid':0})
@@ -153,7 +166,7 @@ def prepare(top):
         def imported(name,addition):
             private(top/(name+'.json'),{'environment':'synthetic','source':source.to_mapping(),
                 'values':{**base.values,**{k:desired.values[k] for k in FIELDS},**addition,
-                          'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED':'false'},
+                          'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED':'true' if capability else 'false'},
                 'role_values':{k:v.to_mapping() for k,v in base.role_values.items()}})
             app.config_import(snapshot=top/(name+'.json'),revision=name)
         imported('old-target',{})

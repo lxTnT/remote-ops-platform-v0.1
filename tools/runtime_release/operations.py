@@ -2334,46 +2334,54 @@ class OperationEngine:
             atomic_write(journal, canonical_bytes(context), replace=False)
             result = self._control_call(action, high, journal)
             outcome = _outcome(result)
-            context['control_receipt'] = dict(outcome.fields)
-            context['control_code'] = outcome.code
-            if outcome.status == 'PASS':
-                if self.control_completion_publisher is not None:
-                    after = read_ordinary(root / '.env', private=True)
-                    context['target_env_hex'] = after.hex()
-                    context['target_env_sha256'] = __import__('hashlib').sha256(after).hexdigest()
-                    info = (root / '.env').lstat()
-                    context['target_env_identity'] = {key: getattr(info, key) for key in
-                        ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns')}
-                    context['status'] = 'FINALIZATION_PENDING'
-                    context['phase'] = 'CONTROL_EFFECT_CONFIRMED'
-                    self._write_journal(context)
-                    try:
-                        evidence = _outcome(self.control_completion_publisher(context, parent_lock=high))
-                    except Exception:
-                        evidence = ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
-                    if evidence.status != 'PASS':
-                        return self._result(context)
-                context['status'] = 'PASS'
-                context['phase'] = 'COMPLETE'
+            return self._finish_control(context,outcome,high)
+
+    def _finish_control(self, context, outcome, high):
+        """The ordinary native-result/owner tail, also used by bounded retry."""
+        high.assert_valid()
+        context['control_receipt'] = dict(outcome.fields)
+        context['control_code'] = outcome.code
+        if outcome.status == 'PASS':
+            if self.control_completion_publisher is not None:
+                path = Path(context['version_root'])/'.env'
+                after = read_ordinary(path,private=True)
+                context['target_env_hex'] = after.hex()
+                context['target_env_sha256'] = sha256(after)
+                info = path.lstat()
+                context['target_env_identity'] = {key:getattr(info,key) for key in
+                    ('st_dev','st_ino','st_uid','st_gid','st_mode','st_nlink','st_size','st_mtime_ns')}
+                context['status'] = 'FINALIZATION_PENDING'
+                context['phase'] = 'CONTROL_EFFECT_CONFIRMED'
+                self._write_journal(context)
+                self._complete_control_metadata(context,high,initial=True)
+                if context['status'] != 'PASS':
+                    return self._result(context)
             else:
-                context['status'] = outcome.status
-                context['phase'] = outcome.status
+                context['status'],context['phase'] = 'PASS','COMPLETE'
+                self._write_journal(context)
+        else:
+            context['status'] = context['phase'] = outcome.status
             self._write_journal(context)
-            return outcome
+        return outcome
+
+    def _complete_control_metadata(self, context, high, *, initial=False):
+        high.assert_valid()
+        try:
+            evidence = _outcome(self.control_completion_publisher(context,parent_lock=high))
+        except Exception:
+            evidence = ActionOutcome('UNKNOWN','CONTROL_COMPLETION_UNKNOWN')
+        if evidence.status == 'PASS':
+            context['status'],context['phase'] = 'PASS','COMPLETE'
+        elif evidence.status == 'UNKNOWN' and not initial:
+            self._unknown(context,evidence.code or 'CONTROL_COMPLETION_UNKNOWN')
+        self._write_journal(context)
 
     def _resume_control(self, context: dict[str, Any], high: HeldLock) -> OperationResult:
+        if context.get('pve_preflight_retry') is not None:
+            from .application import _PveEnablePreflightResume
+            return _PveEnablePreflightResume.resume_bound(self,context,high)
         if context.get('status') == 'FINALIZATION_PENDING' and self.control_completion_publisher is not None:
-            high.assert_valid()
-            try:
-                evidence = _outcome(self.control_completion_publisher(context, parent_lock=high))
-            except Exception:
-                evidence = ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
-            if evidence.status == 'PASS':
-                context['status'] = 'PASS'
-                context['phase'] = 'COMPLETE'
-            elif evidence.status == 'UNKNOWN':
-                self._unknown(context, evidence.code or 'CONTROL_COMPLETION_UNKNOWN')
-            self._write_journal(context)
+            self._complete_control_metadata(context,high)
         return self._result(context)
 
     def pve_status(self) -> Any:
@@ -3458,6 +3466,9 @@ class OperationEngine:
             _raise("INVALID_JOURNAL")
         if 'preflight_replan' in payload:
             _config_preflight_records(self,payload)
+        if 'pve_preflight_retry' in payload:
+            from .application import _PveEnablePreflightResume
+            _PveEnablePreflightResume.records(self,payload)
         return dict(payload)
 
     def _latest_journal(self) -> dict[str, Any] | None:
