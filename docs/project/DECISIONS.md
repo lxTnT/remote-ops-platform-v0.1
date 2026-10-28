@@ -1,5 +1,11 @@
 # 项目决策记录
 
+## 2026-10-28 接受人工真实功能证据并保持诊断边界
+
+自动工具在用户完成解锁/前台登录后仍无法可靠识别网址，按工具策略停止；不反复要求用户操作或更换通道规避。已批准的正常ADMIN API独立准备1测试环境/VM112，保人类会话，由人类自己完成真实HTTPS/双向中文多行复制/重连/释放。PM接收直接人类结果，后台以精确lease/session/events独立核释放并正常DISABLED/MAINTENANCE收尾；不重建、改源码或伪造浏览器结果。
+
+用户功能目标已人工确认，自动window.isSecureContext/navigator.clipboard/permissions、浏览器Cookie运行值及WS101没有直接观察，继续标NOT_OBSERVED，不把人工结果当自动全项或正式发布。不同证据层次分别记录，不为工具仪表重放已完成业务；见[接收记录](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。
+
 ## 2026-10-26 HTTPS信任范围与无效果原ID恢复
 
 用户批准固定私有HTTPS入口与专用CA，仅当前公司Windows当前用户Root信任，不扩大设备、LocalMachine或内部TLS。服务器先完成一致MODE/Origin/Cookie配置及Nginx激活，之后恢复PVE；不能按错误顺序让host前检面对半套HTTP/HTTPS。当前Windows默认Schannel撤销错误和不可访问交互桌面不通过关闭验证解决，真实浏览器/RDP继续PENDING。

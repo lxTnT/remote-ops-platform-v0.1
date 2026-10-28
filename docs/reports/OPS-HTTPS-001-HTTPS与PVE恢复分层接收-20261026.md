@@ -1,6 +1,24 @@
 # OPS-HTTPS-001：HTTPS与PVE恢复分层接收
 
-2026-10-26，Asia/Shanghai，PM，DEV-FAST-20261012。状态 **HTTPS_PVE_API_ACCEPTED / BROWSER_RDP_PENDING**。本记录接收现公司开发主机的配置及运行结果，不是完整浏览器/RDP验收、试用开放或正式发布。唯一[任务书](../tasks/OPS-HTTPS-001-浏览器HTTPS入口与文本剪贴板恢复-20261026.md)保留原批准及剩余范围；真实入口以APPROVED_HTTPS_ORIGIN表示，IP、配置、凭据、证书内容和原始现场材料不进入Git。
+2026-10-26首次分层接收，2026-10-28人工功能与正常收尾接收；Asia/Shanghai，PM，DEV-FAST-20261012。状态 **HUMAN_FUNCTIONAL_ACCEPTED / NORMAL_CLOSEOUT_COMPLETE**。本次可信HTTPS访问、真实RDP双向文本与重连已由人类实测确认；自动浏览器仪表项未直接观测，不宣称全项自动化通过、试用广泛开放或正式发布。唯一[任务书](../tasks/OPS-HTTPS-001-浏览器HTTPS入口与文本剪贴板恢复-20261026.md)保留原批准和证据边界；真实入口以APPROVED_HTTPS_ORIGIN表示，IP、配置、凭据、证书内容和原始现场材料不进入Git。
+
+## 2026-10-28 人工功能与正常收尾
+
+人类在PM会话直接确认：VM112无证书警告，两个方向的中文与换行正常；在真实远端将A改B后回粘首行是`RemoteOps-B-20261028`，断开重连成功，工作空间已释放。此为人类真实操作结果，不是自动GUI、剪贴板字节采集或本机自写自读。PM接受所述功能结果，不重复要求同一测试。
+
+准备使用原可信测试归属、已批准VM112/CID和正常严格HTTPS ADMIN API：1个TEST/DEDICATED环境及1个实例经既有维护登记/正常provider刷新/AVAILABLE和ENABLED门禁，形成实际RUNNING快照；没有新CID、直改DB、源码/配置/构建、浏览器控制或后台启动RDP。准备后由人类自行申请并连接，自己的准备API认证session已退出，人类原登录未触碰。准备阶段8件按原字节留存。
+
+收尾先独立核本轮精确lease/资源归属：1 lease为RELEASED且有released_at；2 RDP session均断开，2 COMMITTED CONNECT、2 COMMITTED DISCONNECT、2 revoke SUCCEEDED，18条审计保留。8项活动计数均0，因此没有追加释放调用；随后仅正常停用本轮环境、将实例置MAINTENANCE，再独立读回状态/归属/活动0。保1个DISABLED测试环境和1个MAINTENANCE实例及历史，不删除对象或清库。收尾自己的新API session正常logout200、/me401，人类原会话保持。
+
+最终严格CA/hostname API HTTPS健康通过，PVE enabled/admission ON，Nginx/onboarding active；原178f/2dc、运行.env/current/catalog和Business06b/v14保持。自动window.isSecureContext、navigator.clipboard/permissions、实际浏览器Cookie运行值与WebSocket101直接日志仍**NOT_OBSERVED**：现有服务器事件可证明本轮真实连接/重连/断开/释放，不能造出未取得的浏览器或具体transport证据。保留原矩阵边界和正式发布门禁，不将工具阻塞写成人类未完成操作，也不再为补仪表值重建或重做功能。
+
+| 28日最终凭证 | 字节 | SHA-256 |
+| --- | --- | --- |
+| REPORT | 4793 | `c93c858363b6c68b003e2e34db53bae607b199c220a288ce5a8702bc5cefdc85` |
+| SAFE | 3025 | `535d8088ad9dde7a8f79a33116f3ba3be84e29788a63ff496348909e7e2bef7d` |
+| SEALED | 1747 | `e7e9467085e8973795beddf751f327a915aae3bd86ea2b01bfe9b6a959a71590` |
+
+PM已核上述8个最终引用，收尾及12份公司原件索引保持root-private；26日和准备阶段原件均未覆盖。以下为26日分层事实及后续更新说明。
 
 ## 已完成和待完成
 
@@ -8,16 +26,16 @@
 | --- | --- | --- |
 | HTTPS入口 | 已激活 | 固定PKI/Nginx语法及reload通过；服务器严格批准CA与hostname验证，/api/health及SPA200；HTTP **308**精确跳转同一HTTPS Origin |
 | 原配置操作 | COMMITTED | `178f7b85-99aa-4b6c-9558-a7fe85ecce65`；两个效果完成标志true，正常更新5个应用角色；不是删除UNKNOWN后重跑 |
-| C2登记来源 | 当前一致 | B0、D10、catalog10；正常producer/live proof和10个provider对通过，catalog字节、凭据及NLA保持，无旧业务绑定回灌 |
+| C2登记来源 | 一致 | 26日B0/D10/catalog10；28日经正常登记新增1测试绑定，D10/catalog字节及精确VM/CID保持，无旧业务绑定回灌 |
 | PVE原ON恢复 | PASS / COMPLETE | `2dc4832e-3f96-4daf-91b8-8dc50fba1437`、ENABLE_CONFIRMED；env/DB/admission ON、worker RUNNING/healthy、正常owner完成 |
-| PVE实际运行报告 | 空目标正常等待 | 新worker启动后报告WAITING/NO_ELIGIBLE_TARGET，eligible0、pendingfalse；实例0/VM刷新快照0，不签真实VM刷新 |
+| PVE实际运行报告 | 按时点分列 | 26日空目标WAITING不签VM刷新；28日正常测试登记后实际VM112 RUNNING/provider快照已核，收尾后测试对象保维护 |
 | 正常ADMIN/OP API | 通过 | 严格HTTPS、精确Origin CORS、正常身份/权限、Secure/HttpOnly/SameSiteStrict Cookie、缺Origin拒绝、正常退出后401；两次验证session均已撤销 |
 | 当前Windows根信任 | 已核同 | 仅当前机器当前用户Root的准确CA、公钥证书、有效期/指纹一致；未扩大到LocalMachine或其他终端，未重复导入 |
-| 实际浏览器与RDP | PENDING | 交互桌面访问拒绝；secure context、Clipboard API、浏览器Cookie行为、Guacamole WebSocket及真实双向文本/重连/释放尚未执行 |
+| 实际浏览器与RDP | 人工功能接收 | 28日人类确认无证书警告、双向中文换行及重连通过，后台独立证实释放；自动JS/Cookie/WS101诊断未直接观测 |
 
-当前环境/实例仍为0，没有创建新测试资源或需清理的测试租约。正常API使用原受控ADMIN/OP凭据，各仅1次正常登录；管理员端点ADMIN200/OP403，缺Origin退出403/CSRF_ORIGIN_REQUIRED，随后同Origin正常退出。没有改账号、重置密码或读取用户原剪贴板。
+26日环境/实例为0；28日正常准备1环境/1实例供人类测试，最终保DISABLED/MAINTENANCE、活动0。26日正常API使用原受控ADMIN/OP凭据，各仅1次正常登录；管理员端点ADMIN200/OP403，缺Origin退出403/CSRF_ORIGIN_REQUIRED，随后同Origin正常退出。28日准备/收尾分别只退出自身API会话，没有改账号、重置密码、读取用户原剪贴板或触碰人类浏览器会话。
 
-Windows默认Schannel校验仍为exit35/`0x80092012`，未关闭撤销/TLS校验；实际Edge交互桌面错误`0x80070005`后停止重试。服务器严格TLS通过与Windows当前用户根信任不能替代真实浏览器通过。PM已请求解锁桌面并保持Edge打开，旧CA弹窗确认不视为新桌面解锁。
+26日Windows默认Schannel为exit35/`0x80092012`，未关闭撤销/TLS校验；该工具结果未重签PASS。28日人类已实际解锁、置前并登录，自动工具仍因无法可靠识别当前URL而策略停止。最终由人类完成真实浏览器/RDP功能，确认无证书警告；不能把这份人工结果冒作自动JS或curl检查。
 
 ## 源码、制品与独立审查
 
@@ -55,6 +73,6 @@ PM已核公司回传脱敏REPORT/SAFE及FINAL-EVIDENCE的8个引用、前序6个
 | 7d独立审查报告 | 9862 | `f4ac8790167393ad12e20f8548984d9b0bd35f007fbfb18410898c1395993dcf` |
 | 7d独立审查seal | 876 | `599ade4dbe9860d83d9a140a8367ea4900675a1c7e2cd2af5d58208ccca25740` |
 
-桌面可用后只继续真实浏览器/RDP待验链，按原批准正常ADMIN最多1环境/1专属测试实例，正常释放后环境DISABLED/实例MAINTENANCE并报告；不重新清库或恢复旧测试数据。没有桌面回复时保当前HTTPS/PVE正常运行，其他已通过证据复用，不再重复根证书确认。
+28日人类功能与正常收尾已经接收，当前无需重复连接/复制或重新登录。保HTTPS/PVE正常运行及1环境DISABLED/1实例MAINTENANCE；后续试用按实际人员/资源范围准备。自动浏览器诊断未观测项仍单列，工具恢复或正式发布需要时按原标准补观察，不能反标本次自动全项通过；不重清库或恢复旧测试数据。
 
 已完成原ID仍依赖其不可变批准、来源、修订及捕获；不能作为普通旧版本残留随意清理。原HTTP修订的D2已不满足当前目录集合，不能把“旧文件保留”称为可直接回退；若需变更入口，应从当前可信D10来源正常生成一致配置。本轮未执行HTTP回退，也未验证换服务器、其他终端根信任或正式发布；这些环境需重新核配置/PKI/来源/Secret/实际消费者。既有19D暂停不豁免、19E/19F、R-045等边界保持。

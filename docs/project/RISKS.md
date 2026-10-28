@@ -1,5 +1,11 @@
 # 项目风险登记册
 
+## 2026-10-28 人工功能已确认，自动观测仍分列
+
+VM112无证书告警、双向中文换行与重连已由人类实测确认；后台真实lease/session/连接断开事件与释放读回完成，测试环境DISABLED/实例MAINTENANCE、活动0。HTTPS/PVE及人类原登录保持，详[当前结果](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。当前不是用户未解锁，而是工具网址识别策略阻止自动浏览器控制。
+
+自动JS/Clipboard权限/Cookie运行值和WS101直接证据未观测，不补写PASS或代签正式发布；26日Schannel撤销错误也未重新签绿。根信任仍仅批准本机当前用户，换端/换服务器重新确认配置/信任/来源。1个测试环境和实例及18条本轮审计保留，不能将“收尾”改成删库或清历史；原来源和捕获依赖继续保护。
+
 ## 2026-10-26 HTTPS与浏览器待验边界
 
 服务器严格HTTPS、正常API权限及PVE ON已接收，当前无实例/实际VM刷新快照；浏览器secure context、Clipboard API、Guacamole WebSocket与真实RDP双向文本未验。交互桌面访问拒绝后停UI重试，Windows默认Schannel撤销错误不由服务器PASS代签，也不通过禁用撤销或TLS解决。只安装当前设备当前用户准确CA，其他终端/换服务器须重核信任、SAN、期限、配置及来源。详[当前结果](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。

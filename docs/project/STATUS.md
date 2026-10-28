@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-28 当前：HTTPS/RDP剪贴板人工功能验收及正常收尾接收
+
+人类已在VM112确认无证书警告、双向中文/换行复制正常、远端改B后回粘首行匹配、重连成功。后台独立证实1 lease已释放、2 session均断开、连接/断开各2事件提交及2 revoke成功，18审计保留；8项活动0。本轮测试环境正常DISABLED、实例MAINTENANCE并保留。详[最终功能及分层证据](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。
+
+严格API HTTPS健康、PVE enabled/admission ON及Nginx/onboarding保持，Business06b/v14、Controller7d及原178f/2dc不变。用户所需HTTPS可信访问与双向文本恢复已人工确认；自动JS/Cookie/WS101诊断未直接观测，不计自动全项或正式发布通过。下一步按人员/医院/资源范围准备受限试用，未广泛开放；旧暂停项/发布门禁保持。以下为历史。
+
 ## 2026-10-26 当前：HTTPS、正常API与PVE恢复接收，浏览器/RDP待桌面
 
 OPS-HTTPS-001服务器入口已激活，严格批准CA/hostname的health与SPA200、HTTP308精确跳转通过；正常ADMIN/OP身份/权限、Secure Cookie、CSRF及退出通过。原178f配置COMMITTED、D10/catalog10一致，原2dc正常PASS/COMPLETE，PVE env/DB/admission ON、worker健康。当前环境/实例0，WAITING/NO_ELIGIBLE_TARGET为正常空目标报告，不代签VM刷新。详[分层接收](../reports/OPS-HTTPS-001-HTTPS与PVE恢复分层接收-20261026.md)。

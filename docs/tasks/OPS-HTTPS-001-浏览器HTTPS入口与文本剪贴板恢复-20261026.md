@@ -1,8 +1,14 @@
 # OPS-HTTPS-001：浏览器 HTTPS 入口与文本剪贴板恢复
 
-2026-10-26，PM。用户已明确批准“安排切换”，并给定固定 IP 的 HTTPS 访问地址。状态：HTTPS_PVE_API_ACCEPTED / BROWSER_RDP_PENDING；试用前P0仍未全部关闭。真实Origin/IP只保留公司私有输入和本次人类消息，不写Git或知识库；本文用`APPROVED_HTTPS_ORIGIN`表示，默认443、无路径。执行DEV-FAST-20261012，一次连续完成准备、切换和受影响验证，普通参数/窗口不逐步续批。
+2026-10-26立项，2026-10-28人工功能及正常收尾接收，PM。状态：HUMAN_FUNCTIONAL_ACCEPTED / NORMAL_CLOSEOUT_COMPLETE；自动浏览器诊断未直接观测，不计自动PASS或正式发布。用户已批准固定IP的HTTPS入口，真实Origin/IP只保留公司私有输入和本次人类消息，不写Git或知识库；本文用`APPROVED_HTTPS_ORIGIN`表示，默认443、无路径。执行DEV-FAST-20261012，复用已通过证据，普通参数/窗口不逐步续批。
 
-## 当前接收状态（2026-10-26）
+## 2026-10-28 最新功能接收与收尾
+
+人类已直接确认VM112无证书警告、双向中文与换行正常、远端编辑后回粘首行`RemoteOps-B-20261028`、重连成功、工作空间已释放。PM接受为真实浏览器/Windows人工功能证据，可信HTTPS访问与RDP文本剪贴板恢复的用户功能目标已得到确认；不将其写成自动GUI或JS检查。服务端独立核本轮1 lease已RELEASED且有释放时间，2 session均断开、2 CONNECT/2 DISCONNECT提交、2 revoke成功；18条审计保留，8项活动均0，没有重复释放调用。测试环境正常DISABLED、实例MAINTENANCE，对象/历史保留，原人类登录未触碰。
+
+PM核同28日最终REPORT4793字节/SHA-256 `c93c858363b6c68b003e2e34db53bae607b199c220a288ce5a8702bc5cefdc85`、SAFE3025字节/`535d8088ad9dde7a8f79a33116f3ba3be84e29788a63ff496348909e7e2bef7d`及SEALED1747字节/`e7e9467085e8973795beddf751f327a915aae3bd86ea2b01bfe9b6a959a71590`的8个引用。当前严格API HTTPS健康、PVE enabled/admission ON、Nginx/onboarding active；Business06b/v14、Controller7d、原178f/2dc及配置/目录原件保持。自动window.isSecureContext/navigator.clipboard/permissions、浏览器Cookie运行值、WS101均NOT_OBSERVED，保留原矩阵的未观测边界，不外推为全项或正式发布通过，也不为此重复本次人工功能实测或重建当前制品。以下26日段落为历史快照及原批准链。
+
+## 2026-10-26 阶段快照（最新28日结果见上）
 
 PM已核开发最终REPORT8248字节/SHA-256 `0b2814d9528220e3c36e44c7b95de743d60c994beefff12395885a6248783c34`、SAFE7800字节/`2cba2e48ed86ea31eb9830c2c533165254afcd0b416b973b637788f0701fe2d4`，以及FINAL-EVIDENCE1791字节/`abc6a1c03abd0e38ba88f2d602e79e2e7d69a8b2e693a1168c9bb388e13fc7cd`封存的8件和前序6件，分层接收服务器HTTPS、正常API及原PVE ON恢复；整任务未COMPLETE，不代签浏览器、WebSocket或真实RDP剪贴板。
 
@@ -13,6 +19,20 @@ BusinessSource仍06b/v0.14.0-rc.1，实际独立Controller7d；owner源码正常
 剩余只沿原授权等待实际桌面可用后完成：真实浏览器无证书告警、secure context/Clipboard API/实际Cookie、Guacamole WebSocket、真实Windows中英文多行双向剪贴板回读以及断开/重连/释放。必要正常ADMIN最多1环境/1专属实例和既有可信测试归属/闲置VM范围不变；结尾正常释放、环境DISABLED/实例MAINTENANCE。桌面缺项不回退HTTPS、不停PVE，不重复旧CA确认。下述各次源码/原ID批准为已执行历史及边界依据，不能重发已完成作用。
 
 ## 目标、来源与边界
+
+### 2026-10-28 人工功能验收已接收，正常收尾完成
+
+人类在PM会话直接确认：VM112无证书警告，本机到远端及远端到本机的中文和换行均正常，真实远端将A改B后回粘首行是`RemoteOps-B-20261028`，断开重连成功，工作空间已释放。PM接受为本次真实Windows/浏览器的人工功能证据，不要求重做或再粘一次相同文本，也不将人类结果标成自动工具实测。用户所需的可信HTTPS访问及双向剪贴板恢复已得到人工确认。
+
+同一执行父按原授权仅对本轮精确环境/VM112实例做正常后台收尾：fresh核归属和租约/会话/slot/传输/launch/claim/预约/fence，正常停用环境、实例置MAINTENANCE，保对象/审计及人类原登录、HTTPS/PVE原ON。活动不为零时只处理明确属于本轮、已被人类声明结束的正常释放，禁止直接改DB终态或强断他人。自己新建的API认证session正常登出。只读现有服务器证据能证明的连接/释放或WS分别记录，未观测的JS属性/API对象/具体transport继续标未观测，不为补仪表值增加执行器、重建、现场故障注入或自动UI重试；原正式发布门禁不由此次人工功能结果代签。
+
+### 2026-10-28 UI策略停止后的正常后台准备与人工实测
+
+人类已直接确认桌面解锁，并已将批准的平台HTTPS页面置前、正常登录ADMIN。新的真实状态下，正常工具仍在只读URL观察时直接返回无法可靠识别当前网址的安全策略STOP。自动Computer Use已结束，不再重复要求解锁/置前，不换通道、读用户浏览器会话、开发执行器或以API结果代签UI。此前CA/HTTPS/PVE/原178f与2dc完成事实保持；28日已取得的只读身份/活动检查与26日功能验收按各自日期分列。
+
+原任务已明确允许正常ADMIN为本次验收建立最多1环境/1专属测试实例。现将这项既有授权作为独立正常后台准备：使用公司私有原ADMIN凭据的独立严格TLS/同Origin API session，fresh核空闲、可信测试归属、受控来源及VM/CID唯一性，优先VM112、确不可用才VM111；通过正式平台接口形成一个人类在现有页面可点击的测试连接。不得通过此准备控制浏览器、读取其cookie/token、启动后台RDP、直写DB/catalog/租约终态、修改Windows策略、自动VPN或扩大医院业务。准确绑定报PM检查点即可连续准备，不新增参数批准。只撤销准备段自身新建的API认证session，保人类原登录。
+
+入口实际准备可用后由PM给人类准确实例/页面入口及最少合成文本双向复制、断开重连与退出步骤，由人类直接操作已批准页面。人类功能结果和自动JS/WS等诊断分别记录；未直接观测的条件继续PENDING，不降低原安全/真实业务标准或制造自动浏览器PASS。人类明确完成后再走正常释放/环境DISABLED/实例MAINTENANCE并核活动清零，不抢先撤下未测入口、不清库。整个任务不因工具故障增加产品rc、构建或源码修正。
 
 ### 7d PVE接续增量已接受，授权原2dc现场恢复（2026-10-26）
 
