@@ -1,0 +1,388 @@
+"""Execute each complete embedded backend preflight without a database/network.
+
+Only SQLAlchemy's external engine/reflection boundary is synthetic. All inline
+imports, definitions, dependencies, entrypoint checks and error folding execute.
+"""
+
+import ast
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from io import StringIO
+from pathlib import Path
+import re
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
+
+from app.db.base import Base
+from app.db.models import User  # noqa: F401 -- register the complete model metadata
+from app.db.types import UUIDBinary
+
+ROOT = Path(__file__).parents[2]
+SCRIPT = "deploy/p2-003/scripts/fe012-21-contract-preflight.sh"
+BROKEN_COMMIT = "83657ea51cf1af5de7d0de7e4a93334a681ca7bd"
+BASE_COMMIT = "5685456b48573148df7ee5478423ceecd5265a56"
+REVISION = "20261029_0027"
+CONSTANTS = ("BACKEND_SCHEMA_REVISIONS", "_ONBOARDING_COLUMNS", "_ONBOARDING_UNIQUES")
+
+
+def consumers(source):
+    blocks = re.findall(r"<<'PY'\r?\n(.*?)^PY\r?$", source, re.M | re.S)
+    blocks = [
+        block for block in blocks if "def require_backend_control_schema(" in block
+    ]
+    assert len(blocks) == 2
+    return dict(zip(("host", "service"), blocks, strict=True))
+
+
+def git_source(commit, path=SCRIPT):
+    return subprocess.check_output(
+        ["git", "-C", str(ROOT), "show", commit + ":" + path]
+    ).decode("utf-8")
+
+
+def reflected_type(kind):
+    if isinstance(kind, UUIDBinary):
+        return mysql.BINARY(16)
+    if isinstance(kind, sa.Enum):
+        return mysql.ENUM(*kind.enums)
+    if isinstance(kind, sa.Boolean):
+        return mysql.TINYINT(display_width=1)
+    if isinstance(kind, sa.BigInteger):
+        return mysql.BIGINT()
+    if isinstance(kind, sa.Integer):
+        return mysql.INTEGER()
+    if isinstance(kind, sa.Text):
+        return mysql.TEXT()
+    if isinstance(kind, sa.String):
+        return mysql.VARCHAR(kind.length)
+    if isinstance(kind, sa.JSON):
+        return mysql.JSON()
+    return deepcopy(kind)
+
+
+class Inspector:
+    """MySQL reflection shapes from independently declared application models."""
+
+    def __init__(self):
+        self.bind = SimpleNamespace(dialect=mysql.dialect())
+        self.tables = Base.metadata.tables
+        self.columns = {}
+        self.visited = set()
+        for name, table in self.tables.items():
+            self.columns[name] = [
+                {
+                    "name": column.name,
+                    "type": reflected_type(column.type),
+                    "nullable": column.nullable,
+                    "default": str(
+                        column.server_default.arg.compile(dialect=mysql.dialect())
+                    )
+                    if column.server_default is not None
+                    and hasattr(column.server_default.arg, "compile")
+                    else str(column.server_default.arg)
+                    if column.server_default is not None
+                    else None,
+                }
+                for column in table.columns
+            ]
+        self.missing_unique = False
+
+    def has_table(self, name):
+        self.visited.add(name)
+        return name in self.columns
+
+    def get_columns(self, name):
+        return self.columns[name]
+
+    def get_pk_constraint(self, name):
+        return {"constrained_columns": [c.name for c in self.tables[name].primary_key]}
+
+    def get_indexes(self, name):
+        return [
+            {
+                "name": index.name,
+                "column_names": [c.name for c in index.columns],
+                "unique": index.unique,
+            }
+            for index in self.tables[name].indexes
+        ]
+
+    def get_unique_constraints(self, name):
+        values = [
+            {"name": item.name, "column_names": [c.name for c in item.columns]}
+            for item in self.tables[name].constraints
+            if isinstance(item, sa.UniqueConstraint)
+        ]
+        if self.missing_unique and name == "resource_onboarding_operations":
+            values = [
+                v
+                for v in values
+                if v["column_names"] != ["actor_user_id", "operation_key"]
+            ]
+        return values
+
+    def get_foreign_keys(self, name):
+        return [
+            {
+                "constrained_columns": [e.parent.name for e in item.elements],
+                "referred_table": item.referred_table.name,
+                "referred_columns": [e.column.name for e in item.elements],
+                "options": {"ondelete": item.ondelete},
+            }
+            for item in self.tables[name].foreign_key_constraints
+        ]
+
+    def get_table_options(self, name):
+        return {"mysql_engine": "InnoDB", "mysql_collate": "utf8mb4_0900_ai_ci"}
+
+
+class Rows:
+    def __init__(self, values):
+        self.values = values
+
+    def scalar_one(self):
+        assert len(self.values) == 1
+        return self.values[0]
+
+    def scalars(self):
+        return self
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self.values
+
+    def __iter__(self):
+        return iter(self.values)
+
+
+class Connection:
+    def __init__(self):
+        self.queries = []
+        self.revision = REVISION
+        self.fence = {
+            "scope": "GLOBAL",
+            "holder_operation_id": None,
+            "generation": 0,
+            "phase": "IDLE",
+        }
+
+    def execute(self, statement, parameters=None):
+        assert parameters is None
+        query = str(statement)
+        self.queries.append(query)
+        if query == "SELECT version_num FROM alembic_version":
+            return Rows([self.revision])
+        if query == "SELECT COUNT(*) FROM proxmox_refresh_control WHERE id=1":
+            return Rows([1])
+        if query == "SELECT id FROM auth_admin_guard":
+            return Rows([1])
+        if (
+            query
+            == "SELECT scope, holder_operation_id, generation, phase FROM guacamole_maintenance_fence"
+        ):
+            return Rows([self.fence])
+        if query in {
+            "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status IN ('UNKNOWN','MANUAL_HOLD')",
+            "SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL AND (connect_event_id IS NULL OR connection_id IS NULL OR launch_reference IS NULL OR ticket_digest IS NULL OR browser_session_digest IS NULL)",
+            "SELECT COUNT(*) FROM workspace_leases WHERE status = 'RELEASING' AND (release_generation IS NULL OR release_binding_fingerprint IS NULL)",
+        }:
+            return Rows([0])
+        raise AssertionError("Unexpected synthetic SQL statement: " + query)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def execute_consumer(
+    source, mode, tmp_path, monkeypatch, *, inspector=None, connection=None
+):
+    inspector = inspector or Inspector()
+    connection = connection or Connection()
+    urls = []
+
+    def create_engine(url, **kwargs):
+        assert url == "synthetic://no-driver-or-socket" and kwargs == {
+            "pool_pre_ping": True
+        }
+        urls.append(url)
+        return SimpleNamespace(begin=lambda: connection)
+
+    monkeypatch.setattr(sa, "create_engine", create_engine)
+    monkeypatch.setattr(
+        sa,
+        "inspect",
+        lambda value: (
+            inspector if value is connection else pytest.fail("unexpected inspector")
+        ),
+    )
+    monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
+    monkeypatch.setenv("APP_DATABASE_URL", "synthetic://no-driver-or-socket")
+    monkeypatch.setenv("APP_LDAP_ENABLED", "false")
+    monkeypatch.setenv("FE012_21_HOST_ROLE", "backend")
+    monkeypatch.setenv("FE012_21_HOST_DATABASE_URL", "synthetic://no-driver-or-socket")
+    monkeypatch.setenv("FE012_21_PREFLIGHT_MODE", "SERVICE")
+    marker = tmp_path / "schema.ready"
+    monkeypatch.setenv("FE012_21_PREFLIGHT_MARKER", str(marker))
+    stdout, stderr, namespace = (
+        StringIO(),
+        StringIO(),
+        {"__name__": "complete_synthetic_consumer"},
+    )
+    code = 0
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            exec(
+                compile(consumers(source)[mode], SCRIPT + ":" + mode, "exec"), namespace
+            )
+        except SystemExit as exc:
+            code = exc.code
+    assert urls == ["synthetic://no-driver-or-socket"]
+    return (
+        code,
+        stdout.getvalue(),
+        stderr.getvalue(),
+        namespace,
+        inspector,
+        connection,
+        marker,
+    )
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+def test_complete_backend27_consumers_pass_with_ldap_off(mode, tmp_path, monkeypatch):
+    result = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch
+    )
+    code, stdout, stderr, namespace, inspector, connection, marker = result
+    assert code == 0 and not stderr, stderr
+    assert {
+        "proxmox_refresh_control",
+        "audit_logs",
+        "resource_onboarding_operations",
+        "guacamole_maintenance_fence",
+        "ldap_identity_states",
+        "ldap_source_limits",
+        "auth_admin_guard",
+    } <= inspector.visited
+    assert "SELECT id FROM auth_admin_guard" in connection.queries
+    if mode == "service":
+        assert "FE012_21_PREFLIGHT=PASS MODE=SERVICE" in stdout
+        assert marker.read_text(encoding="ascii") == "FE012_21_SCHEMA_READY_V1\n"
+    else:
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+def test_original836_complete_consumers_reproduce_red(mode, tmp_path, monkeypatch):
+    result = execute_consumer(git_source(BROKEN_COMMIT), mode, tmp_path, monkeypatch)
+    code, stdout, stderr, namespace, inspector, connection, marker = result
+    assert code == 1 and "REASON=SCHEMA_PREFLIGHT_UNAVAILABLE" in stderr
+    assert not marker.exists() and not stdout
+    assert not any(name in namespace for name in CONSTANTS)
+    with pytest.raises(NameError, match="BACKEND_SCHEMA_REVISIONS"):
+        namespace["require_backend_control_schema"](inspector, connection, REVISION)
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "onboarding_column",
+        "onboarding_unique",
+        "fence",
+        "ldap_column",
+        "control_column",
+        "event_index",
+        "head",
+    ],
+)
+def test_complete_consumers_still_reject_schema_drift(
+    mode, drift, tmp_path, monkeypatch
+):
+    inspector, connection = Inspector(), Connection()
+    if drift == "onboarding_column":
+        inspector.columns["resource_onboarding_operations"].pop()
+    elif drift == "onboarding_unique":
+        inspector.missing_unique = True
+    elif drift == "fence":
+        connection.fence["generation"] = -1
+    elif drift == "ldap_column":
+        inspector.columns["ldap_identity_states"].pop()
+    elif drift == "control_column":
+        inspector.columns["proxmox_refresh_control"] = [
+            c
+            for c in inspector.columns["proxmox_refresh_control"]
+            if c["name"] != "enabled"
+        ]
+    elif drift == "event_index":
+        original = inspector.get_indexes
+        inspector.get_indexes = lambda name: [
+            i
+            for i in original(name)
+            if i["name"] != "ix_remote_sessions_remote_event_identity"
+        ]
+    else:
+        connection.revision = "20261019_0026"
+    result = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"),
+        mode,
+        tmp_path,
+        monkeypatch,
+        inspector=inspector,
+        connection=connection,
+    )
+    code, stdout, stderr, _, _, _, marker = result
+    reason = {
+        "ldap_column": "SCHEMA_PREFLIGHT_UNAVAILABLE",
+        "event_index": "SCHEMA_INDEX_INVALID",
+        "head": "ALEMBIC_HEAD_MISMATCH",
+    }.get(drift, "CONTROL_SCHEMA_UNAVAILABLE")
+    assert code == 1 and "REASON=" + reason in stderr
+    assert not stdout and not marker.exists()
+
+
+def schema_definitions(source):
+    module = ast.parse(source)
+    definitions = {
+        node.name: ast.dump(node, include_attributes=False)
+        for node in module.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    constants = {}
+    for node in module.body:
+        if not isinstance(node, ast.Assign) or not isinstance(
+            node.targets[0], ast.Name
+        ):
+            continue
+        name = node.targets[0].id
+        if name in CONSTANTS:
+            value = node.value
+            constants[name] = (
+                frozenset(ast.literal_eval(value.args[0]))
+                if isinstance(value, ast.Call)
+                else ast.literal_eval(value)
+            )
+    return definitions, constants
+
+
+def test_both_full_definition_sets_match_current_backend_and_original_onboarding():
+    blocks = consumers((ROOT / SCRIPT).read_text(encoding="utf-8"))
+    host, service = [schema_definitions(block) for block in blocks.values()]
+    assert host == service
+    _, backend = schema_definitions(
+        (ROOT / "backend/app/proxmox/schema_contract.py").read_text(encoding="utf-8")
+    )
+    _, original = schema_definitions(consumers(git_source(BASE_COMMIT))["host"])
+    assert host[1] == backend
+    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION})
+    for name in CONSTANTS[1:]:
+        assert host[1][name] == original[name]

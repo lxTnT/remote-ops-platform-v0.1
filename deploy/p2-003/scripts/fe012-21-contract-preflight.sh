@@ -283,6 +283,54 @@ known_reasons = {
 }
 
 
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
+_ONBOARDING_COLUMNS = {
+    "resource_onboarding_operations": {
+        "id",
+        "actor_user_id",
+        "operation_key",
+        "mode",
+        "proxmox_node",
+        "proxmox_vm_id",
+        "pve_selection_marker",
+        "source_version_marker",
+        "pool_id",
+        "dedicated_environment_id",
+        "compatibility_key",
+        "instance_id",
+        "active_reservation",
+        "connection_id",
+        "result_instance_id",
+        "metadata_fingerprint",
+        "retry_of",
+        "status",
+        "stage",
+        "reason_code",
+        "last_host_sequence",
+        "credentials_received",
+        "created_at",
+        "updated_at",
+    },
+    "guacamole_maintenance_fence": {
+        "scope",
+        "holder_operation_id",
+        "generation",
+        "phase",
+        "acquired_at",
+        "released_at",
+    },
+}
+_ONBOARDING_UNIQUES = {
+    "resource_onboarding_operations": (
+        ("id",),
+        ("actor_user_id", "operation_key"),
+        ("proxmox_node", "proxmox_vm_id", "active_reservation"),
+        ("instance_id", "active_reservation"),
+    ),
+    "guacamole_maintenance_fence": (("scope",),),
+}
+
+
 def require_ldap_schema(inspector, connection):
     from sqlalchemy import text, types
     from sqlalchemy.dialects import mysql
@@ -853,6 +901,54 @@ known_reasons = {
     "LEGACY_RELEASING_FENCE_BLOCKER",
     "LEGACY_EVENT_IDENTITY_BLOCKER",
     "CONTROL_SCHEMA_UNAVAILABLE",
+}
+
+
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
+_ONBOARDING_COLUMNS = {
+    "resource_onboarding_operations": {
+        "id",
+        "actor_user_id",
+        "operation_key",
+        "mode",
+        "proxmox_node",
+        "proxmox_vm_id",
+        "pve_selection_marker",
+        "source_version_marker",
+        "pool_id",
+        "dedicated_environment_id",
+        "compatibility_key",
+        "instance_id",
+        "active_reservation",
+        "connection_id",
+        "result_instance_id",
+        "metadata_fingerprint",
+        "retry_of",
+        "status",
+        "stage",
+        "reason_code",
+        "last_host_sequence",
+        "credentials_received",
+        "created_at",
+        "updated_at",
+    },
+    "guacamole_maintenance_fence": {
+        "scope",
+        "holder_operation_id",
+        "generation",
+        "phase",
+        "acquired_at",
+        "released_at",
+    },
+}
+_ONBOARDING_UNIQUES = {
+    "resource_onboarding_operations": (
+        ("id",),
+        ("actor_user_id", "operation_key"),
+        ("proxmox_node", "proxmox_vm_id", "active_reservation"),
+        ("instance_id", "active_reservation"),
+    ),
+    "guacamole_maintenance_fence": (("scope",),),
 }
 
 
