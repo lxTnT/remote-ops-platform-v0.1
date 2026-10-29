@@ -30,6 +30,14 @@ def _hash(path: Path) -> str:
 
 def _controlled_files(project_root: Path) -> dict[str, str]:
     result: dict[str, str] = {}
+    if (project_root / 'ldap-dependencies.lock').is_file():
+        result['ldap-dependencies.lock'] = _hash(project_root / 'ldap-dependencies.lock')
+    wheelhouse = project_root / 'ldap-wheelhouse'
+    if wheelhouse.is_dir():
+        for path in sorted(wheelhouse.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError('LDAP_DEPENDENCY_INPUT_INVALID')
+            result[path.relative_to(project_root).as_posix()] = _hash(path)
     for relative in ("pyproject.toml", "alembic.ini"):
         path = project_root / relative
         if path.is_file():
@@ -143,6 +151,52 @@ def _verify_dependencies(pyproject_path: Path, distribution_name: str) -> None:
         raise RuntimeError("current project distribution count is not exactly one")
 
 
+def _verify_ldap_dependencies(project_root: Path) -> None:
+    if not (project_root / "app/auth/directory.py").is_file():
+        return
+    import zipfile
+
+    lock = (project_root / "ldap-dependencies.lock").read_bytes()
+    if (
+        hashlib.sha256(lock).hexdigest()
+        != "e1a5b087041cb3dac656fe051e753881905662f54f8a7b5902d5dc02dde18e4f"
+    ):
+        raise RuntimeError("LDAP_DEPENDENCY_LOCK_INVALID")
+    for line in lock.decode("ascii").splitlines():
+        requirement, separator, digest = line.partition(" --hash=sha256:")
+        name, version = requirement.split("==")
+        distribution = importlib.metadata.distribution(name)
+        if not separator or distribution.version != version:
+            raise RuntimeError("LDAP_DEPENDENCY_VERSION_INVALID")
+        wheels = list(
+            (project_root / "ldap-wheelhouse").glob(name + "-" + version + "-*.whl")
+        )
+        if len(wheels) != 1 or _hash(wheels[0]) != digest:
+            raise RuntimeError("LDAP_DEPENDENCY_HASH_INVALID")
+        with zipfile.ZipFile(wheels[0]) as archive:
+            for member in archive.namelist():
+                if member.endswith("/") or member.endswith(".dist-info/RECORD"):
+                    continue
+                target = Path(distribution.locate_file(member))
+                if (
+                    target.is_symlink()
+                    or not target.is_file()
+                    or target.read_bytes() != archive.read(member)
+                ):
+                    raise RuntimeError("LDAP_INSTALLED_FILE_MISMATCH")
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import ldap3,pyasn1,importlib.metadata as m; from pathlib import Path; "
+            "assert Path(ldap3.__file__).resolve()==Path(m.distribution('ldap3').locate_file('ldap3/__init__.py')).resolve(); "
+            "assert Path(pyasn1.__file__).resolve()==Path(m.distribution('pyasn1').locate_file('pyasn1/__init__.py')).resolve()",
+        ],
+        check=True,
+    )
+
+
 def _verify_console_scripts(pyproject_path: Path, distribution_name: str) -> None:
     config = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     scripts = config["project"].get("scripts", {})
@@ -196,6 +250,7 @@ def verify(
 
     pyproject_path = project_root / "pyproject.toml"
     _verify_dependencies(pyproject_path, distribution_name)
+    _verify_ldap_dependencies(project_root)
     _verify_console_scripts(pyproject_path, distribution_name)
     imported = subprocess.run(
         [sys.executable, "-c", "import app; print(app.__file__)"],

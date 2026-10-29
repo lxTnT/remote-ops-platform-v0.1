@@ -50,6 +50,20 @@ class Settings(BaseSettings):
     # deployments set APP_FEISHU_OAUTH_ENABLED=false until real OAuth is ready.
     feishu_oauth_enabled: bool = True
     ldap_enabled: bool = False
+    ldap_host: str = ""
+    ldap_port: int = 389
+    ldap_upn_suffix: str = ""
+    ldap_base_dn: str = ""
+    ldap_directory_id: str = ""
+    ldap_query_username: str = ""
+    ldap_query_password_file: str = ""
+    ldap_ca_file: str = ""
+    ldap_connect_timeout_seconds: int = 5
+    ldap_receive_timeout_seconds: int = 5
+    ldap_request_timeout_seconds: int = 20
+    ldap_recheck_seconds: int = 300
+    ldap_login_max_attempts: int = 5
+    ldap_login_lock_seconds: int = 900
     local_password_min_length: int = Field(default=12, ge=12, le=128)
     local_login_max_attempts: int = Field(default=5, ge=1, le=20)
     local_login_lock_seconds: int = Field(default=900, ge=60, le=86_400)

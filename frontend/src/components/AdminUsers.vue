@@ -17,6 +17,7 @@ import {
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 
 import StatePanel from './StatePanel.vue'
+import DirectoryEnrollment from './DirectoryEnrollment.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -80,6 +81,9 @@ function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     const messages: Record<string, string> = {
       LAST_ADMIN_PROTECTED: '操作被拒绝：系统必须保留至少一个启用管理员。',
+      LAST_LOCAL_ADMIN_PROTECTED:
+        '操作被拒绝：必须保留至少一个可用的本地维护管理员。',
+      LOCAL_AUTH_ONLY: '此操作仅适用于本地账号，不能修改域密码或目录锁定状态。',
       SELF_MODIFICATION_PROTECTED: '操作被拒绝：不能停用或降级当前登录管理员。',
       SELF_ADMIN_PROTECTED: '操作被拒绝：不能修改当前登录管理员的关键状态。',
       USERNAME_CONFLICT: '用户名已存在，请更换后重试。',
@@ -197,6 +201,7 @@ function openEdit(user: LocalUser): void {
 }
 
 function openReset(user: LocalUser): void {
+  if (user.auth_provider === 'LDAP') return
   returnFocus = document.activeElement as HTMLElement | null
   clearDialog()
   selectedUser.value = user
@@ -318,7 +323,7 @@ async function updateUser(skipConfirmation = false): Promise<void> {
 
 async function resetUserPassword(skipConfirmation = false): Promise<void> {
   const target = selectedUser.value
-  if (!target) return
+  if (!target || target.auth_provider === 'LDAP') return
   const passwordError = validatePassword(resetForm.password)
   if (passwordError) {
     dialogError.value = passwordError
@@ -405,7 +410,7 @@ void load()
   <StatePanel
     v-if="user.role !== 'ADMIN' || state === 'forbidden'"
     title="无权查看用户管理"
-    message="仅管理员可以查看和管理本地用户。"
+    message="仅管理员可以查看和管理平台用户。"
     :action-label="state === 'forbidden' ? '重试' : undefined"
     @retry="load"
   />
@@ -427,7 +432,7 @@ void load()
     <div class="section-heading">
       <div>
         <p class="eyebrow">管理员</p>
-        <h1 id="users-title">本地用户管理</h1>
+        <h1 id="users-title">平台用户管理</h1>
         <p class="muted">
           创建受控本地账号，管理角色、状态和临时密码。密码只在提交时使用，不会被页面保存。
         </p>
@@ -440,6 +445,11 @@ void load()
       </button>
     </div>
 
+    <DirectoryEnrollment
+      :api="api"
+      @created="reloadAfterSuccess('域用户已开通。')"
+    />
+
     <p v-if="noticeMessage" class="notice" role="status">{{ noticeMessage }}</p>
     <p v-if="errorMessage" class="notice error-notice" role="alert">
       <span>{{ errorMessage }}</span>
@@ -449,7 +459,7 @@ void load()
     <section class="panel" aria-labelledby="user-list-title">
       <div class="panel-heading">
         <h2 id="user-list-title">账号列表</h2>
-        <span class="source-state">共 {{ users.length }} 个本地账号</span>
+        <span class="source-state">共 {{ users.length }} 个账号</span>
       </div>
       <StatePanel
         v-if="users.length === 0"
@@ -461,6 +471,7 @@ void load()
           <thead>
             <tr>
               <th>用户名</th>
+              <th>来源</th>
               <th>显示名</th>
               <th>角色</th>
               <th>状态</th>
@@ -473,6 +484,9 @@ void load()
           <tbody>
             <tr v-for="item in users" :key="item.id">
               <td>{{ item.username }}</td>
+              <td>
+                {{ item.auth_provider === 'LDAP' ? '域账号' : '本地账号' }}
+              </td>
               <td>{{ item.name }}</td>
               <td>{{ roleLabels[item.role] }}</td>
               <td>
@@ -499,6 +513,7 @@ void load()
                     编辑
                   </button>
                   <button
+                    v-if="item.auth_provider !== 'LDAP'"
                     class="secondary-button compact-button"
                     type="button"
                     @click="openReset(item)"
@@ -506,7 +521,7 @@ void load()
                     重置密码
                   </button>
                   <button
-                    v-if="isLocked(item)"
+                    v-if="isLocked(item) && item.auth_provider !== 'LDAP'"
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="unlockingUserId !== null"

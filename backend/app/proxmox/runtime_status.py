@@ -492,7 +492,7 @@ def read_status(session: Session) -> dict[str, Any]:
                 .mappings()
                 .one_or_none()
             )
-        if row is None or row["head_count"] != 1 or row["head"] != "20261019_0026":
+        if row is None or row["head_count"] != 1 or row["head"] != "20261029_0027":
             raise unavailable()
         return project_status(typing_cast(Mapping[str, Any], row), row["server_time"])
     except AppError:

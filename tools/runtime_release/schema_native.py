@@ -29,7 +29,7 @@ from .core import (
     sha256,
 )
 from .config import parse_env
-from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, spec_schema_pair
+from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, spec_schema_pair
 
 SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
@@ -310,9 +310,11 @@ class NativeSchemaTransition:
             fail("SCHEMA_HEAD_UNAVAILABLE")
         if rows[0] == BACKEND_0024 and len(rows) == 1:
             return {"head": BACKEND_0024, "marker": None}
-        if rows[0] in {BACKEND_0025, BACKEND_0026} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
-            if rows[0] == BACKEND_0026:
+        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+            if rows[0] in {BACKEND_0026, BACKEND_0027}:
                 self._validate_onboarding_schema()
+            if rows[0] == BACKEND_0027:
+                self._validate_ldap_schema()
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
 
@@ -411,6 +413,110 @@ class NativeSchemaTransition:
         if valid != ["1", "1"]:
             fail("SCHEMA_ONBOARDING_FENCE_INVALID")
 
+    def _validate_ldap_schema(self):
+        expected = {
+            "ldap_identity_states": {
+                "user_id": ("binary(16)", "NO"),
+                "directory_id": ("varchar(36)", "NO"),
+                "object_guid": ("binary(16)", "NO"),
+                "login_name": ("varchar(320)", "NO"),
+                "failed_attempts": ("int", "NO"),
+                "locked_until": ("datetime(6)", "YES"),
+                "created_at": ("datetime(6)", "NO"),
+                "updated_at": ("datetime(6)", "NO"),
+            },
+            "ldap_source_limits": {
+                "source_hash": ("varchar(64)", "NO"),
+                "window_started_at": ("datetime(6)", "NO"),
+                "attempts": ("int", "NO"),
+            },
+            "auth_admin_guard": {"id": ("int", "NO")},
+            "auth_sessions": {
+                "ldap_verified_at": ("datetime(6)", "YES"),
+                "ldap_identity_key": ("varchar(73)", "YES"),
+            },
+        }
+        raw = (
+            self.sql(
+                "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME IN ('ldap_identity_states','ldap_source_limits','auth_admin_guard') "
+                "OR (TABLE_NAME='auth_sessions' AND COLUMN_NAME IN ('ldap_verified_at','ldap_identity_key'))) ORDER BY TABLE_NAME,ORDINAL_POSITION;"
+            )
+            .decode()
+            .splitlines()
+        )
+        actual = {t: {} for t in expected}
+        for line in raw:
+            parts = line.split("\t")
+            if len(parts) != 4 or parts[0] not in actual or parts[1] in actual[parts[0]]:
+                fail("SCHEMA_LDAP_LAYOUT_INVALID")
+            kind = re.sub(r"^int\(\d+\)$", "int", parts[2].lower())
+            actual[parts[0]][parts[1]] = (kind, parts[3])
+        if actual != expected:
+            fail("SCHEMA_LDAP_LAYOUT_INVALID")
+        indexes = (
+            self.sql(
+                "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) "
+                "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN "
+                "('ldap_identity_states','ldap_source_limits','auth_admin_guard') GROUP BY TABLE_NAME,INDEX_NAME,NON_UNIQUE;"
+            )
+            .decode()
+            .splitlines()
+        )
+        facts = {tuple(row.split("\t")) for row in indexes}
+        required = {
+            ("ldap_identity_states", "PRIMARY", "0", "user_id"),
+            (
+                "ldap_identity_states",
+                "uq_ldap_identity_subject",
+                "0",
+                "directory_id,object_guid",
+            ),
+            ("ldap_source_limits", "PRIMARY", "0", "source_hash"),
+            ("auth_admin_guard", "PRIMARY", "0", "id"),
+        }
+        if not required <= facts:
+            fail("SCHEMA_LDAP_LAYOUT_INVALID")
+        foreign = self.sql(
+            "SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS r JOIN information_schema.KEY_COLUMN_USAGE k "
+            "ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND r.TABLE_NAME=k.TABLE_NAME "
+            "WHERE r.CONSTRAINT_SCHEMA=DATABASE() AND r.TABLE_NAME='ldap_identity_states' AND k.COLUMN_NAME='user_id' "
+            "AND k.REFERENCED_TABLE_NAME='users' AND k.REFERENCED_COLUMN_NAME='id' AND r.DELETE_RULE IN ('RESTRICT','NO ACTION');"
+        ).strip()
+        if foreign != b"1":
+            fail("SCHEMA_LDAP_LAYOUT_INVALID")
+        defaults = (
+            self.sql(
+                "SELECT TABLE_NAME,COLUMN_NAME,COALESCE(COLUMN_DEFAULT,'<NULL>') FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME IN ('ldap_identity_states','ldap_source_limits','auth_admin_guard') "
+                "OR (TABLE_NAME='auth_sessions' AND COLUMN_NAME IN ('ldap_verified_at','ldap_identity_key')));"
+            )
+            .decode()
+            .splitlines()
+        )
+        expected_defaults = {
+            (table, column): (
+                "0"
+                if column == "failed_attempts"
+                else "current_timestamp(6)"
+                if column in {"created_at", "updated_at"}
+                else "<NULL>"
+            )
+            for table, fields in expected.items()
+            for column in fields
+        }
+        if {
+            tuple(row.split("\t")[:2]): row.split("\t")[-1].strip("'\"").lower()
+            for row in defaults
+        } != {key: value.lower() for key, value in expected_defaults.items()}:
+            fail("SCHEMA_LDAP_LAYOUT_INVALID")
+        options = self.sql(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN "
+            "('ldap_identity_states','ldap_source_limits','auth_admin_guard') AND ENGINE='InnoDB' AND TABLE_COLLATION LIKE 'utf8mb4%';"
+        ).strip()
+        if options != b"3" or self.sql("SELECT id FROM auth_admin_guard;").strip() != b"1":
+            fail("SCHEMA_LDAP_LAYOUT_INVALID")
+
     def assert_no_activity(self):
         queries = [
             "SELECT COUNT(*) FROM workspace_lease_slots",
@@ -424,6 +530,20 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
+        if getattr(self,'source_head',SOURCE_HEAD)==BACKEND_0026:
+            # Completed human RDP history must be retained, not cleared to
+            # satisfy an upgrade guard. Consumed claims are safe only with
+            # a terminal owning lease and the independent global session,
+            # launch, revoke and slot zero-activity checks above.
+            queries[4] = ("SELECT COUNT(*) FROM guacamole_launch_claims c WHERE c.state IS NULL "
+                "OR BINARY c.state NOT IN ('AUTHORIZED','COMMITTED','CONSUMED','CANCELLED') "
+                "OR (BINARY c.state='AUTHORIZED' AND (c.claim_expires_at IS NULL OR c.claim_expires_at>UTC_TIMESTAMP(6))) "
+                "OR (BINARY c.state IN ('COMMITTED','CONSUMED') AND NOT EXISTS "
+                "(SELECT 1 FROM workspace_leases l WHERE l.id=c.lease_id AND BINARY l.status IN ('RELEASED','EXPIRED','FORCE_RELEASED')))")
+            queries.extend([
+                "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
+                "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
+            ])
         # Schema-specific queue names/columns are fixed in this source, never supplied by a caller.
         raw = self.sql(";".join(queries) + ";").decode().splitlines()
         if raw != ["0"] * len(queries):
@@ -434,10 +554,15 @@ class NativeSchemaTransition:
         source_head = getattr(self, "source_head", SOURCE_HEAD)
         if source_head == BACKEND_0024:
             exclusions = " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='registration_source_marker')"
-        else:
+        elif source_head == BACKEND_0025:
             # The 025 marker is existing business provenance. Only the two
             # additive 026 tables are absent from the source data projection.
             exclusions = " AND TABLE_NAME NOT IN ('resource_onboarding_operations','guacamole_maintenance_fence')"
+        else:
+            # Preserve all existing 026 business/onboarding rows. Only the
+            # reviewed additive 027 fields/tables are absent on the source.
+            exclusions = (" AND TABLE_NAME NOT IN ('ldap_identity_states','ldap_source_limits','auth_admin_guard')"
+                          " AND NOT (TABLE_NAME='auth_sessions' AND COLUMN_NAME IN ('ldap_verified_at','ldap_identity_key'))")
         rows = (
             self.sql(
                 "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'alembic_version'" + exclusions + " ORDER BY TABLE_NAME,ORDINAL_POSITION;"
@@ -1302,6 +1427,11 @@ class NativeSchemaTransition:
             ).decode().splitlines()
             if initial != ["0", "1"]:
                 fail("SCHEMA_ONBOARDING_INITIAL_STATE_INVALID")
+        if self.target_head == BACKEND_0027:
+            initial=self.sql("SELECT COUNT(*) FROM ldap_identity_states;SELECT COUNT(*) FROM ldap_source_limits;"
+                "SELECT COUNT(*) FROM auth_admin_guard WHERE id=1;"
+                "SELECT COUNT(*) FROM auth_sessions WHERE ldap_verified_at IS NOT NULL OR ldap_identity_key IS NOT NULL;").decode().splitlines()
+            if initial != ['0','0','1','0']:fail('SCHEMA_LDAP_INITIAL_STATE_INVALID')
         atomic_write(self.directory / "migration-output.private", output, mode=0o600)
         receipt = {
             "container_id": row["Id"],

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, Response
 from pydantic import ConfigDict, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
@@ -24,10 +24,12 @@ from app.api.auth import (
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
+from app.auth.admin_guard import lock_admin_guard, require_admin_survival, require_locked_admin
 from app.auth.local import hash_password, normalize_username, validate_password, verify_password
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuthSession,
+    LdapIdentityState,
     LocalCredential,
     User,
     UserIdentity,
@@ -106,6 +108,7 @@ class UserResponse(ApiModel):
     password_change_required: bool
     failed_attempts: int
     locked_until: datetime | None
+    auth_provider: UserIdentityProvider = UserIdentityProvider.LOCAL
 
 
 class UserListResponse(ApiModel):
@@ -130,7 +133,7 @@ _DUMMY_PASSWORD_HASH = hash_password("Invalid-local-password-Only-For-Timing-1!"
 
 
 def _local_enabled(settings: Settings) -> None:
-    if not settings.local_password_enabled:
+    if not settings.local_password_enabled and not settings.ldap_enabled:
         raise AppError("AUTH_PROVIDER_DISABLED", "Authentication provider is disabled", 404)
 
 
@@ -141,7 +144,22 @@ def _password_policy(password: str, settings: Settings) -> None:
 def _safe_user_response(user: User) -> UserResponse:
     credential = user.local_credentials
     if credential is None:
-        raise AppError("LOCAL_CREDENTIAL_NOT_FOUND", "Local credential not found", 500)
+        from sqlalchemy.orm import object_session
+
+        state = object_session(user).get(LdapIdentityState, user.id)
+        if state is None:
+            raise AppError("USER_NOT_FOUND", "User not found", 404)
+        return UserResponse(
+            id=user.id,
+            username=state.login_name,
+            name=user.name,
+            role=user.role,
+            status=user.status,
+            password_change_required=False,
+            failed_attempts=state.failed_attempts,
+            locked_until=state.locked_until,
+            auth_provider=UserIdentityProvider.LDAP,
+        )
     return UserResponse(
         id=user.id,
         username=credential.username,
@@ -167,31 +185,6 @@ def _generic_login_failure(session: Session, request: Request, *, reason: str) -
     raise AppError("AUTHENTICATION_FAILED", "Authentication failed", 401)
 
 
-def _ensure_active_admin_remains(
-    session: Session,
-    *,
-    target: User,
-    updates: dict[str, object],
-) -> None:
-    if target.role != UserRole.ADMIN:
-        return
-    becomes_disabled = updates.get("status") == UserStatus.DISABLED
-    becomes_operator = updates.get("role") == UserRole.OPERATOR
-    if not (becomes_disabled or becomes_operator):
-        return
-    active_admins = session.scalar(
-        select(func.count(User.id)).where(
-            User.role == UserRole.ADMIN, User.status == UserStatus.ACTIVE
-        )
-    )
-    if active_admins is not None and active_admins <= 1:
-        raise AppError(
-            "LAST_ADMIN_PROTECTED",
-            "At least one active administrator is required",
-            status_code=409,
-        )
-
-
 @router.post("/auth/local/login", response_model=LocalLoginResponse, summary="Local account login")
 def local_login(
     payload: LocalLoginRequest,
@@ -202,8 +195,30 @@ def local_login(
 ) -> LocalLoginResponse:
     _local_enabled(settings)
     username = normalize_username(payload.username)
-    credential = session.scalar(
-        select(LocalCredential).where(LocalCredential.username == username).with_for_update()
+    subject_id = session.scalar(
+        select(LocalCredential.user_id).where(LocalCredential.username == username)
+    )
+    # The management guard locks users before credentials. Use the same order
+    # here so reset/disable cannot deadlock a simultaneous local login.
+    user = (
+        session.scalar(
+            select(User)
+            .where(User.id == subject_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if subject_id
+        else None
+    )
+    credential = (
+        session.scalar(
+            select(LocalCredential)
+            .where(LocalCredential.username == username)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if subject_id
+        else None
     )
     now = _now()
     if credential is None:
@@ -223,7 +238,6 @@ def local_login(
         session.flush()
         _generic_login_failure(session, request, reason="invalid_credentials")
 
-    user = session.get(User, credential.user_id)
     if user is None or user.status != UserStatus.ACTIVE:
         _generic_login_failure(session, request, reason="user_disabled")
     assert user is not None
@@ -298,7 +312,11 @@ def list_users(session: DBSession, request: Request) -> UserListResponse:
     _require_admin(session, request)
     users = session.scalars(select(User).order_by(User.name, User.id)).all()
     return UserListResponse(
-        items=[_safe_user_response(user) for user in users if user.local_credentials]
+        items=[
+            _safe_user_response(user)
+            for user in users
+            if user.local_credentials or session.get(LdapIdentityState, user.id)
+        ]
     )
 
 
@@ -318,6 +336,8 @@ def create_user(
 ) -> UserResponse:
     admin = _require_admin(session, request)
     _local_enabled(settings)
+    lock_admin_guard(session)
+    require_locked_admin(session, admin.id)
     username = normalize_username(payload.username)
     if username == "admin" and session.scalar(
         select(LocalCredential.user_id).where(LocalCredential.username == username)
@@ -361,13 +381,26 @@ def update_user(
     session: DBSession,
 ) -> UserResponse:
     admin = _require_admin(session, request)
-    user = session.get(User, user_id)
-    if user is None or user.local_credentials is None:
+    lock_admin_guard(session)
+    require_locked_admin(session, admin.id)
+    user = session.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if user is None or (
+        user.local_credentials is None and session.get(LdapIdentityState, user_id) is None
+    ):
         raise AppError("USER_NOT_FOUND", "User not found", 404)
     updates = payload.model_dump(exclude_unset=True)
-    _ensure_active_admin_remains(session, target=user, updates=updates)
+    require_admin_survival(session, user, updates)
     for key, value in updates.items():
         setattr(user, key, value)
+    if updates.get("status") == UserStatus.DISABLED and session.get(LdapIdentityState, user.id):
+        from app.auth.domain_sessions import revoke_subject
+
+        revoke_subject(session, user.id)
     _audit(
         session,
         request,
@@ -375,7 +408,7 @@ def update_user(
         result="SUCCESS",
         actor_user_id=admin.id,
         object_id=user.id,
-        provider="local",
+        provider="ldap" if user.local_credentials is None else "local",
         reason=",".join(sorted(updates)),
     )
     session.commit()
@@ -395,10 +428,23 @@ def reset_password(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> UserResponse:
     admin = _require_admin(session, request)
-    _password_policy(payload.new_password, settings)
-    user = session.get(User, user_id)
+    lock_admin_guard(session)
+    require_locked_admin(session, admin.id)
+    user = session.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        user is not None
+        and user.local_credentials is None
+        and session.get(LdapIdentityState, user_id)
+    ):
+        raise AppError("LOCAL_AUTH_ONLY", "This operation is only for local accounts", 409)
     if user is None or user.local_credentials is None:
         raise AppError("USER_NOT_FOUND", "User not found", 404)
+    _password_policy(payload.new_password, settings)
     credential = user.local_credentials
     credential.password_hash = hash_password(payload.new_password)
     credential.password_must_change = True
@@ -426,7 +472,20 @@ def unlock_user(
     user_id: Annotated[UUID, Path()], request: Request, session: DBSession
 ) -> UserResponse:
     admin = _require_admin(session, request)
-    user = session.get(User, user_id)
+    lock_admin_guard(session)
+    require_locked_admin(session, admin.id)
+    user = session.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        user is not None
+        and user.local_credentials is None
+        and session.get(LdapIdentityState, user_id)
+    ):
+        raise AppError("LOCAL_AUTH_ONLY", "This operation is only for local accounts", 409)
     if user is None or user.local_credentials is None:
         raise AppError("USER_NOT_FOUND", "User not found", 404)
     user.local_credentials.failed_attempts = 0

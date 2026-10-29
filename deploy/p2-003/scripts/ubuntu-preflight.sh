@@ -164,6 +164,27 @@ secret_paths=(
 )
 cert_paths=(API_TLS_CERT_FILE API_TLS_CA_FILE GATEWAY_TLS_CERT_FILE GATEWAY_TLS_CA_FILE PROXMOX_CA_CERT_HOST_PATH)
 
+ldap_enabled="$(env_value APP_LDAP_ENABLED)"
+case "$ldap_enabled" in
+  ''|false) ;;
+  true)
+    python3 - "$ROOT_DIR" <<'LDAP_CONFIG_PY' || fail "LDAP_CONFIGURATION_INVALID"
+import sys
+from pathlib import Path
+root=Path(sys.argv[1])
+sys.path.insert(0,str(root/'scripts'))
+try:
+    from runtime_release.config import parse_env, validate_ldap_configuration
+    values=parse_env((root/'.env').read_text(encoding='utf-8'),schema=None,allow_unknown=True)
+    validate_ldap_configuration(values,check_files=True)
+except Exception:
+    print('LDAP_CONFIGURATION_INVALID',file=sys.stderr)
+    raise SystemExit(1)
+LDAP_CONFIG_PY
+    ;;
+  *) fail "LDAP_CONFIGURATION_INVALID" ;;
+esac
+
 # The API provider builds read-only status paths beneath this canonical JSON
 # root.  Reject a host-only URL before Compose starts so a typo cannot silently
 # downgrade the configured Proxmox integration to a provider-unavailable state.

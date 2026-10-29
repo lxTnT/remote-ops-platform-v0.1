@@ -1,0 +1,3 @@
+# Preserve the reviewed lock's exact bytes in Git archives on both build hosts.
+ldap-dependencies.lock -text -whitespace
+ldap-wheelhouse/*.LICENSE -text -whitespace

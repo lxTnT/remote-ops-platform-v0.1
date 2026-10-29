@@ -190,10 +190,24 @@ CONSUMER_ONLY_KEYS: tuple[str, ...] = (
     "REMOTE_OPS_TRANSFER_GID",
 )
 
+LDAP_DEFAULTS = {
+    'APP_LDAP_ENABLED': 'false', 'APP_LDAP_HOST': '', 'APP_LDAP_PORT': '389',
+    'APP_LDAP_UPN_SUFFIX': '', 'APP_LDAP_BASE_DN': '', 'APP_LDAP_DIRECTORY_ID': '',
+    'APP_LDAP_QUERY_USERNAME': '', 'APP_LDAP_QUERY_PASSWORD_FILE': '', 'APP_LDAP_CA_FILE': '',
+    'APP_LDAP_CONNECT_TIMEOUT_SECONDS': '5', 'APP_LDAP_RECEIVE_TIMEOUT_SECONDS': '5',
+    'APP_LDAP_REQUEST_TIMEOUT_SECONDS': '20', 'APP_LDAP_RECHECK_SECONDS': '300',
+    'APP_LDAP_LOGIN_MAX_ATTEMPTS': '5', 'APP_LDAP_LOGIN_LOCK_SECONDS': '900',
+    'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256': '', 'APP_LDAP_CA_SOURCE_SHA256': '',
+}
+LDAP_SECRET_TARGETS = {'ldap_query_password': ('APP_LDAP_QUERY_PASSWORD_FILE', '/run/secrets/ldap_query_password'),
+                       'ldap_ca': ('APP_LDAP_CA_FILE', '/run/secrets/ldap_ca')}
+LDAP_SOURCE_HASHES = {'ldap_query_password':'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256', 'ldap_ca':'APP_LDAP_CA_SOURCE_SHA256'}
+TEMPLATE_KEYS = (*TEMPLATE_KEYS, *LDAP_DEFAULTS)
+
 AUTHORITATIVE_KEY_NAMES: tuple[str, ...] = tuple(
     sorted(
         {
-            *TEMPLATE_KEYS,
+            *(key for key in TEMPLATE_KEYS if key not in LDAP_DEFAULTS),
             "APP_MYSQL_VOLUME_NAME",
             "GATEWAY_MYSQL_VOLUME_NAME",
             "GUAC_MYSQL_VOLUME_NAME",
@@ -258,6 +272,7 @@ FLOAT_KEYS = frozenset(
 )
 BOOL_KEYS = frozenset(
     {
+        'APP_LDAP_ENABLED',
         "APP_RESOURCE_ONBOARDING_ENABLED",
         "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
@@ -395,6 +410,8 @@ class ConfigSchema:
     def example_values(self) -> dict[str, str]:
         result: dict[str, str] = {}
         for name, spec in self.fields.items():
+            if name in LDAP_DEFAULTS:
+                continue  # Historical disabled revisions have no directory fields.
             if name in {'APP_RESOURCE_ONBOARDING_ENABLED','APP_RESOURCE_ONBOARDING_SOCKET_PATH',
                         'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED',
                         'RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY','RESOURCE_ONBOARDING_SOCKET_GID',
@@ -850,6 +867,7 @@ ROLE_ENVIRONMENT_KEYS = {
 SERVICE_PREFLIGHT_ROLES = frozenset(
     {'api', 'gateway', 'gateway-worker', 'proxmox-refresh-worker', 'revoke-worker', 'sync-worker'}
 )
+ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | (frozenset(LDAP_DEFAULTS)-set(LDAP_SOURCE_HASHES.values()))
 for _service_role in SERVICE_PREFLIGHT_ROLES:
     ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
@@ -1053,6 +1071,8 @@ class SecretBinding:
 
 
 SECRET_BINDINGS: tuple[SecretBinding, ...] = (
+    SecretBinding('ldap_query_password', 'APP_LDAP_QUERY_PASSWORD_FILE', frozenset({'api'}), '/run/secrets/ldap_query_password'),
+    SecretBinding('ldap_ca', 'APP_LDAP_CA_FILE', frozenset({'api'}), '/run/secrets/ldap_ca'),
     SecretBinding(
         "app_db_password",
         "APP_DB_PASSWORD_FILE",
@@ -1394,7 +1414,8 @@ class RoleSnapshot:
                 sorted(
                     name
                     for name, binding in _SECRET_BY_NAME.items()
-                    if role in binding.allowed_roles
+                    if role in binding.allowed_roles and (name not in LDAP_SECRET_TARGETS
+                        or any(ref.compose_name == name for ref in secret_refs))
                 )
             )
         if not isinstance(raw_allowed, (list, tuple)) or any(
@@ -1590,7 +1611,8 @@ def synthetic_role_snapshots_from_compose(
             image=image,
             secret_refs=secret_refs,
             allowed_secrets=tuple(
-                sorted(name for name, binding in _SECRET_BY_NAME.items() if role in binding.allowed_roles)
+                sorted(name for name, binding in _SECRET_BY_NAME.items() if role in binding.allowed_roles
+                       and (name not in LDAP_SECRET_TARGETS or any(ref.compose_name == name for ref in secret_refs)))
             ),
             bind_refs=bind_refs,
             command=command,
@@ -2164,6 +2186,7 @@ def render_role_expectations(
                     for role,snapshot in expectations.items()}
     expectations = _onboarding_roles(expectations, base, target)
     expectations = _certificate_policy_roles(expectations, target)
+    expectations = _ldap_roles(expectations, target)
     return expectations
 
 
@@ -2579,6 +2602,7 @@ def import_actual(
         else values_or_text
     )
     normalized_all = schema.normalize(values)
+    normalized_all = bind_ldap_source_fingerprints(normalized_all)
     if require_complete:
         missing = sorted(set(schema.authoritative_key_names) - set(normalized_all))
         if missing:
@@ -3034,7 +3058,13 @@ def create_plan(
     plan_id: str | None = None,
     schema: ConfigSchema = DEFAULT_SCHEMA,
 ) -> ConfigPlan:
-    fields = tuple(sorted(set(allowed_fields)))
+    fields_set = set(allowed_fields)
+    for name,(source_key,_target) in LDAP_SECRET_TARGETS.items():
+        if LDAP_SOURCE_HASHES[name] in fields_set and source_key not in fields_set:
+            raise _error('CONFIG_PLAN_FIELD_UNAUTHORIZED')
+        if source_key in fields_set:
+            fields_set.add(LDAP_SOURCE_HASHES[name])
+    fields = tuple(sorted(fields_set))
     if any(schema.field(name) is None and name != PVE_HOST_MAPPING_FIELD for name in fields):
         raise _error("CONFIG_UNKNOWN_KEY")
     if base.environment != target.environment or base.source != target.source:
@@ -3044,6 +3074,9 @@ def create_plan(
         binding = _onboarding_socket(values)
         for role,snapshot in roles.items():
             value=snapshot.to_mapping()
+            value['environment'] = {k:v for k,v in value['environment'].items() if k not in LDAP_DEFAULTS}
+            value['secret_refs'] = [r for r in value['secret_refs'] if r['compose_name'] not in LDAP_SECRET_TARGETS]
+            value['allowed_secrets'] = [r for r in value['allowed_secrets'] if r not in LDAP_SECRET_TARGETS]
             value['environment']={k:v for k,v in value['environment'].items()
                 if not (
                     (role in {'api','p2-003e-readiness','p2-003e-readiness-gate'}
@@ -3090,6 +3123,7 @@ def create_plan(
         for key in set(left) | set(right)
         if str(left.get(key)) != str(right.get(key))
     }
+    validate_ldap_configuration(target.values)
     browser_template = browser_mode_template_transition(
         base.values, target.values, source=base.source, approved_fields=fields)
     if browser_template is not None:
@@ -3566,6 +3600,223 @@ def _validate_onboarding_render(rendered, values):
             raise _error("CONFIG_ONBOARDING_INVALID")
 
 
+def validate_ldap_configuration(values, *, check_files=False):
+    """Optional, default-OFF extension; no directory/network calls."""
+    enabled = values.get("APP_LDAP_ENABLED", "false")
+    if type(enabled) is not bool and enabled not in ("true", "false"):
+        raise _error("CONFIG_LDAP_INVALID")
+    if str(enabled).lower() != "true":
+        return
+    selected = {
+        **LDAP_DEFAULTS,
+        **{k: str(v) for k, v in values.items() if k in LDAP_DEFAULTS},
+    }
+    dns = r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
+    try:
+        if not re.fullmatch(dns, selected["APP_LDAP_HOST"]) or not re.fullmatch(
+            dns, selected["APP_LDAP_UPN_SUFFIX"]
+        ):
+            raise ValueError()
+        if (
+            str(uuid.UUID(selected["APP_LDAP_DIRECTORY_ID"]))
+            != selected["APP_LDAP_DIRECTORY_ID"]
+        ):
+            raise ValueError()
+        for key in ("APP_LDAP_BASE_DN", "APP_LDAP_QUERY_USERNAME"):
+            if not selected[key].strip() or any(c in selected[key] for c in "\x00\r\n"):
+                raise ValueError()
+        for key, lower, upper in [
+            ("APP_LDAP_PORT", 1, 65535),
+            ("APP_LDAP_CONNECT_TIMEOUT_SECONDS", 1, 30),
+            ("APP_LDAP_RECEIVE_TIMEOUT_SECONDS", 1, 30),
+            ("APP_LDAP_REQUEST_TIMEOUT_SECONDS", 1, 20),
+            ("APP_LDAP_RECHECK_SECONDS", 30, 900),
+            ("APP_LDAP_LOGIN_MAX_ATTEMPTS", 1, 20),
+            ("APP_LDAP_LOGIN_LOCK_SECONDS", 60, 3600),
+        ]:
+            if not lower <= int(selected[key]) <= upper:
+                raise ValueError()
+        if values.get("APP_LOCAL_PASSWORD_ENABLED", "true") != "true":
+            raise ValueError()
+        for name, (key, target) in LDAP_SECRET_TARGETS.items():
+            if not re.fullmatch("[0-9a-f]{64}", selected[LDAP_SOURCE_HASHES[name]]):
+                raise ValueError()
+            path = Path(selected[key])
+            if not path.is_absolute() or any(c in selected[key] for c in "\x00\r\n"):
+                raise ValueError()
+            if check_files:
+                raw = read_runtime_secret(
+                    path, logical_name=name, role="api", target=target
+                )
+                if sha256(raw) != selected[LDAP_SOURCE_HASHES[name]]:
+                    raise ValueError()
+                if name == "ldap_ca":
+                    validate_runtime_ca_bundle(raw)
+                elif not raw or len(raw) > 4096:
+                    raise ValueError()
+                else:
+                    raw.decode(
+                        "utf-8"
+                    )  # No trimming, substitution, or newline insertion.
+    except (OSError, ValueError, UnicodeError, ReleaseError):
+        raise _error("CONFIG_LDAP_INVALID") from None
+
+
+def _ldap_environment(values):
+    if str(values.get("APP_LDAP_ENABLED", "false")).lower() != "true":
+        return {"APP_LDAP_ENABLED": "false"} if "APP_LDAP_ENABLED" in values else {}
+    result = {
+        **LDAP_DEFAULTS,
+        **{k: str(v) for k, v in values.items() if k in LDAP_DEFAULTS},
+    }
+    for key in LDAP_SOURCE_HASHES.values():
+        result.pop(
+            key, None
+        )  # Private host-side provenance, never a container environment value.
+    for _name, (key, target) in LDAP_SECRET_TARGETS.items():
+        result[key] = target
+    result["APP_LDAP_ENABLED"] = "true"
+    return result
+
+
+def bind_ldap_source_fingerprints(values):
+    """Bind only a newly imported private snapshot; never mutate stored revisions."""
+    result = dict(values)
+    if str(values.get("APP_LDAP_ENABLED", "false")).lower() != "true":
+        return result
+    try:
+        for name, (key, target) in LDAP_SECRET_TARGETS.items():
+            raw = read_runtime_secret(
+                Path(values[key]), logical_name=name, role="api", target=target
+            )
+            fingerprint = sha256(raw)
+            field = LDAP_SOURCE_HASHES[name]
+            if values.get(field) not in (None, "", fingerprint):
+                raise ValueError()
+            result[field] = fingerprint
+    except (OSError, ValueError, KeyError, ReleaseError):
+        raise _error("CONFIG_LDAP_INVALID") from None
+    return result
+
+
+def _ldap_roles(roles, values):
+    result = dict(roles)
+    enabled = str(values.get("APP_LDAP_ENABLED", "false")).lower() == "true"
+    for role, snapshot in roles.items():
+        if role != "api":
+            if any(k.startswith("APP_LDAP_") for k in snapshot.environment) or any(
+                r.compose_name in LDAP_SECRET_TARGETS for r in snapshot.secret_refs
+            ):
+                raise _error("SECRET_ROLE_VIOLATION")
+            continue
+        environment = {
+            k: v for k, v in snapshot.environment.items() if k not in LDAP_DEFAULTS
+        }
+        environment.update(_ldap_environment(values))
+        refs = tuple(
+            r for r in snapshot.secret_refs if r.compose_name not in LDAP_SECRET_TARGETS
+        )
+        allowed = tuple(
+            r for r in snapshot.allowed_secrets if r not in LDAP_SECRET_TARGETS
+        )
+        if enabled:
+            refs += tuple(
+                SecretReference.from_value("api", name) for name in LDAP_SECRET_TARGETS
+            )
+            allowed += tuple(LDAP_SECRET_TARGETS)
+        result[role] = replace(
+            snapshot, environment=environment, secret_refs=refs, allowed_secrets=allowed
+        )
+    return result
+
+
+def _ldap_compose(text, values):
+    enabled = str(values.get("APP_LDAP_ENABLED", "false")).lower() == "true"
+    result = []
+    in_services = False
+    role = None
+    added = set()
+    for line in text.splitlines(keepends=True):
+        if line and not line[0].isspace() and not line.startswith("#"):
+            in_services = line.strip() == "services:"
+            role = None
+        match = re.fullmatch(r"  ([a-z0-9-]+):\s*\n?", line) if in_services else None
+        if match:
+            role = match[1]
+        ldap_env = re.match(r"      (APP_LDAP_[A-Z0-9_]+):", line)
+        if ldap_env:
+            if role != "api" or ldap_env[1] not in LDAP_DEFAULTS:
+                raise _error("CONFIG_LDAP_INVALID")
+            continue
+        if re.match(r"  ldap_(?:ca|query_password):", line):
+            continue
+        if role == "api" and re.fullmatch(
+            r"      - ldap_(?:ca|query_password)\s*\n?", line
+        ):
+            continue
+        result.append(line)
+        if role == "api" and line.strip() == "environment:":
+            if "env" in added:
+                raise _error("CONFIG_LDAP_INVALID")
+            for key, value in _ldap_environment(values).items():
+                expression = (
+                    json.dumps(value)
+                    if key in {x[0] for x in LDAP_SECRET_TARGETS.values()}
+                    else "${" + key + ":-" + LDAP_DEFAULTS[key] + "}"
+                )
+                result.append("      " + key + ": " + expression + "\n")
+            added.add("env")
+        if role == "api" and line.strip() == "secrets:" and enabled:
+            result.extend("      - " + name + "\n" for name in LDAP_SECRET_TARGETS)
+            added.add("refs")
+        if not in_services and line.strip() == "secrets:" and enabled:
+            for name, (key, _target) in LDAP_SECRET_TARGETS.items():
+                result.append(
+                    "  " + name + ': {file: "${' + key + ":?set " + key + '}"}\n'
+                )
+            added.add("defs")
+    if re.search(r"^  api:\s*$", text, re.MULTILINE) and added != (
+        {"env", "refs", "defs"} if enabled else {"env"}
+    ):
+        raise _error("CONFIG_LDAP_INVALID")
+    return "".join(result)
+
+
+def _validate_ldap_render(rendered, values):
+    enabled = str(values.get("APP_LDAP_ENABLED", "false")).lower() == "true"
+    for role, service in rendered.get("services", {}).items():
+        actual = {
+            k: str(v)
+            for k, v in service.get("environment", {}).items()
+            if k.startswith("APP_LDAP_")
+        }
+        refs = {
+            name: target
+            for name, target in _iter_secret_specs(service.get("secrets", []))
+            if name in LDAP_SECRET_TARGETS
+        }
+        if role != "api":
+            if actual or refs:
+                raise _error("SECRET_ROLE_VIOLATION")
+            continue
+        if actual != _ldap_environment(values) or set(refs) != (
+            set(LDAP_SECRET_TARGETS) if enabled else set()
+        ):
+            raise _error("CONFIG_LDAP_INVALID")
+        for name, target in refs.items():
+            actual_target = target or name
+            if not actual_target.startswith("/"):
+                actual_target = "/run/secrets/" + actual_target
+            key, wanted = LDAP_SECRET_TARGETS[name]
+            if (
+                actual_target != wanted
+                or rendered["secrets"][name]["file"] != values[key]
+            ):
+                raise _error("CONFIG_LDAP_INVALID")
+    if not enabled and set(rendered.get("secrets", {})) & set(LDAP_SECRET_TARGETS):
+        raise _error("CONFIG_LDAP_INVALID")
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -3580,6 +3831,7 @@ def build_compose_render(
     role_expectations: Mapping[str, RoleSnapshot] | None = None,
 ) -> RenderedConfiguration:
     mapping_values = values.values if isinstance(values,(ConfigRevision,ConfigDraft)) else values
+    validate_ldap_configuration(mapping_values, check_files=True)
     mapping = normalize_pve_host_mapping(getattr(values,"pve_host_mapping",None),mapping_values)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
@@ -3591,6 +3843,7 @@ def build_compose_render(
     compose_text = project_compose(compose_text, mapping_values)
     compose_text = _onboarding_compose(compose_text, mapping_values)
     compose_text = _certificate_policy_compose(compose_text, mapping_values)
+    compose_text = _ldap_compose(compose_text, mapping_values)
     policy_rendered = _COMPANY_CERTIFICATE_POLICY_KEY in mapping_values and re.search(
         r"^  api:\s*$", compose_text, re.MULTILINE
     ) is not None
@@ -3615,12 +3868,14 @@ def build_compose_render(
     validate_pve_host_projection(rendered,mapping)
     validate_render(rendered, mapping_values)
     _validate_onboarding_render(rendered, mapping_values)
+    _validate_ldap_render(rendered, mapping_values)
     if policy_rendered:
         _validate_certificate_policy_render(rendered, mapping_values)
     render_role_values = {role: replace(snapshot,environment=role_environment(role,snapshot.environment,mapping_values))
                          for role,snapshot in (render_role_values or {}).items()}
     if policy_rendered:
         render_role_values = _certificate_policy_roles(render_role_values, mapping_values, force=True)
+    render_role_values = _ldap_roles(render_role_values, mapping_values)
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,

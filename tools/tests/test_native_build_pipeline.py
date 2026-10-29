@@ -525,14 +525,16 @@ class NativeExportPipelineTests(unittest.TestCase):
             )
             resumed = NativeCandidateBuilder(resumed_request, docker=docker)
             with patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}), patch.object(pipeline.MavenBuilder, "build", side_effect=AssertionError("resume rebuilt JAR")), patch.object(pipeline.RebasedImageBuilder, "build_component", side_effect=AssertionError("resume rebuilt image")), patch.object(pipeline.FrontendImageBuilder, "build", side_effect=AssertionError("resume rebuilt frontend")):
-                resumed_result = resumed.execute()
+                with patch.object(pipeline, "resolve_frontend_toolchain", return_value={"node": None, "npm": None}):
+                    resumed_result = resumed.execute()
             self.assertEqual(resumed_result["status"], "COMPLETE")
             archive = next(request.output_directory.glob("remote-ops_api_*.tar"))
             archive.write_bytes(b"tampered")
             changed = NativeCandidateBuilder(resumed_request, docker=docker)
             with patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}):
                 with self.assertRaises(NativeBuildError) as raised:
-                    changed.execute()
+                    with patch.object(pipeline, "resolve_frontend_toolchain", return_value={"node": None, "npm": None}):
+                        changed.execute()
             self.assertEqual(raised.exception.code, "RESUME_OUTPUT_CHANGED")
 
 

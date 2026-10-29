@@ -107,6 +107,11 @@ def values() -> dict[str, str]:
 def actual_values() -> dict[str, str]:
     template = Path(__file__).parents[2] / "deploy" / "p2-003" / ".env.example"
     result = parse_env(template, schema=DEFAULT_SCHEMA)
+    # This fixture is the historical 113-field actual snapshot. Optional
+    # Keep this historical113-field fixture frozen. Optional newer features
+    # are supplied explicitly by their dedicated tests, never backfilled.
+    result = {key:value for key,value in result.items() if not key.startswith('APP_LDAP_')
+              and key not in {'APP_RESOURCE_ONBOARDING_ENABLED','APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED'}}
     result.update(
         {
             "APP_MYSQL_VOLUME_NAME": "synthetic-app-volume",

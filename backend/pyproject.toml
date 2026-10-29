@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "FastAPI foundation for the hospital remote operations platform"
 requires-python = ">=3.10"
 dependencies = [
+  "ldap3==2.9.1",
+  "pyasn1==0.6.5",
   "alembic==1.18.5",
   "argon2-cffi==25.1.0",
   "fastapi==0.141.1",

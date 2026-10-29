@@ -74,6 +74,9 @@ def _zip_info(path: str, mode: int = 0o644) -> zipfile.ZipInfo:
 
 
 def build_wheel(project_root: Path, output_directory: Path) -> Path:
+    if (project_root / 'app/auth/directory.py').is_file():
+        from native_build.ldap_dependencies import validate_ldap_inputs
+        validate_ldap_inputs(project_root)
     config = tomllib.loads(
         (project_root / "pyproject.toml").read_text(encoding="utf-8")
     )

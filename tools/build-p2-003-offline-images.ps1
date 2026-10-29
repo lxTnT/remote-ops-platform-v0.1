@@ -567,6 +567,13 @@ function Resolve-Baseline([string]$Image, [string]$TargetImage) {
 function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]$Entrypoint, [string]$Destination, [string]$RuntimeEnv = '') {
     $componentRoot = Join-Path $ContextRoot $Component
     $files = [ordered]@{}
+    $ldapLock = Join-Path $componentRoot 'ldap-dependencies.lock'
+    if (Test-Path -LiteralPath $ldapLock -PathType Leaf) {
+        $files['ldap-dependencies.lock'] = (Get-FileHash -Algorithm SHA256 -LiteralPath $ldapLock).Hash.ToLowerInvariant()
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $componentRoot 'ldap-wheelhouse') -File | Sort-Object Name) {
+            $files['ldap-wheelhouse/' + $file.Name] = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+        }
+    }
     foreach ($relative in @('pyproject.toml', 'alembic.ini')) {
         $path = Join-Path $componentRoot $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "controlled source file is missing: $Component/$relative" }
@@ -787,6 +794,9 @@ chmod 0555 '$EntrypointTarget'
 $runtimeEnvInstall
 cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py
 cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/$SourceManifest
+if test -f '$workspace/app/auth/directory.py'; then
+  python -m pip install --force-reinstall --no-deps --no-index --require-hashes --find-links '$workspace/ldap-wheelhouse' -r '$workspace/ldap-dependencies.lock'
+fi
 python -m pip install --force-reinstall --no-deps --no-index '$containerWheel'
 python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution' --fe01221-preflight '$installedPreflight'$runtimeEnvVerify
 rm -rf /tmp/remote-ops-rebase

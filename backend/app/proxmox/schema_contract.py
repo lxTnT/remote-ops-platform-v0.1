@@ -6,7 +6,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261019_0026"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -350,7 +350,7 @@ def require_backend_control_schema(
         or not _null_default(marker.get("default"))
     ):
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261019_0026":
+    if revision == "20261029_0027":
         columns = reflected["proxmox_refresh_control"]
         if not columns.keys() >= _RUNTIME_COLUMNS:
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -364,3 +364,5 @@ def require_backend_control_schema(
             ):
                 raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection)
+    from app.auth_schema import require_ldap_schema
+    require_ldap_schema(inspector, connection)

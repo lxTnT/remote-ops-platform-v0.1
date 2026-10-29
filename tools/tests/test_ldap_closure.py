@@ -1,0 +1,197 @@
+"""Fixed dependency, schema-consumer and public configuration closure."""
+# ruff: noqa: E402 -- standalone tool tests resolve the repository package first.
+
+import ast
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+import pytest
+
+sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
+from native_build.ldap_dependencies import validate_ldap_inputs
+from runtime_release.config import (
+    LDAP_DEFAULTS,
+    LDAP_SOURCE_HASHES,
+    SubprocessComposeRenderer,
+    parse_env,
+)
+from runtime_release.schema_native import NativeSchemaTransition
+from runtime_release.schema_versions import BACKEND_0026
+from test_ldap_configuration import selected
+import test_runtime_release_public_chain as public_chain
+
+ROOT = Path(__file__).parents[2]
+
+
+@pytest.mark.parametrize("mutation", ["none", "lock", "wheel", "license", "extra"])
+def test_finite_offline_inputs_are_verified_before_build(tmp_path, mutation):
+    backend = tmp_path / "backend"
+    (backend / "app/auth").mkdir(parents=True)
+    (backend / "app/auth/directory.py").write_text("# synthetic feature marker")
+    shutil.copy2(ROOT / "backend/pyproject.toml", backend / "pyproject.toml")
+    shutil.copy2(
+        ROOT / "backend/ldap-dependencies.lock", backend / "ldap-dependencies.lock"
+    )
+    shutil.copytree(ROOT / "backend/ldap-wheelhouse", backend / "ldap-wheelhouse")
+    if mutation == "lock":
+        (backend / "ldap-dependencies.lock").write_text("ldap3==2.9.1\n")
+    if mutation == "wheel":
+        wheel = next((backend / "ldap-wheelhouse").glob("ldap3*.whl"))
+        wheel.write_bytes(wheel.read_bytes() + b"changed")
+    if mutation == "license":
+        (backend / "ldap-wheelhouse/ldap3.LICENSE").write_text("changed")
+    if mutation == "extra":
+        (backend / "ldap-wheelhouse/extra.whl").write_bytes(b"extra")
+    if mutation == "none":
+        assert validate_ldap_inputs(backend)
+    else:
+        with pytest.raises(ValueError):
+            validate_ldap_inputs(backend)
+
+
+def test_host_and_backend_use_identical_ldap_schema_contract():
+    source = (ROOT / "backend/app/auth_schema.py").read_text(encoding="utf-8")
+    expected = next(x for x in ast.parse(source).body if isinstance(x, ast.FunctionDef))
+    host = (ROOT / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh").read_text(
+        encoding="utf-8"
+    )
+    blocks = host.split("def require_ldap_schema(inspector, connection):")[1:]
+    assert len(blocks) == 2
+    for block in blocks:
+        raw = (
+            "def require_ldap_schema(inspector, connection):"
+            + block.split("def require_onboarding_schema", 1)[0]
+        )
+        assert ast.dump(ast.parse(raw).body[0], include_attributes=False) == ast.dump(
+            expected, include_attributes=False
+        )
+
+
+def test_026_upgrade_digest_preserves_onboarding_and_historical_terminal_claims(
+    tmp_path,
+):
+    probe = object.__new__(NativeSchemaTransition)
+    probe.source_head = BACKEND_0026
+    probe.directory = tmp_path
+    queries = []
+
+    def sql(query):
+        queries.append(query)
+        if "information_schema.COLUMNS" in query:
+            return b"resource_onboarding_operations\tid\nauth_sessions\tid\n"
+        return b"0\n" * len([q for q in query.split(";") if q.strip()])
+
+    probe.sql = sql
+    probe.mysql_argv = lambda query: [query]
+
+    def run(args, timeout=120, stdout=None):
+        stdout.write(b"synthetic preserved history\n")
+        return b""
+
+    probe.run = run
+    assert "resource_onboarding_operations" in probe.data_digest()
+    assert (
+        "ldap_identity_states" in queries[0]
+        and "resource_onboarding_operations" not in queries[0]
+    )
+    probe.assert_no_activity()
+    assert (
+        "l.id=c.lease_id" in queries[-1]
+        and "'RELEASED','EXPIRED','FORCE_RELEASED'" in queries[-1]
+    )
+    assert (
+        "active_reservation=1" in queries[-1]
+        and "guacamole_maintenance_fence" in queries[-1]
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.skipif(
+    os.name != "posix" or not os.getenv("REMOTEOPS_TEST_COMPOSE"),
+    reason="owned Linux and actual Compose CLI required",
+)
+def test_public_import_prepare_plan_stage_readback_old_and_enabled(enabled):
+    fixture = public_chain.PublicProductionChainTests(
+        "test_new_material_public_configuration_and_deployment_commit"
+    )
+    fixture.setUp()
+    try:
+        snapshot = json.loads(fixture.snapshot.read_bytes())
+        if enabled:
+            ldap = selected(fixture.root)
+            snapshot["values"].update(ldap)
+            fixture.snapshot.write_text(json.dumps(snapshot), encoding="utf-8")
+        prepared = fixture.prepare()
+        original = fixture.app.store.read_revision("r1")
+        if enabled:
+            assert {k: original.values[k] for k in LDAP_SOURCE_HASHES.values()} == {
+                k: ldap[k] for k in LDAP_SOURCE_HASHES.values()
+            }
+        else:
+            assert not set(original.values) & set(LDAP_DEFAULTS)
+        stage = fixture.app.registry_root / "preparations" / prepared["operation_id"]
+        env = parse_env((stage / ".env").read_text(encoding="utf-8"))
+        rendered = SubprocessComposeRenderer(
+            os.environ["REMOTEOPS_TEST_COMPOSE"]
+        ).render_json(
+            (stage / "docker-compose.yml").read_text(encoding="utf-8"),
+            env,
+            project_directory=str(fixture.target),
+        )
+        if enabled:
+            assert (
+                rendered["services"]["api"]["environment"][
+                    "APP_LDAP_QUERY_PASSWORD_FILE"
+                ]
+                == "/run/secrets/ldap_query_password"
+            )
+            # Publish through the real public facade with synthetic effects;
+            # the resolver must consume its normal owner/current evidence.
+            deploy_plan = fixture.root / "initial-deploy-plan.json"
+            fixture.command(
+                "deploy",
+                "plan",
+                "--target-revision",
+                "r1",
+                "--services",
+                "api",
+                "--output",
+                str(deploy_plan),
+            )
+            fixture.command("deploy", "apply", "--plan", str(deploy_plan))
+            snapshot["values"]["APP_LDAP_ENABLED"] = "false"
+            fixture.snapshot.write_text(json.dumps(snapshot), encoding="utf-8")
+            fixture.command(
+                "config",
+                "import",
+                "--snapshot",
+                str(fixture.snapshot),
+                "--revision",
+                "r2",
+            )
+            plan_path = fixture.root / "config-plan.json"
+            fixture.command(
+                "config",
+                "plan",
+                "--base-revision",
+                "r1",
+                "--target-revision",
+                "r2",
+                "--fields",
+                "APP_LDAP_ENABLED",
+                "--output",
+                str(plan_path),
+            )
+            plan = json.loads(plan_path.read_bytes())
+            assert plan["operation_plan"]["services"] == ["api"]
+        for role, value in rendered["services"].items():
+            if role != "api":
+                assert not any(
+                    k.startswith("APP_LDAP_") for k in value.get("environment", {})
+                )
+        assert fixture.app.store.read_revision("r1") == original
+    finally:
+        fixture.doCleanups()

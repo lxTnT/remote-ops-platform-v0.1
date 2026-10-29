@@ -16,6 +16,8 @@
   "required_inputs": [
     "tools/build-native-candidate.py",
     "tools/native_build",
+    "backend/ldap-dependencies.lock",
+    "backend/ldap-wheelhouse",
     "tools/build-pure-python-wheel.py",
     "tools/rewrite-docker-archive-tag.py",
     "tools/artifact-inputs/backend-image.json",

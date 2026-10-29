@@ -175,6 +175,21 @@ export interface LocalUser {
   password_change_required: boolean
   failed_attempts: number
   locked_until: string | null
+  auth_provider?: 'LOCAL' | 'LDAP'
+}
+
+export interface AuthMethods {
+  local_enabled: boolean
+  ldap_enabled: boolean
+  ldap_configured: boolean
+}
+
+export interface DirectoryUser {
+  directory_id: string
+  object_guid: string
+  login_name: string
+  name: string
+  active: boolean
 }
 
 export interface CreateLocalUserInput {
@@ -1087,6 +1102,15 @@ async function requestBrowserRedirect(
 }
 
 export interface PlatformApi {
+  getAuthMethods?(): Promise<AuthMethods>
+  loginDomain?(username: string, password: string): Promise<CurrentUser>
+  lookupDirectoryUser?(username: string): Promise<DirectoryUser>
+  approveDirectoryUser?(input: {
+    directory_id: string
+    object_guid: string
+    name: string
+    role: UserRole
+  }): Promise<LocalUser>
   getCurrentUser(): Promise<CurrentUser>
   loginLocal(username: string, password: string): Promise<CurrentUser>
   logout(): Promise<void>
@@ -1223,6 +1247,27 @@ export interface PlatformApi {
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
+  getAuthMethods: () => request<AuthMethods>('/api/v1/auth/methods'),
+  loginDomain: async (username, password) => {
+    const result = await request<{ authenticated: boolean; user: CurrentUser }>(
+      '/api/v1/auth/ldap/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+    )
+    return result.user
+  },
+  lookupDirectoryUser: (username) =>
+    request<DirectoryUser>('/api/v1/admin/ldap/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    }),
+  approveDirectoryUser: (input) =>
+    request<LocalUser>('/api/v1/admin/ldap/users', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   getCurrentUser: () => request<CurrentUser>('/api/v1/auth/me'),
 
   loginLocal: async (username, password) => {

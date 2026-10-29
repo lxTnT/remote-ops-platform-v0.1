@@ -273,6 +273,41 @@ class UserIdentity(TimestampMixin, Base):
     user: Mapped[User] = relationship(back_populates="identities")
 
 
+class LdapIdentityState(TimestampMixin, Base):
+    """Platform admission and durable limits for one approved directory subject."""
+
+    __tablename__ = "ldap_identity_states"
+    __table_args__ = table_args(
+        UniqueConstraint("directory_id", "object_guid", name="uq_ldap_identity_subject"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
+    )
+    directory_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    object_guid: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    login_name: Mapped[str] = mapped_column(String(320), nullable=False)
+    failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+
+class LdapSourceLimit(Base):
+    __tablename__ = "ldap_source_limits"
+    __table_args__ = table_args()
+    source_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class AuthAdminGuard(Base):
+    """All administrator reductions serialize on this one database row."""
+
+    __tablename__ = "auth_admin_guard"
+    __table_args__ = table_args()
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
 class LocalCredential(TimestampMixin, Base):
     """Password material and lockout state for a local platform user."""
 
@@ -1532,6 +1567,8 @@ class AuthSession(Base):
     )
     expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    ldap_verified_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    ldap_identity_key: Mapped[str | None] = mapped_column(String(73))
     created_at: Mapped[datetime] = mapped_column(
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )

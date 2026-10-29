@@ -229,7 +229,7 @@ def test_bootstrap_admin_is_one_time(monkeypatch, tmp_path, capsys) -> None:
     engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
-    monkeypatch.setattr(local_cli, "SessionLocal", session_factory)
+    monkeypatch.setattr(local_cli, "_session_local", lambda: session_factory)
     passwords = iter(("Admin-Password-123!", "Admin-Password-123!"))
     prompts = []
     monkeypatch.setattr(

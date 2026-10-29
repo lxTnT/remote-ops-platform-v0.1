@@ -430,9 +430,17 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
         raise AppError("AUTHENTICATION_REQUIRED", "Authentication required", status_code=401)
     user = auth_session.user
     if user.status == UserStatus.DISABLED:
+        if auth_session.provider == UserIdentityProvider.LDAP:
+            from app.auth.domain_sessions import revoke_subject
+            revoke_subject(session, user.id)
+            session.commit()
+            raise AppError("AUTHENTICATION_REQUIRED", "Authentication required", 401)
         auth_session.revoked_at = _now()
         session.commit()
         raise AppError("AUTH_USER_DISABLED", "Authentication failed", status_code=403)
+    if auth_session.provider == UserIdentityProvider.LDAP:
+        from app.auth.domain_sessions import verify_domain_session
+        verify_domain_session(session, request, auth_session, user)
     return auth_session, user
 
 

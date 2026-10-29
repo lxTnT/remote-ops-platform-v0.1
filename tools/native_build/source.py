@@ -307,6 +307,14 @@ def create_build_attempt(frozen: FrozenSource, run_root: Path, name: str) -> Pat
 
 def _controlled_files(component_root: Path) -> dict[str, str]:
     result: dict[str, str] = {}
+    if (component_root / 'ldap-dependencies.lock').is_file():
+        result['ldap-dependencies.lock'] = sha256_file(component_root / 'ldap-dependencies.lock')
+    wheelhouse = component_root / 'ldap-wheelhouse'
+    if wheelhouse.is_dir():
+        for path in sorted(wheelhouse.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                raise NativeBuildError('SOURCE_MANIFEST_UNSAFE', 'LDAP dependency input is not an ordinary file')
+            result[path.relative_to(component_root).as_posix()] = sha256_file(path)
     for relative in ("pyproject.toml", "alembic.ini"):
         path = component_root / relative
         if not path.is_file() or path.is_symlink():

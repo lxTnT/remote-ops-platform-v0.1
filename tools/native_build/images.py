@@ -26,6 +26,7 @@ from .receipt import ReceiptJournal
 from .source import FrozenSource, archive_file_modes, write_source_manifest
 from .expected import source_expected, frontend_expected, validate_view, validate_frontend_config
 from .transaction import validate_final_view
+from .ldap_dependencies import validate_ldap_inputs
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,10 @@ def prepare_rebase_context(
     gateway_baseline: Baseline,
     source_commit: str,
 ) -> RebaseContext:
+    try:
+        validate_ldap_inputs(frozen.context / 'backend')
+    except (OSError, ValueError):
+        raise NativeBuildError('LDAP_DEPENDENCY_INPUT_INVALID', 'Fixed LDAP dependency inputs are invalid') from None
     generated = frozen.root / ".native-build"
     wheel_root = frozen.root / "wheels"
     generated.mkdir(mode=0o700, exist_ok=True)
@@ -270,6 +275,10 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
             f"cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
             f"chmod 0644 /usr/local/lib/remote-ops/verify-offline-rebase.py /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
             f"chown 0:0 {shlex.quote(preflight)} {shlex.quote(entrypoint_target)} /usr/local/lib/remote-ops/verify-offline-rebase.py /usr/local/share/remote-ops/{shlex.quote(manifest_name)}" + (f" {shlex.quote(runtime_target)}" if runtime_target else ""),
+            ("if test -f /tmp/remote-ops-rebase/component/app/auth/directory.py; then "
+             "python -m pip install --force-reinstall --no-deps --no-index --require-hashes "
+             "--find-links /tmp/remote-ops-rebase/component/ldap-wheelhouse "
+             "-r /tmp/remote-ops-rebase/component/ldap-dependencies.lock; fi") if component == 'backend' else 'true',
             f"python -m pip install --force-reinstall --no-deps --no-index {shlex.quote('/tmp/remote-ops-rebase/' + wheel_name)}",
             f"python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root {shlex.quote(workspace)} "
             f"--manifest /usr/local/share/remote-ops/{shlex.quote(manifest_name)} "

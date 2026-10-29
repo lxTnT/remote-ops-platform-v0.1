@@ -5,10 +5,14 @@
   "tracked_roots": [
     "backend/app",
     "backend/alembic",
-    "backend/tests"
+    "backend/tests",
+    "backend/ldap-wheelhouse"
   ],
   "tracked_files": [
     "backend/pyproject.toml",
+    "backend/ldap-dependencies.lock",
+    "backend/.gitattributes",
+    "tools/native_build/ldap_dependencies.py",
     "backend/alembic.ini",
     "deploy/p2-003/Dockerfile.app",
     "deploy/p2-003/scripts/app-entrypoint.sh",

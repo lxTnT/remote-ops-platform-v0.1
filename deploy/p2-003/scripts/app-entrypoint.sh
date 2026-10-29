@@ -4,6 +4,15 @@ set -euo pipefail
 . /usr/local/bin/remote-ops-runtime-env
 load_database_and_feishu_runtime_env
 
+if [[ "${1:-}" == "uvicorn" ]]; then
+  # Rate limits use the transport peer, never a client-supplied forwarding header.
+  export FORWARDED_ALLOW_IPS=""
+  if [[ "${APP_LDAP_ENABLED:-false}" == "true" ]]; then
+    # Validate files/dependency closure only. Startup never contacts the directory.
+    python -m app.auth.directory_check --check-config
+  fi
+fi
+
 preflight_bin=/usr/local/bin/fe012-21-contract-preflight
 [[ -x "$preflight_bin" ]] \
   || { echo "FE012_21_PREFLIGHT=FAIL REASON=PREFLIGHT_EXECUTABLE_MISSING" >&2; exit 1; }

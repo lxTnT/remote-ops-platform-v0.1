@@ -249,7 +249,8 @@ def _redact_projection(value: Any) -> Any:
         result: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key).upper()
-            if any(
+            if name in {'APP_LDAP_HOST','APP_LDAP_UPN_SUFFIX','APP_LDAP_BASE_DN',
+                        'APP_LDAP_DIRECTORY_ID','APP_LDAP_QUERY_USERNAME','APP_LDAP_CA_FILE','LDAP_CA'} or any(
                 token in name
                 for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY", "PVE_HOST_MAPPING")
             ):
@@ -1372,7 +1373,7 @@ class RuntimeApplication:
         runtime_root=Path(active.source.version_root)
         material=self.material_verifier(self.version_root)
         schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
-        if schema.get('backend')!=['20261019_0026']:
+        if schema.get('backend') not in (['20261019_0026'],['20261029_0027']):
             _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
         if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
             _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')

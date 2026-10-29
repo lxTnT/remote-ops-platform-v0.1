@@ -32,6 +32,12 @@ const authState = ref<
 const authError = ref('')
 const loginUsername = ref('')
 const loginPassword = ref('')
+const loginProvider = ref<'LOCAL' | 'LDAP'>('LOCAL')
+const authMethods = ref({
+  local_enabled: true,
+  ldap_enabled: false,
+  ldap_configured: false,
+})
 const loginSubmitting = ref(false)
 const loginError = ref('')
 const logoutSubmitting = ref(false)
@@ -41,6 +47,10 @@ const newPassword = ref('')
 const passwordSubmitting = ref(false)
 const passwordError = ref('')
 const route = useRouter()
+function resetLoginCredentials() {
+  loginPassword.value = ''
+  loginError.value = ''
+}
 const sidebarVisible = computed(
   () =>
     authState.value === 'ready' &&
@@ -78,15 +88,25 @@ function handleSessionExpired() {
 }
 
 async function submitLocalLogin() {
+  if (loginSubmitting.value) return
   loginSubmitting.value = true
   loginError.value = ''
   try {
-    await platformApi.loginLocal(loginUsername.value, loginPassword.value)
+    if (loginProvider.value === 'LDAP') {
+      if (!authMethods.value.ldap_configured || !platformApi.loginDomain) {
+        loginError.value = '域登录暂不可用，请使用本地维护账号。'
+        return
+      }
+      await platformApi.loginDomain(loginUsername.value, loginPassword.value)
+    } else {
+      await platformApi.loginLocal(loginUsername.value, loginPassword.value)
+    }
     loginPassword.value = ''
     await loadSession()
   } catch (error) {
     loginError.value = safeErrorMessage(error, '登录失败')
   } finally {
+    loginPassword.value = ''
     loginSubmitting.value = false
   }
 }
@@ -148,7 +168,16 @@ watch(
   { immediate: true },
 )
 
-onMounted(loadSession)
+onMounted(async () => {
+  if (platformApi.getAuthMethods) {
+    try {
+      authMethods.value = await platformApi.getAuthMethods()
+    } catch {
+      /* Local maintenance remains available. */
+    }
+  }
+  await loadSession()
+})
 setSessionExpiredHandler(handleSessionExpired)
 onBeforeUnmount(() => setSessionExpiredHandler(null))
 </script>
@@ -224,12 +253,27 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           v-else-if="authState === 'signed-out'"
           class="signed-out-panel"
         >
-          <p class="eyebrow">本地账号登录</p>
+          <p class="eyebrow">
+            {{ loginProvider === 'LDAP' ? '域账号登录' : '本地账号登录' }}
+          </p>
           <h1>进入远程运维平台</h1>
           <p class="muted">
-            使用管理员创建的本地账号登录。飞书 OAuth 和域账号将在后续版本接入。
+            使用已开通的账号登录。目录不可用时，本地维护账号仍可使用。
           </p>
           <form class="environment-form" @submit.prevent="submitLocalLogin">
+            <label v-if="authMethods.ldap_enabled" class="full-width">
+              登录方式
+              <select
+                v-model="loginProvider"
+                :disabled="loginSubmitting"
+                @change="resetLoginCredentials"
+              >
+                <option value="LOCAL">本地账号</option>
+                <option value="LDAP" :disabled="!authMethods.ldap_configured">
+                  域账号
+                </option>
+              </select>
+            </label>
             <label class="full-width">
               用户名
               <input
@@ -245,7 +289,9 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
               <input
                 v-model="loginPassword"
                 type="password"
-                autocomplete="current-password"
+                :autocomplete="
+                  loginProvider === 'LDAP' ? 'off' : 'current-password'
+                "
                 required
               />
             </label>
