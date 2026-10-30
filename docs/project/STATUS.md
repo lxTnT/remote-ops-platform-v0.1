@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-10-30 当前：LDAP候选材料已接收，等待实际CA链
+
+v0.15.0-rc.1/S13411b9正常八镜像/JAR和标准静态根独立Spec/Standards PASS、mustfix=0，MATERIAL_READY/configured=false；源码2069结论继承。Node/cache环境纠正后最终full110.964秒、prepare47.446秒，原FAILED保留，不新增rc或工具框架；详[当前统一接收](../reports/AUTH-DOMAIN-001-源码接收与接入准备-20261029.md)。
+
+账号输入已填，实际签发链仍缺，严格TLS未通过前没有发送密码。等待公司CA公开证书链（CER/CRT/PEM或域电脑导出JSON），再正常目录资格和升级/启用/登录验收；目前仍Business06b/v0.14、Controller7d，LDAP关闭，不能自测域登录。原17/12、9记录和440ignored等保护已接收，旧归因缺口保留；以下为历史。
+
 ## 2026-10-29 当前：LDAP源码已接收，实际目录接入待配置
 
 用户将公司现有LDAP域账户登录列为试用前优先项，采用平台输入域账号密码、管理员逐人开通。累计2069eb0已独立Spec/Standards PASS，唯一完整宿主前检P1关闭，mustfix=0；本地main已fast-forward，详[源码接收与剩余项](../reports/AUTH-DOMAIN-001-源码接收与接入准备-20261029.md)。
