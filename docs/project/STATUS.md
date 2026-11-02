@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-11-02 当前：LDAP按用户要求暂停
+
+用户说明Ubuntu VM尚无公司LDAP访问权限，AUTH-DOMAIN-001进入USER_PAUSED_PENDING_DIRECTORY_ACCESS_PERMISSION。后续连接、CA验证、凭据使用及升级启用均停止，CA文件暂不要求继续准备；[当前任务](../tasks/AUTH-DOMAIN-001-公司LDAP域账户登录-20261029.md)顶部覆盖旧接续指令。此前技术可达观察不能代正式授权，本次不再探测确认网络。
+
+源码及v0.15/S13411b9已接受静态材料保留，LDAP未上线；最近确认运行仍v0.14/LDAP关闭，本次只记录暂停、不访问VM/AD或改运行。平台继续使用既有本地账号；本地账号试用可按原范围准备，未自动新增权限或扩大开放。用户明确恢复且访问权限具备后再核目标/CA/输入，补实际域验收，旧通过与缺口分层保留。以下为历史。
+
 ## 2026-10-30 当前：LDAP候选材料已接收，等待实际CA链
 
 v0.15.0-rc.1/S13411b9正常八镜像/JAR和标准静态根独立Spec/Standards PASS、mustfix=0，MATERIAL_READY/configured=false；源码2069结论继承。Node/cache环境纠正后最终full110.964秒、prepare47.446秒，原FAILED保留，不新增rc或工具框架；详[当前统一接收](../reports/AUTH-DOMAIN-001-源码接收与接入准备-20261029.md)。
