@@ -804,14 +804,22 @@ def create_operation(
         retry_of=retry_of,
         pool_config_version=pool_config_version,
     )
-    existing = session.scalar(
-        select(ResourceOnboardingOperation)
-        .where(
-            ResourceOnboardingOperation.actor_user_id == actor_user_id,
-            ResourceOnboardingOperation.operation_key == key_text,
-        )
-        .with_for_update()
+    operation_filter = (
+        ResourceOnboardingOperation.actor_user_id == actor_user_id,
+        ResourceOnboardingOperation.operation_key == key_text,
     )
+    if mode == OnboardingMode.CREATE and pool_config_version is not None:
+        # An absent operation key has no row to lock. Taking a gap lock here
+        # deadlocks two new submissions when one is waiting for the same pool.
+        # The operation-key unique constraint arbitrates concurrent inserts.
+        existing_id = session.scalar(
+            select(ResourceOnboardingOperation.id).where(*operation_filter)
+        )
+        existing = _lock_operation(session, existing_id) if existing_id is not None else None
+    else:
+        existing = session.scalar(
+            select(ResourceOnboardingOperation).where(*operation_filter).with_for_update()
+        )
     if existing is not None:
         if existing.metadata_fingerprint != fingerprint:
             raise _app_error("CREDENTIAL_INPUT_CONFLICT")
