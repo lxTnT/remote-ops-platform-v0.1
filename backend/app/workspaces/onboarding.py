@@ -808,7 +808,7 @@ def create_operation(
         ResourceOnboardingOperation.actor_user_id == actor_user_id,
         ResourceOnboardingOperation.operation_key == key_text,
     )
-    if mode == OnboardingMode.CREATE and pool_config_version is not None:
+    if mode == OnboardingMode.CREATE:
         # An absent operation key has no row to lock. Taking a gap lock here
         # deadlocks two new submissions when one is waiting for the same pool.
         # The operation-key unique constraint arbitrates concurrent inserts.
