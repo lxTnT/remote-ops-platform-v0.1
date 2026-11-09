@@ -30,6 +30,7 @@ from app.db.models import (
     utcnow,
 )
 from app.main import create_app
+from app.workspaces.registration import pool_configuration_version
 
 
 @pytest.fixture
@@ -116,6 +117,41 @@ def test_pool_api_is_admin_only_safe_and_defaults_disabled(fe009_context) -> Non
         assert body["member_count"] == 0
         assert body["ready_member_count"] == 0
         assert "compatibility_key" not in body
+
+
+def test_legacy_empty_pool_can_be_filled_once_with_opaque_configuration_version(
+    fe009_context,
+) -> None:
+    factory, _operator, admin, _hospital_id = fe009_context
+    with _client(factory, admin, admin) as client:
+        created = client.post("/api/v1/workspace-pools", json={"name": "脱敏旧空池"})
+        assert created.status_code == 201
+        before = created.json()
+        assert before["compatibility_configured"] is False
+        assert len(before["pool_config_version"]) == 64
+
+        filled = client.patch(
+            f"/api/v1/workspace-pools/{before['id']}",
+            json={
+                "fill_missing_compatibility": True,
+                "compatibility_key": "pool-compatible",
+            },
+        )
+        assert filled.status_code == 200
+        after = filled.json()
+        assert after["compatibility_configured"] is True
+        assert after["pool_config_version"] != before["pool_config_version"]
+        assert "compatibility_key" not in after
+
+        repeated = client.patch(
+            f"/api/v1/workspace-pools/{before['id']}",
+            json={
+                "fill_missing_compatibility": True,
+                "compatibility_key": "other-compatible",
+            },
+        )
+        assert repeated.status_code == 409
+        assert repeated.json()["error"]["code"] == "WORKSPACE_POOL_CONFIGURATION_CHANGED"
 
 
 def test_refresh_aware_resource_collections_return_freshness_for_empty_lists(

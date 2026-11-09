@@ -208,6 +208,52 @@ describe('ResourceOnboardingWizard', () => {
     expect(wrapper.text()).toContain('已登记为维护')
   })
 
+  it('allows a configured disabled pool and binds its version after readiness confirmation', async () => {
+    const disabledPool = {
+      ...pool,
+      enabled: false,
+      pool_config_version: 'pool-config-version-redacted',
+    }
+    const create = vi.fn().mockResolvedValue(
+      operation({
+        status: 'COMPLETED',
+        stage: 'COMPLETED',
+        result_instance_id: 'instance-created-redacted',
+      }),
+    )
+    const api = apiWith({
+      listWorkspacePools: vi.fn().mockResolvedValue([disabledPool]),
+      createResourceOnboardingOperation: create,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api, user: admin, instances: [] },
+    })
+
+    await openCreate(wrapper)
+    await fillCreateForm(wrapper)
+    expect(wrapper.get('[data-testid="onboarding-pool"]').text()).toContain(
+      '待启用',
+    )
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.find('[data-testid="onboarding-review"]').exists()).toBe(
+      false,
+    )
+    expect(wrapper.text()).toContain('请确认这台 VM 已按共享池要求准备好')
+
+    await wrapper.get('[data-testid="onboarding-pool-ready"]').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pool_id: pool.id,
+        pool_config_version: 'pool-config-version-redacted',
+      }),
+    )
+    expect(create.mock.calls[0][0]).not.toHaveProperty('compatibility_key')
+  })
+
   it('fails closed for invalid business fields before review or API submission', async () => {
     const create = vi.fn()
     const wrapper = mount(ResourceOnboardingWizard, {

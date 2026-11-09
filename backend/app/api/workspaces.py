@@ -192,6 +192,7 @@ class WorkspacePoolResponse(ApiModel):
     pool_type: Literal["SHARED"]
     enabled: bool
     compatibility_configured: bool
+    pool_config_version: str
     member_count: int
     ready_member_count: int
 
@@ -227,6 +228,16 @@ class WorkspacePoolCreate(ApiModel):
             raise ValueError("name must not be blank")
         return value
 
+    @field_validator("compatibility_key")
+    @classmethod
+    def normalize_compatibility_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("compatibility_key must not be blank")
+        return value
+
 
 class WorkspacePoolPatch(ApiModel):
     model_config = ConfigDict(extra="forbid")
@@ -234,6 +245,7 @@ class WorkspacePoolPatch(ApiModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     compatibility_key: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
+    fill_missing_compatibility: bool = False
 
     @field_validator("name")
     @classmethod
@@ -249,6 +261,19 @@ class WorkspacePoolPatch(ApiModel):
     @classmethod
     def preserve_blank_compatibility_key(cls, value: Any) -> Any:
         return _normalize_optional_config(value)
+
+    @model_validator(mode="after")
+    def validate_fill_missing_compatibility(self) -> WorkspacePoolPatch:
+        if self.fill_missing_compatibility:
+            if self.compatibility_key is None:
+                raise ValueError(
+                    "compatibility_key is required when fill_missing_compatibility is true"
+                )
+            if self.model_fields_set - {"compatibility_key", "fill_missing_compatibility"}:
+                raise ValueError(
+                    "fill_missing_compatibility only accepts compatibility_key"
+                )
+        return self
 
 
 class WorkspaceReuseVerificationRequest(ApiModel):
@@ -281,6 +306,7 @@ class WorkspaceInstanceCreate(ApiModel):
     proxmox_vm_id: int = Field(ge=0)
     vm_name: str | None = Field(default=None, min_length=1, max_length=255)
     compatibility_key: str | None = Field(default=None, max_length=255)
+    pool_config_version: str | None = Field(default=None, min_length=64, max_length=64)
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str = Field(min_length=1, max_length=255)
     pve_selection_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -840,10 +866,14 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
 def _compatibility_marker(
     session: Session, instance: WorkspaceInstance
 ) -> Literal["MATCHED", "MISMATCHED", "UNCONFIGURED"]:
-    if instance.pool_id is None or not instance.compatibility_key:
+    if (
+        instance.pool_id is None
+        or not instance.compatibility_key
+        or not instance.compatibility_key.strip()
+    ):
         return "UNCONFIGURED"
     pool = session.get(WorkspacePool, instance.pool_id)
-    if pool is None or not pool.compatibility_key:
+    if pool is None or not pool.compatibility_key or not pool.compatibility_key.strip():
         return "UNCONFIGURED"
     return "MATCHED" if instance.compatibility_key == pool.compatibility_key else "MISMATCHED"
 
@@ -864,6 +894,8 @@ def serialize_workspace_instance_admin(
 
 
 def _pool_response(session: Session, pool: WorkspacePool) -> WorkspacePoolResponse:
+    from app.workspaces.registration import pool_configuration_version
+
     member_count = session.scalar(
         select(func.count(WorkspaceInstance.id)).where(WorkspaceInstance.pool_id == pool.id)
     )
@@ -879,7 +911,8 @@ def _pool_response(session: Session, pool: WorkspacePool) -> WorkspacePoolRespon
         name=pool.name,
         pool_type="SHARED",
         enabled=pool.enabled,
-        compatibility_configured=bool(pool.compatibility_key),
+        compatibility_configured=bool(pool.compatibility_key and pool.compatibility_key.strip()),
+        pool_config_version=pool_configuration_version(pool),
         member_count=int(member_count or 0),
         ready_member_count=int(ready_count or 0),
     )
@@ -1192,8 +1225,9 @@ def _validate_assignment(
     pool_id: UUID | None,
     environment_id: UUID | None,
     compatibility_key: str | None,
+    pool_config_version: str | None = None,
     allow_disabled_pool: bool = False,
-) -> None:
+) -> str | None:
     if (pool_id is None) == (environment_id is None):
         raise AppError(
             "WORKSPACE_ASSIGNMENT_INVALID", "Exactly one workspace assignment is required", 422
@@ -1202,19 +1236,42 @@ def _validate_assignment(
         pool = session.get(WorkspacePool, pool_id)
         if pool is None or (not pool.enabled and not allow_disabled_pool):
             raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", 422)
-        if not pool.compatibility_key:
+        if not pool.compatibility_key or not pool.compatibility_key.strip():
             raise AppError(
                 "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
                 "Workspace pool compatibility is not configured",
                 422,
             )
+        if pool_config_version is not None:
+            from app.workspaces.registration import pool_configuration_version
+
+            if pool_config_version != pool_configuration_version(pool):
+                raise AppError(
+                    "WORKSPACE_POOL_CONFIGURATION_CHANGED",
+                    "Workspace pool configuration changed; reload and retry",
+                    409,
+                )
+            if compatibility_key is not None and compatibility_key != pool.compatibility_key:
+                raise AppError(
+                    "WORKSPACE_COMPATIBILITY_INVALID",
+                    "Workspace instance compatibility does not match its pool",
+                    422,
+                )
+            return pool.compatibility_key
         if compatibility_key != pool.compatibility_key:
             raise AppError(
                 "WORKSPACE_COMPATIBILITY_INVALID",
                 "Workspace instance compatibility does not match its pool",
                 422,
             )
+        return compatibility_key
     else:
+        if pool_config_version is not None:
+            raise AppError(
+                "WORKSPACE_ASSIGNMENT_INVALID",
+                "Pool configuration version requires a shared pool assignment",
+                422,
+            )
         environment = session.get(RemoteEnvironment, environment_id)
         if environment is None:
             raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
@@ -1224,6 +1281,7 @@ def _validate_assignment(
                 "A dedicated instance must reference a dedicated environment",
                 status_code=422,
             )
+        return compatibility_key
 
 
 @router.get(
@@ -1306,11 +1364,15 @@ def update_workspace_pool(
     admin: AdminUser,
 ) -> WorkspacePoolResponse:
     pool = session.scalar(
-        select(WorkspacePool).where(WorkspacePool.id == pool_id).with_for_update()
+        select(WorkspacePool)
+        .where(WorkspacePool.id == pool_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if pool is None:
         raise AppError("WORKSPACE_POOL_NOT_FOUND", "Workspace pool not found", status_code=404)
     submitted_updates = payload.model_dump(exclude_unset=True)
+    fill_missing_compatibility = bool(submitted_updates.pop("fill_missing_compatibility", False))
     updates = {
         key: value
         for key, value in submitted_updates.items()
@@ -1322,6 +1384,32 @@ def update_workspace_pool(
         )
         or 0
     )
+    if fill_missing_compatibility:
+        if pool.compatibility_key and pool.compatibility_key.strip():
+            raise AppError(
+                "WORKSPACE_POOL_CONFIGURATION_CHANGED",
+                "Workspace pool compatibility is already configured",
+                status_code=409,
+            )
+        member_ids = session.scalars(
+            select(WorkspaceInstance.id)
+            .where(WorkspaceInstance.pool_id == pool.id)
+            .limit(1)
+            .with_for_update()
+        ).all()
+        member_count = len(member_ids)
+        if member_count:
+            raise AppError(
+                "WORKSPACE_POOL_COMPATIBILITY_LOCKED",
+                "Pool compatibility cannot be filled after a member is bound",
+                status_code=409,
+            )
+        if "compatibility_key" not in updates:
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
+                "Workspace pool compatibility is required",
+                status_code=422,
+            )
     if "compatibility_key" in updates and member_count:
         raise AppError(
             "WORKSPACE_POOL_COMPATIBILITY_LOCKED",
@@ -1559,11 +1647,12 @@ def create_workspace_instance(
         proxmox_vm_id=payload.proxmox_vm_id,
         connection_id=payload.guacamole_connection_id,
     )
-    _validate_assignment(
+    compatibility_key = _validate_assignment(
         session,
         pool_id=payload.pool_id,
         environment_id=payload.dedicated_environment_id,
         compatibility_key=payload.compatibility_key,
+        pool_config_version=payload.pool_config_version,
         allow_disabled_pool=True,
     )
     validate_final_registration_policy(
@@ -1574,7 +1663,8 @@ def create_workspace_instance(
         source_version_marker=source.marker,
         pool_id=payload.pool_id,
         dedicated_environment_id=payload.dedicated_environment_id,
-        compatibility_key=payload.compatibility_key,
+        compatibility_key=compatibility_key,
+        pool_config_version=payload.pool_config_version,
     )
     try:
         instance = register_workspace_instance_in_transaction(
@@ -1585,7 +1675,7 @@ def create_workspace_instance(
             vm_name=vm.name,
             pool_id=payload.pool_id,
             dedicated_environment_id=payload.dedicated_environment_id,
-            compatibility_key=payload.compatibility_key,
+            compatibility_key=compatibility_key,
             vm_ip=None,
             connection_id=payload.guacamole_connection_id,
             registration_source_marker=source.marker,

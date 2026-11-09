@@ -6,6 +6,7 @@ import type {
   ApiCollection,
   AvailabilitySummaryState,
   CurrentUser,
+  HospitalDetailsResponse,
   PlatformApi,
   RemoteEnvironment,
   RemoteEnvironmentCollection,
@@ -20,6 +21,7 @@ import {
 } from '@/api/platform'
 
 import WorkspaceResources from './WorkspaceResources.vue'
+import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 
 const admin: CurrentUser = {
   id: 'admin-redacted',
@@ -498,6 +500,79 @@ describe('WorkspaceResources', () => {
     expect(api.listWorkspacePools).toHaveBeenCalledTimes(2)
   })
 
+  it('repairs an old empty pool through the guarded fill operation', async () => {
+    const emptyPool = {
+      ...pool,
+      enabled: false,
+      compatibility_configured: false,
+      member_count: 0,
+      ready_member_count: 0,
+      pool_config_version: undefined,
+    }
+    const updateWorkspacePool = vi.fn().mockResolvedValue({
+      ...emptyPool,
+      compatibility_configured: true,
+      pool_config_version: 'pool-config-version-redacted',
+    })
+    const api = apiWith({
+      listWorkspacePools: vi.fn().mockResolvedValue([emptyPool]),
+      updateWorkspacePool,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '补填兼容性')
+      ?.trigger('click')
+    await wrapper.get('#pool-compatibility').setValue('synthetic-compatible')
+    await wrapper.get('[role="dialog"] form').trigger('submit')
+    await flushPromises()
+
+    expect(updateWorkspacePool).toHaveBeenCalledWith(emptyPool.id, {
+      compatibility_key: 'synthetic-compatible',
+      fill_missing_compatibility: true,
+    })
+  })
+
+  it('keeps the hospital context when handing off to the two registration methods', async () => {
+    const hospital: HospitalDetailsResponse = {
+      id: 'hospital-context-redacted',
+      external_hospital_id: 'external-hospital-redacted',
+      feishu_record_id: 'record-redacted',
+      name: '脱敏医院',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'CONFIGURING',
+      source_updated_at: null,
+      last_synced_at: null,
+      remote_environments: [],
+    }
+    const api = apiWith({
+      getHospital: vi.fn().mockResolvedValue(hospital),
+    })
+    const wrapper = mount(WorkspaceResources, {
+      props: {
+        api,
+        user: admin,
+        initialHospitalId: hospital.id,
+      },
+    })
+    await flushPromises()
+
+    const access = wrapper.findComponent(HospitalRemoteAccessAdmin)
+    expect(access.exists()).toBe(true)
+    access.vm.$emit('add-vm', { poolId: pool.id })
+    await nextTick()
+
+    expect(
+      wrapper.get('[data-testid="registration-context-panel"]').text(),
+    ).toContain('准备新 RDP 连接并登记')
+    expect(wrapper.find('[data-testid="context-approved-rdp"]').exists()).toBe(
+      true,
+    )
+  })
+
   it('keeps resource writes behind an administrator role boundary', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, {
@@ -968,7 +1043,7 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
 
     expect(wrapper.text()).not.toContain('管理员详情读取能力尚未加载')
@@ -1678,7 +1753,7 @@ describe('WorkspaceResources', () => {
 
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     expect(
       wrapper
@@ -1896,7 +1971,7 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
     await wrapper.get('#instance-assignment-type').setValue('DEDICATED')
@@ -2017,13 +2092,13 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
     await wrapper.get('button[aria-label="关闭"]').trigger('click')
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
 
@@ -2085,7 +2160,7 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
     await wrapper.get('#instance-assignment-type').setValue('POOL')
@@ -2119,20 +2194,18 @@ describe('WorkspaceResources', () => {
 
   it('has no free-text fallback when the selected VM has no approved unbound target', async () => {
     const api = apiWith({
-      listRegistrationRdpOptions: vi
-        .fn()
-        .mockResolvedValue({
-          availability: 'AVAILABLE',
-          reason: 'NO_APPROVED_UNBOUND_TARGETS',
-          source_version_marker: '11111111-1111-4111-8111-111111111111',
-          items: [],
-        }),
+      listRegistrationRdpOptions: vi.fn().mockResolvedValue({
+        availability: 'AVAILABLE',
+        reason: 'NO_APPROVED_UNBOUND_TARGETS',
+        source_version_marker: '11111111-1111-4111-8111-111111111111',
+        items: [],
+      }),
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
     await wrapper.get('#registration-vm').setValue('a'.repeat(64))
@@ -2202,7 +2275,7 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     await wrapper
       .findAll('button')
-      .find((button) => button.text() === '新建工作空间')
+      .find((button) => button.text() === '使用已批准的 RDP 连接')
       ?.trigger('click')
     await flushPromises()
     await wrapper.get('#registration-vm').setValue('a'.repeat(64))

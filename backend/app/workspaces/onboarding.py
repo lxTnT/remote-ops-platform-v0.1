@@ -62,6 +62,7 @@ from app.onboarding_contract import (
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 from app.workspaces.registration import (
     register_workspace_instance_in_transaction,
+    pool_configuration_version,
     validate_frozen_registration_source,
     validate_final_registration_policy,
 )
@@ -648,17 +649,46 @@ def _assignment_check(
     pool_id: UUID | None,
     dedicated_environment_id: UUID | None,
     compatibility_key: str | None,
+    pool_config_version: str | None = None,
 ) -> str | None:
     if (pool_id is None) == (dedicated_environment_id is None):
         raise _app_error("INVALID_INPUT", 422)
     if pool_id is not None:
-        pool = session.get(WorkspacePool, pool_id)
-        if pool is None or not pool.compatibility_key:
-            raise AppError("WORKSPACE_COMPATIBILITY_UNAVAILABLE", "Workspace assignment is unavailable", 422)
+        # A versioned submission accepts the currently locked pool configuration.
+        # Earlier authentication reads may already have opened a MySQL snapshot.
+        pool = (
+            session.scalar(
+                select(WorkspacePool)
+                .where(WorkspacePool.id == pool_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if pool_config_version is not None
+            else session.get(WorkspacePool, pool_id)
+        )
+        if pool is None or not pool.compatibility_key or not pool.compatibility_key.strip():
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
+                "Workspace assignment is unavailable",
+                422,
+            )
+        if (
+            pool_config_version is not None
+            and pool_config_version != pool_configuration_version(pool)
+        ):
+            raise AppError(
+                "WORKSPACE_POOL_CONFIGURATION_CHANGED",
+                "Workspace pool configuration changed; reload and retry",
+                409,
+            )
         if compatibility_key is not None and compatibility_key != pool.compatibility_key:
-            raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 422)
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 422
+            )
         return pool.compatibility_key
     else:
+        if pool_config_version is not None:
+            raise _app_error("INVALID_INPUT", 422)
         environment = session.get(RemoteEnvironment, dedicated_environment_id)
         if environment is None:
             raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
@@ -678,6 +708,7 @@ def _metadata_fingerprint(
     compatibility_key: str | None,
     instance_id: UUID | None,
     retry_of: UUID | None,
+    pool_config_version: str | None = None,
 ) -> str:
     value = {
         "mode": mode.value,
@@ -692,6 +723,8 @@ def _metadata_fingerprint(
         "instance_id": str(instance_id) if instance_id else None,
         "retry_of": str(retry_of) if retry_of else None,
     }
+    if pool_config_version is not None:
+        value["pool_config_version"] = pool_config_version
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -710,6 +743,7 @@ def create_operation(
     compatibility_key: str | None,
     instance_id: UUID | None,
     retry_of: UUID | None,
+    pool_config_version: str | None = None,
 ) -> ResourceOnboardingOperation:
     """Reserve one target and create/replay its secret-free operation row."""
 
@@ -730,12 +764,6 @@ def create_operation(
         pve_selection_marker = _require_marker(pve_selection_marker)
         if instance_id is not None:
             raise _app_error("INVALID_INPUT", 422)
-        compatibility_key = _assignment_check(
-            session,
-            pool_id=pool_id,
-            dedicated_environment_id=dedicated_environment_id,
-            compatibility_key=compatibility_key,
-        )
     else:
         if instance_id is None:
             raise _app_error("INVALID_INPUT", 422)
@@ -774,6 +802,7 @@ def create_operation(
         compatibility_key=fingerprint_compatibility_key,
         instance_id=instance_id,
         retry_of=retry_of,
+        pool_config_version=pool_config_version,
     )
     existing = session.scalar(
         select(ResourceOnboardingOperation)
@@ -791,6 +820,15 @@ def create_operation(
         # row after the reply; this commit only ends this read/replay scope.
         _commit_loaded(session)
         return existing
+
+    if mode == OnboardingMode.CREATE:
+        compatibility_key = _assignment_check(
+            session,
+            pool_id=pool_id,
+            dedicated_environment_id=dedicated_environment_id,
+            compatibility_key=compatibility_key,
+            pool_config_version=pool_config_version,
+        )
 
     if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
         if instance.status != WorkspaceInstanceStatus.MAINTENANCE or _active_facts_for_instance(

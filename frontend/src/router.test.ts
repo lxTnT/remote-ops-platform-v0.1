@@ -39,4 +39,18 @@ describe('router query context', () => {
     navigate({ name: 'admin-resources' })
     expect(window.location.pathname).toBe('/admin/resources')
   })
+
+  it('keeps the preselected hospital when history navigation updates the route', () => {
+    navigate({
+      name: 'admin-resources',
+      initialHospitalId: 'hospital-redacted-42',
+    })
+
+    expect(window.location.pathname).toBe('/admin/resources')
+    expect(window.location.search).toBe('?hospital_id=hospital-redacted-42')
+    expect(parseRoute()).toEqual({
+      name: 'admin-resources',
+      initialHospitalId: 'hospital-redacted-42',
+    })
+  })
 })

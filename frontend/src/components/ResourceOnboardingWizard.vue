@@ -7,6 +7,7 @@ import {
   onMounted,
   reactive,
   ref,
+  watch,
 } from 'vue'
 
 import {
@@ -34,6 +35,11 @@ const props = defineProps<{
   user: CurrentUser
   instances: WorkspaceInstanceAdmin[]
 }>()
+
+type RegistrationContext = {
+  poolId?: string
+  dedicatedEnvironmentId?: string
+}
 
 const emit = defineEmits<{
   completed: [operation: ResourceOnboardingOperation]
@@ -85,6 +91,7 @@ const fixedReasonLabels: Record<string, string> = {
   HOST_SOURCE_MISMATCH: '受控来源已变化',
   PEER_FORBIDDEN: '受控接入权限未通过',
   CREDENTIAL_INPUT_CONFLICT: '同一操作键的凭据不一致',
+  WORKSPACE_POOL_CONFIGURATION_CHANGED: '共享池配置已变化，请刷新后重新确认',
   TARGET_RESERVATION_CONFLICT: '目标正在被其他操作处理',
   RESOURCE_ONBOARDING_IN_PROGRESS: '目标已有接入操作进行中',
   WORKSPACE_CONFIGURATION_MAINTENANCE: '配置维护正在进行',
@@ -143,6 +150,7 @@ const form = reactive({
   usernameValue: '',
   domainAction: 'KEEP' as ResourceOnboardingDomainAction,
   domainValue: '',
+  poolReadyConfirmed: false,
 })
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
@@ -166,6 +174,21 @@ const capabilityReady = computed(
 )
 const selectedVm = computed(() =>
   registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
+)
+const selectedPool = computed(() =>
+  availablePools.value.find((pool) => pool.id === form.poolId),
+)
+watch(
+  [
+    () => form.vmMarker,
+    () => form.assignmentType,
+    () => form.poolId,
+    () => selectedPool.value?.pool_config_version,
+  ],
+  () => {
+    form.poolReadyConfirmed = false
+  },
+  { flush: 'sync' },
 )
 const eligibleInstances = computed(() => {
   const completedResultIds = new Set(
@@ -285,6 +308,7 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   form.usernameValue = ''
   form.domainAction = 'KEEP'
   form.domainValue = ''
+  form.poolReadyConfirmed = false
 }
 
 function codeLabel(code: string | null | undefined): string {
@@ -333,6 +357,17 @@ function validateForm(): boolean {
     }
     if (form.assignmentType === 'POOL' && !form.poolId) {
       setFieldError('poolId', '请选择共享池。')
+      valid = false
+    }
+    if (
+      form.assignmentType === 'POOL' &&
+      selectedPool.value?.pool_config_version &&
+      !form.poolReadyConfirmed
+    ) {
+      setFieldError(
+        'poolReadyConfirmed',
+        '请确认这台 VM 已按共享池要求准备好。',
+      )
       valid = false
     }
     if (form.assignmentType === 'DEDICATED' && !form.dedicatedEnvironmentId) {
@@ -426,6 +461,12 @@ function createPayload(): ResourceOnboardingCreateInput {
       domain: form.domain.trim() || null,
     },
   }
+  if (
+    form.assignmentType === 'POOL' &&
+    selectedPool.value?.pool_config_version
+  ) {
+    payload.pool_config_version = selectedPool.value.pool_config_version
+  }
   return payload
 }
 
@@ -473,6 +514,35 @@ function openCreateWizard(): void {
   void loadFormOptions()
   focusDialog()
 }
+
+async function openCreateWithContext(
+  context: RegistrationContext = {},
+): Promise<boolean> {
+  if (!supportsCreate.value || !isAdmin.value) return false
+  resetForm('CREATE')
+  if (context.poolId) {
+    form.assignmentType = 'POOL'
+    form.poolId = context.poolId
+  } else if (context.dedicatedEnvironmentId) {
+    form.assignmentType = 'DEDICATED'
+    form.poolId = ''
+    form.dedicatedEnvironmentId = context.dedicatedEnvironmentId
+  }
+  wizardOpen.value = true
+  await loadFormOptions()
+  if (context.poolId) {
+    form.assignmentType = 'POOL'
+    form.poolId = context.poolId
+  } else if (context.dedicatedEnvironmentId) {
+    form.assignmentType = 'DEDICATED'
+    form.poolId = ''
+    form.dedicatedEnvironmentId = context.dedicatedEnvironmentId
+  }
+  focusDialog()
+  return true
+}
+
+defineExpose({ openCreateWithContext })
 
 function openUpdateWizard(instance: WorkspaceInstanceAdmin): void {
   if (!supportsUpdate.value || !isAdmin.value) return
@@ -547,7 +617,7 @@ async function loadFormOptions(): Promise<void> {
   try {
     const [vmPage, poolItems, environmentPage] = await Promise.all([
       listVms ? listVms(0) : Promise.reject(new Error('vm source unavailable')),
-      listPools ? listPools({ enabled: true }) : Promise.resolve([]),
+      listPools ? listPools({ limit: 100 }) : Promise.resolve([]),
       listEnvironments
         ? listEnvironments({ limit: 50 })
         : Promise.resolve({ items: [], total: 0, offset: 0, limit: 50 }),
@@ -557,7 +627,7 @@ async function loadFormOptions(): Promise<void> {
     }
     registrationVms.value = vmPage.items
     availablePools.value = poolItems.filter(
-      (pool) => pool.enabled && pool.compatibility_configured,
+      (pool) => pool.compatibility_configured,
     )
     availableEnvironments.value = environmentPage.items
     if (!form.poolId) form.poolId = availablePools.value[0]?.id ?? ''
@@ -725,7 +795,7 @@ onBeforeUnmount(() => {
       :disabled="!capabilityReady || !supportsCreate"
       @click="openCreateWizard"
     >
-      准备新 RDP 连接并登记
+      新增 RDP 连接
     </button>
     <button
       v-if="supportsUpdate && eligibleInstances.length"
@@ -879,10 +949,11 @@ onBeforeUnmount(() => {
                 :value="pool.id"
               >
                 {{ pool.name }}
+                {{ pool.enabled ? '' : '（待启用）' }}
               </option>
             </select>
             <span v-if="!availablePools.length" class="muted"
-              >当前没有已启用的共享池可供选择。</span
+              >当前没有已配置兼容性标识的共享池可供选择。</span
             >
             <span v-if="fieldErrors.poolId" class="field-error">{{
               fieldErrors.poolId
@@ -913,6 +984,29 @@ onBeforeUnmount(() => {
               >{{ fieldErrors.dedicatedEnvironmentId }}</span
             >
           </label>
+          <label
+            v-if="
+              form.assignmentType === 'POOL' &&
+              selectedPool?.pool_config_version
+            "
+            class="checkbox-label full-width"
+            for="onboarding-pool-ready"
+          >
+            <input
+              id="onboarding-pool-ready"
+              v-model="form.poolReadyConfirmed"
+              data-testid="onboarding-pool-ready"
+              type="checkbox"
+            />
+            我确认这台 VM 已按共享池的客户端、驱动和清理要求准备好
+          </label>
+          <p
+            v-if="fieldErrors.poolReadyConfirmed"
+            class="field-error"
+            role="alert"
+          >
+            {{ fieldErrors.poolReadyConfirmed }}
+          </p>
 
           <label for="onboarding-hostname"
             >主机地址

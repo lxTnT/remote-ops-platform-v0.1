@@ -371,6 +371,8 @@ export interface WorkspacePool {
   pool_type: 'SHARED'
   enabled: boolean
   compatibility_configured: boolean
+  /** Opaque server-side configuration token used to bind a registration. */
+  pool_config_version?: string
   member_count: number
   ready_member_count: number
 }
@@ -386,6 +388,8 @@ export interface WorkspacePoolPatchInput {
   name?: string
   compatibility_key?: string | null
   enabled?: boolean
+  /** Fill an old empty pool only while it still has no members. */
+  fill_missing_compatibility?: boolean
 }
 
 export interface WorkspaceInstanceCreateInput {
@@ -397,6 +401,7 @@ export interface WorkspaceInstanceCreateInput {
   proxmox_vm_id: number
   vm_name: string
   compatibility_key?: string | null
+  pool_config_version?: string | null
   vm_ip?: string | null
   guacamole_connection_id: string
   status?: WorkspaceInstanceStatus
@@ -647,6 +652,7 @@ export interface ResourceOnboardingCreateInput {
   pool_id?: string | null
   dedicated_environment_id?: string | null
   compatibility_key?: string | null
+  pool_config_version?: string | null
   credentials: ResourceOnboardingCreateCredentials
 }
 

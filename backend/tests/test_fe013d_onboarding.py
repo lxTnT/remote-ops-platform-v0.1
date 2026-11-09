@@ -58,6 +58,7 @@ from app.workspaces.onboarding import (
     report_operation,
     submit_credentials,
 )
+from app.workspaces.registration import pool_configuration_version
 
 
 @pytest.mark.parametrize("username_action,domain_action", [("KEEP", "KEEP"), ("KEEP", "CLEAR"), ("SET", "SET")])
@@ -282,6 +283,88 @@ def _create(
         "certificate_policy": "STRICT",
     }
     return operation
+
+
+def test_pool_version_is_checked_for_new_operation_but_old_replay_keeps_identity(
+    onboarding_db,
+):
+    engine, user_id, pool_id = onboarding_db
+    with Session(engine) as session:
+        pool = session.get(WorkspacePool, pool_id)
+        assert pool is not None
+        version = pool_configuration_version(pool)
+        key = uuid.uuid4()
+        operation = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=key,
+            mode=OnboardingMode.CREATE,
+            proxmox_node="synthetic-node-version",
+            proxmox_vm_id=2234,
+            pve_selection_marker="b" * 64,
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+            pool_config_version=version,
+        )
+        assert operation.compatibility_key == pool.compatibility_key
+
+        pool.compatibility_key = "changed-compatible"
+        session.commit()
+        replay = create_operation(
+            session,
+            actor_user_id=user_id,
+            operation_key=key,
+            mode=OnboardingMode.CREATE,
+            proxmox_node="synthetic-node-version",
+            proxmox_vm_id=2234,
+            pve_selection_marker="b" * 64,
+            pool_id=pool_id,
+            dedicated_environment_id=None,
+            compatibility_key=None,
+            instance_id=None,
+            retry_of=None,
+            pool_config_version=version,
+        )
+        assert replay.id == operation.id
+
+        with pytest.raises(AppError) as changed_replay:
+            create_operation(
+                session,
+                actor_user_id=user_id,
+                operation_key=key,
+                mode=OnboardingMode.CREATE,
+                proxmox_node="synthetic-node-version",
+                proxmox_vm_id=2234,
+                pve_selection_marker="b" * 64,
+                pool_id=pool_id,
+                dedicated_environment_id=None,
+                compatibility_key=None,
+                instance_id=None,
+                retry_of=None,
+                pool_config_version="0" * 64,
+            )
+        assert changed_replay.value.code == "CREDENTIAL_INPUT_CONFLICT"
+
+        with pytest.raises(AppError) as stale:
+            create_operation(
+                session,
+                actor_user_id=user_id,
+                operation_key=uuid.uuid4(),
+                mode=OnboardingMode.CREATE,
+                proxmox_node="synthetic-node-new",
+                proxmox_vm_id=2235,
+                pve_selection_marker="c" * 64,
+                pool_id=pool_id,
+                dedicated_environment_id=None,
+                compatibility_key=None,
+                instance_id=None,
+                retry_of=None,
+                pool_config_version=version,
+            )
+        assert stale.value.code == "WORKSPACE_POOL_CONFIGURATION_CHANGED"
 
 
 def test_operation_reservation_and_atomic_registration(onboarding_db):

@@ -162,6 +162,7 @@ class ResourceOnboardingCreateRequest(ApiModel):
     pool_id: UUID | None = None
     dedicated_environment_id: UUID | None = None
     compatibility_key: str | None = Field(default=None, max_length=255)
+    pool_config_version: str | None = Field(default=None, min_length=64, max_length=64)
     instance_id: UUID | None = None
     retry_of: UUID | None = None
     credentials: CreateCredentials | UpdateCredentials
@@ -216,6 +217,7 @@ class ResourceOnboardingCreateRequest(ApiModel):
                     self.pool_id,
                     self.dedicated_environment_id,
                     self.compatibility_key,
+                    self.pool_config_version,
                 )
             ):
                 raise ValueError("CREDENTIAL_UPDATE cannot change assignment")
@@ -518,6 +520,7 @@ def create_onboarding_operation(
         pool_id=payload.pool_id,
         dedicated_environment_id=payload.dedicated_environment_id,
         compatibility_key=payload.compatibility_key,
+        pool_config_version=payload.pool_config_version,
         instance_id=payload.instance_id,
         retry_of=payload.retry_of,
     )

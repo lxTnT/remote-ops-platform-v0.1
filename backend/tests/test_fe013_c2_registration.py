@@ -123,6 +123,39 @@ def test_sources_post_readback_and_consumed_declaration(c2):
         assert admission_reason(session.get(WorkspaceInstance, legacy.id)) is None
 
 
+def test_registration_inherits_confirmed_pool_version_before_pool_is_enabled(c2):
+    factory, user, admin, env, _, marker, provider = c2
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        response = client.post(
+            "/api/v1/workspace-pools",
+            json={"name": "first-member-pool", "compatibility_key": "original-policy"},
+        )
+        assert response.status_code == 201, response.text
+        pool = response.json()
+        assert pool["enabled"] is False
+        assert "compatibility_key" not in pool
+
+        response = client.patch(
+            f"/api/v1/workspace-pools/{pool['id']}",
+            json={"compatibility_key": "current-policy"},
+        )
+        assert response.status_code == 200, response.text
+        current = response.json()
+        payload = selected_payload(env, marker, provider)
+        payload.pop("dedicated_environment_id")
+        payload.update(pool_id=pool["id"], pool_config_version=pool["pool_config_version"])
+        rejected = client.post("/api/v1/workspace-instances", json=payload)
+        assert rejected.status_code == 409
+        assert rejected.json()["error"]["code"] == "WORKSPACE_POOL_CONFIGURATION_CHANGED"
+
+        payload["pool_config_version"] = current["pool_config_version"]
+        accepted = client.post("/api/v1/workspace-instances", json=payload)
+        assert accepted.status_code == 201, accepted.text
+        assert accepted.json()["compatibility_key"] == "current-policy"
+        assert accepted.json()["status"] == "MAINTENANCE"
+        assert accepted.json()["reuse_status"] == "CLEANUP_REQUIRED"
+
+
 @pytest.mark.parametrize(
     "change",
     [
