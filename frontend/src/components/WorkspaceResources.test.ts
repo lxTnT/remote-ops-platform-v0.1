@@ -562,8 +562,13 @@ describe('WorkspaceResources', () => {
 
     const access = wrapper.findComponent(HospitalRemoteAccessAdmin)
     expect(access.exists()).toBe(true)
-    access.vm.$emit('add-vm', { poolId: pool.id })
-    await nextTick()
+    access.vm.$emit('resource-action', {
+      kind: 'register',
+      hospitalId: hospital.id,
+      environmentId: 'environment-context',
+      poolId: pool.id,
+    })
+    await flushPromises()
 
     expect(
       wrapper.get('[data-testid="registration-context-panel"]').text(),
@@ -571,6 +576,307 @@ describe('WorkspaceResources', () => {
     expect(wrapper.find('[data-testid="context-approved-rdp"]').exists()).toBe(
       true,
     )
+    const readsBeforeReturn = vi.mocked(api.getHospital).mock.calls.length
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回医院配置')!
+      .trigger('click')
+    await flushPromises()
+    expect(access.props('resourceReturn')).toEqual({
+      hospitalId: hospital.id,
+      environmentId: 'environment-context',
+      poolId: pool.id,
+    })
+    expect(api.getHospital).toHaveBeenLastCalledWith(hospital.id)
+    expect(api.getHospital).toHaveBeenCalledTimes(readsBeforeReturn + 1)
+    expect(
+      wrapper.find('[data-testid="registration-context-panel"]').exists(),
+    ).toBe(false)
+  })
+
+  it('manages the exact newly created pool through review and enable, then returns its identity', async () => {
+    const hospitalId = 'hospital-new-pool'
+    let createdPool: WorkspacePool | undefined
+    let member: WorkspaceInstanceAdmin | undefined
+    const api = apiWith({
+      listWorkspacePools: vi
+        .fn()
+        .mockImplementation(async () => [
+          pool,
+          ...(createdPool ? [createdPool] : []),
+        ]),
+      createWorkspacePool: vi.fn(async () => {
+        createdPool = {
+          ...pool,
+          id: 'created-pool',
+          name: '本轮新建共享池',
+          member_count: 0,
+        }
+        return createdPool
+      }),
+      listAdminWorkspaceInstances: vi.fn(async (query) =>
+        query?.poolId === 'created-pool'
+          ? member
+            ? [member]
+            : []
+          : [instance],
+      ),
+      verifyWorkspaceReuse: vi.fn(async () => {
+        member = { ...member!, reuse_status: 'READY', status: 'AVAILABLE' }
+        createdPool = { ...createdPool!, ready_member_count: 1 }
+        return member
+      }),
+      updateWorkspacePool: vi.fn(async () => {
+        createdPool = { ...createdPool!, enabled: true }
+        return createdPool
+      }),
+    })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin, initialHospitalId: hospitalId },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    access.vm.$emit('resource-action', { kind: 'new-pool', hospitalId })
+    await nextTick()
+    await wrapper.get('#pool-name').setValue('本轮新建共享池')
+    await wrapper.get('#pool-compatibility').setValue('test-only-compatibility')
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"] form')
+      .trigger('submit')
+    await flushPromises()
+
+    const row = wrapper.get('[data-context-resource-id="created-pool"]')
+    expect(row.text()).toContain('本轮新建共享池')
+    expect(document.activeElement).toBe(row.element)
+    expect(
+      wrapper.get('[aria-labelledby="pool-list-title"]').text(),
+    ).not.toContain(pool.name)
+    expect(api.listAdminWorkspaceInstances).toHaveBeenLastCalledWith({
+      limit: 100,
+      poolId: 'created-pool',
+    })
+    expect(api.updateWorkspacePool).not.toHaveBeenCalled()
+
+    await row
+      .findAll('button')
+      .find((button) => button.text() === '登记首台 VM')!
+      .trigger('click')
+    expect(
+      wrapper.find('[data-testid="registration-context-panel"]').exists(),
+    ).toBe(true)
+    await wrapper.get('[data-testid="context-approved-rdp"]').trigger('click')
+    await flushPromises()
+    expect(
+      (wrapper.get('#instance-pool').element as HTMLSelectElement).value,
+    ).toBe('created-pool')
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"] [aria-label="关闭"]')
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === '返回医院配置'),
+    ).toBe(true)
+
+    member = {
+      ...instance,
+      id: 'new-member',
+      workspace_instance_id: 'new-member',
+      pool_id: 'created-pool',
+    }
+    createdPool = { ...createdPool!, member_count: 1 }
+    await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '复用复核')!
+      .trigger('click')
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"]')
+      .findAll('button')
+      .find((button) => button.text() === '确认复用复核')!
+      .trigger('click')
+    await flushPromises()
+    expect(api.verifyWorkspaceReuse).toHaveBeenCalledWith(
+      'new-member',
+      expect.objectContaining({ confirmed: true }),
+    )
+    await row
+      .findAll('button')
+      .find((button) => button.text() === '启用')!
+      .trigger('click')
+    await flushPromises()
+    expect(api.updateWorkspacePool).toHaveBeenCalledWith('created-pool', {
+      enabled: true,
+    })
+    expect(row.text()).toContain('启用')
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回医院配置')!
+      .trigger('click')
+    await flushPromises()
+    expect(access.props('resourceReturn')).toEqual({
+      hospitalId,
+      environmentId: undefined,
+      poolId: 'created-pool',
+    })
+    expect(
+      wrapper.find('[data-context-resource-id="created-pool"]').exists(),
+    ).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reads the exact targeted instance and rejects a stale assignment without routing an action', async () => {
+    const getAdminWorkspaceInstance = vi.fn().mockResolvedValue({
+      ...secondInstance,
+      pool_id: 'different-pool',
+    })
+    const api = apiWith({ getAdminWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: 'hospital-instance' },
+    })
+    await flushPromises()
+    wrapper
+      .getComponent(HospitalRemoteAccessAdmin)
+      .vm.$emit('resource-action', {
+        kind: 'instance',
+        hospitalId: 'hospital-instance',
+        environmentId: 'environment-instance',
+        instanceId: secondInstance.id,
+        poolId: pool.id,
+      })
+    await flushPromises()
+    expect(getAdminWorkspaceInstance).toHaveBeenLastCalledWith(
+      secondInstance.id,
+    )
+    expect(wrapper.text()).toContain('当前资源无法确认')
+    expect(
+      wrapper.find('[aria-labelledby="instance-list-title"]').exists(),
+    ).toBe(false)
+    expect(api.refreshWorkspaceInstance).not.toHaveBeenCalled()
+    expect(api.verifyWorkspaceReuse).not.toHaveBeenCalled()
+  })
+
+  it('discards a targeted instance reply when navigation selects another hospital', async () => {
+    const detail = deferred<WorkspaceInstanceAdmin>()
+    const api = apiWith({
+      getAdminWorkspaceInstance: vi.fn().mockReturnValue(detail.promise),
+    })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: 'hospital-instance-old' },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    access.vm.$emit('resource-action', {
+      kind: 'instance',
+      hospitalId: 'hospital-instance-old',
+      environmentId: 'environment-instance',
+      instanceId: secondInstance.id,
+      poolId: pool.id,
+    })
+    await flushPromises()
+    await wrapper.setProps({ initialHospitalId: 'hospital-instance-new' })
+    detail.resolve(secondInstance)
+    await flushPromises()
+    expect(access.props('initialHospitalId')).toBe('hospital-instance-new')
+    expect(access.props('resourceReturn')).toBeUndefined()
+    expect(
+      wrapper
+        .find('[aria-labelledby="hospital-resource-action-title"]')
+        .exists(),
+    ).toBe(false)
+    expect(api.refreshWorkspaceInstance).not.toHaveBeenCalled()
+  })
+
+  it('targets the exact instance and waits for an explicit runtime refresh', async () => {
+    const getAdminWorkspaceInstance = vi.fn().mockResolvedValue(secondInstance)
+    const api = apiWith({ getAdminWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin, initialHospitalId: 'hospital-instance' },
+    })
+    await flushPromises()
+    wrapper
+      .getComponent(HospitalRemoteAccessAdmin)
+      .vm.$emit('resource-action', {
+        kind: 'instance',
+        hospitalId: 'hospital-instance',
+        environmentId: 'environment-instance',
+        instanceId: secondInstance.id,
+        poolId: pool.id,
+      })
+    await flushPromises()
+    const row = wrapper.get('[data-context-resource-id="instance-redacted-2"]')
+    expect(row.text()).toContain(secondInstance.vm_name)
+    expect(document.activeElement).toBe(row.element)
+    expect(api.refreshWorkspaceInstance).not.toHaveBeenCalled()
+    await row
+      .findAll('button')
+      .find((button) => button.text() === '更新运行状态')!
+      .trigger('click')
+    await flushPromises()
+    expect(api.refreshWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(
+      secondInstance.id,
+    )
+    expect(getAdminWorkspaceInstance).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('preserves unknown new-pool creation context and blocks resubmission after leaving the modal', async () => {
+    const hospitalId = 'hospital-unknown-pool'
+    const createWorkspacePool = vi
+      .fn()
+      .mockRejectedValue(new TypeError('offline'))
+    const api = apiWith({ createWorkspacePool })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: hospitalId },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    const action = { kind: 'new-pool', hospitalId }
+    access.vm.$emit('resource-action', action)
+    await nextTick()
+    await wrapper.get('#pool-name').setValue('结果未知的池')
+    await wrapper.get('#pool-compatibility').setValue('test-only-compatibility')
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"] form')
+      .trigger('submit')
+    await flushPromises()
+    const dialog = wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    expect(
+      dialog.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(dialog.text()).toContain('共享池保存结果待确认')
+    await dialog.get('[aria-label="关闭"]').trigger('click')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回医院配置')!
+      .trigger('click')
+    await flushPromises()
+    expect(access.props('resourceReturn')).toEqual({
+      hospitalId,
+      environmentId: undefined,
+      poolId: undefined,
+    })
+    access.vm.$emit('resource-action', action)
+    await flushPromises()
+    expect(
+      wrapper.find('[aria-labelledby="resource-dialog-title"]').exists(),
+    ).toBe(false)
+    expect(wrapper.text()).toContain('共享池创建结果待确认')
+    expect(createWorkspacePool).toHaveBeenCalledTimes(1)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '选用现有共享池')!
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.find('[data-context-resource-id="pool-redacted"]').exists(),
+    ).toBe(true)
+    expect(createWorkspacePool).toHaveBeenCalledTimes(1)
   })
 
   it('keeps resource writes behind an administrator role boundary', async () => {

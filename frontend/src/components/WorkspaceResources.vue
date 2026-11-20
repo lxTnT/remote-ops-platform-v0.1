@@ -12,6 +12,7 @@ import {
 
 import {
   ApiError,
+  type ApiCollection,
   type AppliedSummaryQuery,
   type AvailabilitySummary,
   type AvailabilitySummaryState,
@@ -39,6 +40,10 @@ import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
 import StatePanel from './StatePanel.vue'
+import type {
+  HospitalResourceAction,
+  HospitalResourceContext,
+} from './hospitalResourceActions'
 
 const props = defineProps<{
   api: PlatformApi
@@ -51,8 +56,18 @@ type InstanceMode = 'create' | 'edit' | null
 
 const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
+const poolsLoaded = ref(false)
 const hospitalAccessOpen = ref(Boolean(props.initialHospitalId))
 const hospitalAccessMounted = ref(hospitalAccessOpen.value)
+const hospitalResourceAction = ref<HospitalResourceAction | null>(null)
+const resourceReturn = ref<HospitalResourceContext>()
+const resourceSection = ref<HTMLElement | null>(null)
+const resourceActionHeading = ref<HTMLElement | null>(null)
+const resourceActionConfirmed = ref(false)
+const pendingPoolCreations = reactive(new Set<string>())
+const togglingPool = ref(false)
+const onboardingWizardGeneration = ref(0)
+let contextWizardOpened = false
 const registrationContext = ref<{
   poolId?: string
   dedicatedEnvironmentId?: string
@@ -114,6 +129,113 @@ function openHospitalAccess(): void {
   registrationContext.value = null
 }
 
+function clearHospitalResourceAction(): void {
+  if (contextWizardOpened) {
+    onboardingWizardGeneration.value += 1
+    contextWizardOpened = false
+  }
+  hospitalResourceAction.value = null
+  resourceActionConfirmed.value = false
+  registrationContext.value = null
+  loadRevision += 1
+}
+
+function returnToHospitalAccess(): void {
+  const action = hospitalResourceAction.value
+  if (
+    !action ||
+    !isAdmin.value ||
+    poolSubmitting.value ||
+    instanceSubmitting.value ||
+    togglingPool.value ||
+    refreshingInstanceId.value
+  ) {
+    return
+  }
+  resourceReturn.value = {
+    hospitalId: action.hospitalId,
+    environmentId: action.environmentId,
+    poolId: action.poolId,
+  }
+  clearHospitalResourceAction()
+  openHospitalAccess()
+  void load(true)
+}
+
+async function focusAndLoadResourceAction(
+  action: HospitalResourceAction,
+): Promise<void> {
+  await nextTick()
+  if (hospitalResourceAction.value !== action) return
+  const heading = resourceActionHeading.value
+  heading?.focus()
+  await load(true)
+  await nextTick()
+  if (
+    hospitalResourceAction.value !== action ||
+    !resourceActionConfirmed.value ||
+    document.activeElement !== heading
+  ) {
+    return
+  }
+  const id = action.kind === 'instance' ? action.instanceId : action.poolId
+  const rows = resourceSection.value?.querySelectorAll<HTMLElement>(
+    '[data-context-resource-id]',
+  )
+  Array.from(rows ?? [])
+    .find((row) => row.dataset.contextResourceId === id)
+    ?.focus()
+}
+
+function openHospitalResourceAction(action: HospitalResourceAction): void {
+  if (!isAdmin.value || !hospitalAccessOpen.value || !action.hospitalId) return
+  if (
+    (action.kind === 'register' && !action.poolId && !action.environmentId) ||
+    (action.kind === 'pool' && !action.poolId) ||
+    (action.kind === 'instance' &&
+      (!action.instanceId || (!action.poolId && !action.environmentId)))
+  ) {
+    return
+  }
+  resourceReturn.value = undefined
+  hospitalResourceAction.value = action
+  const context = hospitalResourceAction.value
+  resourceActionConfirmed.value = false
+  registrationContext.value = null
+  hospitalAccessOpen.value = false
+
+  if (context.kind === 'register') {
+    openRegistrationChoices(context)
+    void load(true)
+    return
+  }
+  if (
+    context.kind === 'new-pool' &&
+    !pendingPoolCreations.has(context.hospitalId)
+  ) {
+    openPoolDialog()
+    return
+  }
+  void focusAndLoadResourceAction(context)
+}
+
+function selectPoolFromReadback(pool: WorkspacePool): void {
+  const action = hospitalResourceAction.value
+  if (
+    !action ||
+    !isAdmin.value ||
+    !focusedPoolCreationPending.value ||
+    requestInFlight.value ||
+    errorMessage.value ||
+    !pools.value.some((item) => item.id === pool.id)
+  ) {
+    return
+  }
+  hospitalResourceAction.value = { ...action, kind: 'pool', poolId: pool.id }
+  resourceActionConfirmed.value = false
+  void focusAndLoadResourceAction(hospitalResourceAction.value)
+}
+
 function handleHospitalAccessChanged(): void {
   void load(true)
 }
@@ -134,18 +256,12 @@ function openRegistrationChoices(context: {
   })
 }
 
-function handleHospitalCreatePool(): void {
-  hospitalAccessOpen.value = false
-  registrationContext.value = null
-  noticeMessage.value =
-    '医院绑定尚未保存。完成首台 VM 的复用复核并启用池后，可返回当前医院继续配置。'
-  openPoolDialog()
-}
-
 async function openContextOnboarding(): Promise<void> {
   const context = registrationContext.value
   if (!context) return
-  if (!(await onboardingWizard.value?.openCreateWithContext(context))) {
+  contextWizardOpened = Boolean(hospitalResourceAction.value)
+  const opened = await onboardingWizard.value?.openCreateWithContext(context)
+  if (registrationContext.value === context && !opened) {
     errorMessage.value =
       '新增 RDP 连接暂不可用。请查看页面的接入状态，或使用已批准的连接。'
   }
@@ -395,9 +511,72 @@ const isAdmin = computed(() => props.user.role === 'ADMIN')
 watch(
   () => props.user.role,
   (role) => {
-    if (role !== 'ADMIN') clearRegistrationSources()
+    if (role !== 'ADMIN') {
+      clearHospitalResourceAction()
+      poolsLoaded.value = false
+      resourceReturn.value = undefined
+      state.value = 'forbidden'
+      clearRegistrationSources()
+      if (poolDialog.value || instanceMode.value || reuseCandidate.value)
+        closeModal(true)
+    } else if (mounted) {
+      void load(true)
+    }
   },
 )
+const displayedPools = computed(() => {
+  const action = hospitalResourceAction.value
+  if (action?.kind !== 'pool') return pools.value
+  return pools.value.filter((pool) => pool.id === action.poolId)
+})
+const displayedInstances = computed(() => {
+  const action = hospitalResourceAction.value
+  if (action?.kind === 'pool') {
+    return instances.value.filter(
+      (instance) =>
+        instance.assignment_type === 'POOL' &&
+        instance.pool_id === action.poolId,
+    )
+  }
+  if (action?.kind === 'instance') {
+    return instances.value.filter((instance) =>
+      instanceMatchesAction(instance, action),
+    )
+  }
+  return instances.value
+})
+const poolMembersNeedReadback = computed(
+  () =>
+    hospitalResourceAction.value?.kind === 'pool' &&
+    displayedPools.value.some(
+      (pool) => pool.member_count > displayedInstances.value.length,
+    ),
+)
+const returningToHospitalLocked = computed(() =>
+  Boolean(
+    poolSubmitting.value ||
+    instanceSubmitting.value ||
+    togglingPool.value ||
+    refreshingInstanceId.value,
+  ),
+)
+const focusedResourceNeedsReadback = computed(() => {
+  const action = hospitalResourceAction.value
+  return Boolean(
+    action &&
+    (action.kind === 'pool' || action.kind === 'instance') &&
+    !resourceActionConfirmed.value,
+  )
+})
+const focusedResourceUnavailable = computed(
+  () => focusedResourceNeedsReadback.value && !requestInFlight.value,
+)
+const focusedPoolCreationPending = computed(() => {
+  const action = hospitalResourceAction.value
+  return Boolean(
+    action?.kind === 'new-pool' && pendingPoolCreations.has(action.hospitalId),
+  )
+})
 const instanceFormLocked = computed(
   () =>
     instanceSubmitting.value ||
@@ -1159,6 +1338,37 @@ function formatDate(value: string | null | undefined): string {
   return value ? formatApiDateTime(value) : '暂无记录'
 }
 
+function instanceMatchesAction(
+  instance: WorkspaceInstanceAdmin,
+  action: HospitalResourceAction,
+): boolean {
+  if (
+    instance.id !== action.instanceId ||
+    instance.workspace_instance_id !== instance.id
+  )
+    return false
+  return action.poolId
+    ? instance.assignment_type === 'POOL' && instance.pool_id === action.poolId
+    : instance.assignment_type === 'DEDICATED' &&
+        instance.dedicated_environment_id === action.environmentId
+}
+
+function readAdminInstances(
+  action: HospitalResourceAction | null,
+): Promise<ApiCollection<WorkspaceInstanceAdmin>> {
+  if (action?.kind === 'instance' && action.instanceId) {
+    const lookup = props.api.getAdminWorkspaceInstance
+    if (!lookup) return Promise.resolve([])
+    return lookup(action.instanceId).then((instance) =>
+      instanceMatchesAction(instance, action) ? [instance] : [],
+    )
+  }
+  return props.api.listAdminWorkspaceInstances!({
+    limit: 100,
+    ...(action?.kind === 'pool' ? { poolId: action.poolId } : {}),
+  })
+}
+
 async function load(
   force = false,
   source: 'manual' | 'auto' | 'visible' = 'manual',
@@ -1167,13 +1377,17 @@ async function load(
 ): Promise<boolean> {
   if (!isAdmin.value) {
     state.value = 'forbidden'
+    poolsLoaded.value = false
     return false
   }
   if (requestInFlight.value && !force) return false
+  const action = hospitalResourceAction.value
   const requestRevision = mutationRevision
   const requestId = ++loadRevision
   const isCurrentRequest = () =>
     mounted &&
+    isAdmin.value &&
+    action === hospitalResourceAction.value &&
     requestId === loadRevision &&
     requestRevision === mutationRevision
   const baseEnvironmentQuery = {
@@ -1202,7 +1416,7 @@ async function load(
     }
     const [poolItems, instanceItems, requestedItems] = await Promise.all([
       props.api.listWorkspacePools(),
-      props.api.listAdminWorkspaceInstances({ limit: 100 }),
+      readAdminInstances(action),
       props.api.listRemoteEnvironments({
         ...baseEnvironmentQuery,
         ...(requestsSummary
@@ -1252,7 +1466,15 @@ async function load(
       return load(true, source, false, false)
     }
     pools.value = poolItems
+    poolsLoaded.value =
+      poolItems.length < (poolItems.limit ?? 100) ||
+      (typeof poolItems.total === 'number' &&
+        poolItems.total <= poolItems.length)
     instances.value = instanceItems
+    resourceActionConfirmed.value =
+      (action?.kind === 'pool' &&
+        poolItems.some((pool) => pool.id === action.poolId)) ||
+      (action?.kind === 'instance' && instanceItems.length === 1)
     environments.value = environmentItems
     cacheVisibleEnvironmentOptions(environmentItems)
     void loadEnvironmentOptionIds(
@@ -1279,6 +1501,8 @@ async function load(
     return true
   } catch (error) {
     if (!isCurrentRequest()) return false
+    poolsLoaded.value = false
+    resourceActionConfirmed.value = false
     const hasVisibleData =
       pools.value.length > 0 ||
       instances.value.length > 0 ||
@@ -1326,6 +1550,7 @@ async function goEnvironmentPage(offset: number): Promise<void> {
 
 function markMutationStarted(): void {
   mutationRevision += 1
+  poolsLoaded.value = false
 }
 
 const hasActiveResourceState = computed(() =>
@@ -1583,6 +1808,7 @@ function openInstanceDialog(
 }
 
 function requestReuse(instance: WorkspaceInstanceAdmin): void {
+  if (!isAdmin.value || focusedResourceNeedsReadback.value) return
   const generation = ++modalLifecycleGeneration
   clearModalErrors()
   reuseCandidate.value = instance
@@ -1632,6 +1858,17 @@ async function submitPool(): Promise<void> {
     modalError.value = '请填写兼容性配置。'
     return
   }
+  const action = hospitalResourceAction.value
+  const creatingForHospital =
+    !poolEditing.value && action?.kind === 'new-pool' ? action : null
+  if (
+    creatingForHospital &&
+    pendingPoolCreations.has(creatingForHospital.hospitalId)
+  )
+    return
+  const generation = modalLifecycleGeneration
+  const modalStillCurrent = () =>
+    mounted && isAdmin.value && modalLifecycleGeneration === generation
   poolSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
@@ -1642,26 +1879,56 @@ async function submitPool(): Promise<void> {
         compatibility_key: poolForm.compatibility_key.trim(),
         fill_missing_compatibility: true,
       })
+      if (!modalStillCurrent()) return
       noticeMessage.value =
         '共享池兼容性配置已补填；请继续登记首台 VM 并完成复用复核。'
     } else {
       if (!props.api.createWorkspacePool) return
-      await props.api.createWorkspacePool({
+      const created = await props.api.createWorkspacePool({
         name: poolForm.name.trim(),
         compatibility_key: poolForm.compatibility_key.trim(),
       })
+      if (creatingForHospital && !created?.id) {
+        throw new Error('新建共享池结果未返回池标识')
+      }
+      if (!modalStillCurrent()) return
       noticeMessage.value =
         '共享池已创建，默认保持停用；请继续登记首台 VM 并完成复用复核。'
+      if (
+        creatingForHospital &&
+        hospitalResourceAction.value === creatingForHospital
+      ) {
+        hospitalResourceAction.value = {
+          ...creatingForHospital,
+          kind: 'pool',
+          poolId: created.id,
+        }
+        resourceActionConfirmed.value = false
+        const nextAction = hospitalResourceAction.value
+        closeModal(true)
+        await focusAndLoadResourceAction(nextAction)
+        return
+      }
     }
+    if (!modalStillCurrent()) return
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    if (!(error instanceof ApiError) || error.status >= 500) {
+    if (
+      !(error instanceof ApiError) ||
+      error.status >= 500 ||
+      error.status === 408
+    ) {
+      if (creatingForHospital) {
+        pendingPoolCreations.add(creatingForHospital.hospitalId)
+      }
+      if (!modalStillCurrent()) return
       writeUnconfirmed.value = true
       await load(true)
-      modalError.value = '共享池保存结果待确认。请返回列表核对当前配置。'
+      if (modalStillCurrent())
+        modalError.value = '共享池保存结果待确认。请返回列表核对当前配置。'
     } else {
-      applyModalError(error, '共享池保存失败')
+      if (modalStillCurrent()) applyModalError(error, '共享池保存失败')
     }
   } finally {
     poolSubmitting.value = false
@@ -1670,7 +1937,15 @@ async function submitPool(): Promise<void> {
 }
 
 async function togglePool(pool: WorkspacePool): Promise<void> {
-  if (requestInFlight.value || !props.api.updateWorkspacePool) return
+  if (
+    !isAdmin.value ||
+    focusedResourceNeedsReadback.value ||
+    requestInFlight.value ||
+    !props.api.updateWorkspacePool
+  ) {
+    return
+  }
+  togglingPool.value = true
   activeLoadCount += 1
   requestInFlight.value = true
   markMutationStarted()
@@ -1682,6 +1957,7 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   } catch (error) {
     errorMessage.value = errorText(error, '共享池状态更新失败')
   } finally {
+    togglingPool.value = false
     activeLoadCount -= 1
     if (activeLoadCount === 0) requestInFlight.value = false
     polling.reschedule()
@@ -1936,7 +2212,14 @@ async function confirmReuse(): Promise<void> {
 async function refreshInstance(
   instance: WorkspaceInstanceAdmin,
 ): Promise<void> {
-  if (requestInFlight.value || !props.api.refreshWorkspaceInstance) return
+  if (
+    !isAdmin.value ||
+    focusedResourceNeedsReadback.value ||
+    requestInFlight.value ||
+    !props.api.refreshWorkspaceInstance
+  ) {
+    return
+  }
   activeLoadCount += 1
   requestInFlight.value = true
   refreshingInstanceId.value = instance.id
@@ -2000,6 +2283,14 @@ onMounted(() => {
 watch(
   () => props.initialHospitalId,
   (id) => {
+    const hadResourceAction = Boolean(hospitalResourceAction.value)
+    if (hadResourceAction) {
+      clearHospitalResourceAction()
+      if (poolDialog.value || instanceMode.value || reuseCandidate.value)
+        closeModal(true)
+      void load(true)
+    }
+    resourceReturn.value = undefined
     if (id) openHospitalAccess()
   },
 )
@@ -2025,14 +2316,17 @@ onBeforeUnmount(() => {
     :api="props.api"
     :initial-hospital-id="props.initialHospitalId"
     :pools="pools"
+    :pools-loaded="poolsLoaded"
+    :resource-return="resourceReturn"
     @close="hospitalAccessOpen = false"
     @changed="handleHospitalAccessChanged"
-    @add-vm="openRegistrationChoices"
-    @create-pool="handleHospitalCreatePool"
+    @resource-action="openHospitalResourceAction"
   />
   <section
     v-show="!isAdmin || !hospitalAccessOpen"
+    ref="resourceSection"
     class="content-section"
+    :class="{ 'has-hospital-resource-action': hospitalResourceAction }"
     aria-labelledby="workspace-resources-title"
   >
     <div class="section-heading">
@@ -2047,13 +2341,14 @@ onBeforeUnmount(() => {
       <div class="page-actions">
         <ResourceOnboardingWizard
           ref="onboardingWizard"
+          :key="onboardingWizardGeneration"
           :api="props.api"
           :user="props.user"
           :instances="instances"
           @completed="load(true)"
         />
         <button
-          v-if="isAdmin"
+          v-if="isAdmin && !hospitalResourceAction"
           class="primary-button"
           type="button"
           :disabled="requestInFlight"
@@ -2072,7 +2367,7 @@ onBeforeUnmount(() => {
           {{ listRefreshLabel }}
         </button>
         <button
-          v-if="isAdmin"
+          v-if="isAdmin && !hospitalResourceAction"
           class="secondary-button"
           type="button"
           data-testid="view-current-occupancy"
@@ -2081,6 +2376,7 @@ onBeforeUnmount(() => {
           查看当前占用
         </button>
         <button
+          v-if="!hospitalResourceAction"
           class="primary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
@@ -2089,6 +2385,7 @@ onBeforeUnmount(() => {
           新建共享池
         </button>
         <button
+          v-if="!hospitalResourceAction"
           class="secondary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
@@ -2098,6 +2395,51 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <section
+      v-if="hospitalResourceAction"
+      class="panel"
+      aria-labelledby="hospital-resource-action-title"
+    >
+      <div class="panel-heading">
+        <div>
+          <h2
+            id="hospital-resource-action-title"
+            ref="resourceActionHeading"
+            tabindex="-1"
+          >
+            {{
+              hospitalResourceAction.kind === 'pool'
+                ? '配置选中的共享池'
+                : hospitalResourceAction.kind === 'instance'
+                  ? '处理指定工作空间'
+                  : hospitalResourceAction.kind === 'new-pool'
+                    ? '为当前医院准备共享池'
+                    : '为当前配置登记工作空间'
+            }}
+          </h2>
+          <p class="muted">返回时保留原医院及配置上下文。</p>
+        </div>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          :disabled="returningToHospitalLocked"
+          @click="returnToHospitalAccess"
+        >
+          返回医院配置
+        </button>
+      </div>
+      <p v-if="focusedResourceNeedsReadback" role="status">
+        {{
+          focusedResourceUnavailable
+            ? '当前资源无法确认。请刷新列表，或返回医院重新核对。'
+            : '正在核对当前资源…'
+        }}
+      </p>
+      <p v-if="focusedPoolCreationPending" role="status">
+        共享池创建结果待确认。请刷新列表并选择已核实的共享池来继续。
+      </p>
+    </section>
 
     <section
       v-if="registrationContext"
@@ -2148,7 +2490,7 @@ onBeforeUnmount(() => {
       {{ errorMessage }}
     </p>
     <p
-      v-if="summaryQuerySupport === 'unsupported'"
+      v-if="!hospitalResourceAction && summaryQuerySupport === 'unsupported'"
       class="notice"
       role="status"
       data-testid="resource-summary-query-unsupported"
@@ -2193,6 +2535,7 @@ onBeforeUnmount(() => {
     />
     <template v-else>
       <section
+        v-if="!hospitalResourceAction"
         class="panel"
         aria-labelledby="resource-checklist-title"
         data-testid="resource-checklist-panel"
@@ -2530,7 +2873,16 @@ onBeforeUnmount(() => {
         </nav>
       </section>
 
-      <section class="panel" aria-labelledby="pool-list-title">
+      <section
+        v-if="
+          (!hospitalResourceAction ||
+            hospitalResourceAction.kind === 'pool' ||
+            focusedPoolCreationPending) &&
+          !focusedResourceNeedsReadback
+        "
+        class="panel"
+        aria-labelledby="pool-list-title"
+      >
         <div class="panel-heading">
           <div>
             <h2 id="pool-list-title">共享池</h2>
@@ -2538,12 +2890,14 @@ onBeforeUnmount(() => {
               新池默认停用；只有存在已复核池内实例时才允许启用。
             </p>
           </div>
-          <span class="source-state">{{ pools.length }} 个</span>
+          <span class="source-state">{{ displayedPools.length }} 个</span>
         </div>
         <StatePanel
-          v-if="!pools.length"
-          title="暂无共享池"
-          message="请先创建一个停用的共享池。"
+          v-if="!displayedPools.length"
+          :title="poolsLoaded ? '暂无共享池' : '共享池列表待确认'"
+          :message="
+            poolsLoaded ? '请先创建一个停用的共享池。' : '请刷新列表后再核对。'
+          "
         />
         <div v-else class="table-wrap">
           <table class="data-table">
@@ -2558,7 +2912,16 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="pool in pools" :key="pool.id">
+              <tr
+                v-for="pool in displayedPools"
+                :key="pool.id"
+                :data-context-resource-id="
+                  hospitalResourceAction?.kind === 'pool' ? pool.id : undefined
+                "
+                :tabindex="
+                  hospitalResourceAction?.kind === 'pool' ? -1 : undefined
+                "
+              >
                 <td>{{ pool.name }}</td>
                 <td>
                   <span
@@ -2576,33 +2939,45 @@ onBeforeUnmount(() => {
                 </td>
                 <td>
                   <button
-                    v-if="
-                      !pool.compatibility_configured && pool.member_count === 0
-                    "
+                    v-if="focusedPoolCreationPending"
                     class="secondary-button compact-button"
                     type="button"
-                    :disabled="requestInFlight || poolSubmitting"
-                    @click="openPoolFillDialog(pool)"
+                    :disabled="requestInFlight || Boolean(errorMessage)"
+                    @click="selectPoolFromReadback(pool)"
                   >
-                    补填兼容性
+                    选用现有共享池
                   </button>
-                  <button
-                    v-if="pool.compatibility_configured"
-                    class="secondary-button compact-button"
-                    type="button"
-                    :disabled="requestInFlight || instanceSubmitting"
-                    @click="openRegistrationChoices({ poolId: pool.id })"
-                  >
-                    {{ pool.member_count === 0 ? '登记首台 VM' : '登记 VM' }}
-                  </button>
-                  <button
-                    class="secondary-button compact-button"
-                    type="button"
-                    :disabled="requestInFlight"
-                    @click="togglePool(pool)"
-                  >
-                    {{ pool.enabled ? '停用' : '启用' }}
-                  </button>
+                  <template v-else>
+                    <button
+                      v-if="
+                        !pool.compatibility_configured &&
+                        pool.member_count === 0
+                      "
+                      class="secondary-button compact-button"
+                      type="button"
+                      :disabled="requestInFlight || poolSubmitting"
+                      @click="openPoolFillDialog(pool)"
+                    >
+                      补填兼容性
+                    </button>
+                    <button
+                      v-if="pool.compatibility_configured"
+                      class="secondary-button compact-button"
+                      type="button"
+                      :disabled="requestInFlight || instanceSubmitting"
+                      @click="openRegistrationChoices({ poolId: pool.id })"
+                    >
+                      {{ pool.member_count === 0 ? '登记首台 VM' : '登记 VM' }}
+                    </button>
+                    <button
+                      class="secondary-button compact-button"
+                      type="button"
+                      :disabled="requestInFlight"
+                      @click="togglePool(pool)"
+                    >
+                      {{ pool.enabled ? '停用' : '启用' }}
+                    </button>
+                  </template>
                 </td>
               </tr>
             </tbody>
@@ -2610,7 +2985,16 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section class="panel" aria-labelledby="instance-list-title">
+      <section
+        v-if="
+          (!hospitalResourceAction ||
+            hospitalResourceAction.kind === 'pool' ||
+            hospitalResourceAction.kind === 'instance') &&
+          !focusedResourceNeedsReadback
+        "
+        class="panel"
+        aria-labelledby="instance-list-title"
+      >
         <div class="panel-heading">
           <div>
             <h2 id="instance-list-title">工作空间实例</h2>
@@ -2618,14 +3002,23 @@ onBeforeUnmount(() => {
               池内实例必须完成复用复核后才会再次进入分配候选。
             </p>
           </div>
-          <span class="source-state">{{ instances.length }} 个</span>
+          <span class="source-state">{{ displayedInstances.length }} 个</span>
         </div>
         <StatePanel
-          v-if="!instances.length"
-          title="暂无工作空间实例"
-          message="请先创建或绑定一个工作空间资源。"
+          v-if="!displayedInstances.length"
+          :title="
+            poolMembersNeedReadback ? '池内实例待确认' : '暂无工作空间实例'
+          "
+          :message="
+            poolMembersNeedReadback
+              ? '共享池已有成员记录。请刷新列表后核对实例。'
+              : '请先创建或绑定一个工作空间资源。'
+          "
         />
         <div v-else class="table-wrap">
+          <p v-if="poolMembersNeedReadback" class="muted" role="status">
+            这里只展示已读回的实例，其他成员暂待确认。
+          </p>
           <table class="data-table">
             <thead>
               <tr>
@@ -2638,7 +3031,18 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="instance in instances" :key="instance.id">
+              <tr
+                v-for="instance in displayedInstances"
+                :key="instance.id"
+                :data-context-resource-id="
+                  hospitalResourceAction?.kind === 'instance'
+                    ? instance.id
+                    : undefined
+                "
+                :tabindex="
+                  hospitalResourceAction?.kind === 'instance' ? -1 : undefined
+                "
+              >
                 <td>{{ instance.vm_name }}</td>
                 <td>
                   {{
@@ -2856,7 +3260,9 @@ onBeforeUnmount(() => {
               :disabled="poolSubmitting"
               @click="handleCloseModal"
             >
-              取消</button
+              {{
+                focusedPoolCreationPending ? '核对共享池列表' : '取消'
+              }}</button
             ><button
               class="primary-button"
               type="submit"
@@ -3511,3 +3917,9 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.has-hospital-resource-action :deep(.onboarding-entry) {
+  display: none;
+}
+</style>
