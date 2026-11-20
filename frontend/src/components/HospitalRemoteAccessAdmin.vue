@@ -64,17 +64,13 @@ const formOpen = ref(false)
 const pendingPoolId = ref<string>()
 const resumeSharedForm = ref(false)
 const acknowledgedSave = ref<RemoteEnvironment>()
-const pendingSaves = reactive(
-  new Map<
-    string,
-    {
-      environmentId?: string
-      submitted: EnvironmentForm
-      knownIds?: string[]
-      reviewedId?: string
-    }
-  >(),
-)
+interface PendingSave {
+  environmentId?: string
+  submitted: EnvironmentForm
+  knownIds?: string[]
+  reviewedId?: string
+}
+const pendingSaves = reactive(new Map<string, PendingSave>())
 let loadGeneration = 0
 let hospitalSearchGeneration = 0
 let saveGeneration = 0
@@ -117,6 +113,14 @@ const pendingSave = computed(() =>
     ? pendingSaves.get(selectedHospital.value.id)
     : undefined,
 )
+const reviewedCandidate = computed(() => {
+  const hospital = selectedHospital.value
+  const pending = pendingSave.value
+  if (!hospitalCurrent.value || !hospital || !pending?.reviewedId) return
+  return matchingNewEnvironmentId(hospital, pending) === pending.reviewedId
+    ? pending.reviewedId
+    : undefined
+})
 const enabledPools = computed(() => props.pools.filter((pool) => pool.enabled))
 const isEditing = computed(() => editing.value !== null)
 const selectedPool = computed(() =>
@@ -324,6 +328,29 @@ function matchesConfiguration(
   )
 }
 
+function matchingNewEnvironmentId(
+  detail: HospitalDetailsResponse,
+  pending: PendingSave,
+): string | undefined {
+  const { knownIds, submitted } = pending
+  const items = detail.remote_environments
+  if (pending.environmentId || !knownIds || !Array.isArray(items)) return
+  const ids = items.map((item) => item?.id)
+  if (
+    ids.some((id) => typeof id !== 'string' || !id) ||
+    new Set(ids).size !== items.length
+  ) {
+    return
+  }
+  const matches = items.filter(
+    (item) =>
+      item.hospital_id === detail.id &&
+      !knownIds.includes(item.id) &&
+      matchesConfiguration(item, submitted),
+  )
+  return matches.length === 1 ? matches[0]?.id : undefined
+}
+
 function reviewReadback(detail: HospitalDetailsResponse): void {
   const pending = pendingSaves.get(detail.id)
   const items = detail.remote_environments
@@ -336,26 +363,27 @@ function reviewReadback(detail: HospitalDetailsResponse): void {
     notice.value = '已核对此环境的当前配置，与提交内容一致。'
     return
   }
-  const knownIds = pending.knownIds
-  if (!knownIds) return
-  const currentMatches = items.filter(
-    (item) =>
-      item.hospital_id === detail.id &&
-      typeof item.id === 'string' &&
-      item.id &&
-      !knownIds.includes(item.id) &&
-      matchesConfiguration(item, pending.submitted),
-  )
-  if (currentMatches.length === 1) {
-    pending.reviewedId = currentMatches[0]?.id
-  }
+  pending.reviewedId = matchingNewEnvironmentId(detail, pending)
 }
 
-function useReviewedRecord(): void {
+async function useReviewedRecord(): Promise<void> {
   const hospitalId = selectedHospital.value?.id
-  const reviewedId = pendingSave.value?.reviewedId
-  if (!hospitalCurrent.value || saving.value || !hospitalId || !reviewedId)
+  const pending = pendingSave.value
+  const reviewedId = reviewedCandidate.value
+  if (saving.value || !hospitalId || !pending || !reviewedId) return
+  const expectedGeneration = loadGeneration + 1
+  const refreshed = await loadHospital(hospitalId)
+  const detail = selectedHospital.value
+  if (
+    !refreshed ||
+    loadGeneration !== expectedGeneration ||
+    !hospitalCurrent.value ||
+    detail?.id !== hospitalId ||
+    pendingSaves.get(hospitalId) !== pending ||
+    matchingNewEnvironmentId(detail, pending) !== reviewedId
+  ) {
     return
+  }
   pendingSaves.delete(hospitalId)
   closeForm()
   notice.value = '已使用读回的环境记录继续。原保存请求的结果仍待确认。'
@@ -774,7 +802,7 @@ onBeforeUnmount(() => {
             核对保存结果
           </button>
           <button
-            v-if="hospitalCurrent && pendingSave.reviewedId"
+            v-if="reviewedCandidate"
             class="secondary-button"
             type="button"
             @click="useReviewedRecord"
@@ -1089,7 +1117,7 @@ onBeforeUnmount(() => {
               核对保存结果
             </button>
             <button
-              v-if="hospitalCurrent && pendingSave.reviewedId"
+              v-if="reviewedCandidate"
               class="secondary-button"
               type="button"
               @click="useReviewedRecord"

@@ -482,7 +482,7 @@ describe('HospitalRemoteAccessAdmin', () => {
         ...hospital('one'),
         remote_environments: [{ ...dedicated, vpn_vendor: '其他配置' }],
       })
-      .mockResolvedValueOnce({
+      .mockResolvedValue({
         ...hospital('one'),
         remote_environments: [dedicated],
       })
@@ -510,10 +510,64 @@ describe('HospitalRemoteAccessAdmin', () => {
       wrapper.get('[role=dialog] button[type=submit]').attributes('disabled'),
     ).toBeDefined()
     await button('使用此记录继续')!.trigger('click')
+    await flushPromises()
     expect(wrapper.find('[role=dialog]').exists()).toBe(false)
     expect(wrapper.text()).toContain('原保存请求的结果仍待确认')
     expect(createRemoteEnvironment).toHaveBeenCalledTimes(1)
   })
+
+  it.each([
+    { scenario: 'disappeared', items: [] },
+    { scenario: 'changed', items: [{ ...dedicated, vpn_vendor: '其他配置' }] },
+    {
+      scenario: 'ambiguous',
+      items: [dedicated, { ...dedicated, id: 'different-id' }],
+    },
+    {
+      scenario: 'another exact ID',
+      items: [{ ...dedicated, id: 'different-id' }],
+    },
+  ])(
+    'keeps the save pending if the reviewed record $scenario before continuation',
+    async ({ items }) => {
+      const createRemoteEnvironment = vi
+        .fn()
+        .mockRejectedValue(new TypeError('network error'))
+      const getHospital = vi
+        .fn()
+        .mockResolvedValueOnce(hospital('one'))
+        .mockResolvedValueOnce({
+          ...hospital('one'),
+          remote_environments: [dedicated],
+        })
+        .mockResolvedValue({ ...hospital('one'), remote_environments: items })
+      const wrapper = mount(HospitalRemoteAccessAdmin, {
+        props: {
+          api: apiWith({ getHospital, createRemoteEnvironment }),
+          pools: [],
+          initialHospitalId: 'one',
+        },
+      })
+      const button = (text: string) =>
+        wrapper.findAll('button').find((item) => item.text() === text)
+      await flushPromises()
+      await button('新建远程环境')!.trigger('click')
+      await wrapper.get('#hospital-environment-name').setValue(dedicated.name)
+      await wrapper.get('[role=dialog] form').trigger('submit')
+      await flushPromises()
+      await button('核对保存结果')!.trigger('click')
+      await flushPromises()
+      await button('使用此记录继续')!.trigger('click')
+      await flushPromises()
+      expect(getHospital).toHaveBeenCalledTimes(3)
+      expect(button('使用此记录继续')).toBeUndefined()
+      expect(wrapper.text()).toContain('保存结果待确认')
+      expect(
+        wrapper.get('[role=dialog] button[type=submit]').attributes('disabled'),
+      ).toBeDefined()
+      expect(createRemoteEnvironment).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('does not infer absent environments or pools from incomplete reads', async () => {
     const wrapper = mount(HospitalRemoteAccessAdmin, {
@@ -535,4 +589,58 @@ describe('HospitalRemoteAccessAdmin', () => {
     expect(wrapper.text()).not.toContain('暂无远程环境')
     expect(wrapper.text()).not.toContain('当前没有已启用共享池')
   })
+
+  it.each([
+    { reason_codes: null },
+    { checks: [null] },
+    {
+      member_count: 1,
+      members: [
+        {
+          instance_id: 13,
+          safe: false,
+          reason_codes: ['INSTANCE_PROXMOX_STALE'],
+        },
+      ],
+    },
+    {
+      member_count: 1,
+      members: [
+        { instance_id: 'instance-1', safe: false, reason_codes: [null] },
+      ],
+    },
+  ])(
+    'keeps incomplete nested evaluation facts unconfirmed',
+    async (malformed) => {
+      const environment = {
+        ...dedicated,
+        evaluation: {
+          ...dedicated.evaluation,
+          ...malformed,
+        } as unknown as RemoteEnvironment['evaluation'],
+      }
+      const getHospital = vi
+        .fn()
+        .mockResolvedValue({
+          ...hospital('one'),
+          remote_environments: [environment],
+        })
+      const wrapper = mount(HospitalRemoteAccessAdmin, {
+        props: {
+          api: apiWith({ getHospital }),
+          pools: [],
+          initialHospitalId: 'one',
+        },
+      })
+      await flushPromises()
+      const card = wrapper.get('[data-environment-id]')
+      expect(card.get('[data-testid=environment-blocker]').text()).toBe(
+        '资源状态待确认',
+      )
+      expect(card.text()).not.toContain('尚未登记')
+      expect(card.findAll('button').map((button) => button.text())).toEqual([
+        '编辑配置',
+      ])
+    },
+  )
 })

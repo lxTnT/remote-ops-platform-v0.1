@@ -879,6 +879,152 @@ describe('WorkspaceResources', () => {
     expect(createWorkspacePool).toHaveBeenCalledTimes(1)
   })
 
+  it('preserves the new hospital modal when the previous hospital registration resolves', async () => {
+    const registration = deferred<WorkspaceInstanceAdmin>()
+    const createWorkspaceInstance = vi
+      .fn()
+      .mockReturnValue(registration.promise)
+    const api = apiWith({ createWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: 'hospital-old-write' },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    access.vm.$emit('resource-action', {
+      kind: 'register',
+      hospitalId: 'hospital-old-write',
+      poolId: pool.id,
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="context-approved-rdp"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    await wrapper.get('#registration-rdp').setValue('synthetic-new-cid')
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"] form')
+      .trigger('submit')
+    expect(createWorkspaceInstance).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ initialHospitalId: 'hospital-new-write' })
+    access.vm.$emit('resource-action', {
+      kind: 'new-pool',
+      hospitalId: 'hospital-new-write',
+    })
+    await flushPromises()
+    await wrapper.get('#pool-name').setValue('新医院正在编辑的共享池')
+    registration.resolve(instance)
+    await flushPromises()
+    expect((wrapper.get('#pool-name').element as HTMLInputElement).value).toBe(
+      '新医院正在编辑的共享池',
+    )
+    expect(wrapper.text()).not.toContain('工作空间资源已创建')
+    expect(api.createWorkspacePool).not.toHaveBeenCalled()
+  })
+
+  it('keeps a late reuse failure out of the new hospital modal', async () => {
+    const verification = deferred<WorkspaceInstanceAdmin>()
+    const verifyWorkspaceReuse = vi.fn().mockReturnValue(verification.promise)
+    const api = apiWith({ verifyWorkspaceReuse })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: 'hospital-old-reuse' },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    access.vm.$emit('resource-action', {
+      kind: 'instance',
+      hospitalId: 'hospital-old-reuse',
+      poolId: pool.id,
+      instanceId: instance.id,
+    })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '复用复核')!
+      .trigger('click')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '确认复用复核')!
+      .trigger('click')
+    expect(verifyWorkspaceReuse).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ initialHospitalId: 'hospital-new-reuse' })
+    access.vm.$emit('resource-action', {
+      kind: 'new-pool',
+      hospitalId: 'hospital-new-reuse',
+    })
+    await flushPromises()
+    verification.reject(
+      new ApiError(422, 'WORKSPACE_REUSE_INVALID', 'input rejected'),
+    )
+    await flushPromises()
+    expect(wrapper.find('#pool-name').exists()).toBe(true)
+    expect(wrapper.find('#resource-modal-error').exists()).toBe(false)
+  })
+
+  it.each([
+    new TypeError('offline'),
+    new ApiError(408, 'TIMEOUT', 'timed out'),
+    new ApiError(503, 'UNAVAILABLE', 'backend unavailable'),
+    new ApiError(409, 'HTTP_ERROR', 'unstructured response'),
+  ])(
+    'blocks another contextual reuse submission until exact readback after %s',
+    async (error) => {
+      const verifyWorkspaceReuse = vi.fn().mockRejectedValue(error)
+      const getAdminWorkspaceInstance = vi
+        .fn()
+        .mockResolvedValueOnce(instance)
+        .mockResolvedValueOnce(instance)
+        .mockResolvedValue({
+          ...instance,
+          reuse_status: 'READY',
+          status: 'AVAILABLE',
+        })
+      const api = apiWith({ verifyWorkspaceReuse, getAdminWorkspaceInstance })
+      const wrapper = mount(WorkspaceResources, {
+        props: {
+          api,
+          user: admin,
+          initialHospitalId: 'hospital-unknown-reuse',
+        },
+      })
+      await flushPromises()
+      wrapper
+        .getComponent(HospitalRemoteAccessAdmin)
+        .vm.$emit('resource-action', {
+          kind: 'instance',
+          hospitalId: 'hospital-unknown-reuse',
+          poolId: pool.id,
+          instanceId: instance.id,
+        })
+      await flushPromises()
+      const button = (label: string) =>
+        wrapper.findAll('button').find((item) => item.text() === label)!
+      await button('复用复核').trigger('click')
+      await button('确认复用复核').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain(
+        '复用复核结果待确认。请返回列表刷新并核对。',
+      )
+      expect(button('确认复用复核').attributes('disabled')).toBeDefined()
+      await button('确认复用复核').trigger('click')
+      await wrapper
+        .get('[aria-labelledby="resource-dialog-title"] [aria-label="关闭"]')
+        .trigger('click')
+      expect(button('复用复核结果待确认').attributes('disabled')).toBeDefined()
+      await button('复用复核结果待确认').trigger('click')
+      expect(verifyWorkspaceReuse).toHaveBeenCalledTimes(1)
+
+      await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
+      await flushPromises()
+      expect(
+        wrapper.get('[data-context-resource-id="instance-redacted"]').text(),
+      ).toContain('可复用')
+      expect(wrapper.text()).not.toContain('复用复核结果待确认')
+      expect(verifyWorkspaceReuse).toHaveBeenCalledTimes(1)
+    },
+  )
+
   it('keeps resource writes behind an administrator role boundary', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, {

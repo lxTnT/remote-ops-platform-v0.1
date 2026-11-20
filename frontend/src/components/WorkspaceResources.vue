@@ -65,6 +65,7 @@ const resourceSection = ref<HTMLElement | null>(null)
 const resourceActionHeading = ref<HTMLElement | null>(null)
 const resourceActionConfirmed = ref(false)
 const pendingPoolCreations = reactive(new Set<string>())
+const pendingReuseReadbacks = reactive(new Set<string>())
 const togglingPool = ref(false)
 const onboardingWizardGeneration = ref(0)
 let contextWizardOpened = false
@@ -1471,6 +1472,16 @@ async function load(
       (typeof poolItems.total === 'number' &&
         poolItems.total <= poolItems.length)
     instances.value = instanceItems
+    for (const instance of instanceItems) {
+      if (
+        instance.workspace_instance_id === instance.id &&
+        instance.assignment_type === 'POOL' &&
+        instance.reuse_status === 'READY' &&
+        instance.status === 'AVAILABLE'
+      ) {
+        pendingReuseReadbacks.delete(instance.id)
+      }
+    }
     resourceActionConfirmed.value =
       (action?.kind === 'pool' &&
         poolItems.some((pool) => pool.id === action.poolId)) ||
@@ -1551,6 +1562,30 @@ async function goEnvironmentPage(offset: number): Promise<void> {
 function markMutationStarted(): void {
   mutationRevision += 1
   poolsLoaded.value = false
+}
+
+function currentResourceScope(): () => boolean {
+  const action = hospitalResourceAction.value
+  const hospitalId = props.initialHospitalId
+  return () =>
+    mounted &&
+    isAdmin.value &&
+    props.initialHospitalId === hospitalId &&
+    hospitalResourceAction.value === action
+}
+
+function currentResourceModal(): () => boolean {
+  const generation = modalLifecycleGeneration
+  const scopeStillCurrent = currentResourceScope()
+  return () => scopeStillCurrent() && modalLifecycleGeneration === generation
+}
+
+function writeOutcomeUnknown(error: unknown): boolean {
+  return (
+    !(error instanceof ApiError) ||
+    error.code === 'HTTP_ERROR' ||
+    ![400, 401, 403, 404, 409, 422].includes(error.status)
+  )
 }
 
 const hasActiveResourceState = computed(() =>
@@ -1808,7 +1843,13 @@ function openInstanceDialog(
 }
 
 function requestReuse(instance: WorkspaceInstanceAdmin): void {
-  if (!isAdmin.value || focusedResourceNeedsReadback.value) return
+  if (
+    !isAdmin.value ||
+    focusedResourceNeedsReadback.value ||
+    pendingReuseReadbacks.has(instance.id)
+  ) {
+    return
+  }
   const generation = ++modalLifecycleGeneration
   clearModalErrors()
   reuseCandidate.value = instance
@@ -1866,9 +1907,7 @@ async function submitPool(): Promise<void> {
     pendingPoolCreations.has(creatingForHospital.hospitalId)
   )
     return
-  const generation = modalLifecycleGeneration
-  const modalStillCurrent = () =>
-    mounted && isAdmin.value && modalLifecycleGeneration === generation
+  const modalStillCurrent = currentResourceModal()
   poolSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
@@ -1914,11 +1953,7 @@ async function submitPool(): Promise<void> {
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    if (
-      !(error instanceof ApiError) ||
-      error.status >= 500 ||
-      error.status === 408
-    ) {
+    if (writeOutcomeUnknown(error)) {
       if (creatingForHospital) {
         pendingPoolCreations.add(creatingForHospital.hospitalId)
       }
@@ -1945,6 +1980,7 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   ) {
     return
   }
+  const scopeStillCurrent = currentResourceScope()
   togglingPool.value = true
   activeLoadCount += 1
   requestInFlight.value = true
@@ -1952,10 +1988,12 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   errorMessage.value = ''
   try {
     await props.api.updateWorkspacePool(pool.id, { enabled: !pool.enabled })
+    if (!scopeStillCurrent()) return
     noticeMessage.value = pool.enabled ? '共享池已停用。' : '共享池已启用。'
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    errorMessage.value = errorText(error, '共享池状态更新失败')
+    if (scopeStillCurrent())
+      errorMessage.value = errorText(error, '共享池状态更新失败')
   } finally {
     togglingPool.value = false
     activeLoadCount -= 1
@@ -2060,6 +2098,8 @@ function changeAssignment(event: Event): void {
 }
 
 async function submitInstance(): Promise<void> {
+  if (!isAdmin.value || !instanceMode.value || instanceSubmitting.value) return
+  const creating = instanceMode.value === 'create'
   if (
     instanceMode.value === 'create' &&
     (!registrationVmMarker.value ||
@@ -2069,7 +2109,6 @@ async function submitInstance(): Promise<void> {
     modalError.value = '请选择来源虚拟机和已批准的 RDP 目标。'
     return
   }
-  if (instanceSubmitting.value) return
   clearModalErrors()
   if (instanceSubmitLocked.value) {
     if (!instanceForm.pool_id && instanceForm.dedicated_environment_id) {
@@ -2122,6 +2161,7 @@ async function submitInstance(): Promise<void> {
     modalError.value = '未确认替换脱敏配置，已保留原配置。'
     return
   }
+  const modalStillCurrent = currentResourceModal()
   instanceSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
@@ -2135,23 +2175,24 @@ async function submitInstance(): Promise<void> {
         selectedInstance.value.id,
         payload,
       )
+      if (!modalStillCurrent()) return
       noticeMessage.value = '工作空间资源已更新。'
     } else if (props.api.createWorkspaceInstance) {
       await props.api.createWorkspaceInstance(
         payload as unknown as WorkspaceInstanceCreateInput,
       )
+      if (!modalStillCurrent()) return
       noticeMessage.value =
         '工作空间资源已创建。实例处于维护中，实际 RDP 待验证。'
     } else throw new Error('资源写接口尚未加载')
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    if (
-      instanceMode.value === 'create' &&
-      (!(error instanceof ApiError) || error.status >= 500)
-    ) {
+    if (!modalStillCurrent()) return
+    if (creating && writeOutcomeUnknown(error)) {
       writeUnconfirmed.value = true
       const loaded = await load(true)
+      if (!modalStillCurrent()) return
       const observed =
         loaded &&
         instances.value.find(
@@ -2179,7 +2220,7 @@ async function submitInstance(): Promise<void> {
         instanceForm.poolReadyConfirmed = false
         await load(true)
       }
-      applyModalError(error, '工作空间资源保存失败')
+      if (modalStillCurrent()) applyModalError(error, '工作空间资源保存失败')
     }
   } finally {
     instanceSubmitting.value = false
@@ -2189,7 +2230,18 @@ async function submitInstance(): Promise<void> {
 
 async function confirmReuse(): Promise<void> {
   const instance = reuseCandidate.value
-  if (!instance || !props.api.verifyWorkspaceReuse) return
+  if (
+    !isAdmin.value ||
+    !instance ||
+    instanceSubmitting.value ||
+    writeUnconfirmed.value ||
+    pendingReuseReadbacks.has(instance.id) ||
+    !props.api.verifyWorkspaceReuse
+  ) {
+    return
+  }
+  const contextual = Boolean(hospitalResourceAction.value)
+  const modalStillCurrent = currentResourceModal()
   instanceSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
@@ -2198,11 +2250,28 @@ async function confirmReuse(): Promise<void> {
       idempotency_key: `workspace-reuse-${instance.id}-${Date.now()}`,
       confirmed: true,
     })
+    if (!modalStillCurrent()) return
     noticeMessage.value = '复用复核完成，资源已进入可分配状态。'
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    applyModalError(error, '复用复核失败')
+    if (contextual && writeOutcomeUnknown(error)) {
+      pendingReuseReadbacks.add(instance.id)
+      if (!modalStillCurrent()) return
+      writeUnconfirmed.value = true
+      modalError.value = '复用复核结果待确认。请返回列表刷新并核对。'
+      const loaded = await load(true)
+      if (
+        modalStillCurrent() &&
+        loaded &&
+        !pendingReuseReadbacks.has(instance.id)
+      ) {
+        noticeMessage.value = '已读回复用复核状态，请核对当前可用性。'
+        closeModal(true)
+      }
+    } else if (modalStillCurrent()) {
+      applyModalError(error, '复用复核失败')
+    }
   } finally {
     instanceSubmitting.value = false
     polling.reschedule()
@@ -2220,6 +2289,7 @@ async function refreshInstance(
   ) {
     return
   }
+  const scopeStillCurrent = currentResourceScope()
   activeLoadCount += 1
   requestInFlight.value = true
   refreshingInstanceId.value = instance.id
@@ -2227,6 +2297,7 @@ async function refreshInstance(
   errorMessage.value = ''
   try {
     const refreshed = await props.api.refreshWorkspaceInstance(instance.id)
+    if (!scopeStillCurrent()) return
     noticeMessage.value =
       '已更新“' +
       instance.vm_name +
@@ -2235,14 +2306,14 @@ async function refreshInstance(
       '。'
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    errorMessage.value =
-      errorText(error, '运行状态更新失败') + ' 可稍后重试；原有观测结果已保留。'
+    if (scopeStillCurrent())
+      errorMessage.value =
+        errorText(error, '运行状态更新失败') +
+        ' 可稍后重试；原有观测结果已保留。'
   } finally {
     activeLoadCount -= 1
-    if (activeLoadCount === 0) {
-      requestInFlight.value = false
-      refreshingInstanceId.value = null
-    }
+    if (activeLoadCount === 0) requestInFlight.value = false
+    refreshingInstanceId.value = null
     polling.reschedule()
   }
 }
@@ -3135,10 +3206,18 @@ onBeforeUnmount(() => {
                     "
                     class="primary-button compact-button"
                     type="button"
-                    :disabled="requestInFlight || instanceSubmitting"
+                    :disabled="
+                      requestInFlight ||
+                      instanceSubmitting ||
+                      pendingReuseReadbacks.has(instance.id)
+                    "
                     @click="requestReuse(instance)"
                   >
-                    复用复核
+                    {{
+                      pendingReuseReadbacks.has(instance.id)
+                        ? '复用复核结果待确认'
+                        : '复用复核'
+                    }}
                   </button>
                 </td>
               </tr>
@@ -3906,7 +3985,7 @@ onBeforeUnmount(() => {
             ><button
               class="primary-button"
               type="button"
-              :disabled="instanceSubmitting"
+              :disabled="instanceSubmitting || writeUnconfirmed"
               @click="confirmReuse"
             >
               确认复用复核

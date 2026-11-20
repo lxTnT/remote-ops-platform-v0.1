@@ -90,36 +90,59 @@ function memberBlocker(
   }
 }
 
-function confirmedMembers(
+function isStringList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => typeof item === 'string' && item.length > 0)
+  )
+}
+
+function confirmedEvaluation(
   evaluation: RemoteEnvironmentEvaluation | null | undefined,
-): WorkspaceResourceMemberEvaluation[] | undefined {
-  if (!evaluation || !Array.isArray(evaluation.members)) return
+): RemoteEnvironmentEvaluation | undefined {
+  if (
+    !evaluation ||
+    !isStringList(evaluation.reason_codes) ||
+    !Array.isArray(evaluation.checks) ||
+    evaluation.checks.some(
+      (check) =>
+        typeof check?.key !== 'string' ||
+        !check.key ||
+        typeof check.passed !== 'boolean' ||
+        (check.reason_code !== null && typeof check.reason_code !== 'string'),
+    ) ||
+    !Array.isArray(evaluation.members)
+  ) {
+    return
+  }
   const members = evaluation.members
   if (
     evaluation.member_count !== members.length ||
     members.some(
       (item) =>
+        typeof item?.instance_id !== 'string' ||
         !item?.instance_id ||
-        !Array.isArray(item.reason_codes) ||
+        (item.workspace_name != null &&
+          typeof item.workspace_name !== 'string') ||
+        !isStringList(item.reason_codes) ||
         typeof item.safe !== 'boolean',
     ) ||
     new Set(members.map((item) => item.instance_id)).size !== members.length ||
     evaluation.safe_member_count !== members.filter((item) => item.safe).length
   )
     return
-  return members
+  return evaluation
 }
 
 export function registrationLabel(environment: RemoteEnvironment): string {
-  const members = confirmedMembers(environment.evaluation)
+  const evaluation = confirmedEvaluation(environment.evaluation)
   if (
-    !members ||
-    environment.evaluation?.reason_codes.includes(
-      'WORKSPACE_ASSIGNMENT_INVALID',
-    )
+    !evaluation ||
+    evaluation.reason_codes.includes('WORKSPACE_ASSIGNMENT_INVALID')
   ) {
     return '待确认'
   }
+  const { members } = evaluation
   if (!members.length) return '尚未登记'
   return environment.workspace_policy === 'POOL'
     ? `池内已登记 ${members.length} 台`
@@ -151,13 +174,17 @@ export function environmentBlocker(
   pool: WorkspacePool | undefined,
   poolsLoaded: boolean,
 ): ResourceBlocker | undefined {
-  const evaluation = environment.evaluation
+  const evaluation = confirmedEvaluation(environment.evaluation)
+  if (environment.evaluation != null && !evaluation) {
+    return { message: '资源状态待确认' }
+  }
+  const summaryReasons = environment.availability_summary?.reason_codes
   const codes = new Set([
     ...(evaluation?.reason_codes ?? []),
     ...(evaluation?.checks ?? []).flatMap((check) =>
       !check.passed && check.reason_code ? [check.reason_code] : [],
     ),
-    ...(environment.availability_summary?.reason_codes ?? []),
+    ...(isStringList(summaryReasons) ? summaryReasons : []),
   ])
   if (codes.has('HOSPITAL_NOT_AVAILABLE'))
     return { message: '医院主数据不可用' }
@@ -165,7 +192,7 @@ export function environmentBlocker(
     return { message: reasons.WORKSPACE_ASSIGNMENT_INVALID }
   }
 
-  const members = confirmedMembers(evaluation)
+  const members = evaluation?.members
   if (environment.workspace_policy === 'POOL') {
     if (!environment.workspace_pool_id) return { message: '尚未选定共享池' }
     if (!poolsLoaded || !pool) return poolBlocker('共享池状态待确认')
