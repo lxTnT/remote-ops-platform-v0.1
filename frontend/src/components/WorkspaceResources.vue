@@ -36,12 +36,14 @@ import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
+import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
+  initialHospitalId?: string
 }>()
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
@@ -49,6 +51,16 @@ type InstanceMode = 'create' | 'edit' | null
 
 const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
+const hospitalAccessOpen = ref(Boolean(props.initialHospitalId))
+const hospitalAccessMounted = ref(hospitalAccessOpen.value)
+const registrationContext = ref<{
+  poolId?: string
+  dedicatedEnvironmentId?: string
+} | null>(null)
+const registrationChoices = ref<HTMLElement | null>(null)
+const onboardingWizard = ref<InstanceType<
+  typeof ResourceOnboardingWizard
+> | null>(null)
 const instances = ref<WorkspaceInstanceAdmin[]>([])
 const environments = ref<RemoteEnvironment[]>([])
 const environmentOptions = ref<RemoteEnvironmentOption[]>([])
@@ -76,6 +88,8 @@ const instanceDetailReadyFor = ref<{
 const modalError = ref('')
 const fieldErrors = reactive<Record<string, string>>({})
 const poolDialog = ref(false)
+const poolEditing = ref<WorkspacePool | null>(null)
+const writeUnconfirmed = ref(false)
 const instanceMode = ref<InstanceMode>(null)
 const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
 const reuseCandidate = ref<WorkspaceInstanceAdmin | null>(null)
@@ -91,6 +105,56 @@ function bindingUpdated(instance: WorkspaceInstanceAdmin): void {
   if (bindingDialog.value?.instance.id === instance.id)
     bindingDialog.value.instance = instance
   void load(true)
+}
+
+function openHospitalAccess(): void {
+  if (!isAdmin.value) return
+  hospitalAccessMounted.value = true
+  hospitalAccessOpen.value = true
+  registrationContext.value = null
+}
+
+function handleHospitalAccessChanged(): void {
+  void load(true)
+}
+
+function openRegistrationChoices(context: {
+  environmentId?: string
+  poolId?: string
+}): void {
+  hospitalAccessOpen.value = false
+  registrationContext.value = {
+    poolId: context.poolId,
+    dedicatedEnvironmentId: context.poolId ? undefined : context.environmentId,
+  }
+  void nextTick(() => {
+    registrationChoices.value
+      ?.querySelector<HTMLElement>('[data-testid="context-new-rdp"]')
+      ?.focus()
+  })
+}
+
+function handleHospitalCreatePool(): void {
+  hospitalAccessOpen.value = false
+  registrationContext.value = null
+  noticeMessage.value =
+    '医院绑定尚未保存。完成首台 VM 的复用复核并启用池后，可返回当前医院继续配置。'
+  openPoolDialog()
+}
+
+async function openContextOnboarding(): Promise<void> {
+  const context = registrationContext.value
+  if (!context) return
+  if (!(await onboardingWizard.value?.openCreateWithContext(context))) {
+    errorMessage.value =
+      '新增 RDP 连接暂不可用。请查看页面的接入状态，或使用已批准的连接。'
+  }
+}
+
+function openContextApprovedRegistration(): void {
+  const context = registrationContext.value
+  if (!context) return
+  openInstanceDialog(undefined, undefined, context)
 }
 const modal = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
@@ -183,6 +247,7 @@ const instanceForm = reactive({
   vm_ip: '',
   guacamole_connection_id: '',
   status: 'PROVISIONING' as WorkspaceInstanceStatus,
+  poolReadyConfirmed: false,
 })
 const registrationVms = ref<RegistrationVm[]>([])
 const registrationVmTotal = ref(0)
@@ -192,6 +257,21 @@ const registrationRdpOptions = ref<RegistrationRdpOption[]>([])
 const registrationLoading = ref(false)
 const registrationError = ref('')
 let registrationRdpGeneration = 0
+
+watch(
+  [
+    registrationVmMarker,
+    () => instanceForm.guacamole_connection_id,
+    () => instanceForm.pool_id,
+    () =>
+      pools.value.find((pool) => pool.id === instanceForm.pool_id)
+        ?.pool_config_version,
+  ],
+  () => {
+    instanceForm.poolReadyConfirmed = false
+  },
+  { flush: 'sync' },
+)
 
 function clearRegistrationSources(): void {
   registrationRdpGeneration += 1
@@ -342,13 +422,17 @@ const instanceEnvironmentResolved = computed(() => {
 })
 const instanceSubmitLocked = computed(
   () =>
+    writeUnconfirmed.value ||
     instanceFormLocked.value ||
     !instanceEnvironmentResolved.value ||
     (instanceMode.value === 'create' &&
       (!registrationVmMarker.value ||
         !registrationSourceMarker.value ||
         !instanceForm.guacamole_connection_id ||
-        registrationLoading.value)) ||
+        registrationLoading.value ||
+        (pools.value.find((pool) => pool.id === instanceForm.pool_id)
+          ?.pool_config_version &&
+          !instanceForm.poolReadyConfirmed))) ||
     !instanceDetailReady.value,
 )
 const poolLabel = (id: string | null): string =>
@@ -664,6 +748,7 @@ const resourceFieldLabels: Record<string, string> = {
   'instance.status': '状态',
   'instance.assignment_type': '归属类型',
   'instance.pool_id': '共享池',
+  'instance.poolReadyConfirmed': '共享池准备确认',
   'instance.dedicated_environment_id': '专属环境',
   'instance.compatibility_key': '兼容性配置',
   'instance.proxmox_node': 'Proxmox 节点',
@@ -832,6 +917,7 @@ function resetInstanceForm(): void {
     vm_ip: '',
     guacamole_connection_id: '',
     status: 'PROVISIONING' as WorkspaceInstanceStatus,
+    poolReadyConfirmed: false,
   })
 }
 
@@ -846,6 +932,10 @@ function errorText(error: unknown, fallback: string): string {
       WORKSPACE_CONFIGURATION_INCOMPLETE:
         '工作空间配置不完整，不能标记可复用。',
       WORKSPACE_COMPATIBILITY_INVALID: '兼容性配置与共享池不一致。',
+      WORKSPACE_COMPATIBILITY_UNAVAILABLE:
+        '共享池还没有兼容性配置，请先补填后再登记。',
+      WORKSPACE_POOL_CONFIGURATION_CHANGED:
+        '共享池配置已变化，请刷新列表后重新选择。',
       WORKSPACE_POOL_COMPATIBILITY_LOCKED:
         '共享池已有池内实例，兼容性配置不可修改。',
     }
@@ -1276,6 +1366,7 @@ function openPoolDialog(): void {
   const generation = ++modalLifecycleGeneration
   clearModalErrors()
   resetPoolForm()
+  poolEditing.value = null
   returnFocus = document.activeElement as HTMLElement | null
   poolDialog.value = true
   void nextTick(() => {
@@ -1410,6 +1501,8 @@ function closeModal(force = false): void {
   instanceDetailError.value = false
   instanceDetailReadyFor.value = null
   poolDialog.value = false
+  poolEditing.value = null
+  writeUnconfirmed.value = false
   instanceMode.value = null
   selectedInstance.value = null
   reuseCandidate.value = null
@@ -1437,6 +1530,7 @@ function handleCloseModal(): void {
 function openInstanceDialog(
   instance?: WorkspaceInstanceAdmin,
   event?: MouseEvent,
+  preset?: { poolId?: string; dedicatedEnvironmentId?: string },
 ): void {
   modalLifecycleGeneration += 1
   const optionGeneration = ++environmentOptionDialogGeneration
@@ -1465,6 +1559,14 @@ function openInstanceDialog(
   instanceMode.value = instance ? 'edit' : 'create'
   if (!instance) instanceForm.status = 'MAINTENANCE'
   clearRegistrationSources()
+  if (!instance && preset?.poolId) {
+    instanceForm.pool_id = preset.poolId
+    instanceForm.dedicated_environment_id = ''
+  }
+  if (!instance && preset?.dedicatedEnvironmentId) {
+    instanceForm.pool_id = ''
+    instanceForm.dedicated_environment_id = preset.dedicatedEnvironmentId
+  }
   if (!instance) void loadRegistrationVms()
   void loadEnvironmentOptions(0, optionGeneration)
   if (instance) {
@@ -1499,25 +1601,68 @@ function requestReuse(instance: WorkspaceInstanceAdmin): void {
   })
 }
 
+function openPoolFillDialog(pool: WorkspacePool): void {
+  const generation = ++modalLifecycleGeneration
+  clearModalErrors()
+  resetPoolForm()
+  poolEditing.value = pool
+  returnFocus = document.activeElement as HTMLElement | null
+  poolDialog.value = true
+  void nextTick(() => {
+    if (
+      !mounted ||
+      generation !== modalLifecycleGeneration ||
+      !poolDialog.value ||
+      !poolEditing.value
+    ) {
+      return
+    }
+    modal.value?.querySelector<HTMLElement>('input')?.focus()
+  })
+}
+
 async function submitPool(): Promise<void> {
-  if (poolSubmitting.value || !props.api.createWorkspacePool) return
-  if (!poolForm.name.trim()) {
+  if (poolSubmitting.value || writeUnconfirmed.value) return
+  if (!poolEditing.value && !poolForm.name.trim()) {
     modalError.value = '请输入共享池名称。'
+    return
+  }
+  if (!poolForm.compatibility_key.trim()) {
+    setFieldError('pool.compatibility_key', '请填写兼容性配置。')
+    modalError.value = '请填写兼容性配置。'
     return
   }
   poolSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
   try {
-    await props.api.createWorkspacePool({
-      name: poolForm.name.trim(),
-      compatibility_key: poolForm.compatibility_key.trim() || null,
-    })
-    noticeMessage.value = '共享池已创建，默认保持停用；请先准备并复核池内实例。'
+    if (poolEditing.value) {
+      if (!props.api.updateWorkspacePool) return
+      await props.api.updateWorkspacePool(poolEditing.value.id, {
+        compatibility_key: poolForm.compatibility_key.trim(),
+        fill_missing_compatibility: true,
+      })
+      noticeMessage.value =
+        '共享池兼容性配置已补填；请继续登记首台 VM 并完成复用复核。'
+    } else {
+      if (!props.api.createWorkspacePool) return
+      await props.api.createWorkspacePool({
+        name: poolForm.name.trim(),
+        compatibility_key: poolForm.compatibility_key.trim(),
+      })
+      noticeMessage.value =
+        '共享池已创建，默认保持停用；请继续登记首台 VM 并完成复用复核。'
+    }
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    applyModalError(error, '共享池创建失败')
+    if (!(error instanceof ApiError) || error.status >= 500) {
+      writeUnconfirmed.value = true
+      await load(true)
+      modalError.value = '共享池保存结果待确认。请返回列表核对当前配置。'
+    } else {
+      applyModalError(error, '共享池保存失败')
+    }
   } finally {
     poolSubmitting.value = false
     polling.reschedule()
@@ -1581,7 +1726,10 @@ function instancePayload(): Record<string, unknown> {
   if (instanceForm.pool_id) {
     payload.pool_id = instanceForm.pool_id
     payload.dedicated_environment_id = null
-    if (instanceForm.compatibility_key.trim()) {
+    const pool = pools.value.find((item) => item.id === instanceForm.pool_id)
+    if (pool?.pool_config_version) {
+      payload.pool_config_version = pool.pool_config_version
+    } else if (instanceForm.compatibility_key.trim()) {
       payload.compatibility_key = instanceForm.compatibility_key.trim()
     }
   } else {
@@ -1620,12 +1768,17 @@ function changeAssignment(event: Event): void {
   if (instanceMode.value === 'edit') return
   const value = (event.target as HTMLSelectElement).value
   if (value === 'POOL') {
-    instanceForm.pool_id = pools.value[0]?.id ?? ''
+    instanceForm.pool_id =
+      pools.value.find((pool) => pool.compatibility_configured)?.id ?? ''
     instanceForm.dedicated_environment_id = ''
-    modalError.value = ''
+    instanceForm.poolReadyConfirmed = false
+    modalError.value = instanceForm.pool_id
+      ? ''
+      : '请先创建共享池或补填空池的兼容性配置。'
   } else {
     instanceForm.pool_id = ''
     instanceForm.dedicated_environment_id = ''
+    instanceForm.poolReadyConfirmed = false
     modalError.value = '请从环境选项中选择专属环境。'
   }
 }
@@ -1671,6 +1824,20 @@ async function submitInstance(): Promise<void> {
     setFieldError('instance.assignment_type', '请选择共享池或专属环境。')
     return
   }
+  const selectedRegistrationPool = pools.value.find(
+    (pool) => pool.id === instanceForm.pool_id,
+  )
+  if (
+    instanceMode.value === 'create' &&
+    selectedRegistrationPool?.pool_config_version &&
+    !instanceForm.poolReadyConfirmed
+  ) {
+    setFieldError(
+      'instance.poolReadyConfirmed',
+      '请确认这台 VM 已按共享池要求准备好。',
+    )
+    return
+  }
   if (
     instanceMode.value === 'edit' &&
     hasSensitiveChanges() &&
@@ -1697,12 +1864,47 @@ async function submitInstance(): Promise<void> {
       await props.api.createWorkspaceInstance(
         payload as unknown as WorkspaceInstanceCreateInput,
       )
-      noticeMessage.value = '工作空间资源已创建。'
+      noticeMessage.value =
+        '工作空间资源已创建。实例处于维护中，实际 RDP 待验证。'
     } else throw new Error('资源写接口尚未加载')
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    applyModalError(error, '工作空间资源保存失败')
+    if (
+      instanceMode.value === 'create' &&
+      (!(error instanceof ApiError) || error.status >= 500)
+    ) {
+      writeUnconfirmed.value = true
+      const loaded = await load(true)
+      const observed =
+        loaded &&
+        instances.value.find(
+          (instance) =>
+            instance.proxmox_node === payload.proxmox_node &&
+            instance.proxmox_vm_id === payload.proxmox_vm_id &&
+            instance.guacamole_connection_id ===
+              payload.guacamole_connection_id &&
+            instance.pool_id === payload.pool_id &&
+            instance.dedicated_environment_id ===
+              payload.dedicated_environment_id,
+        )
+      if (observed) {
+        closeModal(true)
+        noticeMessage.value =
+          '已读回相同 VM、连接和归属的登记记录。请在实例列表核对当前状态。'
+      } else {
+        modalError.value = '登记结果待确认。请返回实例列表核对所选 VM 和连接。'
+      }
+    } else {
+      if (
+        error instanceof ApiError &&
+        error.code === 'WORKSPACE_POOL_CONFIGURATION_CHANGED'
+      ) {
+        instanceForm.poolReadyConfirmed = false
+        await load(true)
+      }
+      applyModalError(error, '工作空间资源保存失败')
+    }
   } finally {
     instanceSubmitting.value = false
     polling.reschedule()
@@ -1794,6 +1996,13 @@ onMounted(() => {
     if (mounted) polling.start()
   })
 })
+
+watch(
+  () => props.initialHospitalId,
+  (id) => {
+    if (id) openHospitalAccess()
+  },
+)
 onBeforeUnmount(() => {
   returnFocus = null
   mounted = false
@@ -1810,7 +2019,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="content-section" aria-labelledby="workspace-resources-title">
+  <HospitalRemoteAccessAdmin
+    v-if="isAdmin && hospitalAccessMounted"
+    v-show="hospitalAccessOpen"
+    :api="props.api"
+    :initial-hospital-id="props.initialHospitalId"
+    :pools="pools"
+    @close="hospitalAccessOpen = false"
+    @changed="handleHospitalAccessChanged"
+    @add-vm="openRegistrationChoices"
+    @create-pool="handleHospitalCreatePool"
+  />
+  <section
+    v-show="!isAdmin || !hospitalAccessOpen"
+    class="content-section"
+    aria-labelledby="workspace-resources-title"
+  >
     <div class="section-heading">
       <div>
         <p class="eyebrow">管理员资源管理</p>
@@ -1822,11 +2046,22 @@ onBeforeUnmount(() => {
       </div>
       <div class="page-actions">
         <ResourceOnboardingWizard
+          ref="onboardingWizard"
           :api="props.api"
           :user="props.user"
           :instances="instances"
           @completed="load(true)"
         />
+        <button
+          v-if="isAdmin"
+          class="primary-button"
+          type="button"
+          :disabled="requestInFlight"
+          data-testid="open-hospital-remote-access"
+          @click="openHospitalAccess"
+        >
+          配置医院远程访问
+        </button>
         <button
           class="secondary-button"
           type="button"
@@ -1859,12 +2094,56 @@ onBeforeUnmount(() => {
           :disabled="requestInFlight || !isAdmin"
           @click="openInstanceDialog()"
         >
-          新建工作空间
+          使用已批准的 RDP 连接
         </button>
       </div>
     </div>
 
-    <p v-if="noticeMessage" class="notice" role="status">{{ noticeMessage }}</p>
+    <section
+      v-if="registrationContext"
+      ref="registrationChoices"
+      class="panel registration-context-panel"
+      data-testid="registration-context-panel"
+      aria-labelledby="registration-context-title"
+    >
+      <div class="panel-heading">
+        <div>
+          <h2 id="registration-context-title">登记工作空间</h2>
+          <p class="muted">
+            归属已预填。选择已有受控 RDP 连接，或准备新的 RDP 连接并登记。
+          </p>
+        </div>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          @click="registrationContext = null"
+        >
+          清除预填
+        </button>
+      </div>
+      <div class="form-actions">
+        <button
+          class="primary-button compact-button"
+          type="button"
+          data-testid="context-new-rdp"
+          @click="openContextOnboarding"
+        >
+          准备新 RDP 连接并登记
+        </button>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          data-testid="context-approved-rdp"
+          @click="openContextApprovedRegistration"
+        >
+          使用已批准的 RDP 连接
+        </button>
+      </div>
+    </section>
+
+    <p v-if="noticeMessage" class="notice" role="status">
+      {{ noticeMessage }}
+    </p>
     <p v-if="errorMessage" class="form-error" role="alert">
       {{ errorMessage }}
     </p>
@@ -2297,6 +2576,26 @@ onBeforeUnmount(() => {
                 </td>
                 <td>
                   <button
+                    v-if="
+                      !pool.compatibility_configured && pool.member_count === 0
+                    "
+                    class="secondary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight || poolSubmitting"
+                    @click="openPoolFillDialog(pool)"
+                  >
+                    补填兼容性
+                  </button>
+                  <button
+                    v-if="pool.compatibility_configured"
+                    class="secondary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight || instanceSubmitting"
+                    @click="openRegistrationChoices({ poolId: pool.id })"
+                  >
+                    {{ pool.member_count === 0 ? '登记首台 VM' : '登记 VM' }}
+                  </button>
+                  <button
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight"
@@ -2472,7 +2771,9 @@ onBeforeUnmount(() => {
               reuseCandidate
                 ? '确认复用复核'
                 : poolDialog
-                  ? '新建共享池'
+                  ? poolEditing
+                    ? '补填共享池兼容性'
+                    : '新建共享池'
                   : instanceMode === 'edit'
                     ? '编辑工作空间'
                     : '新建工作空间'
@@ -2494,7 +2795,7 @@ onBeforeUnmount(() => {
           }}”标记为可复用。
         </p>
         <form v-if="poolDialog" @submit.prevent="submitPool">
-          <label for="pool-name"
+          <label v-if="!poolEditing" for="pool-name"
             >共享池名称<input
               id="pool-name"
               v-model="poolForm.name"
@@ -2517,6 +2818,7 @@ onBeforeUnmount(() => {
               id="pool-compatibility"
               v-model="poolForm.compatibility_key"
               type="password"
+              required
               autocomplete="off"
               :aria-describedby="fieldDescribedBy('pool.compatibility_key')"
               :aria-invalid="
@@ -2533,7 +2835,11 @@ onBeforeUnmount(() => {
             </p></label
           >
           <p class="muted">
-            创建后默认停用，池内实例绑定后兼容性配置不可修改。
+            {{
+              poolEditing
+                ? '仅可为尚未配置且没有池内成员的旧池补填。保存后可登记首台 VM。'
+                : '创建后默认停用，池内实例绑定后兼容性配置不可修改。'
+            }}
           </p>
           <p
             v-if="modalError"
@@ -2554,9 +2860,11 @@ onBeforeUnmount(() => {
             ><button
               class="primary-button"
               type="submit"
-              :disabled="poolSubmitting"
+              :disabled="poolSubmitting || writeUnconfirmed"
             >
-              {{ poolSubmitting ? '保存中…' : '创建' }}
+              {{
+                poolSubmitting ? '保存中…' : poolEditing ? '保存配置' : '创建'
+              }}
             </button>
           </div>
         </form>
@@ -2629,7 +2937,9 @@ onBeforeUnmount(() => {
             >
               当前 Token 未观察到可登记虚拟机，不代表资源已删除。
             </p>
-            <p v-if="registrationError" role="alert">{{ registrationError }}</p>
+            <p v-if="registrationError" role="alert">
+              {{ registrationError }}
+            </p>
             <p class="muted">
               新登记保存为维护状态；保存不代表真实 RDP 连接已验证。
             </p>
@@ -2738,8 +3048,22 @@ onBeforeUnmount(() => {
               "
             >
               <option value="" disabled>请选择共享池</option>
-              <option v-for="pool in pools" :key="pool.id" :value="pool.id">
-                {{ pool.name }}
+              <option
+                v-for="pool in pools"
+                :key="pool.id"
+                :value="pool.id"
+                :disabled="
+                  instanceMode === 'create' && !pool.compatibility_configured
+                "
+              >
+                {{ pool.name
+                }}{{
+                  !pool.compatibility_configured
+                    ? '（待补填）'
+                    : !pool.enabled
+                      ? '（待启用）'
+                      : ''
+                }}
               </option>
               >
             </select>
@@ -2902,6 +3226,32 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.dedicated_environment_id'] }}
             </p></label
           >
+          <label
+            v-if="
+              instanceMode === 'create' &&
+              instanceForm.pool_id &&
+              pools.find((pool) => pool.id === instanceForm.pool_id)
+                ?.pool_config_version
+            "
+            class="checkbox-label full-width"
+            for="instance-pool-ready"
+          >
+            <input
+              id="instance-pool-ready"
+              v-model="instanceForm.poolReadyConfirmed"
+              type="checkbox"
+              data-testid="instance-pool-ready"
+              :disabled="instanceFormLocked"
+            />
+            我确认这台 VM 已按共享池的客户端、驱动和清理要求准备好
+          </label>
+          <p
+            v-if="fieldErrors['instance.poolReadyConfirmed']"
+            class="field-error"
+            role="alert"
+          >
+            {{ fieldErrors['instance.poolReadyConfirmed'] }}
+          </p>
           <section
             v-if="
               instanceMode === 'edit' && selectedInstance && instanceDetailReady

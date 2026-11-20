@@ -389,6 +389,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           v-else-if="user && route.name === 'admin-resources'"
           :api="platformApi"
           :user="user"
+          :initial-hospital-id="route.initialHospitalId"
         />
       </main>
     </div>

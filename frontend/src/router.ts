@@ -8,10 +8,13 @@ export type Route =
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
   | { name: 'admin-audit' }
-  | { name: 'admin-resources' }
+  | { name: 'admin-resources'; initialHospitalId?: string }
 
-export function parseRoute(pathname = window.location.pathname): Route {
-  const normalized = pathname.replace(/\/+$/, '') || '/'
+export function parseRoute(
+  pathname = `${window.location.pathname}${window.location.search}`,
+): Route {
+  const [path, queryString = ''] = pathname.split('?', 2)
+  const normalized = path.replace(/\/+$/, '') || '/'
   const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
   if (hospitalMatch?.[1])
     return { name: 'hospital', id: decodeURIComponent(hospitalMatch[1]) }
@@ -20,7 +23,14 @@ export function parseRoute(pathname = window.location.pathname): Route {
   if (normalized === '/admin/users') return { name: 'admin-users' }
   if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
   if (normalized === '/admin/audit') return { name: 'admin-audit' }
-  if (normalized === '/admin/resources') return { name: 'admin-resources' }
+  if (normalized === '/admin/resources') {
+    const initialHospitalId = new URLSearchParams(queryString).get(
+      'hospital_id',
+    )
+    return initialHospitalId
+      ? { name: 'admin-resources', initialHospitalId }
+      : { name: 'admin-resources' }
+  }
   return { name: 'directory' }
 }
 
@@ -39,7 +49,7 @@ export function navigate(route: Route): void {
               : route.name === 'admin-audit'
                 ? '/admin/audit'
                 : route.name === 'admin-resources'
-                  ? '/admin/resources'
+                  ? `/admin/resources${route.initialHospitalId ? `?hospital_id=${encodeURIComponent(route.initialHospitalId)}` : ''}`
                   : `/hospitals/${encodeURIComponent(route.id)}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'

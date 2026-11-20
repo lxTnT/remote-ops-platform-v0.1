@@ -137,9 +137,11 @@ describe('HospitalDetail', () => {
         ?.attributes('aria-labelledby'),
     ).toBe('environment-title')
 
-    await wrapper.get('button.primary-button').trigger('click')
-    expect(wrapper.text()).toContain('新建远程环境')
-    expect(wrapper.text()).toContain('只维护运维扩展元数据')
+    await wrapper
+      .get('[data-testid="manage-hospital-remote-access"]')
+      .trigger('click')
+    expect(window.location.pathname).toBe('/admin/resources')
+    expect(window.location.search).toBe('?hospital_id=hospital-redacted-1')
   })
 
   it('shows server freshness and supports in-place manual refresh', async () => {
@@ -272,51 +274,6 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
-  it('does not let an older detail refresh overwrite a saved environment', async () => {
-    let resolveRefresh: ((value: unknown) => void) | undefined
-    const oldDetail = {
-      ...operatorHospital,
-      remote_environments: [
-        {
-          ...operatorHospital.remote_environments[0],
-          name: '旧环境名称',
-        },
-      ],
-    }
-    const pendingRefresh = new Promise((resolve) => {
-      resolveRefresh = resolve
-    })
-    const getHospital = vi
-      .fn()
-      .mockResolvedValueOnce(oldDetail)
-      .mockReturnValueOnce(pendingRefresh)
-    const updateRemoteEnvironment = vi.fn().mockResolvedValue({
-      ...oldDetail.remote_environments[0],
-      name: '保存后的环境名称',
-    })
-    const api = apiWith(getHospital)
-    api.updateRemoteEnvironment = updateRemoteEnvironment
-    const wrapper = mount(HospitalDetail, {
-      props: { api, user: admin, id: operatorHospital.id },
-    })
-    await flushPromises()
-
-    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text() === '编辑扩展配置')
-      ?.trigger('click')
-    await wrapper.get('input').setValue('保存后的环境名称')
-    await wrapper.get('form').trigger('submit.prevent')
-    await flushPromises()
-
-    resolveRefresh?.(oldDetail)
-    await flushPromises()
-    expect(wrapper.text()).toContain('保存后的环境名称')
-    expect(wrapper.text()).not.toContain('旧环境名称')
-    wrapper.unmount()
-  })
-
   it('does not let an older detail failure replace a newer detail result', async () => {
     let rejectOld: ((reason?: unknown) => void) | undefined
     let resolveNew: ((value: unknown) => void) | undefined
@@ -380,9 +337,9 @@ describe('HospitalDetail', () => {
 
     expect(wrapper.text()).toContain('远程环境数据待后端契约')
     expect(wrapper.text()).not.toContain('暂无远程环境')
-    expect(
-      wrapper.find('button.primary-button').attributes('disabled'),
-    ).toBeDefined()
+    expect(wrapper.get('[data-testid="manage-hospital-remote-access"]').text()).toContain(
+      '集中配置远程访问',
+    )
   })
 
   it('shows the stable redacted unavailable message for operators', async () => {
@@ -939,140 +896,6 @@ describe('HospitalDetail', () => {
     ).toBe('工作空间外部状态未通过安全检查，暂时无法申请。')
     expect(api.openBrowserHandoff).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('工作空间已在新标签页打开')
-  })
-
-  it('does not send hospital_id when updating an existing environment', async () => {
-    const getHospital = vi.fn().mockResolvedValue({
-      id: 'hospital-redacted-3',
-      external_hospital_id: 'external-redacted-3',
-      feishu_record_id: null,
-      name: '脱敏医院-三',
-      source_status: 'ACTIVE',
-      enabled: true,
-      remote_status: 'ENABLED',
-      source_updated_at: null,
-      last_synced_at: null,
-      remote_environments: [
-        {
-          id: 'environment-redacted-3',
-          name: '脱敏环境-生产',
-          environment_type: 'PRODUCTION',
-          vpn_vendor: '脱敏厂商',
-          vpn_auth_type: '人工认证',
-          workspace_policy: 'DEDICATED',
-          status: 'ENABLED',
-          instructions: null,
-          vpn_entry_configured: false,
-          bastion_configured: false,
-          credential_configured: false,
-        },
-      ],
-    })
-    const updateRemoteEnvironment = vi.fn().mockResolvedValue({
-      id: 'environment-redacted-3',
-      name: '修改后的环境',
-      environment_type: 'PRODUCTION',
-      vpn_vendor: '脱敏厂商',
-      vpn_auth_type: '人工认证',
-      workspace_policy: 'DEDICATED',
-      status: 'ENABLED',
-      instructions: null,
-      vpn_entry_configured: false,
-      bastion_configured: false,
-      credential_configured: false,
-    })
-    const api = apiWith(getHospital)
-    api.listWorkspaceInstances = vi
-      .fn()
-      .mockResolvedValue([
-        { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
-      ])
-    api.updateRemoteEnvironment = updateRemoteEnvironment
-    const wrapper = mount(HospitalDetail, {
-      props: {
-        api,
-        user: admin,
-        id: 'hospital-redacted-3',
-      },
-    })
-    await flushPromises()
-
-    await wrapper.get('button.secondary-button').trigger('click')
-    await wrapper.get('input').setValue('修改后的环境')
-    await wrapper.get('form').trigger('submit.prevent')
-    await flushPromises()
-
-    expect(updateRemoteEnvironment).toHaveBeenCalledOnce()
-    const [, payload] = updateRemoteEnvironment.mock.calls[0]
-    expect(payload).not.toHaveProperty('hospital_id')
-    expect(payload).toMatchObject({ name: '修改后的环境' })
-  })
-
-  it('requires a controlled pool selector for POOL environments', async () => {
-    const getHospital = vi.fn().mockResolvedValue({
-      id: 'hospital-redacted-pool',
-      external_hospital_id: 'external-redacted-pool',
-      feishu_record_id: null,
-      name: '脱敏医院-共享池',
-      source_status: 'ACTIVE',
-      enabled: true,
-      remote_status: 'ENABLED',
-      source_updated_at: null,
-      last_synced_at: null,
-      remote_environments: [],
-    })
-    const createRemoteEnvironment = vi.fn().mockResolvedValue({
-      id: 'environment-redacted-pool',
-      name: '共享环境',
-      environment_type: 'PRODUCTION',
-      vpn_vendor: null,
-      vpn_auth_type: null,
-      workspace_policy: 'POOL',
-      workspace_pool_id: 'pool-redacted',
-      status: 'CONFIGURING',
-      instructions: null,
-    })
-    const api = apiWith(getHospital)
-    api.listWorkspacePools = vi.fn().mockResolvedValue([
-      {
-        id: 'pool-redacted',
-        name: '脱敏共享池',
-        pool_type: 'SHARED',
-        enabled: true,
-        compatibility_configured: true,
-        member_count: 1,
-        ready_member_count: 1,
-      },
-    ])
-    api.createRemoteEnvironment = createRemoteEnvironment
-    const wrapper = mount(HospitalDetail, {
-      props: {
-        api,
-        user: admin,
-        id: 'hospital-redacted-pool',
-      },
-    })
-    await flushPromises()
-
-    await wrapper.get('button.primary-button').trigger('click')
-    await wrapper.get('input').setValue('共享环境')
-    await wrapper.get('[data-testid="environment-policy"]').setValue('POOL')
-    expect(wrapper.get('[data-testid="environment-pool"]').text()).toContain(
-      '脱敏共享池',
-    )
-    await wrapper
-      .get('[data-testid="environment-pool"]')
-      .setValue('pool-redacted')
-    await wrapper.get('form').trigger('submit.prevent')
-    await flushPromises()
-
-    expect(createRemoteEnvironment).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hospital_id: 'hospital-redacted-pool',
-        workspace_policy: 'POOL',
-        workspace_pool_id: 'pool-redacted',
-      }),
-    )
   })
 
   it('unmounts the request modal in the parent and shows a handoff notice', async () => {

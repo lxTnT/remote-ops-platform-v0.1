@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -25,6 +27,22 @@ from app.db.models import (
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
 from app.onboarding_contract import CERTIFICATE_EXCEPTION_APPROVAL, CERTIFICATE_POLICIES
 from app.registration_source import RegistrationSource, SourceError, active_source, selection_marker
+
+
+def pool_configuration_version(pool: WorkspacePool) -> str:
+    """Return an opaque token for the current pool assignment configuration."""
+
+    encoded = json.dumps(
+        {
+            "pool_id": str(pool.id),
+            "pool_type": pool.pool_type,
+            "updated_at": pool.updated_at.isoformat() if pool.updated_at else None,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _policy_assignment_allowed(
@@ -216,6 +234,7 @@ def validate_final_registration_policy(
     pool_id: UUID | None,
     dedicated_environment_id: UUID | None,
     compatibility_key: str | None,
+    pool_config_version: str | None = None,
     instance_id: UUID | None = None,
     certificate_policy: str | None = None,
     certificate_exception_approval: str | None = None,
@@ -261,13 +280,30 @@ def validate_final_registration_policy(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        if pool_config_version is not None and (
+            pool is None or pool_config_version != pool_configuration_version(pool)
+        ):
+            raise AppError(
+                "WORKSPACE_POOL_CONFIGURATION_CHANGED",
+                "Workspace pool configuration changed; reload and retry",
+                409,
+            )
         if (
             pool is None
             or not pool.compatibility_key
+            or not pool.compatibility_key.strip()
             or compatibility_key != pool.compatibility_key
         ):
-            raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 409)
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_INVALID", "Workspace assignment is invalid", 409
+            )
     elif dedicated_environment_id is not None:
+        if pool_config_version is not None:
+            raise AppError(
+                "WORKSPACE_ASSIGNMENT_INVALID",
+                "Pool configuration version requires a shared pool assignment",
+                422,
+            )
         environment = session.scalar(
             select(RemoteEnvironment)
             .where(RemoteEnvironment.id == dedicated_environment_id)
