@@ -45,7 +45,7 @@ services:
     command: ["alembic", "upgrade", "head"]
 
   api:
-    # LDAP environment and the two API-only private file secrets are projected
+    # LDAP environment and the required API-only file secrets are projected
     # by normal config prepare/apply. Disabled historical inputs mount neither.
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped

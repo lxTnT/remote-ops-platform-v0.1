@@ -1,4 +1,4 @@
-"""Real loopback StartTLS plus safe worker/failure boundaries; never a directory target."""
+"""Real loopback LDAP plus safe worker/failure boundaries; never a directory target."""
 
 import shutil
 import socket
@@ -12,7 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from app.auth.directory import Directory, DirectoryConfig, LdapTransport, Outcome, _Stop
+from app.auth.directory import (
+    Directory,
+    DirectoryConfig,
+    LdapTransport,
+    Outcome,
+    _Stop,
+    configuration,
+)
+from app.auth.directory_check import check_config
 from app.core.config import Settings
 
 
@@ -145,38 +153,43 @@ def receive(stream):
 
 
 @contextmanager
-def starttls_server(certificates, *, reject_tls=False, referral=None):
+def directory_server(certificates=None, *, reject_tls=False, referral=None):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     listener.settimeout(5)
     events = []
     errors = []
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(str(certificates / "server.pem"), str(certificates / "server.key"))
+    context = None
+    if certificates is not None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(str(certificates / "server.pem"), str(certificates / "server.key"))
 
     def serve():
         stream = None
         try:
             stream, _ = listener.accept()
             stream.settimeout(5)
-            msg_id, tag, packet = receive(stream)
-            events.append(("plaintext", tag, packet))
-            assert tag == 0x77  # StartTLS ExtendedRequest, never a credential-bearing bind.
-            result = ber(0x0A, bytes([53 if reject_tls else 0])) + ber(0x04, b"") + ber(0x04, b"")
-            stream.sendall(ber(0x30, msg_id + ber(0x78, result)))
-            if reject_tls:
-                try:
-                    _, tag, packet = receive(stream)
-                    events.append(("plaintext", tag, packet))
-                except (OSError, EOFError):
-                    pass
-                return
-            stream = context.wrap_socket(stream, server_side=True)
+            if context is not None:
+                msg_id, tag, packet = receive(stream)
+                events.append(("plaintext", tag, packet))
+                assert tag == 0x77  # StartTLS ExtendedRequest, with no credentials.
+                result = (
+                    ber(0x0A, bytes([53 if reject_tls else 0])) + ber(0x04, b"") + ber(0x04, b"")
+                )
+                stream.sendall(ber(0x30, msg_id + ber(0x78, result)))
+                if reject_tls:
+                    try:
+                        _, tag, packet = receive(stream)
+                        events.append(("plaintext", tag, packet))
+                    except (OSError, EOFError):
+                        pass
+                    return
+                stream = context.wrap_socket(stream, server_side=True)
             while True:
                 msg_id, tag, packet = receive(stream)
-                events.append(("tls", tag, packet))
+                events.append(("tls" if context is not None else "plaintext", tag, packet))
                 if tag == 0x42:
                     break
                 if tag == 0x63 and referral is not None:
@@ -230,7 +243,7 @@ def config(certificates, port, *, host="localhost", ca="ca.pem"):
 
 
 def test_real_starttls_is_verified_before_any_password_and_connection_closes(certificates):
-    with starttls_server(certificates) as (port, events):
+    with directory_server(certificates) as (port, events):
         transport = LdapTransport(config(certificates, port), time.monotonic() + 10)
         connection = transport.connect("synthetic-user")
         assert connection.tls_started and not connection.bound
@@ -243,6 +256,47 @@ def test_real_starttls_is_verified_before_any_password_and_connection_closes(cer
     assert len([e for e in events if e[0] == "tls" and e[1] == 0x60]) == 1
 
 
+def test_explicit_plain_mode_preflights_without_ca_and_sends_one_bind(tmp_path):
+    password = tmp_path / "query-password"
+    password.write_text("synthetic directory query credential", encoding="utf-8")
+    password.chmod(0o600)
+    with directory_server() as (port, events):
+        settings = Settings(
+            database_url="sqlite://",
+            ldap_enabled=True,
+            ldap_transport="plain",
+            ldap_host="127.0.0.1",
+            ldap_port=port,
+            ldap_upn_suffix="synthetic.invalid",
+            ldap_base_dn="DC=synthetic,DC=invalid",
+            ldap_directory_id="00000000-0000-0000-0000-000000000001",
+            ldap_query_username="synthetic-query",
+            ldap_query_password_file=str(password),
+        )
+        assert check_config(settings)
+        assert events == []
+        assert not check_config(settings.model_copy(update={"ldap_transport": "starttls"}))
+        assert not check_config(settings.model_copy(update={"ldap_transport": "Plain"}))
+        assert not check_config(settings.model_copy(update={"ldap_ca_file": str(password)}))
+
+        configured = configuration(settings)
+        assert configured is not None
+        transport = LdapTransport(configured, time.monotonic() + 10)
+        connection = transport.connect("synthetic-user")
+        try:
+            assert not connection.tls_started and not connection.bound
+            connection.password = "synthetic plain mode sentinel"
+            assert connection.bind()
+        finally:
+            transport.close(connection)
+    assert [(channel, tag) for channel, tag, _ in events] == [
+        ("plaintext", 0x60),
+        ("plaintext", 0x42),
+    ]
+    assert b"synthetic plain mode sentinel" in events[0][2]
+    assert connection.closed and connection.password is None
+
+
 def test_real_directory_referral_is_not_followed_or_rebound(certificates):
     trap = socket.socket()
     trap.bind(("127.0.0.1", 0))
@@ -250,7 +304,7 @@ def test_real_directory_referral_is_not_followed_or_rebound(certificates):
     trap.settimeout(0.15)
     try:
         url = f"ldap://127.0.0.1:{trap.getsockname()[1]}/DC=synthetic"
-        with starttls_server(certificates, referral=url) as (port, events):
+        with directory_server(certificates, referral=url) as (port, events):
             transport = LdapTransport(config(certificates, port), time.monotonic() + 10)
             connection = transport.connect("synthetic-query")
             try:
@@ -280,7 +334,7 @@ def test_real_directory_referral_is_not_followed_or_rebound(certificates):
 def test_wrong_ca_hostname_or_failed_upgrade_never_bind(certificates, host, ca, reject_tls):
     from ldap3.core.exceptions import LDAPException
 
-    with starttls_server(certificates, reject_tls=reject_tls) as (port, events):
+    with directory_server(certificates, reject_tls=reject_tls) as (port, events):
         transport = LdapTransport(
             config(certificates, port, host=host, ca=ca), time.monotonic() + 10
         )

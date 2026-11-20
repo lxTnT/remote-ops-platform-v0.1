@@ -32,13 +32,14 @@ def check_config(settings, *, discover=False):
         password = _private_bytes(config.password_file).decode("utf-8")
         if not password_valid(password):
             return False
-        raw = _private_bytes(config.ca_file)
-        pattern = rb"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
-        if not re.findall(pattern, raw) or re.sub(pattern, b"", raw).strip():
-            return False
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cadata=raw.decode("ascii"))
+        if config.transport == "starttls":
+            raw = _private_bytes(config.ca_file)
+            pattern = rb"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+            if not re.findall(pattern, raw) or re.sub(pattern, b"", raw).strip():
+                return False
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_verify_locations(cadata=raw.decode("ascii"))
         passed = True
     except Exception:
         passed = False

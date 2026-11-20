@@ -1,4 +1,4 @@
-"""Bounded StartTLS directory operations. Only safe values cross worker boundaries.
+"""Bounded LDAP directory operations. Only safe values cross worker boundaries.
 
 This module never raises a transport exception into an application traceback.
 Configuration and employee secrets remain inside the bounded worker operation.
@@ -57,6 +57,7 @@ class DirectoryConfig:
     connect_timeout: int
     receive_timeout: int
     budget: int
+    transport: str = "starttls"
 
 
 def configuration(settings: Settings, *, discover: bool = False) -> DirectoryConfig | None:
@@ -96,7 +97,12 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
                 return None
         elif not discover:
             return None
-        for name in (settings.ldap_query_password_file, settings.ldap_ca_file):
+        files = (settings.ldap_query_password_file,)
+        if settings.ldap_transport == "starttls":
+            files += (settings.ldap_ca_file,)
+        elif settings.ldap_transport != "plain" or settings.ldap_ca_file:
+            return None
+        for name in files:
             path = Path(name)
             if not path.is_absolute() or path.is_symlink() or not path.is_file():
                 return None
@@ -112,6 +118,7 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
             settings.ldap_connect_timeout_seconds,
             settings.ldap_receive_timeout_seconds,
             settings.ldap_request_timeout_seconds,
+            transport=settings.ldap_transport,
         )
     except (OSError, TypeError, ValueError):
         return None
@@ -233,18 +240,22 @@ class LdapTransport:
             OFF
         )  # Never emit wire/connection diagnostics with credentials.
         config = self.config
-        # A dedicated private CA is required; no platform/PVE CA substitution.
-        ca = _private_bytes(config.ca_file).decode("ascii")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cadata=ca)
-        tls = Tls(
-            validate=ssl.CERT_REQUIRED,
-            version=ssl.PROTOCOL_TLS_CLIENT,
-            ca_certs_data=ca,
-            valid_names=[config.host],
-            ssl_options=[ssl.OP_NO_TLSv1, ssl.OP_NO_TLSv1_1],
-        )
+        tls = None
+        if config.transport == "starttls":
+            # StartTLS uses a dedicated CA for the configured directory host.
+            ca = _private_bytes(config.ca_file).decode("ascii")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_verify_locations(cadata=ca)
+            tls = Tls(
+                validate=ssl.CERT_REQUIRED,
+                version=ssl.PROTOCOL_TLS_CLIENT,
+                ca_certs_data=ca,
+                valid_names=[config.host],
+                ssl_options=[ssl.OP_NO_TLSv1, ssl.OP_NO_TLSv1_1],
+            )
+        elif config.transport != "plain" or config.ca_file:
+            raise _Stop()
         server = Server(
             config.host,
             port=config.port,
@@ -270,7 +281,11 @@ class LdapTransport:
         try:
             connection.open(read_server_info=False)
             self.remaining()
-            if connection.closed or not connection.start_tls() or not connection.tls_started:
+            if connection.closed:
+                raise _Stop()
+            if config.transport == "starttls" and (
+                not connection.start_tls() or not connection.tls_started
+            ):
                 raise _Stop()
             self.remaining()
             return connection

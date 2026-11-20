@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     # deployments set APP_FEISHU_OAUTH_ENABLED=false until real OAuth is ready.
     feishu_oauth_enabled: bool = True
     ldap_enabled: bool = False
+    ldap_transport: str = "starttls"
     ldap_host: str = ""
     ldap_port: int = 389
     ldap_upn_suffix: str = ""

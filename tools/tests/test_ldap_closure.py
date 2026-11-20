@@ -108,12 +108,13 @@ def test_026_upgrade_digest_preserves_onboarding_and_historical_terminal_claims(
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("mode", ["off", "starttls", "plain"])
 @pytest.mark.skipif(
     os.name != "posix" or not os.getenv("REMOTEOPS_TEST_COMPOSE"),
     reason="owned Linux and actual Compose CLI required",
 )
-def test_public_import_prepare_plan_stage_readback_old_and_enabled(enabled):
+def test_public_import_prepare_plan_stage_readback_old_and_enabled(mode):
+    enabled = mode != "off"
     fixture = public_chain.PublicProductionChainTests(
         "test_new_material_public_configuration_and_deployment_commit"
     )
@@ -121,7 +122,7 @@ def test_public_import_prepare_plan_stage_readback_old_and_enabled(enabled):
     try:
         snapshot = json.loads(fixture.snapshot.read_bytes())
         if enabled:
-            ldap = selected(fixture.root)
+            ldap = selected(fixture.root, None if mode == "starttls" else mode)
             snapshot["values"].update(ldap)
             fixture.snapshot.write_text(json.dumps(snapshot), encoding="utf-8")
         prepared = fixture.prepare()
@@ -147,6 +148,12 @@ def test_public_import_prepare_plan_stage_readback_old_and_enabled(enabled):
                     "APP_LDAP_QUERY_PASSWORD_FILE"
                 ]
                 == "/run/secrets/ldap_query_password"
+            )
+            api_environment = rendered["services"]["api"]["environment"]
+            assert ("APP_LDAP_CA_FILE" in api_environment) == (mode == "starttls")
+            assert ("ldap_ca" in rendered["secrets"]) == (mode == "starttls")
+            assert api_environment.get("APP_LDAP_TRANSPORT") == (
+                "plain" if mode == "plain" else None
             )
             # Publish through the real public facade with synthetic effects;
             # the resolver must consume its normal owner/current evidence.

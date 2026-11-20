@@ -1,5 +1,15 @@
 # AUTH-DOMAIN-001：公司现有LDAP域账户登录
 
+## 2026-11-20：公司内网部署可显式选择明文 LDAP
+
+用户确认公司内网部署采用普通 LDAP。此处授权本次源码变更及隔离验证。候选以 LDAP 主线和已部署的 v0.14.1 管理员功能为共同基础，历史 v0.15.0-rc.1 制品仍对应其原始源码。
+
+- `APP_LDAP_TRANSPORT=starttls` 为默认，省略该项时保持原 StartTLS 行为。`APP_LDAP_TRANSPORT=plain` 显式选择普通 LDAP，现有 `APP_LDAP_PORT` 的默认值为 389。[LDAP 加密和签名说明](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/ldap-signing)
+- 明文模式保留固定 LDAP 目标、原只读查询账号、目录身份、防重复认证和管理员逐人开通规则。查询账号和员工密码会未经 TLS 加密传给目录，部署仅限此次确认的内网。域控若要求 LDAP 签名或 TLS，明文简单绑定会被拒绝。
+- 开启 `plain` 时保留查询密码的受控文件引用，清除 LDAP CA 文件值和其摘要。部署工具应只为 API 挂载查询密码。切换回 `starttls` 时填入信任链，继续验证域控名和证书。LDAP 总开关仍默认关闭。
+- 本地验收覆盖明文模式无 CA 的正常配置、首次认证前未发送 StartTLS、既有 StartTLS 失败时拒绝认证、非法模式拒绝和各角色的配置隔离。现场按实际参数验证只读目录查询、开通一个测试域用户、登录及申请工作空间，并验证本地管理员入口。
+
+
 ## 2026-11-02 最新：用户暂停，等待公司目录访问权限
 
 状态USER_PAUSED_PENDING_DIRECTORY_ACCESS_PERMISSION。用户说明公司Ubuntu VM尚未具备访问公司LDAP服务器的权限，决定先搁置域登录；该决定覆盖下方历史接续授权。停止后续LDAP/CA网络探测、凭据读取或bind、构建/迁移/部署/启用及自动接续，CA收集也暂缓。晚到的证书或旧问题回复不自动恢复任务，不采用其他出口或忽略证书绕过前件。
