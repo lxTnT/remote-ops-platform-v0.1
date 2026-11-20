@@ -1485,6 +1485,7 @@ class RuntimeApplication:
                 projection_roles, base_values=projection_base_values,
                 target_values={**draft.values, **reference_fields, **generated},
                 base_source=projection_source, target_source=target_source,
+                guac_db_image=material.version_record.get("guac_db_image"),
             )
             draft = replace(
                 draft,
@@ -1672,7 +1673,7 @@ class RuntimeApplication:
             if version_root
             else self.version_root
         )
-        self._validate_target_layout(revision, root)
+        material = self._validate_target_layout(revision, root)
         current = self.store.current()
         env_raw = read_ordinary(root / ".env", private=True)
         actual = parse_env(env_raw.decode("utf-8"), schema=DEFAULT_SCHEMA)
@@ -1703,6 +1704,11 @@ class RuntimeApplication:
             services = MIGRATION_ROLES
         elif profile != 'ordinary':
             _fail('DEPLOY_PROFILE_INVALID')
+        if profile == "ordinary" and current is not None and self._complete_material_required:
+            self._require_guac_db_upgrade(
+                self.store.read_revision(current.revision), revision, services,
+                material.version_record.get("guac_db_image"),
+            )
         if not services:
             services = ('app-mysql', 'api', 'frontend', 'sync-worker', 'revoke-worker',
                         'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
@@ -2313,6 +2319,7 @@ class RuntimeApplication:
         roles = project_generated_material_role_expectations(
             previous.role_values, base_values=previous.values, target_values=values,
             base_source=previous.source, target_source=source,
+            guac_db_image=material.version_record.get("guac_db_image"),
         )
         revision = ConfigRevision.from_values(
             target['revision'], self.environment, source, values,
@@ -2836,7 +2843,7 @@ class RuntimeApplication:
             _fail("COMPOSE_PROJECT_INVALID")
         return value
 
-    def _validate_target_layout(self, revision: ConfigRevision, root: Path) -> None:
+    def _validate_target_layout(self, revision: ConfigRevision, root: Path):
         material = self.material_verifier(
             root, expected_source=revision.source.source_commit
         )
@@ -2854,6 +2861,7 @@ class RuntimeApplication:
                 revision.values.get(key) != value for key, value in generated.items()
             ):
                 _fail("CONFIG_GENERATED_MATERIAL_MISMATCH")
+        return material
 
     def _material_config_fields(
         self, version: Mapping[str, Any], root: Path
@@ -3745,11 +3753,53 @@ class RuntimeApplication:
         verify_api_projection(Path(base.source.version_root), self._project_for_revision(base),
                               base.values, base.source.source_commit)
 
+    def _require_guac_db_upgrade(
+        self, source: ConfigRevision, target: ConfigRevision,
+        services: Sequence[str], target_image: str | None,
+    ) -> None:
+        if target_image != "mysql:8.4":
+            return
+        database = source.role_values.get("guac-db")
+        if database is None or database.image not in {"mysql:8.0", "mysql:8.4"}:
+            _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
+        if database.image == target_image:
+            return
+        if "guac-db" not in services:
+            _fail("DEPLOY_GUAC_DB_SERVICE_REQUIRED")
+        field = "GUAC_MYSQL_VOLUME_NAME"
+        source_volume = source.values.get(field) or "remote-ops-p2-003-guac-mysql80"
+        target_volume = target.values.get(field)
+        if (not target_volume or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target_volume)
+                or target_volume == source_volume):
+            _fail("DEPLOY_GUAC_DB_VOLUME_REQUIRED")
+        project = self._project_for_revision(source)
+        if self._project_for_revision(target) != project:
+            _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
+        self._ensure_renderer()
+        from .c2_producer import DockerSourceReader
+
+        command_env = {"PATH": os.pathsep.join(self.renderer.command_path), "HOME": "/root", "LANG": "C.UTF-8"}
+        reader = DockerSourceReader(
+            Path(source.source.version_root), project, docker=self.renderer.executable,
+            runner=lambda args, **kwargs: subprocess.run(args, env=command_env, **kwargs),
+        )
+        try:
+            live = reader.service("guac-db")
+            mounts = [mount for mount in live["Mounts"] if mount.get("Destination") == "/var/lib/mysql"]
+            if (live["Config"].get("Image") != database.image or len(mounts) != 1
+                    or mounts[0].get("Type") != "volume" or mounts[0].get("Name") != source_volume):
+                _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
+            target_in_use = reader.run(["ps", "-q", "--filter", f"volume={target_volume}"]).strip()
+        except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+            _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
+        if target_in_use:
+            _fail("DEPLOY_GUAC_DB_VOLUME_IN_USE")
+
     def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
         try:
             revision = self.store.read_revision(plan.target_revision)
             root = _trusted_directory(Path(plan.version_root))
-            self._validate_target_layout(revision, root)
+            material = self._validate_target_layout(revision, root)
             current = self.store.current()
             if (current.revision if current else '') != plan.base_revision:
                 return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
@@ -3763,9 +3813,15 @@ class RuntimeApplication:
                         or sha256(read_ordinary(root / '.env', private=True)) != plan.metadata.get('target_env_sha256')
                         or sha256(read_ordinary(root / 'docker-compose.yml', private=True)) != plan.metadata.get('target_compose_sha256')):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
+                if (plan.metadata.get("profile") == "ordinary" and current is not None
+                        and self._complete_material_required):
+                    self._require_guac_db_upgrade(
+                        self.store.read_revision(current.revision), revision, plan.services,
+                        material.version_record.get("guac_db_image"),
+                    )
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
         except ReleaseError as exc:
-            if exc.code.startswith('REGISTRATION_'):
+            if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_')):
                 return ActionOutcome('UNKNOWN', exc.code)
             return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
         except (KeyError, ValueError, TypeError, OSError):

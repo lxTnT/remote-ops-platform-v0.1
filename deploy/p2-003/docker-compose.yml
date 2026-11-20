@@ -510,7 +510,7 @@ services:
     command: ["python", "-m", "app.worker"]
 
   guac-db:
-    image: mysql:8.0
+    image: mysql:8.4
     restart: unless-stopped
     environment:
       MYSQL_DATABASE: ${GUACAMOLE_MYSQL_DATABASE:?set GUACAMOLE_MYSQL_DATABASE}
@@ -537,7 +537,7 @@ services:
     volumes: [guac-schema:/schema]
 
   guac-db-init:
-    image: mysql:8.0
+    image: mysql:8.4
     restart: "no"
     environment:
       MYSQL_DATABASE: ${GUACAMOLE_MYSQL_DATABASE:?set GUACAMOLE_MYSQL_DATABASE}
@@ -607,7 +607,7 @@ volumes:
   gateway-mysql-data:
     name: "${GATEWAY_MYSQL_VOLUME_NAME:-remote-ops-p2-003-gateway-mysql84}"
   guac-mysql-data:
-    name: "${GUAC_MYSQL_VOLUME_NAME:-remote-ops-p2-003-guac-mysql80}"
+    name: "${GUAC_MYSQL_VOLUME_NAME:-remote-ops-p2-003-guac-mysql84}"
   guac-schema:
     name: "${GUAC_SCHEMA_VOLUME_NAME:-remote-ops-p2-003-guac-schema}"
   guac-transfer:

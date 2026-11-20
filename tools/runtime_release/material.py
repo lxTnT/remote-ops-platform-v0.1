@@ -1308,6 +1308,33 @@ def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -
         _fail("MATERIAL_IMAGES_INVALID")
 
 
+def _guac_runtime_image(compose: Path) -> str | None:
+    """Read the two literal Guacamole database image declarations."""
+    text = _text_bytes(_ordinary(compose)).decode("utf-8")
+    services = re.search(r"(?ms)^services:[ \t]*\n(.*?)(?=^[\w-]+:|\Z)", text)
+    if services is None:
+        return None
+    declarations = re.findall(
+        r"(?ms)^  (guac-db|guac-db-init):([^\n]*)\n(.*?)(?=^  [\w-]+:|\Z)",
+        services.group(1),
+    )
+    if not declarations:
+        return None
+    if len(declarations) != 2 or {name for name, _, _ in declarations} != {"guac-db", "guac-db-init"}:
+        _fail("MATERIAL_GUAC_DB_IMAGE_INVALID")
+    images = []
+    for _, header, body in declarations:
+        image = re.findall(r"(?m)^    image:[ \t]*([^\n]+)$", body)
+        if header.strip() or len(image) != 1:
+            _fail("MATERIAL_GUAC_DB_IMAGE_INVALID")
+        images.append(image[0].strip())
+    if images == ["mysql:8.0", "mysql:8.0"]:
+        return None
+    if images != ["mysql:8.4", "mysql:8.4"]:
+        _fail("MATERIAL_GUAC_DB_IMAGE_INVALID")
+    return "mysql:8.4"
+
+
 def _verify_jar(layout: Layout, expected_source: str) -> tuple[str, Path | None]:
     if layout.version_record.get('artifact_manifest') is not None:
         from . import artifact_proof as proof
@@ -1542,6 +1569,11 @@ def verify_release(
     if roles != expected_materials or materials != expected_materials:
         _fail("VERSION_STATIC_MATERIALS_INVALID")
     _verify_image_set(layout, layout.source_commit, tag)
+    guac_db_image = _guac_runtime_image(layout.root / "templates" / "docker-compose.yml")
+    if record.get("guac_db_image") != guac_db_image or (
+        guac_db_image is None and "guac_db_image" in record
+    ):
+        _fail("MATERIAL_GUAC_DB_IMAGE_INVALID")
     jar_hash, validation = _verify_jar(layout, layout.source_commit)
     jar_record = record.get("jar", record.get("jar_summary", {}))
     if isinstance(jar_record, Mapping) and jar_record.get("sha256") not in {
@@ -1686,6 +1718,9 @@ def prepare_release(
         "static_material_roles": roles,
         "static_materials": sorted(static),
     }
+    guac_db_image = _guac_runtime_image(source_context / "deploy" / "p2-003" / "docker-compose.yml")
+    if guac_db_image is not None:
+        version_record["guac_db_image"] = guac_db_image
     if native['t2_document'] is not None:
         version_record['artifact_manifest']={'path':'ARTIFACT-MANIFEST-V2.json','sha256':sha256(_ordinary(native_root/'ARTIFACT-MANIFEST-V2.json'))}
     parent = Path(output_root).parent

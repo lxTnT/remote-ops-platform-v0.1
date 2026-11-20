@@ -877,6 +877,34 @@ class ConfigTests(unittest.TestCase):
                 target_source=replace(SOURCE, version_root="/synthetic/releases/v2-new"),
             )
 
+    def test_generated_guac_database_image_projection_is_limited_to_two_roles(self) -> None:
+        draft = actual_draft()
+        actual = {
+            **draft.role_values,
+            "guac-db": replace(draft.role_values["guac-db"], image="mysql:8.0"),
+        }
+        config_values = {**draft.values, "FE012_21_IMAGE_REVISION": SOURCE.source_commit}
+        arguments = dict(base_values=config_values, target_values=config_values,
+                         base_source=SOURCE, target_source=SOURCE)
+        for include_init in (False, True):
+            facts = dict(actual)
+            if include_init:
+                facts["guac-db-init"] = replace(actual["guac-db"], role="guac-db-init")
+            old_projection = project_generated_material_role_expectations(facts, **arguments)
+            projected = project_generated_material_role_expectations(
+                facts, guac_db_image="mysql:8.4", **arguments,
+            )
+            self.assertEqual(old_projection, facts)
+            changed = {role for role in facts if projected[role] != facts[role]}
+            self.assertEqual(changed, {"guac-db", "guac-db-init"} if include_init else {"guac-db"})
+            self.assertTrue(all(projected[role] == replace(facts[role], image="mysql:8.4")
+                                for role in changed))
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            project_generated_material_role_expectations(
+                {role: fact for role, fact in actual.items() if role != "guac-db"},
+                guac_db_image="mysql:8.4", **arguments,
+            )
+
     def test_generated_image_projection_distinguishes_runtime_and_known_auxiliary_roles(self) -> None:
         draft = actual_draft()
         actual = {

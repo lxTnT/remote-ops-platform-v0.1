@@ -42,7 +42,7 @@ IMAGES = (
 
 
 class MaterialTests(unittest.TestCase):
-    def setUp(self, *, migration_heads=None):
+    def setUp(self, *, migration_heads=None, guac_images=None):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -82,6 +82,11 @@ class MaterialTests(unittest.TestCase):
             destination = self.source_root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
+        if guac_images is not None:
+            server, initializer = guac_images
+            (self.source_root / "deploy/p2-003/docker-compose.yml").write_bytes(
+                f"services:\n  guac-db:\n    image: {server}\n  guac-db-init:\n    image: {initializer}\n".encode()
+            )
         source_entries = []
         source_entries.extend((Path(relative), path) for relative, path in _source_consumed_paths(self.source_root))
         source_manifest = []
@@ -192,6 +197,51 @@ class MaterialTests(unittest.TestCase):
             self.assertTrue((output / relative).is_file(), relative)
         verified = verify_release(output, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
         self.assertEqual(verified.status, "MATERIAL_READY")
+
+    def test_guac_mysql84_is_bound_to_template_and_keeps_eight_archives(self):
+        self.setUp(guac_images=("mysql:8.4", "mysql:8.4"))
+        output = self.root / "releases" / "guac84"
+        with patch("runtime_release.material.fsync_directory"):
+            result = prepare_release(self.native, output_root=output, source_commit=SOURCE,
+                                     version="v2.0.0-rc.1", source_root=self.source_root,
+                                     change_notes="Synthetic upgrade.\n")
+        self.assertEqual(result.version_record["guac_db_image"], "mysql:8.4")
+        self.assertEqual(result.version_record["image_manifest"]["count"], 8)
+        rows = json.loads((output / "offline-images/MANIFEST.json").read_bytes())
+        self.assertEqual({row["image"] for row in rows}, set(IMAGES))
+        self.assertEqual(verify_release(output).version_record["guac_db_image"], "mysql:8.4")
+        record_path = output / "VERSION.json"
+        unbound = dict(result.version_record)
+        del unbound["guac_db_image"]
+        record_path.write_bytes((json.dumps(unbound) + "\n").encode())
+        manifest = output / "MANIFEST-SHA256.txt"
+        manifest.write_bytes(b"".join(
+            (hashlib.sha256(record_path.read_bytes()).hexdigest().encode() + b"  VERSION.json\n")
+            if line.endswith(b"  VERSION.json\n") else line
+            for line in manifest.read_bytes().splitlines(keepends=True)
+        ))
+        with self.assertRaisesRegex(ReleaseError, "MATERIAL_GUAC_DB_IMAGE_INVALID"):
+            verify_release(output)
+
+    def test_mixed_guac_mysql_images_cannot_be_packaged(self):
+        self.setUp(guac_images=("mysql:8.4", "mysql:8.0"))
+        output = self.root / "releases" / "mixed-guac"
+        with patch("runtime_release.material.fsync_directory"), self.assertRaisesRegex(
+            ReleaseError, "MATERIAL_GUAC_DB_IMAGE_INVALID",
+        ):
+            prepare_release(self.native, output_root=output, source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="Synthetic mixed declaration.\n")
+        self.assertFalse(output.exists())
+
+    def test_old_guac_mysql80_material_does_not_require_marker(self):
+        self.setUp(guac_images=("mysql:8.0", "mysql:8.0"))
+        output = self.root / "releases" / "guac80"
+        with patch("runtime_release.material.fsync_directory"):
+            prepare_release(self.native, output_root=output, source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="Synthetic old declaration.\n")
+        self.assertNotIn("guac_db_image", verify_release(output).version_record)
 
     def test_packaged_continuation_source_hash_receiver_and_cli_import(self):
         target = self.root / 'releases' / 'continuation-closure'

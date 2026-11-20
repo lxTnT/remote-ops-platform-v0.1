@@ -43,6 +43,78 @@ def _layout_result(
 
 
 class RuntimeApplicationTests(unittest.TestCase):
+    def test_guac_upgrade_checks_distinct_volume_at_plan_and_rechecks_live_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base, root = self._fixture(Path(directory))
+            app = RuntimeApplication(
+                base, "synthetic", root, adapter=FakeActionAdapter(),
+                renderer=SimpleNamespace(executable="docker", command_path=("/usr/bin",)),
+                material_verifier=_layout_result,
+            )
+            app._complete_material_required = True
+            project = {"COMPOSE_PROJECT_NAME": "synthetic"}
+            key = "GUAC_MYSQL_VOLUME_NAME"
+            old_volume = "synthetic-guac80"
+            source = SimpleNamespace(
+                source=SourceIdentity(str(root.parent / "old"), "b" * 40),
+                values={**project, key: old_volume},
+                role_values={"guac-db": SimpleNamespace(image="mysql:8.0")},
+            )
+            revision = SimpleNamespace(
+                revision="target", source=SourceIdentity(str(root), "a" * 40),
+                values={}, fingerprint="synthetic-fingerprint",
+            )
+            app.store = SimpleNamespace(
+                current=lambda: SimpleNamespace(revision="source"),
+                read_active_selection=lambda: {"version_root": source.source.version_root},
+                read_revision={"source": source, "target": revision}.__getitem__,
+            )
+            (root / "docker-compose.yml").chmod(0o600)
+            configured = root / "config" / "CONFIGURED.json"
+            configured.parent.mkdir(mode=0o700)
+
+            def configure(extra):
+                revision.values = {**project, **extra}
+                env = "".join(f"{k}={v}\n" for k, v in revision.values.items()).encode()
+                (root / ".env").write_bytes(env)
+                configured.write_bytes(json.dumps({
+                    "status": "CONFIGURED", "target_revision": "target",
+                    "source_commit": revision.source.source_commit, "version_root": str(root),
+                    "revision_fingerprint": revision.fingerprint, "base_revision": "source",
+                    "env_sha256": hashlib.sha256(env).hexdigest(),
+                    "compose_sha256": hashlib.sha256((root / "docker-compose.yml").read_bytes()).hexdigest(),
+                }).encode())
+                configured.chmod(0o600)
+
+            with patch.object(app, "_validate_target_layout", return_value=SimpleNamespace(
+                version_record={"guac_db_image": "mysql:8.4"},
+            )), patch(
+                "runtime_release.schema_transition.optional_plan", side_effect=lambda plan, source: plan,
+            ), patch("runtime_release.c2_producer.DockerSourceReader.service") as lookup, patch(
+                "runtime_release.c2_producer.DockerSourceReader.run", return_value=b"",
+            ) as consumers:
+                for values in ({}, {key: old_volume}):
+                    configure(values)
+                    with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_VOLUME_REQUIRED"):
+                        app.deployplan(target_revision="target", services=("guac-db",))
+                configure({key: "synthetic-guac84"})
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_SERVICE_REQUIRED"):
+                    app.deployplan(target_revision="target")
+                lookup.assert_not_called()
+
+                mounted = {"Destination": "/var/lib/mysql", "Type": "volume", "Name": old_volume}
+                lookup.return_value = {"Config": {"Image": "mysql:8.0"}, "Mounts": [mounted]}
+                payload = app.deployplan(target_revision="target", services=("guac-db",))
+                plan = OperationPlan.from_value(payload["operation_plan"])
+                self.assertEqual(app._validate_operation_inputs(plan).status, "PASS")
+                consumers.assert_called_with(["ps", "-q", "--filter", f"volume={revision.values[key]}"])
+                consumers.return_value = b"unexpected-live-consumer\n"
+                self.assertEqual(app._validate_operation_inputs(plan).code, "DEPLOY_GUAC_DB_VOLUME_IN_USE")
+                mounted["Name"] = revision.values[key]
+                self.assertEqual(
+                    app._validate_operation_inputs(plan).code, "DEPLOY_GUAC_DB_SOURCE_UNVERIFIED",
+                )
+
     def test_owned_capability_resolver_validates_old_baseline_for_new_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

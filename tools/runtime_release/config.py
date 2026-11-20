@@ -1732,6 +1732,7 @@ def project_generated_material_role_expectations(
     base_source: SourceIdentity,
     target_source: SourceIdentity,
     schema: ConfigSchema = DEFAULT_SCHEMA,
+    guac_db_image: str | None = None,
 ) -> dict[str, RoleSnapshot]:
     """Project only fixed material-generated fields onto actual role facts."""
     base = schema.normalize(base_values)
@@ -1770,6 +1771,16 @@ def project_generated_material_role_expectations(
             if snapshot.image is None:
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
             result[role] = replace(snapshot, image=image)
+    if guac_db_image is not None:
+        if guac_db_image != "mysql:8.4":
+            raise _error("CONFIG_GUAC_DB_IMAGE_INVALID")
+        for role in ("guac-db", "guac-db-init"):
+            snapshot = result.get(role)
+            if snapshot is None and role == "guac-db-init":
+                continue
+            if snapshot is None or snapshot.image is None:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+            result[role] = replace(snapshot, image=guac_db_image)
     for path_field, target_value in target.items():
         if path_field not in MATERIAL_ROLE_PATH_FIELDS:
             continue
