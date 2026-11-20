@@ -1025,6 +1025,193 @@ describe('WorkspaceResources', () => {
     },
   )
 
+  it('holds an uncertain pool state change across the hospital return until exact readback', async () => {
+    let visiblePool = { ...pool }
+    const updateWorkspacePool = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(503, 'UNAVAILABLE', 'upstream unavailable'),
+      )
+    const api = apiWith({
+      listWorkspacePools: vi.fn(async () => [visiblePool]),
+      updateWorkspacePool,
+    })
+    const hospitalId = 'hospital-pool-state'
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: hospitalId },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    const context = { kind: 'pool', hospitalId, poolId: pool.id }
+    const row = () => wrapper.get('[data-context-resource-id="pool-redacted"]')
+    const action = (label: string) =>
+      row()
+        .findAll('button')
+        .find((button) => button.text() === label)!
+
+    access.vm.$emit('resource-action', context)
+    await flushPromises()
+    await action('启用').trigger('click')
+    await flushPromises()
+    expect(row().text()).toContain('共享池状态更新结果待确认')
+    expect(action('启用').attributes('disabled')).toBeDefined()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回医院配置')!
+      .trigger('click')
+    await flushPromises()
+    access.vm.$emit('resource-action', context)
+    await flushPromises()
+    expect(action('启用').attributes('disabled')).toBeDefined()
+    await action('启用').trigger('click')
+    expect(updateWorkspacePool).toHaveBeenCalledExactlyOnceWith(pool.id, {
+      enabled: true,
+    })
+
+    visiblePool = { ...pool, enabled: true }
+    await action('核对结果').trigger('click')
+    await flushPromises()
+    expect(row().text()).not.toContain('共享池状态更新结果待确认')
+    expect(action('停用').attributes('disabled')).toBeUndefined()
+    expect(updateWorkspacePool).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds a contextual compatibility fill after closing the modal and shows only readback facts', async () => {
+    let visiblePool = {
+      ...pool,
+      compatibility_configured: false,
+      member_count: 0,
+    }
+    const updateWorkspacePool = vi
+      .fn()
+      .mockRejectedValue(new TypeError('offline'))
+    const api = apiWith({
+      listWorkspacePools: vi.fn(async () => [visiblePool]),
+      updateWorkspacePool,
+    })
+    const hospitalId = 'hospital-pool-compat'
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: hospitalId },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    const context = { kind: 'pool', hospitalId, poolId: pool.id }
+    const row = () => wrapper.get('[data-context-resource-id="pool-redacted"]')
+    const action = (label: string) =>
+      row()
+        .findAll('button')
+        .find((button) => button.text() === label)!
+    access.vm.$emit('resource-action', context)
+    await flushPromises()
+    await action('补填兼容性').trigger('click')
+    await wrapper.get('#pool-compatibility').setValue('test-only-compatibility')
+    const dialog = wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(
+      dialog.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await dialog.get('[aria-label="关闭"]').trigger('click')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回医院配置')!
+      .trigger('click')
+    await flushPromises()
+    access.vm.$emit('resource-action', context)
+    await flushPromises()
+    expect(row().text()).toContain('共享池兼容性更新结果待确认')
+    expect(action('补填兼容性').attributes('disabled')).toBeDefined()
+    await action('补填兼容性').trigger('click')
+    expect(updateWorkspacePool).toHaveBeenCalledExactlyOnceWith(pool.id, {
+      compatibility_key: 'test-only-compatibility',
+      fill_missing_compatibility: true,
+    })
+    visiblePool = { ...visiblePool, compatibility_configured: true }
+    await action('核对结果').trigger('click')
+    await flushPromises()
+    expect(row().text()).toContain('已配置')
+    expect(row().text()).not.toContain('共享池兼容性更新结果待确认')
+    expect(wrapper.text()).not.toContain('共享池兼容性配置已补填')
+    expect(updateWorkspacePool).toHaveBeenCalledTimes(1)
+  })
+
+  it('locks the same physical VM after uncertain contextual registration across dialog and hospital changes', async () => {
+    const otherPool = { ...pool, id: 'other-registration-pool' }
+    const expected = {
+      ...instance,
+      proxmox_node: 'synthetic-node',
+      proxmox_vm_id: 901,
+      guacamole_connection_id: 'synthetic-new-cid',
+    }
+    let visibleInstances: WorkspaceInstanceAdmin[] = []
+    const createWorkspaceInstance = vi
+      .fn()
+      .mockRejectedValue(new ApiError(408, 'TIMEOUT', 'timed out'))
+    const api = apiWith({
+      listWorkspacePools: vi.fn().mockResolvedValue([pool, otherPool]),
+      listAdminWorkspaceInstances: vi.fn(async (query) =>
+        visibleInstances.filter(
+          (row) => !query?.poolId || query.poolId === row.pool_id,
+        ),
+      ),
+      createWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, {
+      props: { api, user: admin, initialHospitalId: 'registration-origin' },
+    })
+    await flushPromises()
+    const access = wrapper.getComponent(HospitalRemoteAccessAdmin)
+    const openRegistration = async (hospitalId: string, poolId: string) => {
+      access.vm.$emit('resource-action', {
+        kind: 'register',
+        hospitalId,
+        poolId,
+      })
+      await flushPromises()
+      await wrapper.get('[data-testid="context-approved-rdp"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('#registration-vm').setValue('a'.repeat(64))
+      await flushPromises()
+      await wrapper.get('#registration-rdp').setValue('synthetic-new-cid')
+      return wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    }
+
+    const first = await openRegistration('registration-origin', pool.id)
+    await first.get('form').trigger('submit')
+    await flushPromises()
+    expect(first.text()).toContain('当前虚拟机的登记结果待确认')
+    await first.get('[aria-label="关闭"]').trigger('click')
+    await wrapper.setProps({ initialHospitalId: 'registration-other' })
+    visibleInstances = [{ ...expected, pool_id: otherPool.id }]
+    const second = await openRegistration('registration-other', otherPool.id)
+    expect(
+      second.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await second.get('form').trigger('submit')
+    await second
+      .findAll('button')
+      .find((button) => button.text() === '核对结果')!
+      .trigger('click')
+    await flushPromises()
+    expect(second.text()).toContain('当前虚拟机的登记结果待确认')
+    expect(createWorkspaceInstance).toHaveBeenCalledTimes(1)
+
+    await second.get('[aria-label="关闭"]').trigger('click')
+    await wrapper.setProps({ initialHospitalId: 'registration-origin' })
+    const corrected = await openRegistration('registration-origin', pool.id)
+    visibleInstances = [expected]
+    await corrected
+      .findAll('button')
+      .find((button) => button.text() === '核对结果')!
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.find('[aria-labelledby="resource-dialog-title"]').exists(),
+    ).toBe(false)
+    expect(wrapper.text()).toContain('已读回相同 VM、连接和归属的登记记录。')
+    expect(createWorkspaceInstance).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps resource writes behind an administrator role boundary', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, {

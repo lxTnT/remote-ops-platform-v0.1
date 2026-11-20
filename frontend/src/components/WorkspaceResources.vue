@@ -53,6 +53,13 @@ const props = defineProps<{
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
 type InstanceMode = 'create' | 'edit' | null
+type PoolReadback =
+  { kind: 'compatibility' } | { kind: 'enabled'; enabled: boolean }
+type RegistrationReadback = {
+  connectionId: string
+  poolId: string | null
+  environmentId: string | null
+}
 
 const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
@@ -65,6 +72,10 @@ const resourceSection = ref<HTMLElement | null>(null)
 const resourceActionHeading = ref<HTMLElement | null>(null)
 const resourceActionConfirmed = ref(false)
 const pendingPoolCreations = reactive(new Set<string>())
+const pendingPoolReadbacks = reactive(new Map<string, PoolReadback>())
+const pendingRegistrationReadbacks = reactive(
+  new Map<string, RegistrationReadback>(),
+)
 const pendingReuseReadbacks = reactive(new Set<string>())
 const togglingPool = ref(false)
 const onboardingWizardGeneration = ref(0)
@@ -578,6 +589,30 @@ const focusedPoolCreationPending = computed(() => {
     action?.kind === 'new-pool' && pendingPoolCreations.has(action.hospitalId),
   )
 })
+const registrationVmKey = computed(() =>
+  physicalVmKey(instanceForm.proxmox_node, Number(instanceForm.proxmox_vm_id)),
+)
+const registrationReadbackPending = computed(() => {
+  const key = registrationVmKey.value
+  return (
+    instanceMode.value === 'create' &&
+    Boolean(key && pendingRegistrationReadbacks.has(key))
+  )
+})
+const contextualRegistration = computed(() =>
+  hospitalResourceAction.value && instanceMode.value === 'create'
+    ? registrationContext.value
+    : null,
+)
+const contextHasPendingRegistration = computed(() => {
+  const action = hospitalResourceAction.value
+  if (action?.kind !== 'register' && action?.kind !== 'pool') return false
+  return Array.from(pendingRegistrationReadbacks.values()).some((item) =>
+    action.poolId
+      ? item.poolId === action.poolId
+      : item.environmentId === action.environmentId,
+  )
+})
 const instanceFormLocked = computed(
   () =>
     instanceSubmitting.value ||
@@ -603,6 +638,7 @@ const instanceEnvironmentResolved = computed(() => {
 const instanceSubmitLocked = computed(
   () =>
     writeUnconfirmed.value ||
+    registrationReadbackPending.value ||
     instanceFormLocked.value ||
     !instanceEnvironmentResolved.value ||
     (instanceMode.value === 'create' &&
@@ -1354,6 +1390,62 @@ function instanceMatchesAction(
         instance.dedicated_environment_id === action.environmentId
 }
 
+function physicalVmKey(node: string, id: number): string | undefined {
+  if (
+    typeof node !== 'string' ||
+    !node.trim() ||
+    !Number.isInteger(id) ||
+    id <= 0
+  )
+    return
+  return JSON.stringify([node.trim(), id])
+}
+
+function matchesRegistrationReadback(
+  instance: WorkspaceInstanceAdmin,
+  expected: RegistrationReadback,
+): boolean {
+  return (
+    Boolean(instance.id) &&
+    instance.workspace_instance_id === instance.id &&
+    instance.guacamole_connection_id === expected.connectionId &&
+    instance.assignment_type === (expected.poolId ? 'POOL' : 'DEDICATED') &&
+    instance.pool_id === expected.poolId &&
+    instance.dedicated_environment_id === expected.environmentId
+  )
+}
+
+function reconcileWriteReadbacks(
+  poolItems: WorkspacePool[],
+  instanceItems: WorkspaceInstanceAdmin[],
+): void {
+  for (const pool of poolItems) {
+    const pending = pendingPoolReadbacks.get(pool.id)
+    if (
+      (pending?.kind === 'compatibility' &&
+        pool.compatibility_configured === true) ||
+      (pending?.kind === 'enabled' && pool.enabled === pending.enabled)
+    ) {
+      pendingPoolReadbacks.delete(pool.id)
+    }
+  }
+  for (const instance of instanceItems) {
+    const key = physicalVmKey(instance.proxmox_node, instance.proxmox_vm_id)
+    const expected = key && pendingRegistrationReadbacks.get(key)
+    if (key && expected && matchesRegistrationReadback(instance, expected)) {
+      pendingRegistrationReadbacks.delete(key)
+    }
+    if (
+      instance.workspace_instance_id === instance.id &&
+      instance.assignment_type === 'POOL' &&
+      instance.reuse_status === 'READY' &&
+      instance.status === 'AVAILABLE'
+    ) {
+      pendingReuseReadbacks.delete(instance.id)
+    }
+  }
+}
+
 function readAdminInstances(
   action: HospitalResourceAction | null,
 ): Promise<ApiCollection<WorkspaceInstanceAdmin>> {
@@ -1364,9 +1456,15 @@ function readAdminInstances(
       instanceMatchesAction(instance, action) ? [instance] : [],
     )
   }
+  if (action?.kind === 'register' && !action.poolId && action.environmentId) {
+    return props.api.listAdminWorkspaceInstances!({
+      limit: 100,
+      dedicatedEnvironmentId: action.environmentId,
+    })
+  }
   return props.api.listAdminWorkspaceInstances!({
     limit: 100,
-    ...(action?.kind === 'pool' ? { poolId: action.poolId } : {}),
+    ...(action?.poolId ? { poolId: action.poolId } : {}),
   })
 }
 
@@ -1472,16 +1570,7 @@ async function load(
       (typeof poolItems.total === 'number' &&
         poolItems.total <= poolItems.length)
     instances.value = instanceItems
-    for (const instance of instanceItems) {
-      if (
-        instance.workspace_instance_id === instance.id &&
-        instance.assignment_type === 'POOL' &&
-        instance.reuse_status === 'READY' &&
-        instance.status === 'AVAILABLE'
-      ) {
-        pendingReuseReadbacks.delete(instance.id)
-      }
-    }
+    reconcileWriteReadbacks(poolItems, instanceItems)
     resourceActionConfirmed.value =
       (action?.kind === 'pool' &&
         poolItems.some((pool) => pool.id === action.poolId)) ||
@@ -1792,6 +1881,7 @@ function openInstanceDialog(
   event?: MouseEvent,
   preset?: { poolId?: string; dedicatedEnvironmentId?: string },
 ): void {
+  if (instance && hospitalResourceAction.value) return
   modalLifecycleGeneration += 1
   const optionGeneration = ++environmentOptionDialogGeneration
   activeEnvironmentOptionDialogGeneration = optionGeneration
@@ -1869,6 +1959,7 @@ function requestReuse(instance: WorkspaceInstanceAdmin): void {
 }
 
 function openPoolFillDialog(pool: WorkspacePool): void {
+  if (pendingPoolReadbacks.has(pool.id)) return
   const generation = ++modalLifecycleGeneration
   clearModalErrors()
   resetPoolForm()
@@ -1890,6 +1981,8 @@ function openPoolFillDialog(pool: WorkspacePool): void {
 
 async function submitPool(): Promise<void> {
   if (poolSubmitting.value || writeUnconfirmed.value) return
+  const editingPool = poolEditing.value
+  if (editingPool && pendingPoolReadbacks.has(editingPool.id)) return
   if (!poolEditing.value && !poolForm.name.trim()) {
     modalError.value = '请输入共享池名称。'
     return
@@ -1900,6 +1993,7 @@ async function submitPool(): Promise<void> {
     return
   }
   const action = hospitalResourceAction.value
+  const fillingForHospital = action && editingPool ? editingPool.id : undefined
   const creatingForHospital =
     !poolEditing.value && action?.kind === 'new-pool' ? action : null
   if (
@@ -1912,9 +2006,9 @@ async function submitPool(): Promise<void> {
   markMutationStarted()
   clearModalErrors()
   try {
-    if (poolEditing.value) {
+    if (editingPool) {
       if (!props.api.updateWorkspacePool) return
-      await props.api.updateWorkspacePool(poolEditing.value.id, {
+      await props.api.updateWorkspacePool(editingPool.id, {
         compatibility_key: poolForm.compatibility_key.trim(),
         fill_missing_compatibility: true,
       })
@@ -1957,11 +2051,22 @@ async function submitPool(): Promise<void> {
       if (creatingForHospital) {
         pendingPoolCreations.add(creatingForHospital.hospitalId)
       }
+      if (fillingForHospital) {
+        pendingPoolReadbacks.set(fillingForHospital, { kind: 'compatibility' })
+      }
       if (!modalStillCurrent()) return
       writeUnconfirmed.value = true
-      await load(true)
-      if (modalStillCurrent())
-        modalError.value = '共享池保存结果待确认。请返回列表核对当前配置。'
+      modalError.value = '共享池保存结果待确认。请返回列表核对当前配置。'
+      const loaded = await load(true)
+      if (
+        modalStillCurrent() &&
+        fillingForHospital &&
+        loaded &&
+        !pendingPoolReadbacks.has(fillingForHospital)
+      ) {
+        noticeMessage.value = '读回显示共享池当前已配置兼容性。'
+        closeModal(true)
+      }
     } else {
       if (modalStillCurrent()) applyModalError(error, '共享池保存失败')
     }
@@ -1975,11 +2080,14 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   if (
     !isAdmin.value ||
     focusedResourceNeedsReadback.value ||
+    pendingPoolReadbacks.has(pool.id) ||
     requestInFlight.value ||
     !props.api.updateWorkspacePool
   ) {
     return
   }
+  const contextual = Boolean(hospitalResourceAction.value)
+  const enabled = !pool.enabled
   const scopeStillCurrent = currentResourceScope()
   togglingPool.value = true
   activeLoadCount += 1
@@ -1987,18 +2095,40 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   markMutationStarted()
   errorMessage.value = ''
   try {
-    await props.api.updateWorkspacePool(pool.id, { enabled: !pool.enabled })
+    await props.api.updateWorkspacePool(pool.id, { enabled })
     if (!scopeStillCurrent()) return
     noticeMessage.value = pool.enabled ? '共享池已停用。' : '共享池已启用。'
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    if (scopeStillCurrent())
+    if (contextual && writeOutcomeUnknown(error)) {
+      pendingPoolReadbacks.set(pool.id, { kind: 'enabled', enabled })
+      if (!scopeStillCurrent()) return
+      const loaded = await load(true)
+      if (scopeStillCurrent() && loaded && !pendingPoolReadbacks.has(pool.id)) {
+        noticeMessage.value = enabled
+          ? '读回显示共享池当前已启用。'
+          : '读回显示共享池当前已停用。'
+      }
+    } else if (scopeStillCurrent()) {
       errorMessage.value = errorText(error, '共享池状态更新失败')
+    }
   } finally {
     togglingPool.value = false
     activeLoadCount -= 1
     if (activeLoadCount === 0) requestInFlight.value = false
     polling.reschedule()
+  }
+}
+
+async function checkPoolFillReadback(): Promise<void> {
+  const id = poolEditing.value?.id
+  if (!id || !pendingPoolReadbacks.has(id)) return
+  const modalStillCurrent = currentResourceModal()
+  const loaded = await load(true)
+  if (loaded) polling.markFresh()
+  if (modalStillCurrent() && loaded && !pendingPoolReadbacks.has(id)) {
+    closeModal(true)
+    noticeMessage.value = '读回显示共享池当前已配置兼容性。'
   }
 }
 
@@ -2079,7 +2209,7 @@ function hasSensitiveChanges(): boolean {
 }
 
 function changeAssignment(event: Event): void {
-  if (instanceMode.value === 'edit') return
+  if (instanceMode.value === 'edit' || contextualRegistration.value) return
   const value = (event.target as HTMLSelectElement).value
   if (value === 'POOL') {
     instanceForm.pool_id =
@@ -2110,6 +2240,7 @@ async function submitInstance(): Promise<void> {
     return
   }
   clearModalErrors()
+  if (registrationReadbackPending.value) return
   if (instanceSubmitLocked.value) {
     if (!instanceForm.pool_id && instanceForm.dedicated_environment_id) {
       setFieldError(
@@ -2139,6 +2270,16 @@ async function submitInstance(): Promise<void> {
     setFieldError('instance.assignment_type', '请选择共享池或专属环境。')
     return
   }
+  const scopedAssignment = contextualRegistration.value
+  if (
+    scopedAssignment &&
+    (instanceForm.pool_id !== (scopedAssignment.poolId ?? '') ||
+      instanceForm.dedicated_environment_id !==
+        (scopedAssignment.dedicatedEnvironmentId ?? ''))
+  ) {
+    modalError.value = '登记归属已变化，请返回原配置重新读取。'
+    return
+  }
   const selectedRegistrationPool = pools.value.find(
     (pool) => pool.id === instanceForm.pool_id,
   )
@@ -2162,6 +2303,15 @@ async function submitInstance(): Promise<void> {
     return
   }
   const modalStillCurrent = currentResourceModal()
+  const vmKey = registrationVmKey.value
+  const expectation: RegistrationReadback = {
+    connectionId: instanceForm.guacamole_connection_id.trim(),
+    poolId: instanceForm.pool_id || null,
+    environmentId: instanceForm.dedicated_environment_id || null,
+  }
+  const contextualWrite = Boolean(
+    scopedAssignment && props.api.createWorkspaceInstance,
+  )
   instanceSubmitting.value = true
   markMutationStarted()
   clearModalErrors()
@@ -2188,8 +2338,11 @@ async function submitInstance(): Promise<void> {
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    if (!modalStillCurrent()) return
     if (creating && writeOutcomeUnknown(error)) {
+      if (contextualWrite && vmKey) {
+        pendingRegistrationReadbacks.set(vmKey, expectation)
+      }
+      if (!modalStillCurrent()) return
       writeUnconfirmed.value = true
       const loaded = await load(true)
       if (!modalStillCurrent()) return
@@ -2197,13 +2350,10 @@ async function submitInstance(): Promise<void> {
         loaded &&
         instances.value.find(
           (instance) =>
-            instance.proxmox_node === payload.proxmox_node &&
-            instance.proxmox_vm_id === payload.proxmox_vm_id &&
-            instance.guacamole_connection_id ===
-              payload.guacamole_connection_id &&
-            instance.pool_id === payload.pool_id &&
-            instance.dedicated_environment_id ===
-              payload.dedicated_environment_id,
+            vmKey &&
+            physicalVmKey(instance.proxmox_node, instance.proxmox_vm_id) ===
+              vmKey &&
+            matchesRegistrationReadback(instance, expectation),
         )
       if (observed) {
         closeModal(true)
@@ -2212,7 +2362,7 @@ async function submitInstance(): Promise<void> {
       } else {
         modalError.value = '登记结果待确认。请返回实例列表核对所选 VM 和连接。'
       }
-    } else {
+    } else if (modalStillCurrent()) {
       if (
         error instanceof ApiError &&
         error.code === 'WORKSPACE_POOL_CONFIGURATION_CHANGED'
@@ -2225,6 +2375,23 @@ async function submitInstance(): Promise<void> {
   } finally {
     instanceSubmitting.value = false
     polling.reschedule()
+  }
+}
+
+async function checkRegistrationReadback(): Promise<void> {
+  const modalStillCurrent = currentResourceModal()
+  const key = registrationVmKey.value
+  if (!key || !pendingRegistrationReadbacks.has(key)) return
+  const loaded = await load(true)
+  if (loaded) polling.markFresh()
+  if (
+    modalStillCurrent() &&
+    registrationVmKey.value === key &&
+    loaded &&
+    !pendingRegistrationReadbacks.has(key)
+  ) {
+    closeModal(true)
+    noticeMessage.value = '已读回相同 VM、连接和归属的登记记录。'
   }
 }
 
@@ -2510,6 +2677,17 @@ onBeforeUnmount(() => {
       <p v-if="focusedPoolCreationPending" role="status">
         共享池创建结果待确认。请刷新列表并选择已核实的共享池来继续。
       </p>
+      <div v-if="contextHasPendingRegistration" class="form-actions">
+        <span role="status">此配置的虚拟机登记结果待确认。</span>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          :disabled="requestInFlight"
+          @click="load(true)"
+        >
+          核对结果
+        </button>
+      </div>
     </section>
 
     <section
@@ -3026,7 +3204,11 @@ onBeforeUnmount(() => {
                       "
                       class="secondary-button compact-button"
                       type="button"
-                      :disabled="requestInFlight || poolSubmitting"
+                      :disabled="
+                        requestInFlight ||
+                        poolSubmitting ||
+                        pendingPoolReadbacks.has(pool.id)
+                      "
                       @click="openPoolFillDialog(pool)"
                     >
                       补填兼容性
@@ -3043,11 +3225,31 @@ onBeforeUnmount(() => {
                     <button
                       class="secondary-button compact-button"
                       type="button"
-                      :disabled="requestInFlight"
+                      :disabled="
+                        requestInFlight || pendingPoolReadbacks.has(pool.id)
+                      "
                       @click="togglePool(pool)"
                     >
                       {{ pool.enabled ? '停用' : '启用' }}
                     </button>
+                    <template v-if="pendingPoolReadbacks.has(pool.id)">
+                      <span class="muted" role="status">
+                        {{
+                          pendingPoolReadbacks.get(pool.id)?.kind ===
+                          'compatibility'
+                            ? '共享池兼容性更新结果待确认'
+                            : '共享池状态更新结果待确认'
+                        }}
+                      </span>
+                      <button
+                        class="secondary-button compact-button"
+                        type="button"
+                        :disabled="requestInFlight"
+                        @click="load(true)"
+                      >
+                        核对结果
+                      </button>
+                    </template>
                   </template>
                 </td>
               </tr>
@@ -3163,6 +3365,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-cell">
                   <button
+                    v-if="!hospitalResourceAction"
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight"
@@ -3171,6 +3374,7 @@ onBeforeUnmount(() => {
                     编辑
                   </button>
                   <button
+                    v-if="!hospitalResourceAction"
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight || instanceSubmitting"
@@ -3179,6 +3383,7 @@ onBeforeUnmount(() => {
                     更换已准备目标
                   </button>
                   <button
+                    v-if="!hospitalResourceAction"
                     class="secondary-button compact-button"
                     type="button"
                     @click="bindingDialog = { instance, tab: 'history' }"
@@ -3334,6 +3539,15 @@ onBeforeUnmount(() => {
           </p>
           <div class="form-actions">
             <button
+              v-if="poolEditing && pendingPoolReadbacks.has(poolEditing.id)"
+              class="secondary-button"
+              type="button"
+              :disabled="poolSubmitting || requestInFlight"
+              @click="checkPoolFillReadback"
+            >
+              核对结果
+            </button>
+            <button
               class="secondary-button"
               type="button"
               :disabled="poolSubmitting"
@@ -3416,6 +3630,17 @@ onBeforeUnmount(() => {
               加载更多虚拟机
             </button>
             <p v-if="registrationLoading" role="status">正在读取来源…</p>
+            <div v-if="registrationReadbackPending" class="form-actions">
+              <span role="status">当前虚拟机的登记结果待确认。</span>
+              <button
+                class="secondary-button"
+                type="button"
+                :disabled="instanceSubmitting || requestInFlight"
+                @click="checkRegistrationReadback"
+              >
+                核对结果
+              </button>
+            </div>
             <p
               v-else-if="!registrationVms.length && !registrationError"
               class="muted"
@@ -3501,7 +3726,11 @@ onBeforeUnmount(() => {
             >归属类型<select
               id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
-              :disabled="instanceFormLocked || instanceMode === 'edit'"
+              :disabled="
+                instanceFormLocked ||
+                instanceMode === 'edit' ||
+                Boolean(contextualRegistration)
+              "
               :aria-describedby="fieldDescribedBy('instance.assignment_type')"
               :aria-invalid="
                 fieldHasError('instance.assignment_type') ? 'true' : undefined
@@ -3526,7 +3755,11 @@ onBeforeUnmount(() => {
               id="instance-pool"
               v-model="instanceForm.pool_id"
               required
-              :disabled="instanceFormLocked || instanceMode === 'edit'"
+              :disabled="
+                instanceFormLocked ||
+                instanceMode === 'edit' ||
+                Boolean(contextualRegistration)
+              "
               :aria-describedby="fieldDescribedBy('instance.pool_id')"
               :aria-invalid="
                 fieldHasError('instance.pool_id') ? 'true' : undefined
@@ -3570,6 +3803,7 @@ onBeforeUnmount(() => {
               :disabled="
                 instanceFormLocked ||
                 instanceMode === 'edit' ||
+                Boolean(contextualRegistration) ||
                 environmentOptionLoading ||
                 environmentOptionLookupLoading
               "
