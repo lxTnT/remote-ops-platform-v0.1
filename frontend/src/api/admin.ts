@@ -63,6 +63,7 @@ export interface AdminWorkspaceLease {
 }
 
 export interface AdminWorkspaceLeaseQuery {
+  lease_id?: string
   status?: WorkspaceLeaseStatus
   user_id?: string
   hospital_id?: string

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type {
   CurrentUser,
@@ -20,6 +20,7 @@ import type {
 } from '@/api/admin'
 import type { ApiFreshness } from '@/api/platform'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { navigate } from '@/router'
 import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
 
@@ -45,6 +46,17 @@ const recovery = ref<AdminReleaseRecovery | null>(null)
 const recoveryLoading = ref(false)
 const recoverySubmitting = ref(false)
 const recoveryError = ref('')
+type LeaseLookup =
+  | { kind: 'idle' | 'loading' | 'empty' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; lease: AdminWorkspaceLease }
+const lookupInput = ref('')
+const leaseLookup = ref<LeaseLookup>({ kind: 'idle' })
+const lookupRecovery = ref<AdminReleaseRecovery | null>(null)
+const lookupRecoveryLoading = ref(false)
+const lookupRecoveryError = ref('')
+let lookupGeneration = 0
+const leaseIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
@@ -197,6 +209,109 @@ function recoveryBlockerLabel(
     EXTERNAL_SESSION_FACT: '仍有外部会话事实',
   }
   return labels[blocker ?? ''] ?? '无阻断原因'
+}
+
+function resetLeaseLookup(): void {
+  lookupGeneration += 1
+  leaseLookup.value = { kind: 'idle' }
+  lookupRecovery.value = null
+  lookupRecoveryLoading.value = false
+  lookupRecoveryError.value = ''
+}
+
+watch(
+  [
+    lookupInput,
+    () => props.user.id,
+    () => props.user.role,
+    () => props.user.status,
+  ],
+  resetLeaseLookup,
+  { flush: 'sync' },
+)
+
+async function findLease(): Promise<void> {
+  resetLeaseLookup()
+  if (props.user.role !== 'ADMIN') return
+  const leaseId = lookupInput.value.trim().toLowerCase()
+  if (!leaseIdPattern.test(leaseId)) {
+    leaseLookup.value = { kind: 'error', message: '请输入有效的租约 UUID。' }
+    return
+  }
+
+  const generation = lookupGeneration
+  leaseLookup.value = { kind: 'loading' }
+  try {
+    const page = await props.api.listAdminWorkspaceLeases({
+      lease_id: leaseId,
+      current_only: false,
+      offset: 0,
+      limit: 1,
+    })
+    if (generation !== lookupGeneration) return
+    if (Array.isArray(page?.items)) {
+      if (page.total === 0 && page.items.length === 0) {
+        leaseLookup.value = { kind: 'empty' }
+        return
+      }
+      const lease = page.items[0]
+      if (
+        page.total === 1 &&
+        page.items.length === 1 &&
+        lease?.lease_id === leaseId
+      ) {
+        leaseLookup.value = { kind: 'ready', lease }
+        return
+      }
+    }
+    leaseLookup.value = {
+      kind: 'error',
+      message: '查询结果与租约编号不一致，请重新查询。',
+    }
+  } catch (error) {
+    if (generation === lookupGeneration) {
+      leaseLookup.value = {
+        kind: 'error',
+        message: safeErrorMessage(error, '租约查询失败，请重试。'),
+      }
+    }
+  }
+}
+
+async function readLookupRecovery(): Promise<void> {
+  const result = leaseLookup.value
+  if (
+    props.user.role !== 'ADMIN' ||
+    result.kind !== 'ready' ||
+    !props.api.getReleaseRecovery ||
+    lookupRecoveryLoading.value
+  ) {
+    return
+  }
+  const generation = lookupGeneration
+  lookupRecovery.value = null
+  lookupRecoveryError.value = ''
+  lookupRecoveryLoading.value = true
+  try {
+    const data = await props.api.getReleaseRecovery(result.lease.lease_id)
+    if (generation === lookupGeneration) lookupRecovery.value = data
+  } catch (error) {
+    if (generation === lookupGeneration) {
+      lookupRecoveryError.value = safeErrorMessage(
+        error,
+        '释放诊断读取失败。',
+      )
+    }
+  } finally {
+    if (generation === lookupGeneration) lookupRecoveryLoading.value = false
+  }
+}
+
+function openLeaseAudit(): void {
+  const result = leaseLookup.value
+  if (props.user.role === 'ADMIN' && result.kind === 'ready') {
+    navigate({ name: 'admin-audit', leaseObjectId: result.lease.lease_id })
+  }
 }
 
 function readUrlState(): void {
@@ -484,6 +599,9 @@ const freshnessIsStale = computed(() => {
 })
 
 function handlePopState(): void {
+  resetLeaseLookup()
+  if (window.location.pathname.replace(/\/+$/, '') !== '/admin/workspaces')
+    return
   if (requestInFlight.value) {
     pendingPopState = true
     return
@@ -717,6 +835,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   mounted = false
+  lookupGeneration += 1
   polling.stop()
   window.removeEventListener('popstate', handlePopState)
 })
@@ -777,6 +896,101 @@ onBeforeUnmount(() => {
     </p>
 
     <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
+
+    <section class="panel" aria-labelledby="lease-lookup-title">
+      <h2 id="lease-lookup-title">按租约定位</h2>
+      <form
+        class="lease-lookup-form"
+        data-testid="lease-lookup-form"
+        @submit.prevent="findLease"
+      >
+        <label>
+          租约编号
+          <input
+            v-model="lookupInput"
+            data-testid="lease-lookup-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        <button
+          class="primary-button"
+          type="submit"
+          :disabled="leaseLookup.kind === 'loading'"
+        >
+          {{ leaseLookup.kind === 'loading' ? '查询中…' : '查找租约' }}
+        </button>
+      </form>
+      <p v-if="leaseLookup.kind === 'error'" class="form-error" role="alert">
+        {{ leaseLookup.message }}
+      </p>
+      <p v-else-if="leaseLookup.kind === 'empty'" role="status">未找到该租约。</p>
+      <div v-else-if="leaseLookup.kind === 'ready'" data-testid="lease-lookup-result">
+        <dl class="compact-details">
+          <div>
+            <dt>租约编号</dt>
+            <dd class="lease-lookup-value">{{ leaseLookup.lease.lease_id }}</dd>
+          </div>
+          <div>
+            <dt>医院 / 环境</dt>
+            <dd>{{ leaseLookup.lease.hospital_name }} / {{ leaseLookup.lease.remote_environment_name }}</dd>
+          </div>
+          <div>
+            <dt>工作空间</dt>
+            <dd>{{ leaseLookup.lease.vm_name || '原目标未记录' }}</dd>
+          </div>
+          <div><dt>使用人</dt><dd>{{ leaseLookup.lease.user_name }}</dd></div>
+          <div>
+            <dt>状态</dt>
+            <dd>{{ leaseStatusLabel(leaseLookup.lease.status) ?? '状态待确认' }}</dd>
+          </div>
+          <div><dt>开始时间</dt><dd>{{ formatDate(leaseLookup.lease.started_at) }}</dd></div>
+          <div><dt>释放时间</dt><dd>{{ formatDate(leaseLookup.lease.released_at) }}</dd></div>
+        </dl>
+        <div class="form-actions">
+          <button
+            v-if="api.getReleaseRecovery"
+            class="secondary-button"
+            type="button"
+            data-testid="lease-lookup-diagnosis"
+            :disabled="lookupRecoveryLoading"
+            @click="readLookupRecovery"
+          >
+            {{ lookupRecoveryLoading ? '读取中…' : '查看释放诊断' }}
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="lease-lookup-audit"
+            @click="openLeaseAudit"
+          >
+            查看租约对象审计
+          </button>
+        </div>
+        <p class="muted">审计入口仅筛选该租约对象的记录。</p>
+        <p v-if="lookupRecoveryError" class="form-error" role="alert">{{ lookupRecoveryError }}</p>
+        <section
+          v-if="lookupRecovery"
+          aria-labelledby="lease-lookup-diagnosis-title"
+          data-testid="lease-lookup-diagnosis-result"
+        >
+          <h3 id="lease-lookup-diagnosis-title">释放状态诊断</h3>
+          <dl class="compact-details">
+            <div><dt>租约状态</dt><dd>{{ leaseStatusLabel(lookupRecovery.lease_status) ?? '状态待确认' }}</dd></div>
+            <div><dt>释放状态</dt><dd>{{ lookupRecovery.release_delivery_status ? recoveryStatusLabel(lookupRecovery.release_delivery_status) : '—' }}</dd></div>
+            <div><dt>阻断原因</dt><dd>{{ recoveryBlockerLabel(lookupRecovery.blocker_reason) }}</dd></div>
+            <div>
+              <dt>撤销计数</dt>
+              <dd>
+                必需 {{ lookupRecovery.required_count }}、成功 {{ lookupRecovery.succeeded_count }}、
+                待处理 {{ lookupRecovery.pending_count }}、失败 {{ lookupRecovery.failed_count }}
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </section>
 
     <form
       class="toolbar dashboard-filters"
@@ -1239,3 +1453,29 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.lease-lookup-form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lease-lookup-form label {
+  display: grid;
+  flex: 1 1 20rem;
+  min-width: 0;
+  max-width: 32rem;
+  gap: 6px;
+}
+
+.lease-lookup-form input {
+  width: 100%;
+  min-width: 0;
+}
+
+.lease-lookup-value {
+  overflow-wrap: anywhere;
+}
+</style>

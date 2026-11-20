@@ -1,11 +1,20 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 
-import type {
-  PlatformApi,
-  RemoteEnvironment,
-  WorkspaceLease,
+import {
+  ApiError,
+  type PlatformApi,
+  type RemoteEnvironment,
+  type WorkspaceLease,
 } from '@/api/platform'
 import {
   createIdempotencyKey,
@@ -14,10 +23,12 @@ import {
 } from '@/workspaceFlow'
 import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
+import LeaseSupportReference from './LeaseSupportReference.vue'
 
 const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
+  userId: string
 }>()
 
 const emit = defineEmits<{
@@ -41,11 +52,14 @@ const form = reactive({
   ticketNo: '',
   durationMinutes: 240,
 })
-const acquireKey = createIdempotencyKey('lease-acquire')
-const launchKey = createUuid()
+let acquireKey = createIdempotencyKey('lease-acquire')
+let launchKey = createUuid()
+let requestRevision = 0
 const requestState = ref<RequestState>('EDITING')
 const lease = ref<WorkspaceLease | null>(null)
 const errorMessage = ref('')
+const acquireFailure = ref<'rejected' | 'unconfirmed' | null>(null)
+const acquireErrorCode = ref('')
 const dialog = ref<HTMLElement | null>(null)
 const submitting = computed(
   () =>
@@ -75,24 +89,77 @@ const releaseConfirmOpen = ref(false)
 const releaseConfirmDialog = ref<HTMLElement | null>(null)
 const releaseConfirmTrigger = ref<HTMLElement | null>(null)
 
-async function connect(): Promise<void> {
-  if (!lease.value) return
-  requestState.value = 'CONNECTING'
+const acquireRejectionCodes = new Set([
+  'AUTHENTICATION_REQUIRED',
+  'AUTH_USER_DISABLED',
+  'CATALOG_OPTION_SOURCE_UNAVAILABLE',
+  'FORBIDDEN',
+  'LEASE_DURATION_INVALID',
+  'REMOTE_ENVIRONMENT_DISABLED',
+  'REMOTE_ENVIRONMENT_NOT_FOUND',
+  'VALIDATION_ERROR',
+  'VM_EXTERNAL_STATUS_UNSAFE',
+  'VM_OFFLINE',
+  'WORKSPACE_BUSY',
+  'WORKSPACE_COMPATIBILITY_UNAVAILABLE',
+  'WORKSPACE_INCOMPATIBLE',
+  'WORKSPACE_POOL_INVALID',
+  'WORKSPACE_SESSION_INCONSISTENT',
+])
+const acquireUnconfirmedCodes = new Set([
+  'LEASE_ACQUISITION_IN_PROGRESS',
+  'LEASE_IDEMPOTENCY_KEY_REUSED',
+  'LEASE_STORAGE_ERROR',
+])
+
+function clearFailure(): void {
   errorMessage.value = ''
+  acquireFailure.value = null
+  acquireErrorCode.value = ''
+}
+
+function recordAcquireFailure(error: unknown): void {
+  errorMessage.value = workspaceErrorMessage(error)
+  acquireFailure.value = 'unconfirmed'
+  if (!(error instanceof ApiError)) return
+  const knownRejection = acquireRejectionCodes.has(error.code)
+  if (knownRejection || acquireUnconfirmedCodes.has(error.code)) {
+    acquireErrorCode.value = error.code
+  }
+  if (
+    knownRejection &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  ) {
+    acquireFailure.value = 'rejected'
+  }
+}
+
+async function connect(): Promise<void> {
+  const confirmed = lease.value
+  if (!confirmed) return
+  const revision = requestRevision
+  requestState.value = 'CONNECTING'
+  clearFailure()
   try {
-    await enterWorkspace(props.api, lease.value, launchKey)
+    await enterWorkspace(props.api, confirmed, launchKey)
+    if (revision !== requestRevision) return
     requestState.value = 'OPENED'
-    emit('opened', lease.value)
+    emit('opened', confirmed)
     // The parent owns the v-if and receives close only after the handoff is
     // complete, so the request dialog is actually unmounted on success.
     emit('close')
   } catch (error) {
+    if (revision !== requestRevision) return
     requestState.value = 'CONNECT_FAILED'
     errorMessage.value = workspaceErrorMessage(error)
   }
 }
 
 async function submit(): Promise<void> {
+  if (submitting.value) return
+  clearFailure()
   // A failed handoff must never acquire a second lease. It reuses the same
   // lease and operation key until the handoff succeeds or the user releases it.
   if (lease.value) {
@@ -105,7 +172,7 @@ async function submit(): Promise<void> {
     return
   }
   requestState.value = 'ACQUIRING'
-  errorMessage.value = ''
+  const revision = requestRevision
   try {
     const acquired = await props.api.acquireLease(props.environment.id, {
       duration_minutes: form.durationMinutes,
@@ -113,26 +180,41 @@ async function submit(): Promise<void> {
       reason,
       ticket_no: form.ticketNo.trim() || null,
     })
+    if (revision !== requestRevision) return
+    if (
+      !acquired ||
+      acquired.user_id !== props.userId ||
+      acquired.remote_environment_id !== props.environment.id ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(acquired.id)
+    ) {
+      requestState.value = 'EDITING'
+      recordAcquireFailure(new Error())
+      return
+    }
     lease.value = acquired
     requestState.value = 'LEASE_ACQUIRED'
     emit('acquired', acquired)
     await connect()
   } catch (error) {
-    requestState.value = lease.value ? 'CONNECT_FAILED' : 'EDITING'
-    errorMessage.value = workspaceErrorMessage(error)
+    if (revision !== requestRevision) return
+    requestState.value = 'EDITING'
+    recordAcquireFailure(error)
   }
 }
 
 async function releaseAcquiredLease(): Promise<void> {
   if (!lease.value || submitting.value) return
+  const revision = requestRevision
   requestState.value = 'RELEASING'
   releaseConfirmOpen.value = false
-  errorMessage.value = ''
+  clearFailure()
   try {
     const released = await props.api.releaseLease(lease.value.id)
+    if (revision !== requestRevision) return
     emit('released', released)
     emit('close')
   } catch (error) {
+    if (revision !== requestRevision) return
     requestState.value = 'CONNECT_FAILED'
     errorMessage.value = workspaceErrorMessage(error)
   }
@@ -193,6 +275,24 @@ function handleDialogKeydown(event: KeyboardEvent): void {
     first.focus()
   }
 }
+
+watch(
+  [() => props.userId, () => props.environment.id],
+  () => {
+    requestRevision += 1
+    acquireKey = createIdempotencyKey('lease-acquire')
+    launchKey = createUuid()
+    lease.value = null
+    requestState.value = 'EDITING'
+    releaseConfirmOpen.value = false
+    Object.assign(form, { reason: '', ticketNo: '', durationMinutes: 240 })
+    clearFailure()
+  },
+  { flush: 'sync' },
+)
+onBeforeUnmount(() => {
+  requestRevision += 1
+})
 
 onMounted(async () => {
   await nextTick()
@@ -292,6 +392,20 @@ onMounted(async () => {
         >
           {{ errorMessage }}
         </p>
+        <p v-if="acquireFailure" class="full-width muted" role="status">
+          {{
+            acquireFailure === 'rejected'
+              ? '申请未通过，尚无已确认的租约编号。'
+              : '是否取得租约尚未确认，请在“我的会话”核对后再处理。'
+          }}
+          <span v-if="acquireErrorCode">错误码 {{ acquireErrorCode }}</span>
+        </p>
+        <LeaseSupportReference
+          v-if="errorMessage && lease"
+          :key="lease.id"
+          class="full-width"
+          :lease-id="lease.id"
+        />
         <div class="form-actions">
           <button
             class="secondary-button"

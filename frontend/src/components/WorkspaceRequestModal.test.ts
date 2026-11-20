@@ -11,6 +11,9 @@ import {
 
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
 
+const userId = 'operator-redacted'
+const leaseId = '1045cdaf-adc2-4b16-8943-de75330e08a1'
+
 const environment: RemoteEnvironment = {
   id: 'environment-redacted-1',
   name: '脱敏生产环境',
@@ -43,10 +46,10 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     updateRemoteEnvironment: vi.fn(),
     listWorkspaceInstances: vi.fn().mockResolvedValue([]),
     acquireLease: vi.fn().mockResolvedValue({
-      id: 'lease-redacted-1',
+      id: leaseId,
       workspace_instance_id: 'workspace-redacted-1',
       remote_environment_id: environment.id,
-      user_id: 'operator-redacted',
+      user_id: userId,
       status: 'LEASED',
       reason: '处理脱敏报修',
       ticket_no: null,
@@ -62,7 +65,7 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn().mockResolvedValue({
-      lease_id: 'lease-redacted-1',
+      lease_id: leaseId,
       workspace_instance_id: 'workspace-redacted-1',
       launch_reference: 'opaque-launch-reference',
       status: 'PENDING',
@@ -78,11 +81,12 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 describe('WorkspaceRequestModal', () => {
   afterEach(() => {
     window.history.replaceState({}, '', '/')
+    vi.unstubAllGlobals()
   })
   it('reuses its idempotency keys and completes the product handoff', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
 
     expect(wrapper.get('.request-progress').text()).toContain('填写申请')
@@ -115,7 +119,7 @@ describe('WorkspaceRequestModal', () => {
   it('closes the request modal after the browser handoff succeeds', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
 
     await wrapper.get('textarea').setValue('处理脱敏报修')
@@ -133,13 +137,16 @@ describe('WorkspaceRequestModal', () => {
         .mockRejectedValue(new ApiError(409, 'WORKSPACE_BUSY', 'busy')),
     })
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
     expect(wrapper.text()).toContain('远程环境当前已被占用')
+    expect(wrapper.text()).toContain('申请未通过，尚无已确认的租约编号')
+    expect(wrapper.text()).toContain('错误码 WORKSPACE_BUSY')
+    expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
     expect(api.launchLease).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).not.toHaveBeenCalled()
   })
@@ -158,7 +165,7 @@ describe('WorkspaceRequestModal', () => {
         .mockReturnValueOnce(retryResult),
     })
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
 
     await wrapper.get('textarea').setValue('处理脱敏报修')
@@ -180,10 +187,10 @@ describe('WorkspaceRequestModal', () => {
     )
 
     resolveRetry?.({
-      id: 'lease-redacted-retry',
+      id: leaseId,
       workspace_instance_id: 'workspace-redacted-1',
       remote_environment_id: environment.id,
-      user_id: 'operator-redacted',
+      user_id: userId,
       status: 'LEASED',
       reason: '处理脱敏报修',
       ticket_no: null,
@@ -202,7 +209,7 @@ describe('WorkspaceRequestModal', () => {
       launchLease: vi.fn().mockRejectedValue(new Error('transient handoff')),
     })
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')
@@ -229,7 +236,7 @@ describe('WorkspaceRequestModal', () => {
       releaseLease,
     })
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment },
+      props: { api, environment, userId },
     })
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')
@@ -278,10 +285,10 @@ describe('WorkspaceRequestModal', () => {
     ).toBeDefined()
 
     resolveRelease?.({
-      id: 'lease-redacted-1',
+      id: leaseId,
       workspace_instance_id: 'workspace-redacted-1',
       remote_environment_id: environment.id,
-      user_id: 'operator-redacted',
+      user_id: userId,
       status: 'RELEASED',
       reason: '处理脱敏报修',
       ticket_no: null,
@@ -295,5 +302,98 @@ describe('WorkspaceRequestModal', () => {
     await flushPromises()
     expect(wrapper.emitted('released')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('reports an uncertain acquisition without a lease number or raw diagnostics', async () => {
+    const api = apiWith({
+      acquireLease: vi.fn().mockRejectedValue(
+        new ApiError(503, 'UNTRUSTED_CODE', 'raw-acquisition-details'),
+      ),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+    })
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('是否取得租约尚未确认')
+    expect(wrapper.text()).not.toContain('raw-acquisition-details')
+    expect(wrapper.text()).not.toContain('UNTRUSTED_CODE')
+    expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+    expect(api.launchLease).not.toHaveBeenCalled()
+  })
+
+  it('keeps an already running acquisition in the unconfirmed state', async () => {
+    const api = apiWith({
+      acquireLease: vi.fn().mockRejectedValue(
+        new ApiError(409, 'LEASE_ACQUISITION_IN_PROGRESS', 'already running'),
+      ),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+    })
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('是否取得租约尚未确认')
+    expect(wrapper.text()).toContain('错误码 LEASE_ACQUISITION_IN_PROGRESS')
+    expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+  })
+
+  it('withholds a lease returned for another user', async () => {
+    const api = apiWith()
+    const response = await api.acquireLease(environment.id, {
+      duration_minutes: 240,
+      idempotency_key: 'test-receipt',
+      reason: '脱敏验证',
+    })
+    vi.mocked(api.acquireLease).mockResolvedValue({ ...response, user_id: 'another-user' })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+    })
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('是否取得租约尚未确认')
+    expect(wrapper.text()).not.toContain(leaseId)
+    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(wrapper.emitted('acquired')).toBeUndefined()
+  })
+
+  it('copies only the same confirmed lease number for enter and release failures', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const api = apiWith({
+      launchLease: vi.fn().mockRejectedValue(new Error('private launch detail')),
+      releaseLease: vi.fn().mockRejectedValue(new Error('private release detail')),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+    })
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    const reference = () => wrapper.get('[data-testid="lease-support-reference"]')
+    expect(reference().get('input').element.value).toBe(leaseId)
+    await reference().get('button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith(leaseId)
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.launchLease).toHaveBeenCalledTimes(2)
+    expect(reference().get('input').element.value).toBe(leaseId)
+
+    await wrapper.get('[data-testid="workspace-release-trigger"]').trigger('click')
+    await wrapper.get('[data-testid="workspace-release-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reference().get('input').element.value).toBe(leaseId)
+    await reference().get('button').trigger('click')
+    expect(writeText.mock.calls).toEqual([[leaseId], [leaseId]])
+    expect(wrapper.text()).not.toContain('private launch detail')
+    expect(wrapper.text()).not.toContain('private release detail')
   })
 })

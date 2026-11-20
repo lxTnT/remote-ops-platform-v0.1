@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
+import { ApiError } from '@/api/platform'
 import type { HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
 
 import AdminDashboard from './AdminDashboard.vue'
@@ -56,6 +57,19 @@ const lease = {
     error_code: null,
   },
 }
+const oldLeaseId = 'aaaaaaaa-1111-2222-3333-444444444444'
+const currentLeaseId = 'bbbbbbbb-1111-2222-3333-444444444444'
+const readOnlyRecovery = {
+  lease_status: 'RELEASING' as const,
+  release_delivery_status: 'FAILED' as const,
+  blocker_reason: 'REVOKE_DEAD_LETTER' as const,
+  required_count: 1,
+  succeeded_count: 0,
+  pending_count: 0,
+  failed_count: 1,
+  rearmed_count: 0,
+  idempotent_replay: false,
+}
 
 type DashboardApi = AdminPlatformApi &
   Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
@@ -108,6 +122,161 @@ function apiWith(overrides: Partial<DashboardApi> = {}): DashboardApi {
 describe('AdminDashboard', () => {
   beforeEach(() => {
     window.history.replaceState({}, '', '/admin/workspaces')
+  })
+
+  it('locates an old lease independently of the current list and offers read-only diagnostics and exact auditing', async () => {
+    const historical = {
+      ...lease,
+      lease_id: oldLeaseId,
+      status: 'RELEASED' as const,
+      current_occupancy: false,
+      released_at: '2026-08-12T00:00:00Z',
+    }
+    const current = { ...lease, lease_id: currentLeaseId }
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [current], offset: 0, limit: 20, total: 1 })
+      .mockResolvedValueOnce({ items: [historical], offset: 0, limit: 1, total: 1 })
+    const getReleaseRecovery = vi.fn().mockResolvedValue(readOnlyRecovery)
+    const retryReleaseRecovery = vi.fn()
+    const wrapper = mount(AdminDashboard, {
+      props: {
+        api: apiWith({
+          listAdminWorkspaceLeases,
+          getReleaseRecovery,
+          retryReleaseRecovery,
+        }),
+        user: admin,
+      },
+    })
+    await flushPromises()
+    await wrapper
+      .get('[data-testid="lease-lookup-input"]')
+      .setValue(`  ${oldLeaseId.toUpperCase()}  `)
+    await wrapper.get('[data-testid="lease-lookup-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases.mock.calls).toEqual([
+      [{ current_only: true, offset: 0, limit: 20 }],
+      [{ lease_id: oldLeaseId, current_only: false, offset: 0, limit: 1 }],
+    ])
+    const result = wrapper.get('[data-testid="lease-lookup-result"]')
+    expect(result.text()).toContain(oldLeaseId)
+    expect(result.text()).toContain('已释放')
+    expect(result.text()).not.toContain(currentLeaseId)
+
+    await result.get('[data-testid="lease-lookup-diagnosis"]').trigger('click')
+    await flushPromises()
+    expect(getReleaseRecovery).toHaveBeenCalledExactlyOnceWith(oldLeaseId)
+    expect(result.get('[data-testid="lease-lookup-diagnosis-result"]').text()).toContain(
+      '撤销失败',
+    )
+    expect(result.find('[data-testid="release-recovery-retry"]').exists()).toBe(false)
+    expect(retryReleaseRecovery).not.toHaveBeenCalled()
+
+    await result.get('[data-testid="lease-lookup-audit"]').trigger('click')
+    expect(window.location.pathname).toBe('/admin/audit')
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
+      object_type: 'WORKSPACE_LEASE',
+      object_id: oldLeaseId,
+    })
+    expect(wrapper.find('[data-testid="lease-lookup-result"]').exists()).toBe(false)
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('fails closed on invalid, missing, mismatched, denied and failed exact queries', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [lease], offset: 0, limit: 20, total: 1 })
+      .mockResolvedValueOnce({ items: [], offset: 0, limit: 1, total: 0 })
+      .mockResolvedValueOnce({
+        items: [{ ...lease, lease_id: currentLeaseId }],
+        offset: 0,
+        limit: 1,
+        total: 1,
+      })
+      .mockRejectedValueOnce(new ApiError(403, 'FORBIDDEN', 'private backend text'))
+      .mockRejectedValueOnce(new Error('private backend text'))
+    const wrapper = mount(AdminDashboard, {
+      props: { api: apiWith({ listAdminWorkspaceLeases }), user: admin },
+    })
+    await flushPromises()
+    const form = wrapper.get('[data-testid="lease-lookup-form"]')
+    const input = form.get('input')
+    await form.trigger('submit')
+    await input.setValue('not-an-id')
+    await form.trigger('submit')
+    expect(wrapper.text()).toContain('请输入有效的租约 UUID。')
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(1)
+
+    await input.setValue(oldLeaseId)
+    for (const message of [
+      '未找到该租约。',
+      '查询结果与租约编号不一致，请重新查询。',
+      '当前账号无权执行此操作。',
+      '租约查询失败，请重试。',
+    ]) {
+      await form.trigger('submit')
+      await flushPromises()
+      expect(wrapper.text()).toContain(message)
+      expect(wrapper.text()).not.toContain('private backend text')
+      expect(wrapper.find('[data-testid="lease-lookup-result"]').exists()).toBe(false)
+    }
+    expect(listAdminWorkspaceLeases.mock.calls.slice(1)).toEqual(
+      Array.from({ length: 4 }, () => [
+        { lease_id: oldLeaseId, current_only: false, offset: 0, limit: 1 },
+      ]),
+    )
+    wrapper.unmount()
+  })
+
+  it('drops delayed exact results and recovery data after editing the ID or changing administrator', async () => {
+    let finishOldLookup!: (page: AdminWorkspaceLeasePage) => void
+    let finishRecovery!: (recovery: typeof readOnlyRecovery) => void
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [lease], offset: 0, limit: 20, total: 1 })
+      .mockReturnValueOnce(new Promise((resolve) => (finishOldLookup = resolve)))
+      .mockResolvedValueOnce({
+        items: [{ ...lease, lease_id: currentLeaseId }],
+        offset: 0,
+        limit: 1,
+        total: 1,
+      })
+    const getReleaseRecovery = vi
+      .fn()
+      .mockReturnValueOnce(new Promise((resolve) => (finishRecovery = resolve)))
+    const wrapper = mount(AdminDashboard, {
+      props: { api: apiWith({ listAdminWorkspaceLeases, getReleaseRecovery }), user: admin },
+    })
+    await flushPromises()
+    const input = wrapper.get('[data-testid="lease-lookup-input"]')
+    const form = wrapper.get('[data-testid="lease-lookup-form"]')
+    await input.setValue(oldLeaseId)
+    await form.trigger('submit')
+    await input.setValue(currentLeaseId)
+    await form.trigger('submit')
+    await flushPromises()
+    finishOldLookup({
+      items: [{ ...lease, lease_id: oldLeaseId }],
+      offset: 0,
+      limit: 1,
+      total: 1,
+    })
+    await flushPromises()
+
+    const result = wrapper.get('[data-testid="lease-lookup-result"]')
+    expect(result.text()).toContain(currentLeaseId)
+    expect(result.text()).not.toContain(oldLeaseId)
+    await result.get('[data-testid="lease-lookup-diagnosis"]').trigger('click')
+    expect(getReleaseRecovery).toHaveBeenCalledExactlyOnceWith(currentLeaseId)
+    await wrapper.setProps({ user: { ...admin, id: 'another-admin' } })
+    finishRecovery(readOnlyRecovery)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="lease-lookup-result"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="lease-lookup-diagnosis-result"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('renders administrator lease filters for hospital, user, and date range', async () => {
@@ -656,6 +825,7 @@ describe('AdminDashboard', () => {
     const wrapper = mount(AdminDashboard, { props: { api, user: operator } })
     await flushPromises()
     expect(wrapper.text()).toContain('无权查看管理员看板')
+    expect(wrapper.find('[data-testid="lease-lookup-form"]').exists()).toBe(false)
     expect(api.getAdminWorkspaceSummary).not.toHaveBeenCalled()
     expect(api.listAdminWorkspaceLeases).not.toHaveBeenCalled()
   })

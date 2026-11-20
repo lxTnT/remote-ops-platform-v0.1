@@ -63,6 +63,21 @@ describe('router query context', () => {
     })
   })
 
+  it('navigates to the existing audit route with the exact lease object pair', () => {
+    const leaseObjectId = 'aaaaaaaa-1111-2222-3333-444444444444'
+    navigate({ name: 'admin-audit', leaseObjectId })
+    expect(window.location.pathname).toBe('/admin/audit')
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
+      object_type: 'WORKSPACE_LEASE',
+      object_id: leaseObjectId,
+    })
+    expect(parseRoute()).toEqual({ name: 'admin-audit', leaseObjectId })
+
+    navigate({ name: 'admin-audit' })
+    expect(parseRoute()).toEqual({ name: 'admin-audit' })
+    expect(window.location.search).toBe('')
+  })
+
   it('carries the exact environment target without losing the return search', () => {
     window.history.replaceState({}, '', '/?q=脱敏医院')
     navigate({

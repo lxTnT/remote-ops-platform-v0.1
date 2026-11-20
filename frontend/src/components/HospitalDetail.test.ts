@@ -944,7 +944,7 @@ describe('HospitalDetail', () => {
         { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
       ])
     api.acquireLease = vi.fn().mockResolvedValue({
-      id: 'lease-redacted-operator',
+      id: '1045cdaf-adc2-4b16-8943-de75330e08a1',
       workspace_instance_id: 'workspace-redacted-operator',
       remote_environment_id: 'environment-redacted-operator',
       user_id: operator.id,
@@ -959,7 +959,7 @@ describe('HospitalDetail', () => {
       version: 1,
     })
     api.launchLease = vi.fn().mockResolvedValue({
-      lease_id: 'lease-redacted-operator',
+      lease_id: '1045cdaf-adc2-4b16-8943-de75330e08a1',
       workspace_instance_id: 'workspace-redacted-operator',
       launch_reference: 'opaque-launch-redacted',
       status: 'CONNECTED',
@@ -996,7 +996,7 @@ describe('HospitalDetail', () => {
         { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
       ])
     api.acquireLease = vi.fn().mockResolvedValue({
-      id: 'lease-redacted-operator',
+      id: '1045cdaf-adc2-4b16-8943-de75330e08a1',
       workspace_instance_id: 'workspace-redacted-operator',
       remote_environment_id: 'environment-redacted-operator',
       user_id: operator.id,
@@ -1014,7 +1014,7 @@ describe('HospitalDetail', () => {
       .fn()
       .mockRejectedValueOnce(new Error('transient handoff'))
       .mockResolvedValueOnce({
-        lease_id: 'lease-redacted-operator',
+        lease_id: '1045cdaf-adc2-4b16-8943-de75330e08a1',
         workspace_instance_id: 'workspace-redacted-operator',
         launch_reference: 'opaque-launch-redacted',
         status: 'CONNECTED',

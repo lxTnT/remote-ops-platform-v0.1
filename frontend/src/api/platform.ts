@@ -1659,6 +1659,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   listAdminWorkspaceLeases: (query = {}) =>
     request<AdminWorkspaceLeasePage>(
       pathWithQuery('/api/v1/admin/workspace-leases', {
+        lease_id: query.lease_id,
         status: query.status,
         user_id: query.user_id,
         hospital_id: query.hospital_id,

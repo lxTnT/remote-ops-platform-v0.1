@@ -7,7 +7,7 @@ export type Route =
   | { name: 'sync' }
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
-  | { name: 'admin-audit' }
+  | { name: 'admin-audit'; leaseObjectId?: string }
   | { name: 'admin-resources'; initialHospitalId?: string }
 
 export function parseRoute(
@@ -34,7 +34,13 @@ export function parseRoute(
   if (normalized === '/admin/sync') return { name: 'sync' }
   if (normalized === '/admin/users') return { name: 'admin-users' }
   if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
-  if (normalized === '/admin/audit') return { name: 'admin-audit' }
+  if (normalized === '/admin/audit') {
+    const params = new URLSearchParams(queryString)
+    const leaseObjectId = params.get('object_id')
+    return params.get('object_type') === 'WORKSPACE_LEASE' && leaseObjectId
+      ? { name: 'admin-audit', leaseObjectId }
+      : { name: 'admin-audit' }
+  }
   if (normalized === '/admin/resources') {
     const initialHospitalId = new URLSearchParams(queryString).get(
       'hospital_id',
@@ -59,7 +65,7 @@ export function navigate(route: Route): void {
             : route.name === 'admin-dashboard'
               ? '/admin/workspaces'
               : route.name === 'admin-audit'
-                ? '/admin/audit'
+                ? `/admin/audit${route.leaseObjectId ? `?object_type=WORKSPACE_LEASE&object_id=${encodeURIComponent(route.leaseObjectId)}` : ''}`
                 : route.name === 'admin-resources'
                   ? `/admin/resources${route.initialHospitalId ? `?hospital_id=${encodeURIComponent(route.initialHospitalId)}` : ''}`
                   : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`

@@ -207,6 +207,53 @@ def test_admin_summary_and_lease_query_are_deidentified_and_paginated(admin_cont
         assert time_filtered.json()["total"] == 1
 
 
+def test_admin_can_locate_exact_historical_lease_among_reused_instances(admin_context) -> None:
+    factory, admin, operator = admin_context
+    with factory() as session:
+        active = session.scalars(select(WorkspaceLease)).one()
+        old_id = uuid.uuid4()
+        old = WorkspaceLease(
+            id=old_id,
+            workspace_instance_id=active.workspace_instance_id,
+            remote_environment_id=active.remote_environment_id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            reason="历史租约的内部原因",
+            started_at=active.started_at - timedelta(hours=2),
+            expected_end_at=active.started_at - timedelta(hours=1),
+            released_at=active.started_at - timedelta(minutes=30),
+        )
+        session.add(old)
+        session.commit()
+        active_id = active.id
+
+    endpoint = "/api/v1/admin/workspace-leases"
+    with _client(factory, admin=admin) as client:
+        historical = client.get(endpoint, params={"lease_id": str(old_id), "limit": 1})
+        assert historical.status_code == 200
+        assert historical.json()["total"] == 1
+        (record,) = historical.json()["items"]
+        assert record["lease_id"] == str(old_id)
+        assert record["status"] == "RELEASED"
+        assert "历史租约的内部原因" not in historical.text
+        assert str(active_id) not in historical.text
+
+        current = client.get(endpoint, params={"lease_id": str(active_id), "current_only": True})
+        assert current.status_code == 200
+        assert [item["lease_id"] for item in current.json()["items"]] == [str(active_id)]
+        absent = client.get(endpoint, params={"lease_id": str(uuid.uuid4())})
+        assert absent.status_code == 200
+        assert absent.json()["total"] == 0
+        assert absent.json()["items"] == []
+        invalid = client.get(endpoint, params={"lease_id": "not-a-lease-id"})
+        assert invalid.status_code == 422
+
+    with _client(factory, admin=None, operator=operator) as client:
+        assert client.get(endpoint, params={"lease_id": str(old_id)}).status_code == 403
+    with _client(factory, admin=None) as client:
+        assert client.get(endpoint, params={"lease_id": str(old_id)}).status_code == 401
+
+
 def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
     factory, admin, _operator = admin_context
     with factory() as session:

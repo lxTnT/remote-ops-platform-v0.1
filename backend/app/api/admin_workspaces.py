@@ -494,6 +494,7 @@ def list_workspace_leases(
     session: DBSession,
     _admin: AdminUser,
     settings: SettingsDependency,
+    lease_id: UUID | None = None,
     status: WorkspaceLeaseStatus | None = None,
     user_id: UUID | None = None,
     hospital_id: UUID | None = None,
@@ -515,6 +516,8 @@ def list_workspace_leases(
         started_to=started_to,
         current_only=current_only,
     )
+    if lease_id is not None:
+        conditions.append(WorkspaceLease.id == lease_id)
     total_subquery = _lease_select(conditions).subquery()
     total = int(session.scalar(select(func.count()).select_from(total_subquery)) or 0)
     rows = session.execute(

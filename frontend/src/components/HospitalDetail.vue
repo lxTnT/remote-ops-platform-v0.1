@@ -831,6 +831,7 @@ onBeforeUnmount(() => {
         v-if="requestEnvironment"
         :api="api"
         :environment="requestEnvironment"
+        :user-id="user.id"
         @acquired="handleAcquired"
         @opened="handleOpened"
         @released="handleReleased"

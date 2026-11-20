@@ -851,6 +851,34 @@ describe('platform API session handling', () => {
     ).toEqual({ reconnect_attempt_id: 'stable-attempt-redacted' })
   })
 
+  it('sends the exact admin lease ID and includes history in a bounded GET', async () => {
+    const leaseId = 'aaaaaaaa-1111-2222-3333-444444444444'
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 0, limit: 1, total: 0 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listAdminWorkspaceLeases({
+      lease_id: leaseId,
+      current_only: false,
+      offset: 0,
+      limit: 1,
+    })
+
+    const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v1/admin/workspace-leases')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      lease_id: leaseId,
+      current_only: 'false',
+      offset: '0',
+      limit: '1',
+    })
+    expect(init.method ?? 'GET').toBe('GET')
+  })
+
   it('sends user disconnect as a separate idempotent lease command', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

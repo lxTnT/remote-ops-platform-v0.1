@@ -26,6 +26,7 @@ import {
   getRememberedLeaseId,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
+import LeaseSupportReference from './LeaseSupportReference.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -47,9 +48,17 @@ const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
 const actionNotice = ref('')
+type LeaseFailureKind = 'enter' | 'disconnect' | 'release'
+const failedAction = ref<{ leaseId: string; kind: LeaseFailureKind } | null>(null)
 const sessionSection = ref<HTMLElement | null>(null)
 let pendingShortcutLeaseId: string | undefined
-const connectionFailureLeaseId = ref<string | null>(null)
+const connectionFailureLeaseId = computed(() => {
+  const failure = failedAction.value
+  return failure?.kind === 'enter' &&
+    leases.value.some((lease) => lease.id === failure.leaseId && canEnter(lease))
+    ? failure.leaseId
+    : null
+})
 const refreshing = ref(false)
 const requestInFlight = ref(false)
 const working = ref(new Set<string>())
@@ -64,6 +73,7 @@ let disconnectReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
+let actionViewRevision = 0
 let activeLoadCount = 0
 let latestLoadSequence = 0
 
@@ -313,7 +323,7 @@ async function load(
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
-    actionError.value = ''
+    if (!failedAction.value) actionError.value = ''
     if (requestedScope === 'current' && pendingShortcutLeaseId) {
       await nextTick()
       if (!isCurrent()) return false
@@ -323,8 +333,9 @@ async function load(
   } catch (error) {
     if (!isCurrent()) return false
     const message = workspaceErrorMessage(error)
-    if (hasVisibleLeases) actionError.value = message
-    else {
+    if (hasVisibleLeases) {
+      if (!failedAction.value) actionError.value = message
+    } else {
       state.value = 'error'
       errorMessage.value = message
     }
@@ -343,6 +354,18 @@ function markMutationStarted(): void {
   mutationRevision += 1
 }
 
+function clearActionError(): void {
+  actionError.value = ''
+  failedAction.value = null
+}
+
+function invalidateActionView(): void {
+  actionViewRevision += 1
+  clearActionError()
+  releasePending.value = null
+  disconnectPending.value = null
+}
+
 function changePage(nextOffset: number) {
   if (
     requestInFlight.value ||
@@ -351,6 +374,7 @@ function changePage(nextOffset: number) {
     nextOffset === offset.value
   )
     return
+  invalidateActionView()
   void load(nextOffset)
 }
 
@@ -358,7 +382,7 @@ function changeScope(nextScope: LeaseScope): void {
   if (scope.value === nextScope) return
   scope.value = nextScope
   offset.value = 0
-  actionError.value = ''
+  invalidateActionView()
   actionNotice.value = ''
   pendingShortcutLeaseId = undefined
   historyFilterError.value = ''
@@ -375,7 +399,7 @@ function applyHistoryFilters(): void {
   if (scope.value !== 'history') return
   latestLoadSequence += 1
   offset.value = 0
-  actionError.value = ''
+  invalidateActionView()
   actionNotice.value = ''
   if (historyDateRangeInvalid.value) {
     historyFilterError.value = '结束日期范围无效：起始日期不能晚于结束日期。'
@@ -407,11 +431,50 @@ async function readBackAfterMutation(): Promise<void> {
   if (await load(offset.value, 'manual', true)) polling.markFresh()
 }
 
-async function enter(lease: WorkspaceLease) {
-  if (!canEnter(lease) || working.value.has(lease.id)) return
-  setWorking(lease.id, true)
+function beginLeaseAction(leaseId: string) {
+  setWorking(leaseId, true)
   markMutationStarted()
-  actionError.value = ''
+  clearActionError()
+  const revision = mutationRevision
+  const viewRevision = actionViewRevision
+  const owner = props.user.id
+  const role = props.user.role
+  const initialLeaseId = props.initialLeaseId
+  const viewStillCurrent = () =>
+    mounted &&
+    actionViewRevision === viewRevision &&
+    props.user.id === owner &&
+    props.user.role === role &&
+    props.initialLeaseId === initialLeaseId
+  return {
+    viewStillCurrent,
+    resultStillCurrent: () =>
+      viewStillCurrent() && mutationRevision === revision,
+  }
+}
+
+async function finishLeaseAction(
+  action: ReturnType<typeof beginLeaseAction>,
+  leaseId: string,
+  error: string,
+  kind?: LeaseFailureKind,
+): Promise<void> {
+  if (action.viewStillCurrent()) await readBackAfterMutation()
+  if (error && action.resultStillCurrent()) {
+    actionError.value = error
+    failedAction.value = kind ? { leaseId, kind } : null
+  }
+  setWorking(leaseId, false)
+  polling.reschedule()
+}
+
+async function enter(lease: WorkspaceLease) {
+  if (
+    lease.user_id !== props.user.id ||
+    !canEnter(lease) ||
+    working.value.has(lease.id)
+  ) return
+  const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
   try {
@@ -420,41 +483,36 @@ async function enter(lease: WorkspaceLease) {
       lease,
       getOrCreateEnterOperationKey(lease.id),
     )
-    syncHandoffLeaseIds()
-    connectionFailureLeaseId.value = null
+    if (action.viewStillCurrent()) syncHandoffLeaseIds()
   } catch (error) {
-    connectionFailureLeaseId.value = lease.id
     operationError = workspaceErrorMessage(error)
   } finally {
-    await readBackAfterMutation()
-    if (operationError) actionError.value = operationError
-    setWorking(lease.id, false)
-    polling.reschedule()
+    await finishLeaseAction(action, lease.id, operationError, 'enter')
   }
 }
 
 async function renew(lease: WorkspaceLease) {
-  if (isDisconnecting(lease) || working.value.has(lease.id)) return
-  setWorking(lease.id, true)
-  markMutationStarted()
-  actionError.value = ''
+  if (
+    lease.user_id !== props.user.id ||
+    isDisconnecting(lease) ||
+    working.value.has(lease.id)
+  ) return
+  const action = beginLeaseAction(lease.id)
   let operationError = ''
   try {
     const updated = await props.api.renewLease(lease.id, {
       duration_minutes: 240,
       idempotency_key: createIdempotencyKey('lease-renew'),
     })
+    if (!action.viewStillCurrent()) return
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    actionNotice.value = '工作空间租约已续用 4 小时。'
+    if (action.resultStillCurrent()) actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     operationError = workspaceErrorMessage(error)
   } finally {
-    await readBackAfterMutation()
-    if (operationError) actionError.value = operationError
-    setWorking(lease.id, false)
-    polling.reschedule()
+    await finishLeaseAction(action, lease.id, operationError)
   }
 }
 
@@ -538,42 +596,45 @@ function handleDisconnectDialogKeydown(event: KeyboardEvent): void {
 
 async function confirmRelease(): Promise<void> {
   const lease = releasePending.value
-  if (!lease || !canRelease(lease) || working.value.has(lease.id)) return
+  if (
+    !lease ||
+    lease.user_id !== props.user.id ||
+    !canRelease(lease) ||
+    working.value.has(lease.id)
+  ) return
   releasePending.value = null
-  setWorking(lease.id, true)
-  markMutationStarted()
-  actionError.value = ''
+  const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
   try {
     const updated = await props.api.releaseLease(lease.id)
+    clearRememberedLease(lease.id)
+    clearEnterOperationKey(lease.id)
+    closeHandoffWindow(lease.id)
+    if (!action.viewStillCurrent()) return
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    clearRememberedLease(lease.id)
-    clearEnterOperationKey(lease.id)
-    connectionFailureLeaseId.value = null
-    closeHandoffWindow(lease.id)
     syncHandoffLeaseIds()
     rememberedLeaseId.value = getRememberedLeaseId()
-    actionNotice.value = '工作空间已进入释放流程。'
+    if (action.resultStillCurrent()) actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
     operationError = workspaceErrorMessage(error)
   } finally {
-    await readBackAfterMutation()
-    if (operationError) actionError.value = operationError
-    setWorking(lease.id, false)
-    polling.reschedule()
+    await finishLeaseAction(action, lease.id, operationError, 'release')
   }
 }
 
 async function confirmDisconnect(): Promise<void> {
   const lease = disconnectPending.value
-  if (!lease || !canDisconnect(lease) || working.value.has(lease.id)) return
+  if (
+    !lease ||
+    lease.user_id !== props.user.id ||
+    !canDisconnect(lease) ||
+    working.value.has(lease.id)
+  ) return
   disconnectPending.value = null
-  setWorking(lease.id, true)
-  markMutationStarted()
-  actionError.value = ''
+  const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
   try {
@@ -583,24 +644,23 @@ async function confirmDisconnect(): Promise<void> {
     const updated = await props.api.disconnectLease(lease.id, {
       idempotency_key: getOrCreateDisconnectOperationKey(lease.id),
     })
+    clearDisconnectOperationKey(lease.id)
+    closeHandoffWindow(lease.id)
+    if (!action.viewStillCurrent()) return
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    clearDisconnectOperationKey(lease.id)
-    connectionFailureLeaseId.value = null
-    closeHandoffWindow(lease.id)
     syncHandoffLeaseIds()
-    actionNotice.value =
-      updated.status === 'DISCONNECTED'
-        ? '远程桌面已断开，租约仍保留，可按需重连。'
-        : '已请求断开远程桌面，正在等待服务端确认。'
+    if (action.resultStillCurrent()) {
+      actionNotice.value =
+        updated.status === 'DISCONNECTED'
+          ? '远程桌面已断开，租约仍保留，可按需重连。'
+          : '已请求断开远程桌面，正在等待服务端确认。'
+    }
   } catch (error) {
     operationError = workspaceErrorMessage(error)
   } finally {
-    await readBackAfterMutation()
-    if (operationError) actionError.value = operationError
-    setWorking(lease.id, false)
-    polling.reschedule()
+    await finishLeaseAction(action, lease.id, operationError, 'disconnect')
   }
 }
 
@@ -621,16 +681,13 @@ function resetSessionShortcut(): void {
 watch(
   [() => props.initialLeaseId, () => props.user.id, () => props.user.role],
   ([, owner, role], [, previousOwner, previousRole]) => {
+    invalidateActionView()
     if (owner !== previousOwner || role !== previousRole) {
       leases.value = []
       total.value = 0
       freshness.value = null
       freshnessReceivedAt.value = null
-      releasePending.value = null
-      disconnectPending.value = null
-      actionError.value = ''
       actionNotice.value = ''
-      connectionFailureLeaseId.value = null
     }
     resetSessionShortcut()
     scope.value = 'current'
@@ -721,8 +778,14 @@ onBeforeUnmount(() => {
     <p v-if="shortcutMissing" class="notice" role="status">
       未在当前会话中读到该租约。请刷新状态或查看历史记录。
     </p>
-    <div v-if="actionError" class="notice error-notice" role="alert">
+    <div v-if="actionError" class="notice error-notice action-failure-notice" role="alert">
       <span>{{ actionError }}</span>
+      <LeaseSupportReference
+        v-if="user.role === 'OPERATOR' && failedAction"
+        :key="failedAction.leaseId"
+        :lease-id="failedAction.leaseId"
+        class="action-failure-reference"
+      />
       <button
         v-if="connectionFailureLeaseId"
         class="secondary-button"
@@ -732,7 +795,7 @@ onBeforeUnmount(() => {
       >
         {{ working.has(connectionFailureLeaseId) ? '重试中…' : '重试连接' }}
       </button>
-      <button class="secondary-button" type="button" @click="actionError = ''">
+      <button class="secondary-button" type="button" @click="clearActionError">
         关闭
       </button>
     </div>
@@ -1124,3 +1187,13 @@ onBeforeUnmount(() => {
     </nav>
   </section>
 </template>
+
+<style scoped>
+.action-failure-notice {
+  flex-wrap: wrap;
+}
+.action-failure-reference {
+  flex-basis: 100%;
+  order: 1;
+}
+</style>
