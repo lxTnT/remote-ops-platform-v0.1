@@ -357,11 +357,13 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <HospitalDetail
           v-else-if="user && route.name === 'hospital'"
           :id="route.id"
+          :initial-environment-id="route.initialEnvironmentId"
           :api="platformApi"
           :user="user"
         />
         <MySessions
           v-else-if="user && route.name === 'sessions'"
+          :initial-lease-id="route.initialLeaseId"
           :api="platformApi"
           :user="user"
         />

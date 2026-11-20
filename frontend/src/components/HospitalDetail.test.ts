@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, type PlatformApi } from '@/api/platform'
 
 import HospitalDetail from './HospitalDetail.vue'
+import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
 
 const admin = {
   id: 'admin-redacted',
@@ -282,6 +283,7 @@ describe('HospitalDetail', () => {
     })
     const newDetail = {
       ...operatorHospital,
+      id: 'hospital-redacted-new',
       name: '更新后的医院名称',
     }
     const newRefresh = new Promise((resolve) => {
@@ -337,9 +339,9 @@ describe('HospitalDetail', () => {
 
     expect(wrapper.text()).toContain('远程环境数据待后端契约')
     expect(wrapper.text()).not.toContain('暂无远程环境')
-    expect(wrapper.get('[data-testid="manage-hospital-remote-access"]').text()).toContain(
-      '集中配置远程访问',
-    )
+    expect(
+      wrapper.get('[data-testid="manage-hospital-remote-access"]').text(),
+    ).toContain('集中配置远程访问')
   })
 
   it('shows the stable redacted unavailable message for operators', async () => {
@@ -1012,5 +1014,124 @@ describe('HospitalDetail', () => {
     expect(api.acquireLease).toHaveBeenCalledOnce()
     expect(api.launchLease).toHaveBeenCalledTimes(2)
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it('opens the standard form only for the exact, freshly eligible environment', async () => {
+    const first = operatorHospital.remote_environments[0]!
+    const requested = {
+      ...first,
+      id: 'same-name-environment',
+      hospital_id: operatorHospital.id,
+    }
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [first, requested],
+    })
+    const api = apiWith(getHospital)
+    const wrapper = mount(HospitalDetail, {
+      attachTo: document.body,
+      props: {
+        api,
+        user: operator,
+        id: operatorHospital.id,
+        initialEnvironmentId: requested.id,
+      },
+    })
+    await flushPromises()
+
+    expect(getHospital).toHaveBeenCalledExactlyOnceWith(operatorHospital.id)
+    expect(
+      wrapper.getComponent(WorkspaceRequestModal).props('environment').id,
+    ).toBe(requested.id)
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    const modal = wrapper.get('.workspace-request-modal')
+    const cancel = modal
+      .findAll('button')
+      .find((button) => button.text() === '取消')!
+    await cancel.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    expect(document.activeElement).toBe(
+      wrapper.get(
+        '[data-environment-id="same-name-environment"] button.primary-button',
+      ).element,
+    )
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      name: 'disabled',
+      environment: { status: 'DISABLED' as const, requestable: false },
+      message: '该环境当前未启用，暂不可申请。',
+    },
+    {
+      name: 'busy',
+      environment: {
+        requestable: false,
+        availability_error_code: 'WORKSPACE_BUSY',
+      },
+      message: '工作空间当前占用，请稍后再试。',
+    },
+    {
+      name: 'unconfirmed',
+      environment: { requestable: undefined },
+      message: '当前暂不可申请：状态待确认。',
+    },
+  ])(
+    'never opens the request modal for a $name environment',
+    async ({ environment, message }) => {
+      const target = {
+        ...operatorHospital.remote_environments[0]!,
+        ...environment,
+      }
+      const api = apiWith(
+        vi.fn().mockResolvedValue({
+          ...operatorHospital,
+          remote_environments: [target],
+        }),
+      )
+      const wrapper = mount(HospitalDetail, {
+        props: {
+          api,
+          user: operator,
+          id: operatorHospital.id,
+          initialEnvironmentId: target.id,
+        },
+      })
+      await flushPromises()
+      expect(wrapper.text()).toContain(message)
+      expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+      expect(api.acquireLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
+  it('does not substitute an environment or retain a shortcut after access changes', async () => {
+    const getHospital = vi
+      .fn()
+      .mockResolvedValueOnce(operatorHospital)
+      .mockRejectedValueOnce(new ApiError(403, 'FORBIDDEN', 'denied'))
+    const api = apiWith(getHospital)
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api,
+        user: operator,
+        id: operatorHospital.id,
+        initialEnvironmentId: 'no-longer-visible',
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('未在当前可见配置中找到该环境')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    await wrapper.setProps({ user: { ...operator, id: 'another-owner' } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权查看该医院')
+    expect(wrapper.text()).not.toContain(operatorHospital.name)
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })

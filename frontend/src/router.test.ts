@@ -53,4 +53,32 @@ describe('router query context', () => {
       initialHospitalId: 'hospital-redacted-42',
     })
   })
+
+  it('keeps the exact lease target on the sessions route', () => {
+    navigate({ name: 'sessions', initialLeaseId: 'lease-redacted + id' })
+    expect(window.location.pathname).toBe('/sessions')
+    expect(parseRoute()).toEqual({
+      name: 'sessions',
+      initialLeaseId: 'lease-redacted + id',
+    })
+  })
+
+  it('carries the exact environment target without losing the return search', () => {
+    window.history.replaceState({}, '', '/?q=脱敏医院')
+    navigate({
+      name: 'hospital',
+      id: 'hospital-b',
+      initialEnvironmentId: 'environment-b',
+    })
+    expect(window.location.search).toBe('?environment_id=environment-b')
+    expect(parseRoute()).toEqual({
+      name: 'hospital',
+      id: 'hospital-b',
+      initialEnvironmentId: 'environment-b',
+    })
+    navigateToDirectoryPreservingSearch()
+    expect(new URLSearchParams(window.location.search).get('q')).toBe(
+      '脱敏医院',
+    )
+  })
 })

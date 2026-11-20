@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import {
   type ApiFreshness,
@@ -8,6 +8,7 @@ import {
   type DirectoryRemoteStatus,
   type Hospital,
   type PlatformApi,
+  type WorkspaceLease,
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
@@ -21,6 +22,127 @@ const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
 }>()
+
+const shortcutSections = [
+  { key: 'current', title: '当前会话', empty: '暂无当前会话' },
+  { key: 'recent', title: '最近申请', empty: '暂无可展示的最近申请' },
+] as const
+type ShortcutKind = (typeof shortcutSections)[number]['key']
+type ShortcutState = {
+  phase: 'idle' | 'loading' | 'ready' | 'error'
+  items: WorkspaceLease[]
+  error: string
+}
+
+function emptyShortcut(): ShortcutState {
+  return { phase: 'idle', items: [], error: '' }
+}
+
+const shortcuts = reactive({
+  current: emptyShortcut(),
+  recent: emptyShortcut(),
+})
+const shortcutRequests = { current: 0, recent: 0 }
+const currentLeaseLabels = {
+  LEASED: '已占用',
+  IN_USE: '连接中',
+  DISCONNECTED: '已断开',
+  RELEASING: '释放中',
+  UNKNOWN: '状态待确认',
+}
+const terminalLeaseStatuses = new Set(['RELEASED', 'EXPIRED', 'FORCE_RELEASED'])
+
+function canContinue(lease: WorkspaceLease): boolean {
+  return (
+    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
+    !lease.disconnect_requested_at
+  )
+}
+
+function currentLeaseLabel(lease: WorkspaceLease): string {
+  return lease.disconnect_requested_at
+    ? '正在断开'
+    : currentLeaseLabels[lease.status as keyof typeof currentLeaseLabels]
+}
+
+const recentApplications = computed(() => {
+  const seen = new Set(
+    [...shortcuts.current.items, ...shortcuts.recent.items]
+      .filter((lease) => Object.hasOwn(currentLeaseLabels, lease.status))
+      .map((lease) => lease.remote_environment_id),
+  )
+  const result: WorkspaceLease[] = []
+  for (const lease of shortcuts.recent.items) {
+    const environmentId = lease.remote_environment_id
+    if (
+      !terminalLeaseStatuses.has(lease.status) ||
+      typeof environmentId !== 'string' ||
+      !environmentId.trim() ||
+      seen.has(environmentId)
+    ) {
+      continue
+    }
+    seen.add(environmentId)
+    result.push(lease)
+    if (result.length === 5) break
+  }
+  return result
+})
+
+async function loadShortcut(kind: ShortcutKind): Promise<void> {
+  if (props.user.role !== 'OPERATOR' || shortcuts[kind].phase === 'loading') {
+    return
+  }
+  const owner = props.user.id
+  const request = ++shortcutRequests[kind]
+  const isCurrent = () =>
+    mounted &&
+    props.user.role === 'OPERATOR' &&
+    props.user.id === owner &&
+    request === shortcutRequests[kind]
+  shortcuts[kind] = { phase: 'loading', items: [], error: '' }
+  try {
+    const current = kind === 'current'
+    const page = await props.api.listMyLeases(0, current ? 20 : 50, current ? 'current' : 'all')
+    if (!isCurrent()) return
+    const items = page.items.filter(
+      (lease) =>
+        lease.user_id === owner &&
+        typeof lease.id === 'string' &&
+        Boolean(lease.id.trim()) &&
+        (!current || Object.hasOwn(currentLeaseLabels, lease.status)),
+    )
+    shortcuts[kind] = { phase: 'ready', items, error: '' }
+  } catch (error) {
+    if (isCurrent()) {
+      shortcuts[kind] = {
+        phase: 'error',
+        items: [],
+        error: safeErrorMessage(
+          error,
+          kind === 'current' ? '当前会话读取失败' : '最近申请读取失败',
+        ),
+      }
+    }
+  }
+}
+
+function hasHospitalTarget(lease: WorkspaceLease): lease is WorkspaceLease & { hospital_id: string } {
+  return typeof lease.hospital_id === 'string' && Boolean(lease.hospital_id.trim())
+}
+
+function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
+  if (props.user.role !== 'OPERATOR' || lease.user_id !== props.user.id) return
+  if (kind === 'current') {
+    navigate({ name: 'sessions', initialLeaseId: lease.id })
+  } else if (hasHospitalTarget(lease)) {
+    navigate({
+      name: 'hospital',
+      id: lease.hospital_id,
+      initialEnvironmentId: lease.remote_environment_id,
+    })
+  }
+}
 
 const pageSize = 20
 const query = ref('')
@@ -187,8 +309,19 @@ function handlePopState() {
   void load(offset.value, true)
 }
 
+function loadPersonalShortcuts(): void {
+  for (const { key } of shortcutSections) {
+    shortcutRequests[key] += 1
+    shortcuts[key] = emptyShortcut()
+    if (mounted) void loadShortcut(key)
+  }
+}
+
+watch(() => [props.user.id, props.user.role], loadPersonalShortcuts)
+
 onMounted(() => {
   mounted = true
+  loadPersonalShortcuts()
   readUrlState()
   void load(offset.value).finally(() => {
     if (mounted) polling.start()
@@ -215,6 +348,61 @@ onBeforeUnmount(() => {
       <span class="role-note">{{
         user.role === 'ADMIN' ? '管理员视图' : '运维人员视图'
       }}</span>
+    </div>
+
+    <div v-if="user.role === 'OPERATOR'" class="shortcut-panels">
+      <section
+        v-for="section in shortcutSections"
+        :key="section.key"
+        class="shortcut-panel"
+        :aria-labelledby="'shortcut-' + section.key"
+      >
+        <h2 :id="'shortcut-' + section.key">{{ section.title }}</h2>
+        <p v-if="shortcuts[section.key].phase === 'loading'" class="muted" role="status">
+          正在读取{{ section.title }}。
+        </p>
+        <div
+          v-else-if="shortcuts[section.key].phase === 'error'"
+          class="notice error-notice"
+          role="alert"
+        >
+          <span>{{ shortcuts[section.key].error }}</span>
+          <button class="secondary-button" type="button" @click="loadShortcut(section.key)">
+            重试{{ section.title }}
+          </button>
+        </div>
+        <template v-else>
+          <ul class="shortcut-list">
+            <li
+              v-for="lease in section.key === 'current' ? shortcuts.current.items : recentApplications"
+              :key="lease.id"
+              class="shortcut-item"
+            >
+              <div>
+                <strong>{{ lease.hospital_name || '医院信息待确认' }} · {{ lease.environment_name || '远程环境' }}</strong>
+                <p class="muted">
+                  {{ section.key === 'current' ? currentLeaseLabel(lease) : formatDate(lease.started_at) }}
+                </p>
+              </div>
+              <button
+                v-if="section.key === 'current' || hasHospitalTarget(lease)"
+                class="secondary-button"
+                type="button"
+                @click="openShortcut(section.key, lease)"
+              >
+                {{ section.key === 'recent' ? '再次申请' : canContinue(lease) ? '继续工作' : '查看会话' }}
+              </button>
+              <span v-else class="muted">当前环境无法直接定位</span>
+            </li>
+          </ul>
+          <p
+            v-if="(section.key === 'current' ? shortcuts.current.items : recentApplications).length === 0"
+            class="muted"
+          >
+            {{ section.empty }}
+          </p>
+        </template>
+      </section>
     </div>
 
     <form class="toolbar" @submit.prevent="search">
@@ -386,3 +574,43 @@ onBeforeUnmount(() => {
     </nav>
   </section>
 </template>
+
+<style scoped>
+.shortcut-panels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1rem;
+  margin-block: 1rem;
+}
+
+.shortcut-panel {
+  padding: 1rem;
+  border: 1px solid var(--border, #d4e1e6);
+  border-radius: 0.75rem;
+  background: var(--surface, #fff);
+}
+
+.shortcut-panel h2 {
+  margin-block: 0 0.625rem;
+  font-size: 1rem;
+}
+
+.shortcut-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.shortcut-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block: 0.5rem;
+}
+
+.shortcut-item p {
+  margin-block: 0.2rem 0;
+}
+</style>

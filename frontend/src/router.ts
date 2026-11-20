@@ -2,8 +2,8 @@ import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 
 export type Route =
   | { name: 'directory' }
-  | { name: 'hospital'; id: string }
-  | { name: 'sessions' }
+  | { name: 'hospital'; id: string; initialEnvironmentId?: string }
+  | { name: 'sessions'; initialLeaseId?: string }
   | { name: 'sync' }
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
@@ -16,9 +16,21 @@ export function parseRoute(
   const [path, queryString = ''] = pathname.split('?', 2)
   const normalized = path.replace(/\/+$/, '') || '/'
   const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
-  if (hospitalMatch?.[1])
-    return { name: 'hospital', id: decodeURIComponent(hospitalMatch[1]) }
-  if (normalized === '/sessions') return { name: 'sessions' }
+  if (hospitalMatch?.[1]) {
+    const id = decodeURIComponent(hospitalMatch[1])
+    const initialEnvironmentId = new URLSearchParams(queryString).get(
+      'environment_id',
+    )
+    return initialEnvironmentId
+      ? { name: 'hospital', id, initialEnvironmentId }
+      : { name: 'hospital', id }
+  }
+  if (normalized === '/sessions') {
+    const initialLeaseId = new URLSearchParams(queryString).get('lease_id')
+    return initialLeaseId
+      ? { name: 'sessions', initialLeaseId }
+      : { name: 'sessions' }
+  }
   if (normalized === '/admin/sync') return { name: 'sync' }
   if (normalized === '/admin/users') return { name: 'admin-users' }
   if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
@@ -41,7 +53,7 @@ export function navigate(route: Route): void {
       : route.name === 'sync'
         ? '/admin/sync'
         : route.name === 'sessions'
-          ? '/sessions'
+          ? `/sessions${route.initialLeaseId ? `?lease_id=${encodeURIComponent(route.initialLeaseId)}` : ''}`
           : route.name === 'admin-users'
             ? '/admin/users'
             : route.name === 'admin-dashboard'
@@ -50,7 +62,7 @@ export function navigate(route: Route): void {
                 ? '/admin/audit'
                 : route.name === 'admin-resources'
                   ? `/admin/resources${route.initialHospitalId ? `?hospital_id=${encodeURIComponent(route.initialHospitalId)}` : ''}`
-                  : `/hospitals/${encodeURIComponent(route.id)}`
+                  : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
       ? { directorySearch: window.location.search }

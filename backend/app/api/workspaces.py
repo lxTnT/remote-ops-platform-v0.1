@@ -18,10 +18,12 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.api.sync import hospital_detail_visibility
 from app.db.models import (
     AuditLog,
     FileTransferSetting,
     GuacamoleLaunchIntentStatus,
+    Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
     User,
@@ -573,6 +575,8 @@ class WorkspaceLeaseResponse(ApiModel):
     # Display-only labels avoid a frontend N+1 lookup while keeping all
     # connection and credential details out of the response.
     hospital_name: str | None = None
+    # Navigation identity accompanies only currently visible hospitals in leases/mine.
+    hospital_id: UUID | None = None
     environment_name: str | None = None
     workspace_name: str | None = None
     workspace_name_scope: Literal["CURRENT_BUSINESS_NAME"] = "CURRENT_BUSINESS_NAME"
@@ -929,12 +933,14 @@ def _lease_response(
     lease: WorkspaceLease,
     *,
     historical_binding: dict[str, Any] | None = None,
+    navigation_hospital_ids: set[UUID] | None = None,
 ) -> WorkspaceLeaseResponse:
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     label = derive_policy_label(upload, download)
     values = WorkspaceLeaseResponse.model_validate(lease).model_dump(
         exclude={
+            "hospital_id",
             "hospital_name",
             "environment_name",
             "workspace_name",
@@ -949,13 +955,16 @@ def _lease_response(
         }
     )
     values["status"] = _safe_lease_status(getattr(lease, "status", None))
+    hospital = lease.remote_environment.hospital if lease.remote_environment is not None else None
     return WorkspaceLeaseResponse(
         **values,
         binding_history_state="RECORDED" if historical_binding else "UNKNOWN",
-        hospital_name=(
-            lease.remote_environment.hospital.name
-            if lease.remote_environment is not None
-            and lease.remote_environment.hospital is not None
+        hospital_name=hospital.name if hospital is not None else None,
+        hospital_id=(
+            hospital.id
+            if hospital is not None
+            and navigation_hospital_ids is not None
+            and hospital.id in navigation_hospital_ids
             else None
         ),
         environment_name=(
@@ -2102,9 +2111,29 @@ def list_my_leases(
             limit=limit,
         )
     historical_bindings = bindings.lease_binding_snapshots(session, leases)
+    hospital_ids = {
+        lease.remote_environment.hospital_id
+        for lease in leases
+        if lease.remote_environment is not None
+    }
+    navigation_hospital_ids = (
+        set(
+            session.scalars(
+                select(Hospital.id).where(
+                    Hospital.id.in_(hospital_ids), *hospital_detail_visibility(user.role)
+                )
+            )
+        )
+        if hospital_ids
+        else set()
+    )
     return WorkspaceLeaseListResponse(
         items=[
-            _lease_response(lease, historical_binding=historical_bindings.get(lease.id))
+            _lease_response(
+                lease,
+                historical_binding=historical_bindings.get(lease.id),
+                navigation_hospital_ids=navigation_hospital_ids,
+            )
             for lease in leases
         ],
         offset=offset,

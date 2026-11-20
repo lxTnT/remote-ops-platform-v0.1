@@ -130,6 +130,17 @@ def _has_remote_environment(
     return exists(select(RemoteEnvironment.id).where(*predicates))
 
 
+def hospital_detail_visibility(role: UserRole) -> tuple[ColumnElement[bool], ...]:
+    synced = Hospital.feishu_record_id.is_not(None)
+    if role == UserRole.ADMIN:
+        return (synced,)
+    return (
+        synced,
+        Hospital.enabled.is_(True),
+        _has_remote_environment(RemoteEnvironmentStatus.ENABLED),
+    )
+
+
 def _remote_status_expression() -> ColumnElement[str]:
     enabled = _has_remote_environment(RemoteEnvironmentStatus.ENABLED)
     configuring = _has_remote_environment(RemoteEnvironmentStatus.CONFIGURING)
@@ -207,12 +218,8 @@ def get_hospital(
     hospital_id: UUID, session: DBSession, user: CurrentUser
 ) -> HospitalDetailResponse:
     query = select(Hospital, _remote_status_expression().label("remote_status")).where(
-        Hospital.id == hospital_id, Hospital.feishu_record_id.is_not(None)
+        Hospital.id == hospital_id, *hospital_detail_visibility(user.role)
     )
-    if user.role != UserRole.ADMIN:
-        query = query.where(
-            Hospital.enabled.is_(True), _has_remote_environment(RemoteEnvironmentStatus.ENABLED)
-        )
     row = session.execute(query).one_or_none()
     if row is None:
         raise AppError(

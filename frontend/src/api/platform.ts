@@ -705,6 +705,7 @@ export interface WorkspaceLease {
   /** Set while a user disconnect command is waiting for its witness event. */
   disconnect_requested_at?: string | null
   version: number
+  hospital_id?: string | null
   hospital_name?: string | null
   environment_name?: string | null
   workspace_name?: string | null

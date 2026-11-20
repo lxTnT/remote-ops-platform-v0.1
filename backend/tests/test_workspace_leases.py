@@ -772,6 +772,85 @@ def test_my_leases_scope_filters_before_count_and_pagination(workspace_db) -> No
     assert invalid.status_code == 422
 
 
+def test_my_leases_expose_navigation_only_for_the_owners_visible_hospital(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        for user in (operator, admin):
+            session.add(
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=user.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    reason="navigation projection",
+                    started_at=now - timedelta(hours=2),
+                    expected_end_at=now - timedelta(hours=1),
+                    released_at=now - timedelta(hours=1),
+                )
+            )
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        visible = client.get("/api/v1/leases/mine", params={"scope": "all"})
+        assert visible.status_code == 200
+        assert visible.json()["total"] == 1
+        (item,) = visible.json()["items"]
+        assert item["user_id"] == str(operator.id)
+        assert item["hospital_id"] == str(environment.hospital_id)
+        assert item["remote_environment_id"] == str(environment.id)
+
+        with workspace_db() as session:
+            old_environment = session.get(RemoteEnvironment, environment.id)
+            assert old_environment is not None
+            old_environment.status = RemoteEnvironmentStatus.DISABLED
+            session.commit()
+
+        hidden = client.get("/api/v1/leases/mine", params={"scope": "all"})
+        assert hidden.status_code == 200
+        assert hidden.json()["items"][0]["hospital_id"] is None
+        assert client.get(f"/api/v1/hospitals/{environment.hospital_id}").status_code == 404
+
+        with workspace_db() as session:
+            session.add(
+                RemoteEnvironment(
+                    hospital_id=environment.hospital_id,
+                    name="同院的另一启用环境",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.ENABLED,
+                )
+            )
+            session.commit()
+
+        sibling_visible = client.get("/api/v1/leases/mine", params={"scope": "all"})
+        assert sibling_visible.status_code == 200
+        assert sibling_visible.json()["items"][0]["hospital_id"] == str(environment.hospital_id)
+        assert sibling_visible.json()["items"][0]["remote_environment_id"] == str(environment.id)
+        assert client.get(f"/api/v1/hospitals/{environment.hospital_id}").status_code == 200
+
+        with workspace_db() as session:
+            hospital = session.get(Hospital, environment.hospital_id)
+            assert hospital is not None
+            hospital.enabled = False
+            session.commit()
+
+        disabled = client.get("/api/v1/leases/mine", params={"scope": "all"})
+        assert disabled.status_code == 200
+        assert disabled.json()["items"][0]["hospital_id"] is None
+
+        with workspace_db() as session:
+            hospital = session.get(Hospital, environment.hospital_id)
+            assert hospital is not None
+            hospital.enabled = True
+            hospital.feishu_record_id = None
+            session.commit()
+
+        unlinked = client.get("/api/v1/leases/mine", params={"scope": "all"})
+        assert unlinked.status_code == 200
+        assert unlinked.json()["items"][0]["hospital_id"] is None
+
+
 def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     now = utcnow()

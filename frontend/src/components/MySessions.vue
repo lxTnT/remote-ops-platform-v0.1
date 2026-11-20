@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type {
   ApiFreshness,
@@ -30,6 +30,7 @@ import {
 const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
+  initialLeaseId?: string
 }>()
 
 const leases = ref<WorkspaceLease[]>([])
@@ -46,6 +47,8 @@ const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
 const actionNotice = ref('')
+const sessionSection = ref<HTMLElement | null>(null)
+let pendingShortcutLeaseId: string | undefined
 const connectionFailureLeaseId = ref<string | null>(null)
 const refreshing = ref(false)
 const requestInFlight = ref(false)
@@ -203,6 +206,16 @@ const showPagination = computed(
 const pageSummary = computed(
   () => `共 ${total.value} 条，第 ${pageNumber.value} / ${pageCount.value} 页`,
 )
+const shortcutMissing = computed(
+  () =>
+    props.user.role === 'OPERATOR' &&
+    Boolean(props.initialLeaseId) &&
+    scope.value === 'current' &&
+    state.value === 'ready' &&
+    offset.value === 0 &&
+    !requestInFlight.value &&
+    !leases.value.some((lease) => lease.id === props.initialLeaseId),
+)
 
 function updateLifecycleNotice(
   previous: WorkspaceLease[],
@@ -230,6 +243,18 @@ function updateLifecycleNotice(
   }
 }
 
+function focusSessionShortcut(): void {
+  const requestedId = pendingShortcutLeaseId
+  if (!requestedId || requestedId !== props.initialLeaseId || scope.value !== 'current') {
+    return
+  }
+  pendingShortcutLeaseId = undefined
+  const card = Array.from(
+    sessionSection.value?.querySelectorAll<HTMLElement>('[data-lease-id]') ?? [],
+  ).find((item) => item.dataset.leaseId === requestedId)
+  card?.focus()
+}
+
 async function load(
   requestedOffset = offset.value,
   source: 'manual' | 'auto' = 'manual',
@@ -244,6 +269,16 @@ async function load(
   void source
   const requestId = ++latestLoadSequence
   const requestRevision = mutationRevision
+  const owner = props.user.id
+  const role = props.user.role
+  const initialLeaseId = props.initialLeaseId
+  const isCurrent = () =>
+    mounted &&
+    requestId === latestLoadSequence &&
+    requestRevision === mutationRevision &&
+    props.user.id === owner &&
+    props.user.role === role &&
+    props.initialLeaseId === initialLeaseId
   activeLoadCount += 1
   requestInFlight.value = true
   const hasVisibleLeases = leases.value.length > 0
@@ -259,12 +294,7 @@ async function load(
           requestedFilters,
         )
       : await props.api.listMyLeases(requestedOffset, pageSize, requestedScope)
-    if (
-      requestId !== latestLoadSequence ||
-      requestRevision !== mutationRevision
-    ) {
-      return false
-    }
+    if (!isCurrent()) return false
     if (
       page.items.length === 0 &&
       page.total > 0 &&
@@ -275,22 +305,23 @@ async function load(
         return load(lastOffset, source, true, requestedScope, requestedFilters)
       }
     }
-    updateLifecycleNotice(leases.value, page.items)
-    leases.value = page.items
+    const ownLeases = page.items.filter((lease) => lease.user_id === owner)
+    updateLifecycleNotice(leases.value, ownLeases)
+    leases.value = ownLeases
     offset.value = page.total === 0 ? 0 : page.offset
     total.value = page.total
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
     actionError.value = ''
+    if (requestedScope === 'current' && pendingShortcutLeaseId) {
+      await nextTick()
+      if (!isCurrent()) return false
+      focusSessionShortcut()
+    }
     return true
   } catch (error) {
-    if (
-      requestId !== latestLoadSequence ||
-      requestRevision !== mutationRevision
-    ) {
-      return false
-    }
+    if (!isCurrent()) return false
     const message = workspaceErrorMessage(error)
     if (hasVisibleLeases) actionError.value = message
     else {
@@ -329,6 +360,7 @@ function changeScope(nextScope: LeaseScope): void {
   offset.value = 0
   actionError.value = ''
   actionNotice.value = ''
+  pendingShortcutLeaseId = undefined
   historyFilterError.value = ''
   void load(
     0,
@@ -581,8 +613,35 @@ function retryFailedConnection(): void {
 
 let mounted = false
 
+function resetSessionShortcut(): void {
+  pendingShortcutLeaseId =
+    props.user.role === 'OPERATOR' ? props.initialLeaseId : undefined
+}
+
+watch(
+  [() => props.initialLeaseId, () => props.user.id, () => props.user.role],
+  ([, owner, role], [, previousOwner, previousRole]) => {
+    if (owner !== previousOwner || role !== previousRole) {
+      leases.value = []
+      total.value = 0
+      freshness.value = null
+      freshnessReceivedAt.value = null
+      releasePending.value = null
+      disconnectPending.value = null
+      actionError.value = ''
+      actionNotice.value = ''
+      connectionFailureLeaseId.value = null
+    }
+    resetSessionShortcut()
+    scope.value = 'current'
+    offset.value = 0
+    if (mounted) void load(0, 'manual', true, 'current')
+  },
+)
+
 onMounted(() => {
   mounted = true
+  resetSessionShortcut()
   void load().finally(() => {
     if (mounted) polling.start()
   })
@@ -598,7 +657,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="content-section" aria-labelledby="sessions-title">
+  <section ref="sessionSection" class="content-section" aria-labelledby="sessions-title">
     <div class="section-heading">
       <div>
         <p class="eyebrow">工作空间</p>
@@ -659,6 +718,9 @@ onBeforeUnmount(() => {
     <div v-if="actionNotice" class="notice" role="status">
       {{ actionNotice }}
     </div>
+    <p v-if="shortcutMissing" class="notice" role="status">
+      未在当前会话中读到该租约。请刷新状态或查看历史记录。
+    </p>
     <div v-if="actionError" class="notice error-notice" role="alert">
       <span>{{ actionError }}</span>
       <button
@@ -823,9 +885,11 @@ onBeforeUnmount(() => {
       <article
         v-for="lease in leases"
         :key="lease.id"
+        :data-lease-id="lease.id"
+        :tabindex="initialLeaseId === lease.id ? -1 : undefined"
         :class="[
           'session-card',
-          { highlighted: lease.id === rememberedLeaseId },
+          { highlighted: lease.id === rememberedLeaseId || lease.id === initialLeaseId },
         ]"
       >
         <div class="card-topline">

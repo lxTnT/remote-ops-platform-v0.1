@@ -956,4 +956,60 @@ describe('MySessions', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('第二页医院')
   })
+
+  it('focuses only the exact current lease without starting the connection', async () => {
+    const requested = { ...activeLease, id: 'exact-lease-redacted' }
+    const listMyLeases = vi.fn().mockResolvedValue({
+      items: [activeLease, requested],
+      offset: 0,
+      limit: 20,
+      total: 2,
+    })
+    const api = apiWith({ listMyLeases })
+    const wrapper = mount(MySessions, {
+      attachTo: document.body,
+      props: { api, user: operator, initialLeaseId: requested.id },
+    })
+    await flushPromises()
+    expect(listMyLeases).toHaveBeenCalledExactlyOnceWith(0, 20, 'current')
+    expect(document.activeElement).toBe(
+      wrapper.get('[data-lease-id="exact-lease-redacted"]').element,
+    )
+    expect(
+      wrapper.get('[data-lease-id="lease-redacted-1"]').classes(),
+    ).not.toContain('highlighted')
+    expect(api.launchLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('rejects an old owner response and never focuses a foreign lease', async () => {
+    let resolveOld!: (page: WorkspaceLeasePage) => void
+    const firstPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveOld = resolve
+    })
+    const returnedPage = {
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    }
+    const api = apiWith({
+      listMyLeases: vi
+        .fn()
+        .mockReturnValueOnce(firstPage)
+        .mockResolvedValueOnce(returnedPage),
+    })
+    const wrapper = mount(MySessions, {
+      attachTo: document.body,
+      props: { api, user: operator, initialLeaseId: activeLease.id },
+    })
+    await wrapper.setProps({ user: { ...operator, id: 'new-owner-redacted' } })
+    resolveOld(returnedPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('未在当前会话中读到该租约')
+    expect(wrapper.text()).not.toContain(activeLease.hospital_name)
+    expect(wrapper.find('[data-lease-id]').exists()).toBe(false)
+    expect(api.launchLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

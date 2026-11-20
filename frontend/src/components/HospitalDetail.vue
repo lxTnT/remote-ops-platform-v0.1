@@ -25,6 +25,7 @@ const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
   id: string
+  initialEnvironmentId?: string
 }>()
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
@@ -38,6 +39,9 @@ const contractAvailable = ref(false)
 const availability = ref<Record<string, WorkspaceAvailability>>({})
 const requestEnvironment = ref<RemoteEnvironment | null>(null)
 const requestNotice = ref('')
+const shortcutNotice = ref('')
+const detailSection = ref<HTMLElement | null>(null)
+let pendingShortcutId: string | undefined
 let requestTrigger: HTMLElement | null = null
 let requestSequence = 0
 let detailMutationRevision = 0
@@ -189,10 +193,63 @@ function beginAvailabilityPollAttempt(): boolean {
   return true
 }
 
-function openRequest(environment: RemoteEnvironment, event?: MouseEvent) {
+function canRequest(environment: RemoteEnvironment): boolean {
+  return (
+    props.user.role === 'OPERATOR' &&
+    environment.status === 'ENABLED' &&
+    ['available', 'refreshable'].includes(availability.value[environment.id] || 'unknown')
+  )
+}
+
+function openRequest(
+  environment: RemoteEnvironment,
+  trigger: HTMLElement | null = null,
+) {
+  if (!canRequest(environment)) return
   requestNotice.value = ''
-  requestTrigger = (event?.currentTarget as HTMLElement | null) ?? null
+  requestTrigger = trigger
   requestEnvironment.value = environment
+}
+
+function findShortcutEnvironment(environmentId: string): RemoteEnvironment | undefined {
+  return environments.value.find(
+    (item) =>
+      item.id === environmentId &&
+      (item.hospital_id === undefined || item.hospital_id === props.id),
+  )
+}
+
+function updateShortcutNotice(environment?: RemoteEnvironment): void {
+  if (!contractAvailable.value) {
+    shortcutNotice.value = '该环境的申请状态待确认，请刷新后再试。'
+  } else if (!environment) {
+    shortcutNotice.value = '未在当前可见配置中找到该环境，请核对环境状态和访问权限。'
+  } else if (hospital.value?.enabled !== true || environment.status !== 'ENABLED') {
+    shortcutNotice.value = '该环境当前未启用，暂不可申请。'
+  } else if (canRequest(environment)) {
+    shortcutNotice.value = ''
+  } else if (environment.availability_error_code === 'WORKSPACE_BUSY') {
+    shortcutNotice.value = '工作空间当前占用，请稍后再试。'
+  } else {
+    shortcutNotice.value = `当前暂不可申请：${environmentAvailabilityLabel(environment)}。`
+  }
+}
+
+function followRequestShortcut(): void {
+  const requestedId = pendingShortcutId
+  if (!requestedId || requestedId !== props.initialEnvironmentId || props.user.role !== 'OPERATOR') return
+  pendingShortcutId = undefined
+  const environment = findShortcutEnvironment(requestedId)
+  updateShortcutNotice(environment)
+  if (!environment) return
+  const card = Array.from(
+    detailSection.value?.querySelectorAll<HTMLElement>('[data-environment-id]') ?? [],
+  ).find((item) => item.dataset.environmentId === requestedId)
+  if (!shortcutNotice.value) {
+    openRequest(environment, card?.querySelector('button.primary-button') ?? null)
+    return
+  }
+  card?.focus()
 }
 
 function handleAcquired() {
@@ -205,19 +262,28 @@ function handleAcquired() {
 async function refreshAfterAcquired() {
   const requestId = ++requestSequence
   const mutationRevision = detailMutationRevision
+  const hospitalId = props.id
+  const userId = props.user.id
+  const role = props.user.role
+  const initialEnvironmentId = props.initialEnvironmentId
   try {
-    const result = await props.api.getHospital(props.id)
+    const result = await props.api.getHospital(hospitalId)
     if (
       requestId !== requestSequence ||
       mutationRevision !== detailMutationRevision ||
-      !mounted
+      !mounted ||
+      props.id !== hospitalId ||
+      props.user.id !== userId ||
+      props.user.role !== role ||
+      props.initialEnvironmentId !== initialEnvironmentId ||
+      result.id !== hospitalId
     ) {
       return
     }
     hospital.value = result
     applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
-    contractAvailable.value = result.remote_environments !== undefined
+    contractAvailable.value = Array.isArray(result.remote_environments)
     availabilityPollBudgetAvailable()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
@@ -250,41 +316,46 @@ function closeRequest() {
 async function load(preserveView = false) {
   const requestId = ++requestSequence
   const mutationRevision = detailMutationRevision
-  const hasVisibleData = hospital.value !== null
+  const hospitalId = props.id
+  const userId = props.user.id
+  const role = props.user.role
+  const initialEnvironmentId = props.initialEnvironmentId
+  const isCurrent = () =>
+    mounted &&
+    requestId === requestSequence &&
+    mutationRevision === detailMutationRevision &&
+    props.id === hospitalId &&
+    props.user.id === userId &&
+    props.user.role === role &&
+    props.initialEnvironmentId === initialEnvironmentId
+  const hasVisibleData = hospital.value?.id === hospitalId
   if (!preserveView || !hasVisibleData) state.value = 'loading'
   refreshing.value = preserveView
   errorMessage.value = ''
   try {
-    const result = await props.api.getHospital(props.id)
-    if (
-      requestId !== requestSequence ||
-      mutationRevision !== detailMutationRevision
-    ) {
-      return false
-    }
+    const result = await props.api.getHospital(hospitalId)
+    if (!isCurrent()) return false
+    if (result.id !== hospitalId) throw new Error('医院身份未读回')
     hospital.value = result
     applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
-    contractAvailable.value = result.remote_environments !== undefined
+    contractAvailable.value = Array.isArray(result.remote_environments)
     availabilityPollBudgetAvailable()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
     }
-    if (
-      requestId !== requestSequence ||
-      mutationRevision !== detailMutationRevision
-    ) {
-      return false
-    }
+    if (!isCurrent()) return false
     state.value = 'ready'
+    if (pendingShortcutId) {
+      await nextTick()
+      if (!isCurrent()) return false
+      followRequestShortcut()
+    } else if (shortcutNotice.value && initialEnvironmentId) {
+      updateShortcutNotice(findShortcutEnvironment(initialEnvironmentId))
+    }
     return true
   } catch (error) {
-    if (
-      requestId !== requestSequence ||
-      mutationRevision !== detailMutationRevision
-    ) {
-      return false
-    }
+    if (!isCurrent()) return false
     state.value =
       preserveView && hasVisibleData
         ? 'ready'
@@ -301,9 +372,25 @@ async function load(preserveView = false) {
   }
 }
 
+function resetRequestShortcut(): void {
+  pendingShortcutId =
+    props.user.role === 'OPERATOR' ? props.initialEnvironmentId : undefined
+  shortcutNotice.value = ''
+  requestNotice.value = ''
+  requestEnvironment.value = null
+  requestTrigger = null
+}
+
 watch(
-  () => props.id,
-  () => {
+  [() => props.id, () => props.initialEnvironmentId, () => props.user.id, () => props.user.role],
+  ([id, , owner, role], [previousId, , previousOwner, previousRole]) => {
+    if (id !== previousId || owner !== previousOwner || role !== previousRole) {
+      hospital.value = null
+      environments.value = []
+      availability.value = {}
+      applyFreshness(null)
+    }
+    resetRequestShortcut()
     if (mounted) void load()
   },
 )
@@ -340,6 +427,7 @@ const freshnessIsStale = computed(() => {
 
 onMounted(() => {
   mounted = true
+  resetRequestShortcut()
   void load().finally(() => {
     if (mounted) polling.start()
   })
@@ -353,7 +441,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="content-section" aria-labelledby="detail-title">
+  <section ref="detailSection" class="content-section" aria-labelledby="detail-title">
     <button
       class="back-link"
       type="button"
@@ -439,6 +527,7 @@ onBeforeUnmount(() => {
       <p v-if="errorMessage" class="notice error-notice" role="alert">
         {{ errorMessage }}
       </p>
+      <p v-if="shortcutNotice" class="notice" role="status">{{ shortcutNotice }}</p>
 
       <div class="detail-grid">
         <section
@@ -495,6 +584,8 @@ onBeforeUnmount(() => {
               v-for="environment in environments"
               :key="environment.id"
               class="environment-card"
+              :data-environment-id="environment.id"
+              :tabindex="initialEnvironmentId === environment.id ? -1 : undefined"
             >
               <div class="card-topline">
                 <span class="status-pill">{{
@@ -634,13 +725,8 @@ onBeforeUnmount(() => {
                 <button
                   class="primary-button"
                   type="button"
-                  :disabled="
-                    environment.status !== 'ENABLED' ||
-                    !['available', 'refreshable'].includes(
-                      availability[environment.id] || 'unknown',
-                    )
-                  "
-                  @click="openRequest(environment, $event)"
+                  :disabled="!canRequest(environment)"
+                  @click="openRequest(environment, $event.currentTarget as HTMLElement)"
                 >
                   {{
                     availability[environment.id] === 'available'
