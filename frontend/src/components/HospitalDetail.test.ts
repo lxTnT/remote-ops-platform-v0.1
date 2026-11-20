@@ -344,6 +344,38 @@ describe('HospitalDetail', () => {
     ).toContain('集中配置远程访问')
   })
 
+  it.each([
+    ['object', { id: 'environment-redacted-operator' }],
+    ['string', 'invalid-environment-list'],
+    ['mixed members', [operatorHospital.remote_environments[0], null]],
+  ])(
+    'fails closed on an invalid environment readback: %s',
+    async (_shape, remoteEnvironments) => {
+      const api = apiWith(
+        vi.fn().mockResolvedValue({
+          ...operatorHospital,
+          remote_environments: remoteEnvironments,
+        }),
+      )
+      const wrapper = mount(HospitalDetail, {
+        props: {
+          api,
+          user: operator,
+          id: operatorHospital.id,
+          initialEnvironmentId: 'environment-redacted-operator',
+        },
+      })
+      await flushPromises()
+      expect(wrapper.text()).toContain('远程环境数据待后端契约')
+      expect(wrapper.text()).toContain('该环境的申请状态待确认')
+      expect(wrapper.text()).not.toContain('暂无远程环境')
+      expect(wrapper.find('.environment-card').exists()).toBe(false)
+      expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+      expect(api.acquireLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
   it('shows the stable redacted unavailable message for operators', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       ...operatorHospital,

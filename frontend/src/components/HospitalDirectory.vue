@@ -317,6 +317,11 @@ function loadPersonalShortcuts(): void {
   }
 }
 
+function refreshDirectory(): void {
+  for (const { key } of shortcutSections) void loadShortcut(key)
+  void polling.refreshManually()
+}
+
 watch(() => [props.user.id, props.user.role], loadPersonalShortcuts)
 
 onMounted(() => {
@@ -441,7 +446,7 @@ onBeforeUnmount(() => {
         type="button"
         :disabled="pageLoading"
         data-testid="refresh-directory"
-        @click="polling.refreshManually"
+        @click="refreshDirectory"
       >
         {{ pageLoading ? '刷新中…' : '刷新状态' }}
       </button>

@@ -140,6 +140,42 @@ function loadAvailability(items: RemoteEnvironment[]) {
   )
 }
 
+function isEnvironmentList(value: unknown): value is RemoteEnvironment[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+      const { id, name, status } = item as Record<string, unknown>
+      return (
+        typeof id === 'string' &&
+        Boolean(id.trim()) &&
+        typeof name === 'string' &&
+        typeof status === 'string' &&
+        Object.hasOwn(statusLabels, status)
+      )
+    })
+  )
+}
+
+function applyHospitalReadback(result: HospitalDetailsResponse): void {
+  const remoteEnvironments: unknown = result.remote_environments
+  if (isEnvironmentList(remoteEnvironments)) {
+    contractAvailable.value = true
+    environments.value = remoteEnvironments
+  } else {
+    contractAvailable.value = false
+    environments.value = []
+  }
+  hospital.value = result
+  applyFreshness(result.freshness)
+  availabilityPollBudgetAvailable()
+  if (contractAvailable.value && props.user.role === 'OPERATOR') {
+    loadAvailability(environments.value)
+  } else {
+    availability.value = {}
+  }
+}
+
 function environmentAvailabilityLabel(environment: RemoteEnvironment): string {
   const summaryState = environment.availability_summary?.state
   if (summaryState) {
@@ -280,14 +316,7 @@ async function refreshAfterAcquired() {
     ) {
       return
     }
-    hospital.value = result
-    applyFreshness(result.freshness)
-    environments.value = result.remote_environments ?? []
-    contractAvailable.value = Array.isArray(result.remote_environments)
-    availabilityPollBudgetAvailable()
-    if (contractAvailable.value && props.user.role !== 'ADMIN') {
-      await loadAvailability(environments.value)
-    }
+    applyHospitalReadback(result)
   } catch {
     // The handoff owns the primary user action. Keep the loaded detail page
     // and let its normal retry affordance handle a failed background refresh.
@@ -336,14 +365,7 @@ async function load(preserveView = false) {
     const result = await props.api.getHospital(hospitalId)
     if (!isCurrent()) return false
     if (result.id !== hospitalId) throw new Error('医院身份未读回')
-    hospital.value = result
-    applyFreshness(result.freshness)
-    environments.value = result.remote_environments ?? []
-    contractAvailable.value = Array.isArray(result.remote_environments)
-    availabilityPollBudgetAvailable()
-    if (contractAvailable.value && props.user.role !== 'ADMIN') {
-      await loadAvailability(environments.value)
-    }
+    applyHospitalReadback(result)
     if (!isCurrent()) return false
     state.value = 'ready'
     if (pendingShortcutId) {
@@ -572,7 +594,7 @@ onBeforeUnmount(() => {
           <StatePanel
             v-if="!contractAvailable"
             title="远程环境数据待后端契约"
-            message="当前详情接口没有返回 remote_environments，不能判断该医院是否存在远程环境；这不是确认过的空列表。"
+            message="当前详情接口没有返回可核对的远程环境列表，请刷新后再试。"
           />
           <StatePanel
             v-else-if="environments.length === 0"

@@ -645,4 +645,22 @@ describe('HospitalDirectory', () => {
     expect(wrapper.find('.shortcut-panels').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('refreshes the personal shortcuts only on an explicit directory refresh', async () => {
+    const api = apiWith(vi.fn().mockResolvedValue(hospitalPage([])))
+    const wrapper = mount(HospitalDirectory, { props: { api, user } })
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.listMyLeases).toHaveBeenCalledTimes(2)
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(api.listMyLeases).mock.calls).toEqual([
+      [0, 20, 'current'],
+      [0, 50, 'all'],
+      [0, 20, 'current'],
+      [0, 50, 'all'],
+    ])
+    wrapper.unmount()
+  })
 })
