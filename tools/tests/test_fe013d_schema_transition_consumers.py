@@ -22,6 +22,7 @@ from runtime_release.schema_versions import (
     BACKEND_0026,
     BACKEND_0027,
     SOURCE_0025_COMMIT,
+    require_schema_source_commit,
     schema_pair,
     spec_schema_pair,
 )
@@ -42,6 +43,18 @@ def test_finite_schema_pairs_and_0025_source_commit_are_exact():
         BACKEND_0024,
         BACKEND_0025,
     )
+
+
+def test_ldap_schema_upgrade_admits_exact_deployed_administrator_source():
+    administrator_source = "71e0e323cb85055dedefcb5acc10b357c79dd866"
+    require_schema_source_commit(BACKEND_0026, BACKEND_0027, administrator_source)
+    require_schema_source_commit(
+        BACKEND_0026, BACKEND_0027, "06b35a505c28a49b1d997049203a87f15d7fcce7"
+    )
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0026, BACKEND_0027, "a" * 40)
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0025, BACKEND_0026, administrator_source)
 
 
 def _digest_probe(tmp_path, source_head):

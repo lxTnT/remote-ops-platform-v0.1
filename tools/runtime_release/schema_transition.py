@@ -23,7 +23,11 @@ from .core import (
     fsync_directory,
 )
 from .config import parse_env
-from .schema_versions import schema_pair, spec_schema_pair, BACKEND_0025, BACKEND_0026, BACKEND_0027, SOURCE_0025_COMMIT, SOURCE_0026_COMMIT
+from .schema_versions import (
+    require_schema_source_commit,
+    schema_pair,
+    spec_schema_pair,
+)
 from .material import verify_release
 from .schema_native import (
     NativeSchemaTransition,
@@ -163,10 +167,7 @@ def optional_plan(plan, source_revision, *, docker="docker"):
     ):
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     source_head, target_head = schema_pair(source["backend"]["heads"][0], target["backend"]["heads"][0])
-    if (source_head, target_head) == (BACKEND_0025, BACKEND_0026) and source_revision.source.source_commit != SOURCE_0025_COMMIT:
-        fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
-    if (source_head, target_head) == (BACKEND_0026, BACKEND_0027) and source_revision.source.source_commit != SOURCE_0026_COMMIT:
-        fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
+    require_schema_source_commit(source_head, target_head, source_revision.source.source_commit)
     graph = target["backend"].get("revisions")
     if not isinstance(graph, dict) or graph.get(target_head) != source_head:
         fail("SCHEMA_MIGRATION_GRAPH_INVALID")
@@ -917,10 +918,7 @@ class SchemaTransition:
             or spec["target"]["head"] != self.target_head
         ):
             fail("SCHEMA_TRANSITION_INVALID")
-        if (self.source_head, self.target_head) == (BACKEND_0025, BACKEND_0026) and spec["source"]["source_commit"] != SOURCE_0025_COMMIT:
-            fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
-        if (self.source_head, self.target_head) == (BACKEND_0026, BACKEND_0027) and spec["source"]["source_commit"] != SOURCE_0026_COMMIT:
-            fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
+        require_schema_source_commit(self.source_head, self.target_head, spec["source"]["source_commit"])
         if (
             spec["target"]["root"] != plan.version_root
             or spec["target"]["source_commit"] != plan.source_commit
