@@ -22,7 +22,8 @@ from runtime_release.application import (  # noqa: E402
     _OwnedCapabilityResolver,
 )
 from runtime_release.config import (  # noqa: E402
-    CONTROLLED_CAPABILITY_KEY, ConfigPlan, SourceIdentity, service_effective_config,
+    CONTROLLED_CAPABILITY_KEY, CapabilityRule, ConfigPlan, ConfigRevision, SourceIdentity,
+    create_plan, service_effective_config,
     validate_secret_role_isolation,
 )
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
@@ -114,6 +115,90 @@ class RuntimeApplicationTests(unittest.TestCase):
                 self.assertEqual(
                     app._validate_operation_inputs(plan).code, "DEPLOY_GUAC_DB_SOURCE_UNVERIFIED",
                 )
+
+                source.role_values["guac-db"].image = "mysql:8.4"
+                del source.values[key]
+                modern_default = "remote-ops-p2-003-guac-mysql84"
+                lookup.return_value["Config"]["Image"] = "mysql:8.4"
+                mounted["Name"] = modern_default
+                self.assertEqual(
+                    app._validate_operation_inputs(plan).code, "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN",
+                )
+                configure({key: old_volume})
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN"):
+                    app.deployplan(target_revision="target", services=("api",))
+                configure({key: modern_default})
+                consumers.reset_mock()
+                same_volume = app.deployplan(target_revision="target", services=("api",))
+                self.assertEqual(app._validate_operation_inputs(
+                    OperationPlan.from_value(same_volume["operation_plan"]),
+                ).status, "PASS")
+                consumers.assert_not_called()
+
+                material = app._validate_target_layout.return_value
+                material.version_record = {}
+                configure({key: old_volume})
+                app.deployplan(target_revision="target", services=("guac-db",))
+
+    def test_guac_config_plan_rebuild_pins_effective_volume_without_needing_live_db(self):
+        from test_runtime_release_config import actual_values, role_snapshots
+
+        with tempfile.TemporaryDirectory() as directory:
+            registry, root = self._fixture(Path(directory))
+            app = RuntimeApplication(registry, "synthetic", root, adapter=FakeActionAdapter(),
+                                     material_verifier=_layout_result)
+            app._complete_material_required = True
+            source = SourceIdentity(str(root), "a" * 40)
+            roles = role_snapshots(actual=True)
+            roles["guac-db"] = replace(roles["guac-db"], image="mysql:8.4")
+            values = actual_values()
+            values.pop(CONTROLLED_CAPABILITY_KEY)
+            values["COMPOSE_PROJECT_NAME"] = "synthetic"
+            key = "GUAC_MYSQL_VOLUME_NAME"
+            values.pop(key)
+            default_name = "remote-ops-p2-003-guac-mysql84"
+            previous_name = "remote-ops-p2-003-guac-mysql80"
+
+            def revision(name, settings):
+                return ConfigRevision.from_values(
+                    name, "synthetic", source, settings, role_values=roles,
+                    capability_rules={CONTROLLED_CAPABILITY_KEY: CapabilityRule(CONTROLLED_CAPABILITY_KEY)},
+                )
+
+            base = revision("base", values)
+            equivalent = revision("equivalent", {**values, key: default_name})
+            wrong = revision("wrong", {**values, key: previous_name})
+            app.store = SimpleNamespace(
+                current=lambda: SimpleNamespace(revision=base.revision),
+                read_revision={r.revision: r for r in (base, equivalent, wrong)}.__getitem__,
+            )
+            request = {"base_revision": base.revision, "allowed_fields": [key], "plan_id": None}
+            material = SimpleNamespace(version_record={"guac_db_image": "mysql:8.4"})
+            with patch.object(app, "_validate_target_layout", return_value=material), patch.object(
+                app, "_actual_config_values", return_value=base.values,
+            ) as observed, patch("runtime_release.c2_producer.DockerSourceReader.service") as lookup:
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN"):
+                    app.configplan(target_revision=wrong.revision, **request)
+                approved = app._make_config_plan(target_revision=equivalent.revision, **request)
+                self.assertEqual(app._config_plan_from_mapping(approved.to_mapping()), approved)
+
+                retained = create_plan(base, wrong, allowed_fields=[key])
+                operation = app.engine.plan_config(
+                    config_plan=retained, metadata={"config_plan": retained.to_mapping()},
+                )
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN"):
+                    app.apply({"operation_plan": operation.as_dict(), "config_plan": retained.to_mapping()})
+                self.assertEqual(app._validate_operation_inputs(operation).code,
+                                 "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN")
+
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN"):
+                    app.reconcile(base=base.values, current=wrong.values, target=base.values,
+                                  target_revision_id=base.revision, action="adopt", fields=[key])
+                observed.return_value = wrong.values
+                drifted = create_plan(base, equivalent, allowed_fields=[key], current_values=wrong.values)
+                with self.assertRaisesRegex(ReleaseError, "DEPLOY_GUAC_DB_SOURCE_UNVERIFIED"):
+                    app._config_plan_from_mapping(drifted.to_mapping())
+                lookup.assert_not_called()
 
     def test_owned_capability_resolver_validates_old_baseline_for_new_target(self):
         with tempfile.TemporaryDirectory() as directory:

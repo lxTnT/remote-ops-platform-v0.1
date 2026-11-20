@@ -1705,9 +1705,9 @@ class RuntimeApplication:
         elif profile != 'ordinary':
             _fail('DEPLOY_PROFILE_INVALID')
         if profile == "ordinary" and current is not None and self._complete_material_required:
-            self._require_guac_db_upgrade(
-                self.store.read_revision(current.revision), revision, services,
-                material.version_record.get("guac_db_image"),
+            self._require_guac_db_volume(
+                self.store.read_revision(current.revision), revision, material,
+                upgrade_services=services,
             )
         if not services:
             services = ('app-mysql', 'api', 'frontend', 'sync-worker', 'revoke-worker',
@@ -1783,6 +1783,11 @@ class RuntimeApplication:
                 capability_rules=current_revision.capability_rules,
                 pve_host_mapping=current_revision.pve_host_mapping,
             )
+            if self._complete_material_required:
+                material = self._validate_target_layout(revision, self.version_root)
+                self._require_guac_db_volume(
+                    current_revision, revision, material, observed_values=current,
+                )
             self.store.revisions.mkdir(mode=0o700, exist_ok=True)
             _write_private_json(
                 self.store.revisions / f"{revision_id}.json", revision.to_mapping()
@@ -2791,26 +2796,28 @@ class RuntimeApplication:
     ) -> ConfigPlan:
         base = self.store.read_revision(base_revision)
         target = self.store.read_revision(target_revision)
-        self._validate_target_layout(target, self.version_root)
+        material = self._validate_target_layout(target, self.version_root)
         current = self.store.current()
         if current is None:
             _fail("CONFIG_CURRENT_MISSING")
         plan = create_plan(base, target, allowed_fields=allowed_fields, plan_id=plan_id)
+        actual = self._actual_config_values(base)
         validate_plan(
             plan,
             current_revision=current.revision,
-            current_values=self._actual_config_values(base),
+            current_values=actual,
             source=base.source,
             role_values=base.role_values,
             capability_rules=base.capability_rules,
             pve_host_mapping=base.pve_host_mapping,
         )
+        self._require_guac_db_volume(base, target, material, observed_values=actual)
         return plan
 
     def _config_plan_from_mapping(self, value: Mapping[str, Any]) -> ConfigPlan:
         base = self.store.read_revision(str(value["base_revision"]))
         target = self.store.read_revision(str(value["target_revision"]))
-        self._validate_target_layout(target, self.version_root)
+        material = self._validate_target_layout(target, self.version_root)
         actual = self._actual_config_values(base)
         plan = create_plan(
             base,
@@ -2833,6 +2840,7 @@ class RuntimeApplication:
             capability_rules=base.capability_rules,
             pve_host_mapping=base.pve_host_mapping,
         )
+        self._require_guac_db_volume(base, target, material, observed_values=actual)
         return plan
 
     def _project_for_revision(self, revision: ConfigRevision) -> str:
@@ -3753,25 +3761,38 @@ class RuntimeApplication:
         verify_api_projection(Path(base.source.version_root), self._project_for_revision(base),
                               base.values, base.source.source_commit)
 
-    def _require_guac_db_upgrade(
-        self, source: ConfigRevision, target: ConfigRevision,
-        services: Sequence[str], target_image: str | None,
+    def _require_guac_db_volume(
+        self, source: ConfigRevision, target: ConfigRevision, material,
+        *, upgrade_services: Sequence[str] = (), observed_values: Mapping[str, Any] | None = None,
     ) -> None:
-        if target_image != "mysql:8.4":
+        if (not self._complete_material_required or material is None
+                or material.version_record.get("guac_db_image") != "mysql:8.4"):
             return
         database = source.role_values.get("guac-db")
         if database is None or database.image not in {"mysql:8.0", "mysql:8.4"}:
             _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
-        if database.image == target_image:
-            return
-        if "guac-db" not in services:
-            _fail("DEPLOY_GUAC_DB_SERVICE_REQUIRED")
+
+        upgrading = database.image == "mysql:8.0"
+        default_volume = "remote-ops-p2-003-guac-mysql84"
         field = "GUAC_MYSQL_VOLUME_NAME"
-        source_volume = source.values.get(field) or "remote-ops-p2-003-guac-mysql80"
+        source_volume = source.values.get(field) or (
+            "remote-ops-p2-003-guac-mysql80" if upgrading else default_volume
+        )
         target_volume = target.values.get(field)
-        if (not target_volume or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target_volume)
-                or target_volume == source_volume):
-            _fail("DEPLOY_GUAC_DB_VOLUME_REQUIRED")
+        if upgrading:
+            if "guac-db" not in upgrade_services:
+                _fail("DEPLOY_GUAC_DB_SERVICE_REQUIRED")
+            if (not target_volume or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target_volume)
+                    or target_volume == source_volume):
+                _fail("DEPLOY_GUAC_DB_VOLUME_REQUIRED")
+        else:
+            if (target_volume or default_volume) != source_volume:
+                _fail("DEPLOY_GUAC_DB_VOLUME_CHANGE_FORBIDDEN")
+            if observed_values is not None:
+                if (observed_values.get(field) or default_volume) != source_volume:
+                    _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
+                return
+
         project = self._project_for_revision(source)
         if self._project_for_revision(target) != project:
             _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
@@ -3789,7 +3810,7 @@ class RuntimeApplication:
             if (live["Config"].get("Image") != database.image or len(mounts) != 1
                     or mounts[0].get("Type") != "volume" or mounts[0].get("Name") != source_volume):
                 _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
-            target_in_use = reader.run(["ps", "-q", "--filter", f"volume={target_volume}"]).strip()
+            target_in_use = upgrading and reader.run(["ps", "-q", "--filter", f"volume={target_volume}"]).strip()
         except (ReleaseError, OSError, KeyError, ValueError, TypeError):
             _fail("DEPLOY_GUAC_DB_SOURCE_UNVERIFIED")
         if target_in_use:
@@ -3815,9 +3836,9 @@ class RuntimeApplication:
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
                 if (plan.metadata.get("profile") == "ordinary" and current is not None
                         and self._complete_material_required):
-                    self._require_guac_db_upgrade(
-                        self.store.read_revision(current.revision), revision, plan.services,
-                        material.version_record.get("guac_db_image"),
+                    self._require_guac_db_volume(
+                        self.store.read_revision(current.revision), revision, material,
+                        upgrade_services=plan.services,
                     )
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
         except ReleaseError as exc:
