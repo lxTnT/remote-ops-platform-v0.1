@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from app.adapters import GuacamoleAdapter, GuacamoleAdapterError, HandoffRequest
 from app.canonical import canonical_event_body, canonical_event_hash, canonical_json_bytes
 from app.client import ControlClient, EventSendResult
+from app.collaboration_transfer import START_PRESENT, START_REJECTED, TRANSFER_EVENT_PREFIX
 from app.config import Settings
 from app.errors import GatewayError
 from app.schemas import (
@@ -131,7 +132,14 @@ class GatewayStore(Protocol):
         max_attempts: int = 10,
     ) -> OutboxEvent | None: ...
 
-    def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None: ...
+    def mark_delivered(
+        self,
+        event_id: UUID,
+        *,
+        now: datetime,
+        owner: str,
+        audit_only_reason: str | None = None,
+    ) -> None: ...
 
     def mark_retryable(
         self,
@@ -426,8 +434,13 @@ class GatewayService:
             self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
         except GatewayError as exc:
             if exc.failure_scope == "LEASE":
-                return self._lease_unsafe_transfer_status(exc.code)
+                return self.lease_unsafe_transfer_status(exc.code)
             raise
+        return self.transfer_status_for_launch(launch.lease_id, launch.launch_reference)
+
+    def transfer_status_for_launch(
+        self, lease_id: UUID, launch_reference: str
+    ) -> TransferStatusResponse:
         transfer_status = getattr(self.control, "transfer_status", None)
         if transfer_status is None:
             raise GatewayError(
@@ -436,13 +449,10 @@ class GatewayService:
                 503,
             )
         try:
-            status = transfer_status(
-                lease_id=launch.lease_id,
-                launch_reference=launch.launch_reference,
-            )
+            status = transfer_status(lease_id=lease_id, launch_reference=launch_reference)
         except GatewayError as exc:
             if exc.failure_scope == "LEASE":
-                return self._lease_unsafe_transfer_status(exc.code)
+                return self.lease_unsafe_transfer_status(exc.code)
             raise
         if not isinstance(status, TransferStatusResponse):
             try:
@@ -462,7 +472,7 @@ class GatewayService:
         return status
 
     @staticmethod
-    def _lease_unsafe_transfer_status(reason_code: str) -> TransferStatusResponse:
+    def lease_unsafe_transfer_status(reason_code: str) -> TransferStatusResponse:
         """Return a typed fence for a verified single-lease failure.
 
         The Java extension must not infer cancellation scope from an HTTP
@@ -1022,10 +1032,16 @@ class GatewayService:
             allow_revoked_ticket=True,
         )
         self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
+        if launch.collaboration_tracking:
+            raise GatewayError(
+                "COLLABORATION_TRANSPORT_REQUIRED", "Collaboration transport is required", 409
+            )
         # The extension has already reduced the display name to a stable
         # digest. Keep the raw filename outside Gateway and every retryable
         # outbox body.
-        body = payload.model_dump(mode="json", exclude={"browser_ticket", "browser_session"})
+        body = payload.model_dump(
+            mode="json", exclude={"browser_ticket", "browser_session", "collaboration_runtime_id"}
+        )
         body.update(
             {
                 "lease_id": str(launch.lease_id),
@@ -1231,12 +1247,27 @@ class EventWorker:
                 except Exception:
                     logger.exception("gateway event pre-send hold failed")
                 return event
+        scoped_start = (
+            event.event_key.startswith(TRANSFER_EVENT_PREFIX)
+            and event.body.get("status") == "STARTED"
+        )
         try:
             transport_payload = dict(event.body)
             if event.body.get("canonicalization_version") == "v1":
                 transport_payload["payload_sha256"] = event.body_sha256
             self.control.send_event(event_type=event.event_type, payload=transport_payload)
         except GatewayError as exc:
+            if scoped_start and exc.code == START_PRESENT and exc.status_code == 409:
+                try:
+                    self.store.mark_delivered(
+                        event.event_id,
+                        now=current,
+                        owner=self.owner,
+                        audit_only_reason=START_PRESENT,
+                    )
+                except Exception:
+                    logger.exception("gateway transfer audit presence update failed")
+                return event
             if exc.code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
                 failure_time = current if now is not None else utcnow()
                 try:
@@ -1286,8 +1317,24 @@ class EventWorker:
                     logger.exception("gateway event retry state update failed")
             else:
                 try:
+                    error_class = exc.code
+                    if scoped_start:
+                        if 400 <= exc.status_code < 500 and not retryable and event.attempts == 1:
+                            # A first-request rejection confirms that no app
+                            # START was accepted. Earlier timeouts or a lost
+                            # response cannot be inferred from a later 4xx.
+                            error_class = START_REJECTED
+                        else:
+                            self.store.mark_manual_hold(
+                                event.event_id,
+                                error_code=exc.code,
+                                error_http_status=exc.status_code,
+                                owner=self.owner,
+                                now=current,
+                            )
+                            return event
                     marked = self.store.mark_dead_letter(
-                        event.event_id, error_class=exc.code, owner=self.owner
+                        event.event_id, error_class=error_class, owner=self.owner
                     )
                     if marked and event.event_type == "connect":
                         self.store.invalidate_connect_context(event)

@@ -8,11 +8,13 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 
@@ -20,6 +22,7 @@ import javax.net.ssl.SSLContext;
 public final class HttpGatewayClient implements ExtensionGateway {
 
     private static final int MAX_RESPONSE_BYTES = 64 * 1024;
+    private static final String TRANSFER_EVENTS = "/v1/extension/transfer-events";
     private final String baseUrl;
     private final String extensionKey;
     private final SSLContext sslContext;
@@ -118,6 +121,20 @@ public final class HttpGatewayClient implements ExtensionGateway {
         String body = JsonCodec.object(
                 "browser_ticket", require(ticket, "ticket"),
                 "browser_session", require(browserSession, "browser session"));
+        return readTransferStatus(body);
+    }
+
+    @Override
+    public TransferStatus collaborationTransferStatus(CookieClaims cookies, UUID runtime,
+            UUID transport) throws Exception {
+        return readTransferStatus(JsonCodec.object(
+                "browser_ticket", cookies.getTicket(),
+                "browser_session", cookies.getBrowserSession(),
+                "guacamole_session_id", transport.toString(),
+                "collaboration_runtime_id", runtime.toString()));
+    }
+
+    private TransferStatus readTransferStatus(String body) throws Exception {
         Map<String, String> response = JsonCodec.parseScalarObjectWithIntegers(
                 postRaw("/v1/extension/transfer-status", body));
         requireExactKeys(response, "contract_version", "scope", "kill_switch_enabled", "state_version",
@@ -202,9 +219,86 @@ public final class HttpGatewayClient implements ExtensionGateway {
             String extension,
             String reasonCode,
             String fileNameDigest) throws Exception {
+        String body = transferBody(ticket, browserSession, guacamoleSessionId, transferId,
+                direction, status, byteCount, extension, reasonCode, fileNameDigest, null);
+        transferEventStatus(post(TRANSFER_EVENTS, body));
+    }
+
+    @Override
+    public void sendCollaborationTransferEvent(CookieClaims cookies, UUID runtime, UUID transport,
+            LeaseTransferEventBridge.EventContext context, LeaseTransferEventBridge.EventKind kind,
+            long byteCount, String reasonCode) throws Exception {
+        String body = transferBody(cookies.getTicket(), cookies.getBrowserSession(),
+                transport.toString(), context.getTransferId(), context.getDirection().name(),
+                kind.wireStatus(), byteCount, context.getExtension(), reasonCode,
+                context.getFileNameDigest(), runtime);
+        if (kind != LeaseTransferEventBridge.EventKind.START) {
+            transferEventStatus(post(TRANSFER_EVENTS, body));
+            return;
+        }
+        try {
+            awaitTransferStart(body);
+        }
+        catch (IOException | IllegalArgumentException startFailure) {
+            // A lost reply may leave a committed START that never forwarded.
+            // Reconcile that exact transfer; Gateway rejects an unknown START.
+            String failed = transferBody(cookies.getTicket(), cookies.getBrowserSession(),
+                    transport.toString(), context.getTransferId(), context.getDirection().name(),
+                    "FAILED", 0L, context.getExtension(), "TRANSFER_START_AUDIT_FAILED",
+                    context.getFileNameDigest(), runtime);
+            try {
+                postOnceRaw(TRANSFER_EVENTS, failed, Math.min(700, timeoutMillis));
+            }
+            catch (IOException unavailable) {
+                startFailure.addSuppressed(unavailable);
+            }
+            throw startFailure;
+        }
+    }
+
+    private void awaitTransferStart(String body) throws Exception {
+        // The Gateway outbox polls every second. A short fixed retry count
+        // would commonly expire before even the first durable delivery.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        long remainingMillis = 4000;
+        while (remainingMillis > 0) {
+            try {
+                int attemptTimeout = (int) Math.max(1,
+                        Math.min(timeoutMillis, remainingMillis / 2));
+                String status = transferEventStatus(JsonCodec.parseObject(
+                        postOnceRaw(TRANSFER_EVENTS, body, attemptTimeout)));
+                if ("DELIVERED".equals(status))
+                    return;
+                if (!("READY".equals(status) || "IN_FLIGHT".equals(status)
+                        || "RETRYABLE".equals(status)))
+                    throw new IllegalArgumentException("Gateway rejected transfer start audit");
+            }
+            catch (IOException failure) {
+                if (failure instanceof HttpStatusException
+                        && !((HttpStatusException) failure).isRetryable())
+                    throw failure;
+            }
+            remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMillis > 0) {
+                try {
+                    Thread.sleep(Math.min(200, remainingMillis));
+                }
+                catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw failure;
+                }
+                remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            }
+        }
+        throw new IOException("Collaboration transfer start audit was not delivered");
+    }
+
+    private static String transferBody(String ticket, String browserSession, String guacamoleSessionId,
+            String transferId, String direction, String status, long byteCount, String extension,
+            String reasonCode, String fileNameDigest, UUID runtime) {
         if (byteCount < 0)
             throw new IllegalArgumentException("byte count cannot be negative");
-        String body = JsonCodec.object(
+        ArrayList<String> fields = new ArrayList<>(Arrays.asList(
                 "browser_ticket", require(ticket, "ticket"),
                 "browser_session", require(browserSession, "browser session"),
                 "guacamole_session_id", require(guacamoleSessionId, "Guacamole session id"),
@@ -214,11 +308,18 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 "byte_count", String.valueOf(byteCount),
                 "extension", require(extension, "extension"),
                 "reason_code", require(reasonCode, "reason code"),
-                "file_name_digest", requireDigest(fileNameDigest));
-        Map<String, String> response = post("/v1/extension/transfer-events", body);
+                "file_name_digest", requireDigest(fileNameDigest)));
+        if (runtime != null) {
+            fields.add("collaboration_runtime_id");
+            fields.add(runtime.toString());
+        }
+        return JsonCodec.object(fields.toArray(new String[0]));
+    }
+
+    private static String transferEventStatus(Map<String, String> response) {
         requireExactKeys(response, "event_id", "status");
         UUID.fromString(response.get("event_id"));
-        require(response.get("status"), "transfer event status");
+        return require(response.get("status"), "transfer event status");
     }
 
     private Map<String, String> post(String path, String body) throws Exception {
@@ -378,6 +479,10 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     private String postOnceRaw(String path, String body) throws Exception {
+        return postOnceRaw(path, body, timeoutMillis);
+    }
+
+    private String postOnceRaw(String path, String body, int requestTimeout) throws IOException {
         URL url = new URL(baseUrl + path);
         HttpURLConnection rawConnection = (HttpURLConnection) url.openConnection();
         if (!(rawConnection instanceof HttpsURLConnection))
@@ -386,8 +491,8 @@ public final class HttpGatewayClient implements ExtensionGateway {
         connection.setSSLSocketFactory(sslContext.getSocketFactory());
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
-        connection.setConnectTimeout(timeoutMillis);
-        connection.setReadTimeout(timeoutMillis);
+        connection.setConnectTimeout(requestTimeout);
+        connection.setReadTimeout(requestTimeout);
         connection.setDoOutput(true);
         connection.setRequestProperty("Accept", "application/json");
         connection.setRequestProperty("Content-Type", "application/json");
@@ -414,39 +519,7 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     private Map<String, String> postOnce(String path, String body) throws Exception {
-        URL url = new URL(baseUrl + path);
-        HttpURLConnection rawConnection = (HttpURLConnection) url.openConnection();
-        if (!(rawConnection instanceof HttpsURLConnection))
-            throw new IOException("Gateway connection is not HTTPS");
-        HttpsURLConnection connection = (HttpsURLConnection) rawConnection;
-        connection.setSSLSocketFactory(sslContext.getSocketFactory());
-        connection.setInstanceFollowRedirects(false);
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(timeoutMillis);
-        connection.setReadTimeout(timeoutMillis);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Accept", "application/json");
-        connection.setRequestProperty("Content-Type", "application/json");
-        connection.setRequestProperty("Cache-Control", "no-store");
-        connection.setRequestProperty("X-Guacamole-Extension-Key", extensionKey);
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        try {
-            OutputStream output = connection.getOutputStream();
-            try {
-                output.write(bytes);
-            }
-            finally {
-                output.close();
-            }
-            int status = connection.getResponseCode();
-            String response = readResponse(connection, status);
-            if (status < 200 || status >= 300)
-                throw new HttpStatusException(status);
-            return JsonCodec.parseObject(response);
-        }
-        finally {
-            connection.disconnect();
-        }
+        return JsonCodec.parseObject(postOnceRaw(path, body));
     }
 
     private static String readResponse(HttpURLConnection connection, int status)

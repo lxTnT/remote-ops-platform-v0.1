@@ -1043,7 +1043,14 @@ class MemoryStore:
                 return event
             return None
 
-    def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None:
+    def mark_delivered(
+        self,
+        event_id: UUID,
+        *,
+        now: datetime,
+        owner: str,
+        audit_only_reason: str | None = None,
+    ) -> None:
         with self.lock:
             event = next((item for item in self.events.values() if item.event_id == event_id), None)
             if event and event.status == EventState.IN_FLIGHT and event.lease_owner == owner:
@@ -1051,6 +1058,10 @@ class MemoryStore:
                 event.delivered_at = now
                 event.lease_owner = None
                 event.lease_expires_at = None
+                if audit_only_reason is not None:
+                    event.last_error_class = audit_only_reason
+                    event.last_error_code = audit_only_reason
+                    event.last_error_http_status = 409
 
     def mark_retryable(
         self,

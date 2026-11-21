@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -12,6 +13,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.net.GuacamoleSocket;
 import org.apache.guacamole.net.SimpleGuacamoleTunnel;
 import org.apache.guacamole.protocol.ConfiguredGuacamoleSocket;
 import org.apache.guacamole.protocol.GuacamoleFilter;
@@ -47,7 +49,12 @@ final class CollaborationRuntime {
 
     Original reserveOriginal(UUID id, ExtensionGateway gateway, CookieClaims cookies)
             throws GuacamoleException {
-        Group group = new Group(id, gateway, cookies);
+        return reserveOriginal(id, gateway, cookies, null);
+    }
+
+    Original reserveOriginal(UUID id, ExtensionGateway gateway, CookieClaims cookies,
+            LeaseTransferProtocol.Recipe transfers) throws GuacamoleException {
+        Group group = new Group(id, gateway, cookies, transfers);
         groups.put(id, group);
         try {
             gateway.collaborationOrdinaryOpen(cookies, runtimeId, id);
@@ -170,6 +177,15 @@ final class CollaborationRuntime {
             return group.promoted;
         }
 
+        LeaseTransferProtocol createTransfers() {
+            return group.transfers.create(group.gateway, group.cookies, transport.id, runtimeId,
+                    group.transfers.ownerId);
+        }
+
+        void attachTransfers(LeaseTransferSocket decorated) throws GuacamoleException {
+            attachTransferSocket(transport, decorated);
+        }
+
         void close() throws GuacamoleException {
             beginClosing();
             if (!transport.close())
@@ -194,12 +210,8 @@ final class CollaborationRuntime {
         private final Group group;
         private final Transport transport;
 
-        ParticipantTunnel(Group group, Transport transport, ConfiguredGuacamoleSocket socket,
-                boolean writable) {
-            super(new FilteredGuacamoleSocket(socket, displayFilter(group, transport),
-                    instruction -> group.mayForward(transport)
-                    && allowedInput(instruction.getOpcode(), writable && transport.frameConfirmed)
-                            ? instruction : null));
+        ParticipantTunnel(Group group, Transport transport, GuacamoleSocket socket) {
+            super(socket);
             this.group = group;
             this.transport = transport;
         }
@@ -221,6 +233,14 @@ final class CollaborationRuntime {
             if (!transport.close())
                 throw new GuacamoleException("Participant transport close could not be confirmed");
         }
+    }
+
+    private void attachTransferSocket(Transport transport, LeaseTransferSocket decorated)
+            throws GuacamoleException {
+        if (transport.attachTransfers(decorated, drain))
+            return;
+        decorated.close();
+        throw new GuacamoleException("Transfer transport is already closed");
     }
 
     private static GuacamoleFilter displayFilter(Group group, Transport transport) {
@@ -250,6 +270,11 @@ final class CollaborationRuntime {
     }
 
     static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean writable) {
+        return joinConfiguration(guacdConnectionId, writable, false);
+    }
+
+    static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean writable,
+            boolean sharedDrive) {
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setConnectionID(guacdConnectionId);
         configuration.setParameter("read-only", Boolean.toString(!writable));
@@ -260,6 +285,8 @@ final class CollaborationRuntime {
         configuration.setParameter("enable-drive", "false");
         configuration.setParameter("enable-printing", "false");
         configuration.setParameter("enable-sftp", "false");
+        if (sharedDrive)
+            configuration.setParameter(CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT, "true");
         return configuration;
     }
 
@@ -279,8 +306,11 @@ final class CollaborationRuntime {
         final boolean guest;
         final long epoch;
         private CollaborationGuacdSocket socket;
+        private LeaseTransferSocket transferSocket;
+        private Executor transferCleanup;
         private volatile boolean fenced;
         private volatile boolean frameConfirmed;
+        private volatile boolean fileReady;
         private String proof;
         private volatile boolean reported;
 
@@ -301,6 +331,14 @@ final class CollaborationRuntime {
             return !fenced && socket != null && socket.isOpen();
         }
 
+        synchronized boolean attachTransfers(LeaseTransferSocket decorated, Executor cleanup) {
+            if (!isOpen() || transferSocket != null)
+                return false;
+            transferSocket = decorated;
+            transferCleanup = cleanup;
+            return true;
+        }
+
         synchronized boolean close() {
             fenced = true;
             if (proof != null)
@@ -309,9 +347,26 @@ final class CollaborationRuntime {
                 proof = "never_opened";
                 return true;
             }
+            if (transferSocket != null)
+                transferSocket.retire();
             try {
                 socket.close();
                 proof = "closed";
+                if (transferSocket != null) {
+                    LeaseTransferSocket decorated = transferSocket;
+                    transferSocket = null;
+                    // Physical closure and the durable Gateway cancellation
+                    // barrier do not depend on an in-process audit callback.
+                    transferCleanup.execute(() -> {
+                        try {
+                            decorated.close();
+                        }
+                        catch (GuacamoleException failure) {
+                            LOGGER.warn("REMOTE_OPS_COLLABORATION phase=TRANSFER_CLEANUP reason={}",
+                                    safeFailure(failure));
+                        }
+                    });
+                }
                 return true;
             }
             catch (GuacamoleException failure) {
@@ -328,6 +383,7 @@ final class CollaborationRuntime {
         final Original original;
         final ExtensionGateway gateway;
         final CookieClaims cookies;
+        final LeaseTransferProtocol.Recipe transfers;
         final Map<UUID, Transport> participants = new HashMap<>();
         private final Object ordinaryDelivery = new Object();
 
@@ -353,9 +409,11 @@ final class CollaborationRuntime {
         private volatile boolean legacyDisconnectPublished;
         private volatile LegacyDisconnect pendingLegacyDisconnect;
 
-        Group(UUID originalId, ExtensionGateway gateway, CookieClaims cookies) {
+        Group(UUID originalId, ExtensionGateway gateway, CookieClaims cookies,
+                LeaseTransferProtocol.Recipe transfers) {
             this.gateway = gateway;
             this.cookies = cookies;
+            this.transfers = transfers;
             this.original = new Original(this, originalId);
         }
 
@@ -545,7 +603,8 @@ final class CollaborationRuntime {
                     raw = reserved.begin();
                 }
                 LOGGER.info("REMOTE_OPS_COLLABORATION phase=ANCHOR_HANDSHAKE_STARTED");
-                ConfiguredGuacamoleSocket ready = raw.open(joinConfiguration(desktop, false),
+                ConfiguredGuacamoleSocket ready = raw.open(joinConfiguration(desktop, false,
+                        transfers != null && transfers.enabled()),
                         original.display, original.peer);
                 if (!desktop.equals(ready.getConnectionID()))
                     throw new GuacamoleException("Anchor ready binding differs");
@@ -634,6 +693,7 @@ final class CollaborationRuntime {
                 boolean alreadyReserved) {
             return promoted && !frozen && anchor != null && anchor.isOpen()
                     && grant.collaborationId.equals(collaborationId)
+                    && (transfers == null || grant.leaseId.equals(transfers.leaseId))
                     && grant.epoch >= epoch && ownerUntil > now
                     && (!grant.guest || guestUntil > now)
                     && grant.expiresAt.isAfter(java.time.Instant.now())
@@ -643,6 +703,7 @@ final class CollaborationRuntime {
         ParticipantTunnel openParticipant(CollaborationWire.Grant grant, CookieClaims browser,
                 GuacamoleClientInformation information) throws GuacamoleException {
             Transport participant;
+            boolean sharedDrive = grant.writable && transfers != null && transfers.enabled();
             synchronized (this) {
                 if (!canAdmit(grant, System.nanoTime(), false))
                     throw new GuacamoleException("Participant admission is unavailable");
@@ -661,7 +722,7 @@ final class CollaborationRuntime {
                     if (!canAdmit(grant, System.nanoTime(), true))
                         throw new GuacamoleException("Participant admission expired");
                     expected = original.guacdConnectionId;
-                    configuration = joinConfiguration(expected, grant.writable);
+                    configuration = joinConfiguration(expected, grant.writable, sharedDrive);
                     raw = participant.begin();
                 }
                 ConfiguredGuacamoleSocket socket = raw.open(configuration,
@@ -674,8 +735,32 @@ final class CollaborationRuntime {
                             participant.close();
                     }
                 }, 10000, TimeUnit.MILLISECONDS);
-                ParticipantTunnel tunnel = new ParticipantTunnel(this, participant, socket,
-                        grant.writable);
+                GuacamoleSocket decorated;
+                if (sharedDrive) {
+                    LeaseTransferProtocol protocol = transfers.create(gateway, browser,
+                            participant.id, runtimeId, grant.guest ? "guest" : "owner");
+                    protocol.setDiagnosticConnectionGeneration(
+                            LeaseTransferDiagnostics.generationDigest(participant.id.toString()));
+                    CollaborationFileFilter filter = new CollaborationFileFilter(
+                            () -> mayForward(participant), () -> participant.fileReady,
+                            () -> {
+                                confirmParticipant(participant);
+                                protocol.startCollaborationStatusMonitor();
+                                participant.fileReady = true;
+                            });
+                    LeaseTransferSocket decoratedTransfer = protocol.decorate(socket, filter);
+                    attachTransferSocket(participant, decoratedTransfer);
+                    decorated = decoratedTransfer;
+                }
+                else {
+                    decorated = new FilteredGuacamoleSocket(socket,
+                            displayFilter(this, participant),
+                            instruction -> mayForward(participant) && allowedInput(
+                                    instruction.getOpcode(),
+                                    grant.writable && participant.frameConfirmed)
+                                    ? instruction : null);
+                }
+                ParticipantTunnel tunnel = new ParticipantTunnel(this, participant, decorated);
                 synchronized (this) {
                     if (!mayForward(participant))
                         throw new GuacamoleException("Participant admission expired");

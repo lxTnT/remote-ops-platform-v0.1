@@ -15,7 +15,10 @@ from typing import Any, Iterable, Mapping
 
 from .contracts import (
     canonical_json,
+    GUACD_PATCH_MODE,
+    GUACD_UPSTREAM_COMMIT,
     OFFICIAL_IMAGES,
+    STOCK_GUACD_IMAGE,
     NativeBuildError,
     require_full_image_id,
     serialize_error,
@@ -1010,6 +1013,39 @@ def inspect_official_image(docker: DockerAdapter, image: str) -> dict[str, str]:
     return {"image_id": image_id, "repo_digest": digest, "platform": "linux/amd64", "inspect": inspect}
 
 
+def inspect_patched_guacd(
+    docker: DockerAdapter,
+    image: str,
+    expected_id: str,
+    patch_digest: str,
+    stock: Mapping[str, Any],
+) -> dict[str, Any]:
+    inspect = docker.image_inspect(image)
+    assert_linux_amd64(inspect)
+    image_id = require_full_image_id(str(inspect.get("Id", "")), code="PATCHED_GUACD_INVALID")
+    stock_id = str(stock["image_id"])
+    labels = (inspect.get("Config") or {}).get("Labels") or {}
+    if (
+        image_id != expected_id
+        or image_id == stock_id
+        or image not in (inspect.get("RepoTags") or [])
+        or labels.get("org.opencontainers.image.revision") != GUACD_UPSTREAM_COMMIT
+        or labels.get("org.remoteops.guacd.shared-drive.patch-sha256") != patch_digest
+        or labels.get("org.remoteops.guacd.base-image-id") != stock_id
+    ):
+        raise NativeBuildError("PATCHED_GUACD_INVALID", "guacd candidate identity or labels differ")
+    return {
+        "image_id": image_id,
+        "platform": "linux/amd64",
+        "inspect": inspect,
+        "build_mode": GUACD_PATCH_MODE,
+        "baseline_image_id": stock_id,
+        "baseline_original_revision": GUACD_UPSTREAM_COMMIT,
+        "baseline_reference": STOCK_GUACD_IMAGE,
+        "patch_sha256": patch_digest,
+    }
+
+
 def _safe_archive_name(image: str) -> str:
     return image.replace("/", "_").replace(":", "_") + "-linux-amd64.tar"
 
@@ -1041,8 +1077,9 @@ def export_archives(
         value = stage_results[component]
         final = f"remote-ops/{component}:{value['tag_suffix']}"
         plans.append((final, str(value["image_id"]), True, component, value))
-    for image in OFFICIAL_IMAGES:
-        plans.append((image, image, False, "official", official[image]))
+    for image, metadata in official.items():
+        component = "guacd" if metadata.get("build_mode") == GUACD_PATCH_MODE else "official"
+        plans.append((image, image, False, component, metadata))
     manifest: list[dict[str, Any]] = []
     for image, source, custom, component, metadata in plans:
         planned_id = str(metadata["image_id"])
@@ -1093,6 +1130,16 @@ def export_archives(
                 "baseline_image_id": str(metadata.get("baseline_image_id", "")),
                 "baseline_original_revision": str(metadata.get("baseline_original_revision", "")),
                 "baseline_reference": str(metadata.get("baseline_reference", "")),
+            }
+        elif component == "guacd":
+            entry = {
+                "image": image,
+                "source_commit": source_commit,
+                "repo_digest": "",
+                **{key: metadata[key] for key in (
+                    "image_id", "platform", "build_mode", "baseline_image_id",
+                    "baseline_original_revision", "baseline_reference", "patch_sha256",
+                )},
             }
         else:
             entry = {

@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.canonical import canonical_json_text
+from app.collaboration_transfer import TRANSFER_EVENT_PREFIX, start_not_admitted
 from app.errors import GatewayError
 from app.models import (
     Base,
@@ -1365,7 +1366,22 @@ class SqlAlchemyStore:
                     continue
                 if row.next_attempt_at > now_naive:
                     continue
-                if row.predecessor_key:
+                if row.predecessor_key and row.event_key.startswith(TRANSFER_EVENT_PREFIX):
+                    # Bind a terminal to its accepted START without acquiring
+                    # the launch lock after the outbox lock. Collaboration
+                    # ingress/closure takes those locks in the opposite order.
+                    start = session.execute(
+                        select(EventRow.status, EventRow.last_error_code).where(
+                            EventRow.event_key == row.predecessor_key
+                        )
+                    ).one_or_none()
+                    if start is None or start.status != EventState.DELIVERED.value:
+                        if start is not None and start_not_admitted(
+                            start.status, start.last_error_code
+                        ):
+                            row.status = EventState.CANCELLED.value
+                        continue
+                elif row.predecessor_key:
                     ticket_digest: str | None = None
                     pending_identity: tuple[UUID, str, str | None] | None = None
                     predecessor_row: EventRow | None = None
@@ -1495,17 +1511,27 @@ class SqlAlchemyStore:
             session.commit()
             return bool(updated)
 
-    def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None:
-        self._update_event(
-            event_id,
-            owner=owner,
-            values={
-                "status": EventState.DELIVERED.value,
-                "delivered_at": _naive(now),
-                "lease_owner": None,
-                "lease_expires_at": None,
-            },
-        )
+    def mark_delivered(
+        self,
+        event_id: UUID,
+        *,
+        now: datetime,
+        owner: str,
+        audit_only_reason: str | None = None,
+    ) -> None:
+        values: dict[str, Any] = {
+            "status": EventState.DELIVERED.value,
+            "delivered_at": _naive(now),
+            "lease_owner": None,
+            "lease_expires_at": None,
+        }
+        if audit_only_reason is not None:
+            values.update(
+                last_error_class=audit_only_reason,
+                last_error_code=audit_only_reason,
+                last_error_http_status=409,
+            )
+        self._update_event(event_id, owner=owner, values=values)
 
     def mark_retryable(
         self,

@@ -1,6 +1,7 @@
 package org.apache.guacamole.remoteops;
 
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.guacamole.GuacamoleException;
@@ -13,6 +14,52 @@ import org.apache.guacamole.protocol.GuacamoleInstruction;
  * decorator and routes instructions to the state interpreter.
  */
 public final class LeaseTransferProtocol implements LeaseTransferRegistry.ActivitySource {
+
+    /** Frozen policy of the ordinary lease that opened the shared desktop. */
+    static final class Recipe {
+        final LeaseDrivePolicy policy;
+        final UUID leaseId;
+        final String ownerId;
+        final long pollMillis;
+
+        Recipe(LeaseDrivePolicy policy, UUID leaseId, String ownerId, long pollMillis) {
+            this.policy = policy;
+            this.leaseId = leaseId;
+            this.ownerId = ownerId;
+            this.pollMillis = pollMillis;
+        }
+
+        boolean enabled() {
+            return policy.isUploadEnabled() || policy.isDownloadEnabled();
+        }
+
+        LeaseTransferProtocol create(ExtensionGateway gateway, CookieClaims cookies,
+                UUID transport, UUID runtime, String operatorId) {
+            LeaseTransferPathResolver resolver = null;
+            if (policy.getDrivePath() != null) {
+                try {
+                    resolver = LeaseTransferPathResolver.fromDrivePath(policy.getDrivePath());
+                }
+                catch (IllegalArgumentException ignored) {
+                    // Keep RDP available and fail closed on individual file operations.
+                    resolver = LeaseTransferPathResolver.unavailable();
+                }
+            }
+            String lease = leaseId.toString();
+            LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(lease,
+                    () -> runtime == null
+                            ? gateway.transferStatus(cookies.getTicket(), cookies.getBrowserSession())
+                            : gateway.collaborationTransferStatus(cookies, runtime, transport),
+                    ProductionTunnelEventListener.transferStatusExecutor(), pollMillis);
+            LeaseTransferEventBridge bridge = runtime == null
+                    ? new LeaseTransferEventBridge(gateway, cookies.getTicket(),
+                            cookies.getBrowserSession(), transport)
+                    : new LeaseTransferEventBridge((context, kind, count, reason) ->
+                            gateway.sendCollaborationTransferEvent(cookies, runtime, transport,
+                                    context, kind, count, reason));
+            return new LeaseTransferProtocol(policy, bridge, lease, operatorId, resolver, monitor);
+        }
+    }
 
     private final LeaseTransferInterpreter interpreter;
     private final String leaseId;
@@ -112,18 +159,37 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
                 interpreterGeneration);
     }
 
-    GuacamoleSocket decorate(GuacamoleSocket configuredSocket) {
+    LeaseTransferSocket decorate(GuacamoleSocket configuredSocket) {
+        return decorate(configuredSocket, null);
+    }
+
+    LeaseTransferSocket decorate(GuacamoleSocket configuredSocket,
+            CollaborationFileFilter collaborationFilter) {
         if (configuredSocket == null)
             throw new IllegalArgumentException("configured socket is required");
         LeaseTransferRegistry.registerActivitySource(this);
-        if (statusMonitor != null)
-            statusMonitor.start();
-        LeaseTransferSocket decorated = new LeaseTransferSocket(configuredSocket, this);
+        if (collaborationFilter == null)
+            startStatusMonitor();
+        LeaseTransferSocket decorated = new LeaseTransferSocket(configuredSocket, this,
+                collaborationFilter);
         sockets.add(decorated);
         LeaseTransferRegistry.register(decorated);
         LeaseTransferDiagnostics.connected(diagnostics, decorated,
                 connectionGeneration, protocolGeneration, interpreterGeneration);
         return decorated;
+    }
+
+    private void startStatusMonitor() {
+        if (statusMonitor != null)
+            statusMonitor.start();
+    }
+
+    void startCollaborationStatusMonitor() {
+        if (statusMonitor == null)
+            return;
+        statusMonitor.start();
+        for (LeaseTransferSocket socket : sockets)
+            LeaseTransferRegistry.bindStatusMonitor(socket, statusMonitor.generation());
     }
 
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
@@ -142,6 +208,11 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         if (isOpcode(instruction, "disconnect"))
             retireSocket(socket, "SERVER_DISCONNECT");
         return forwarded;
+    }
+
+    boolean knownFileDataStream(LeaseTransferSocket socket, String stream, boolean server)
+            throws GuacamoleException {
+        return interpreter.knownFileDataStream(socket, stream, server);
     }
 
     /**

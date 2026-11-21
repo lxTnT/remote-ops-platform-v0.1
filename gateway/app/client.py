@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from app.canonical import canonical_json_bytes
 from app.collaboration_schemas import CollaborationAuthorization, CollaborationClosed
+from app.collaboration_transfer import START_PRESENT
 from app.config import Settings
 from app.errors import GatewayError
 from app.schemas import (
@@ -120,6 +121,14 @@ class ControlClient:
             }:
                 raise GatewayError(
                     str(error_code), "Control API rejected the remote event", status
+                ) from exc
+            if (
+                path == "/api/v1/guacamole/events/transfer"
+                and exc.code == 409
+                and error_code == START_PRESENT
+            ):
+                raise GatewayError(
+                    START_PRESENT, "Transfer start is no longer admissible", 409
                 ) from exc
             if path == "/api/v1/guacamole/transfer-status" and exc.code == 409:
                 error = error_body.get("error") if isinstance(error_body, dict) else None

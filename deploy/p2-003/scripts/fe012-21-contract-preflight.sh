@@ -102,6 +102,10 @@ if (( host_only )); then
     echo "FE012_21_PREFLIGHT=FAIL REASON=COLLABORATION_SCHEMA_INVALID" >&2
     exit 1
   fi
+  collaboration_files_enabled="$(env_value REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED)"
+  collaboration_files_enabled="${collaboration_files_enabled:-false}"
+  guacd_image="$(env_value REMOTE_OPS_GUACD_IMAGE)"
+  guacd_image="${guacd_image:-guacamole/guacd:1.6.0}"
   package_capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
   package_capabilities="${package_capabilities:-v1,receipt,manual_hold}"
   [[ "$package_capabilities" == "v1,receipt,manual_hold" ]] \
@@ -168,6 +172,8 @@ if (( host_only )); then
     || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_RENDER_UNAVAILABLE" >&2; exit 1; }
   FE012_21_RENDERED_COMPOSE_CONFIG="$rendered_config" \
     FE010_PACKAGE_ENABLED="$collaboration_enabled" \
+    FE010_PACKAGE_FILES_ENABLED="$collaboration_files_enabled" \
+    FE010_PACKAGE_GUACD_IMAGE="$guacd_image" \
     FE012_21_MANIFEST_FILE="$manifest" \
     FE012_21_IMAGE_REVISION="$revision" \
     python3 - <<'PY'
@@ -207,6 +213,33 @@ for role, key in collaboration_roles.items():
         continue  # Historical bundles had no collaboration role settings.
     if configured != collaboration_enabled:
         reject("COLLABORATION_SCHEMA_INVALID")
+
+collaboration_files = os.environ["FE010_PACKAGE_FILES_ENABLED"]
+guacd_image = os.environ["FE010_PACKAGE_GUACD_IMAGE"]
+if collaboration_files not in {"true", "false"}:
+    reject("COLLABORATION_FILES_INVALID")
+if collaboration_files == "true":
+    api_image = services.get("api", {}).get("image", "")
+    if not api_image.startswith("remote-ops/api:") or guacd_image != (
+        "remote-ops/guacd:" + api_image.removeprefix("remote-ops/api:")
+    ):
+        reject("COLLABORATION_FILES_INVALID")
+    if not isinstance(manifest, list) or sum(
+        isinstance(row, dict) and row.get("image") == guacd_image
+        and row.get("build_mode") == "guacd-patched" for row in manifest
+    ) != 1:
+        reject("COLLABORATION_FILES_INVALID")
+elif guacd_image != "guacamole/guacd:1.6.0":
+    reject("COLLABORATION_FILES_INVALID")
+if collaboration_files == "true" and services.get("guacd", {}).get("image") != guacd_image:
+    reject("COLLABORATION_FILES_INVALID")
+for role, service in services.items():
+    configured = (service.get("environment") or {}).get("APP_COLLABORATION_FILE_TRANSFER_ENABLED")
+    if role in {"api", "revoke-worker"}:
+        if configured != collaboration_files and not (configured is None and collaboration_files == "false"):
+            reject("COLLABORATION_FILES_INVALID")
+    elif configured is not None:
+        reject("COLLABORATION_FILES_INVALID")
 
 contracts = {
     "app-migrate": ("api", ["alembic", "upgrade", "head"]),

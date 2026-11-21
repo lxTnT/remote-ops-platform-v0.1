@@ -34,7 +34,7 @@ def load_entrypoint():
 ENTRYPOINT = load_entrypoint()
 from native_build.contracts import BuildRequest, NativeBuildError, serialize_error, validate_request  # noqa: E402
 from native_build.docker import DockerAdapter, DockerResult  # noqa: E402
-from native_build.images import _validate_archive  # noqa: E402
+from native_build.images import _validate_archive, inspect_patched_guacd  # noqa: E402
 from native_build.receipt import ReceiptJournal  # noqa: E402
 from native_build.source import freeze_source, verify_frozen_source  # noqa: E402
 from native_build.transaction import rename_noreplace, validate_final_view  # noqa: E402
@@ -42,6 +42,30 @@ import native_build.transaction as transaction  # noqa: E402
 
 
 class NativeBuildContractTests(unittest.TestCase):
+    def test_patched_guacd_preflight_requires_exact_id_tag_and_provenance(self) -> None:
+        commit = "1f664e08feae6e7d15d8146b78acab2e6fb470ae"
+        patch_digest = "a" * 64
+        stock_id, patched_id = "sha256:" + "b" * 64, "sha256:" + "c" * 64
+        tag = "remote-ops/guacd:v0.18.1-rc.1"
+        labels = {
+            "org.opencontainers.image.revision": commit,
+            "org.remoteops.guacd.shared-drive.patch-sha256": patch_digest,
+            "org.remoteops.guacd.base-image-id": stock_id,
+        }
+        image = {
+            "Id": patched_id, "Os": "linux", "Architecture": "amd64",
+            "Config": {"Labels": labels}, "RepoTags": [tag],
+        }
+        docker = DockerAdapter()
+        with patch.object(docker, "image_inspect", return_value=image):
+            result = inspect_patched_guacd(docker, tag, patched_id, patch_digest, {"image_id": stock_id})
+            self.assertEqual(result["build_mode"], "guacd-patched")
+            self.assertEqual(result["baseline_image_id"], stock_id)
+            with self.assertRaisesRegex(NativeBuildError, "identity or labels"):
+                inspect_patched_guacd(docker, tag, stock_id, patch_digest, {"image_id": stock_id})
+            with self.assertRaisesRegex(NativeBuildError, "identity or labels"):
+                inspect_patched_guacd(docker, tag, patched_id, "d" * 64, {"image_id": stock_id})
+
     def test_archive_validation_checks_complete_graph_and_custom_tag(self) -> None:
         with TemporaryDirectory() as directory:
             archive_path = Path(directory) / "image.tar"

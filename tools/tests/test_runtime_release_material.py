@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from runtime_release.material import (
     _FIXED_SOURCE_FILES,
+    GUACD_PATCH,
+    GUACD_UPSTREAM,
+    STOCK_GUACD_IMAGE,
     ReleaseError,
     _archive_modes_and_files,
     _resolve_source_context,
@@ -42,7 +45,7 @@ IMAGES = (
 
 
 class MaterialTests(unittest.TestCase):
-    def setUp(self, *, migration_heads=None, guac_images=None):
+    def setUp(self, *, migration_heads=None, guac_images=None, patched_guacd=False, patch_claim=None):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -96,6 +99,12 @@ class MaterialTests(unittest.TestCase):
         (self.source_root / "SOURCE-MANIFEST-SHA256.txt").write_bytes(("\n".join(source_manifest) + "\n").encode("ascii"))
         self.source_archive = self.root / "source.tar"
         source_modes = {relative.as_posix(): 0o644 for relative, _path in source_entries}
+        if patched_guacd:
+            patch = self.source_root / GUACD_PATCH
+            patch.parent.mkdir(parents=True)
+            patch.write_bytes(b"synthetic frozen patch\n")
+            source_entries.append((Path(GUACD_PATCH), patch))
+            source_modes[GUACD_PATCH] = 0o644
         with tarfile.open(self.source_archive, "w:") as archive:
             for relative, path in source_entries:
                 payload = path.read_bytes()
@@ -124,6 +133,16 @@ class MaterialTests(unittest.TestCase):
                 "archive": archive,
                 "sha256": hashlib.sha256(payload).hexdigest(),
             })
+        if patched_guacd:
+            guacd = next(row for row in rows if row["image"] == STOCK_GUACD_IMAGE)
+            guacd.update(
+                image=f"remote-ops/guacd:{TAG}", build_mode="guacd-patched", repo_digest="",
+                baseline_image_id="sha256:" + "f" * 64,
+                baseline_original_revision=GUACD_UPSTREAM, baseline_reference=STOCK_GUACD_IMAGE,
+                patch_sha256=patch_claim or hashlib.sha256(
+                    (self.source_root / GUACD_PATCH).read_bytes()
+                ).hexdigest(),
+            )
         (self.native / "MANIFEST.json").write_bytes((json.dumps(rows) + "\n").encode())
         manifest_hash = hashlib.sha256((self.native / "MANIFEST.json").read_bytes()).hexdigest()
         (self.native / "MANIFEST.sha256").write_bytes(f"{manifest_hash}  MANIFEST.json\n".encode("ascii"))
@@ -156,7 +175,27 @@ class MaterialTests(unittest.TestCase):
         }).encode())
         from runtime_release_native_fixture import install_native_receipts
         self.record_source = SOURCE
-        install_native_receipts(self)
+        record = install_native_receipts(self)
+        if patched_guacd:
+            from native_build.transaction import canonical_json
+            record["input_snapshot"].update(
+                patched_guacd_image_id=guacd["image_id"],
+                official_images={guacd["image"]: {
+                    **guacd,
+                    "inspect": {
+                        "Id": guacd["image_id"], "Os": "linux", "Architecture": "amd64",
+                        "RepoTags": [guacd["image"]],
+                        "Config": {"Labels": {
+                            "org.opencontainers.image.revision": GUACD_UPSTREAM,
+                            "org.remoteops.guacd.shared-drive.patch-sha256": guacd["patch_sha256"],
+                            "org.remoteops.guacd.base-image-id": guacd["baseline_image_id"],
+                        }},
+                    },
+                }},
+            )
+            record["input_digest"] = hashlib.sha256(canonical_json(record["input_snapshot"])).hexdigest()
+            (self.native / "result.json").write_bytes(canonical_json(record))
+
     def test_prepare_and_verify_returns_material_ready(self):
         output = self.root / "releases" / "v2-candidate-1"
         with patch("runtime_release.material.fsync_directory"):
@@ -169,6 +208,7 @@ class MaterialTests(unittest.TestCase):
                 change_notes="Initial V2 material.\n",
             )
         self.assertEqual(result.status, "MATERIAL_READY")
+        self.assertNotIn("guacd_image", result.version_record)
         self.assertFalse(result.get("configured", False))
         self.assertEqual(result.root, output)
         self.assertRegex(result.version_record["source_manifest_digest"], r"^[0-9a-f]{64}$")
@@ -782,6 +822,36 @@ class MaterialTests(unittest.TestCase):
         with patch("runtime_release.material.subprocess.run", side_effect=hide_worktree_change):
             with self.assertRaisesRegex(ReleaseError, "SOURCE_TREE_RECEIPT_MISMATCH"):
                 _verify_source_binding(repository, commit, source_digest, archive_digest, {})
+
+class PatchedGuacdMaterialTests(unittest.TestCase):
+    def test_material_binds_patched_tag_and_source_patch(self):
+        fixture = MaterialTests()
+        fixture.setUp(patched_guacd=True)
+        self.addCleanup(fixture.doCleanups)
+        target = fixture.root / "releases" / "v0.18.1-rc.1"
+        with patch("runtime_release.material.fsync_directory"):
+            material = prepare_release(
+                fixture.native, output_root=target, source_commit=SOURCE,
+                version="v0.18.1-rc.1", source_root=fixture.source_root,
+                change_notes="Patched Guacamole Server.\n",
+            )
+        self.assertEqual(material.version_record["guacd_image"], f"remote-ops/guacd:{TAG}")
+        self.assertEqual(verify_release(target).version_record["guacd_image"], f"remote-ops/guacd:{TAG}")
+
+
+
+    def test_material_rejects_candidate_patch_claim_different_from_frozen_source(self):
+        fixture = MaterialTests()
+        fixture.setUp(patched_guacd=True, patch_claim="c" * 64)
+        self.addCleanup(fixture.doCleanups)
+        target = fixture.root / "releases" / "v0.18.1-rc.1"
+        with self.assertRaisesRegex(ReleaseError, "GUACD_PATCH_SOURCE_MISMATCH"):
+            prepare_release(
+                fixture.native, output_root=target, source_commit=SOURCE,
+                version="v0.18.1-rc.1", source_root=fixture.source_root,
+                change_notes="Patched Guacamole Server.\n",
+            )
+        self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

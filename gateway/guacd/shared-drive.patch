@@ -1,0 +1,175 @@
+diff --git a/src/protocols/rdp/channels/rdpdr/rdpdr-fs-messages.c b/src/protocols/rdp/channels/rdpdr/rdpdr-fs-messages.c
+index e7caecd..a34a047 100644
+--- a/src/protocols/rdp/channels/rdpdr/rdpdr-fs-messages.c
++++ b/src/protocols/rdp/channels/rdpdr/rdpdr-fs-messages.c
+@@ -25,6 +25,7 @@
+ #include "channels/rdpdr/rdpdr.h"
+ #include "download.h"
+ #include "fs.h"
++#include "rdp.h"
+ #include "unicode.h"
+ 
+ #include <freerdp/channels/rdpdr.h>
+@@ -266,14 +267,21 @@ void guac_rdpdr_fs_process_close(guac_rdp_common_svc* svc,
+     if (file == NULL)
+         return;
+ 
++    guac_rdp_client* rdp_client = (guac_rdp_client*) svc->client->data;
++    /* An RDPDR operation does not carry the browser actor. Keep the file for
++     * an explicit download if this desktop is used for collaboration. */
+     /* If file was written to, and it's in the \Download folder, start stream */
+-    if (file->bytes_written > 0
++    pthread_mutex_lock(&rdp_client->remoteops_download_lock);
++    if (rdp_client->remoteops_shared_drive_users == 0
++            && file->bytes_written > 0
+             && strncmp(file->absolute_path, "\\Download\\", 10) == 0
+ 			&& !((guac_rdp_fs*) device->data)->disable_download) {
+         guac_client_for_owner(svc->client, guac_rdp_download_to_user, file->absolute_path);
+         guac_rdp_fs_delete((guac_rdp_fs*) device->data, iorequest->file_id);
+     }
+ 
++    pthread_mutex_unlock(&rdp_client->remoteops_download_lock);
++
+     /* Close file */
+     guac_rdp_fs_close((guac_rdp_fs*) device->data, iorequest->file_id);
+ 
+diff --git a/src/protocols/rdp/client.c b/src/protocols/rdp/client.c
+index 8b2e683..91100ce 100644
+--- a/src/protocols/rdp/client.c
++++ b/src/protocols/rdp/client.c
+@@ -105,6 +105,13 @@ static void* guac_rdp_sync_pending_user_audio(guac_user* user, void* data) {
+ 
+ }
+ 
++static void* guac_rdp_sync_pending_shared_drive(guac_user* user, void* data) {
++    guac_rdp_settings* settings = (guac_rdp_settings*) user->data;
++    if (!user->owner && !settings->read_only && settings->remoteops_shared_drive)
++        guac_rdp_fs_expose(user, data);
++    return NULL;
++}
++
+ /**
+  * A pending join handler implementation that will synchronize the connection
+  * state for all pending users prior to them being promoted to full user.
+@@ -134,6 +141,9 @@ static int guac_rdp_join_pending_handler(guac_client* client) {
+     if (rdp_client->display != NULL) {
+         guac_display_dup(rdp_client->display, broadcast_socket);
+         guac_socket_flush(broadcast_socket);
++        if (rdp_client->filesystem != NULL)
++            guac_client_foreach_pending_user(client,
++                    guac_rdp_sync_pending_shared_drive, rdp_client->filesystem);
+     }
+ 
+     guac_rwlock_release_lock(&(rdp_client->lock));
+@@ -203,6 +213,10 @@ int guac_client_init(guac_client* client, int argc, char** argv) {
+ 
+     /* Alloc client data */
+     guac_rdp_client* rdp_client = guac_mem_zalloc(sizeof(guac_rdp_client));
++    if (pthread_mutex_init(&rdp_client->remoteops_download_lock, NULL) != 0) {
++        guac_mem_free(rdp_client);
++        return 1;
++    }
+     client->data = rdp_client;
+ 
+     /* Create queue for input events (to avoid RDP I/O blocking processing of
+@@ -321,6 +335,7 @@ int guac_rdp_client_free_handler(guac_client* client) {
+ 
+     guac_rwlock_destroy(&(rdp_client->lock));
+     pthread_mutex_destroy(&(rdp_client->message_lock));
++    pthread_mutex_destroy(&rdp_client->remoteops_download_lock);
+ 
+     /* Free client data */
+     guac_mem_free(rdp_client);
+diff --git a/src/protocols/rdp/rdp.h b/src/protocols/rdp/rdp.h
+index dc7c264..91b3ea3 100644
+--- a/src/protocols/rdp/rdp.h
++++ b/src/protocols/rdp/rdp.h
+@@ -180,6 +180,12 @@ typedef struct guac_rdp_client {
+      */
+     guac_rdp_fs* filesystem;
+ 
++    /** Trusted collaboration joins requiring explicit browser downloads. */
++    unsigned int remoteops_shared_drive_users;
++
++    /** Serializes collaboration joins with native Download auto-delivery. */
++    pthread_mutex_t remoteops_download_lock;
++
+     /**
+      * The currently-active print job, or NULL if no print job is active.
+      */
+diff --git a/src/protocols/rdp/settings.c b/src/protocols/rdp/settings.c
+index 4c10c15..83fe4ad 100644
+--- a/src/protocols/rdp/settings.c
++++ b/src/protocols/rdp/settings.c
+@@ -151,6 +151,7 @@ const char* GUAC_RDP_CLIENT_ARGS[] = {
+ 
+     "force-lossless",
+     "normalize-clipboard",
++    "remoteops-shared-drive",
+     NULL
+ };
+ 
+@@ -723,6 +724,8 @@ enum RDP_ARGS_IDX {
+      */
+     IDX_NORMALIZE_CLIPBOARD,
+ 
++    IDX_REMOTEOPS_SHARED_DRIVE,
++
+     RDP_ARGS_COUNT
+ };
+ 
+@@ -918,6 +921,10 @@ guac_rdp_settings* guac_rdp_parse_args(guac_user* user,
+         guac_user_parse_args_boolean(user, GUAC_RDP_CLIENT_ARGS, argv,
+                 IDX_READ_ONLY, 0);
+ 
++    settings->remoteops_shared_drive =
++        guac_user_parse_args_boolean(user, GUAC_RDP_CLIENT_ARGS, argv,
++                IDX_REMOTEOPS_SHARED_DRIVE, 0);
++
+     /* Client name */
+     settings->client_name =
+         guac_user_parse_args_string(user, GUAC_RDP_CLIENT_ARGS, argv,
+diff --git a/src/protocols/rdp/settings.h b/src/protocols/rdp/settings.h
+index 253b762..ffbda10 100644
+--- a/src/protocols/rdp/settings.h
++++ b/src/protocols/rdp/settings.h
+@@ -191,6 +191,9 @@ typedef struct guac_rdp_settings {
+      */
+     int read_only;
+ 
++    /** Enable explicit Shared Drive access for an authorized collaboration join. */
++    int remoteops_shared_drive;
++
+     /**
+      * The color depth of the display to request, in bits.
+      */
+diff --git a/src/protocols/rdp/user.c b/src/protocols/rdp/user.c
+index 5e115eb..b5ad101 100644
+--- a/src/protocols/rdp/user.c
++++ b/src/protocols/rdp/user.c
+@@ -81,6 +81,13 @@ int guac_rdp_user_join_handler(guac_user* user, int argc, char** argv) {
+ 
+     }
+ 
++    /* The read-only anchor enables explicit downloads without receiving a drive object. */
++    if (!user->owner && settings->remoteops_shared_drive) {
++        pthread_mutex_lock(&rdp_client->remoteops_download_lock);
++        rdp_client->remoteops_shared_drive_users++;
++        pthread_mutex_unlock(&rdp_client->remoteops_download_lock);
++    }
++
+     /* Only handle events if not read-only */
+     if (!settings->read_only) {
+ 
+@@ -155,6 +162,11 @@ int guac_rdp_user_leave_handler(guac_user* user) {
+     /* Free settings if not owner (owner settings will be freed with client) */
+     if (!user->owner) {
+         guac_rdp_settings* settings = (guac_rdp_settings*) user->data;
++        if (settings->remoteops_shared_drive) {
++            pthread_mutex_lock(&rdp_client->remoteops_download_lock);
++            rdp_client->remoteops_shared_drive_users--;
++            pthread_mutex_unlock(&rdp_client->remoteops_download_lock);
++        }
+         guac_rdp_settings_free(settings);
+     }
+ 

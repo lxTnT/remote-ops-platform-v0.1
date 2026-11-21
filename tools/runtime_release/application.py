@@ -38,6 +38,9 @@ from .config import (
     reconcile_config,
     render_role_expectations,
     browser_mode_template_transition,
+    COLLABORATION_FILES_KEY,
+    GUACD_IMAGE_KEY,
+    STOCK_GUACD_IMAGE,
     validate_browser_target,
     project_generated_material_role_expectations,
     validate_pve_host_projection,
@@ -1468,7 +1471,7 @@ class RuntimeApplication:
                 )
                 projection_roles = _legacy_target_role_expectations(
                     actual_roles=draft.role_values, base_values=draft.values,
-                    target_values={**draft.values, **generated},
+                    target_values=self._apply_material_config_fields(draft.values, generated),
                     legacy_layout=legacy_layout, verified_material=material,
                 )
                 projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
@@ -1481,17 +1484,21 @@ class RuntimeApplication:
                     if isinstance(value,str) and value and not os.path.isabs(value):
                         reference_fields[binding.source_key]=os.path.normpath(
                             os.path.join(str(legacy_layout.runtime_root),value))
+            target_values = self._apply_material_config_fields(
+                {**draft.values, **reference_fields}, generated
+            )
             planned_roles = project_generated_material_role_expectations(
                 projection_roles, base_values=projection_base_values,
-                target_values={**draft.values, **reference_fields, **generated},
+                target_values=target_values,
                 base_source=projection_source, target_source=target_source,
                 guac_db_image=material.version_record.get("guac_db_image"),
             )
             draft = replace(
                 draft,
-                values={**draft.values, **reference_fields, **generated},
+                values=target_values,
                 field_sources={
-                    **draft.field_sources,
+                    **{key: origin for key, origin in draft.field_sources.items()
+                       if key in target_values},
                     **{key: "version" for key in generated},
                 },
                 role_values=planned_roles,
@@ -1717,6 +1724,10 @@ class RuntimeApplication:
                         'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
             if parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) == 'true':
                 services = (*services, 'proxmox-refresh-worker')
+        if current and self._complete_material_required:
+            self._require_guacd_replacement(
+                self.store.read_revision(current.revision), revision, services
+            )
         self._require_registration_staged_for_guacamole(services)
         plan = self.engine.plan_deployment(
             target_revision=revision.revision,
@@ -2326,7 +2337,7 @@ class RuntimeApplication:
             _fail('SUPERSESSION_OLD_CONFIG_INVALID')
         generated = self._material_config_fields(material.version_record, root)
         source = SourceIdentity(str(root), target['source_commit'], sha256(canonical_bytes(material.version_record)))
-        values = {**previous.values, **generated}
+        values = self._apply_material_config_fields(previous.values, generated)
         roles = project_generated_material_role_expectations(
             previous.role_values, base_values=previous.values, target_values=values,
             base_source=previous.source, target_source=source,
@@ -2871,9 +2882,7 @@ class RuntimeApplication:
             _fail("VERSION_ROOT_IDENTITY_MISMATCH")
         if self._complete_material_required:
             generated = self._material_config_fields(material.version_record, root)
-            if any(
-                revision.values.get(key) != value for key, value in generated.items()
-            ):
+            if self._apply_material_config_fields(revision.values, generated) != revision.values:
                 _fail("CONFIG_GENERATED_MATERIAL_MISMATCH")
         return material
 
@@ -2881,7 +2890,7 @@ class RuntimeApplication:
         self, version: Mapping[str, Any], root: Path
     ) -> Mapping[str, str]:
         tag = version["image_tag"]
-        return {
+        fields = {
             "API_IMAGE": f"remote-ops/api:{tag}",
             "GATEWAY_IMAGE": f"remote-ops/gateway:{tag}",
             "FRONTEND_IMAGE": f"remote-ops/frontend:{tag}",
@@ -2891,6 +2900,22 @@ class RuntimeApplication:
             "GUACAMOLE_ENTRYPOINT_HOST_PATH": str(root / 'scripts/guacamole-entrypoint.sh'),
             "OFFLINE_IMAGE_DIR": "offline-images",
             'FE012_21_PACKAGE_PROVENANCE_FILE': str(root / 'offline-images/PACKAGE-PROVENANCE.txt'),
+        }
+        if (guacd_image := version.get("guacd_image")) is not None:
+            if guacd_image != f"remote-ops/guacd:{tag}":
+                _fail("CONFIG_GENERATED_MATERIAL_MISMATCH")
+            fields[GUACD_IMAGE_KEY] = guacd_image
+            fields[COLLABORATION_FILES_KEY] = "true"
+        return fields
+
+    @staticmethod
+    def _apply_material_config_fields(values, generated):
+        # Compatibility rollback to stock removes fields the historical
+        # Compose and controller have no consumer for.
+        return {
+            **{key: value for key, value in values.items()
+               if key not in (GUACD_IMAGE_KEY, COLLABORATION_FILES_KEY)},
+            **generated,
         }
 
     def _actual_config_values(
@@ -3822,6 +3847,15 @@ class RuntimeApplication:
         if target_in_use:
             _fail("DEPLOY_GUAC_DB_VOLUME_IN_USE")
 
+    @staticmethod
+    def _require_guacd_replacement(source, target, services):
+        current_image = source.values.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE)
+        target_image = target.values.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE)
+        if current_image != target_image and not {
+            "api", "revoke-worker", "gateway", "gateway-worker", "guacamole", "guacd"
+        } <= set(services):
+            _fail("DEPLOY_COLLABORATION_FILES_SERVICES_REQUIRED")
+
     def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
         try:
             revision = self.store.read_revision(plan.target_revision)
@@ -3846,6 +3880,7 @@ class RuntimeApplication:
                 if (profile in {"ordinary", "retained-rollback"} and current is not None
                         and self._complete_material_required):
                     source_revision = self.store.read_revision(current.revision)
+                    self._require_guacd_replacement(source_revision, revision, plan.services)
                     self._require_guac_db_volume(
                         source_revision, revision, material,
                         upgrade_services=plan.services,

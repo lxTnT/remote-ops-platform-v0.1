@@ -200,6 +200,11 @@ public final class ProductionTunnelEventListenerTest {
         final java.util.concurrent.atomic.AtomicBoolean transferAlwaysFail =
                 new java.util.concurrent.atomic.AtomicBoolean();
         final List<String> transferBodies = new ArrayList<String>();
+        final List<String> collaborationBodies = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicLong collaborationStarted =
+                new java.util.concurrent.atomic.AtomicLong();
+        final java.util.concurrent.atomic.AtomicBoolean holdStart =
+                new java.util.concurrent.atomic.AtomicBoolean();
         KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
         keyPairGenerator.initialize(2048, new SecureRandom());
         KeyPair keyPair = keyPairGenerator.generateKeyPair();
@@ -256,13 +261,33 @@ public final class ProductionTunnelEventListenerTest {
             exchange.close();
         });
         server.createContext("/v1/extension/transfer-events", exchange -> {
-            int attempt = transferAttempts.incrementAndGet();
             ByteArrayOutputStream requestBody = new ByteArrayOutputStream();
             byte[] buffer = new byte[1024];
             int read;
             while ((read = exchange.getRequestBody().read(buffer)) != -1)
                 requestBody.write(buffer, 0, read);
-            transferBodies.add(new String(requestBody.toByteArray(), StandardCharsets.UTF_8));
+            String request = new String(requestBody.toByteArray(), StandardCharsets.UTF_8);
+            if (request.contains("collaboration_runtime_id")) {
+                collaborationBodies.add(request);
+                long now = System.nanoTime();
+                long first = collaborationStarted.getAndUpdate(value -> value == 0 ? now : value);
+                if (first == 0) {
+                    exchange.sendResponseHeaders(503, -1);
+                }
+                else {
+                    boolean delivered = request.contains("\"FAILED\"")
+                            || (!holdStart.get() && now - first >= TimeUnit.SECONDS.toNanos(1));
+                    byte[] response = ("{\"event_id\":\"00000000-0000-0000-0000-000000000003\","
+                            + "\"status\":\"" + (delivered ? "DELIVERED" : "READY") + "\"}")
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, response.length);
+                    exchange.getResponseBody().write(response);
+                }
+                exchange.close();
+                return;
+            }
+            int attempt = transferAttempts.incrementAndGet();
+            transferBodies.add(request);
             int status = transferAlwaysFail.get() || attempt < 3 ? 503 : 200;
             byte[] response = (status >= 300
                     ? "{}"
@@ -332,6 +357,35 @@ public final class ProductionTunnelEventListenerTest {
             Assert.assertEquals(transferBodies.get(4), transferBodies.get(5));
             Assert.assertTrue(transferBodies.get(3).contains(exhaustedTransferId));
             Assert.assertFalse(transferBodies.get(3).contains(transferId));
+
+            CookieClaims cookies = CookieClaims.fromCredentials(
+                    credentials(), RuntimeSettings.DEFAULT_TICKET_COOKIE,
+                    RuntimeSettings.DEFAULT_SESSION_COOKIE);
+            UUID runtime = UUID.randomUUID();
+            UUID transport = UUID.randomUUID();
+            LeaseTransferEventBridge.EventContext scoped = new LeaseTransferEventBridge.EventContext(
+                    "synthetic-lease", "synthetic-actor", UUID.randomUUID().toString(),
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, "txt",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            client.sendCollaborationTransferEvent(cookies, runtime, transport, scoped,
+                    LeaseTransferEventBridge.EventKind.START, 0L, "TRANSFER_STARTED");
+            Assert.assertTrue(collaborationBodies.size() > 3);
+            String firstStart = collaborationBodies.get(0);
+            Assert.assertTrue(collaborationBodies.stream().allMatch(firstStart::equals));
+            Assert.assertTrue(firstStart.contains(runtime.toString()));
+            Assert.assertTrue(firstStart.contains(transport.toString()));
+            Assert.assertFalse(firstStart.contains(scoped.getOperatorId()));
+
+            holdStart.set(true);
+            collaborationBodies.clear();
+            Assert.assertThrows(java.io.IOException.class, () ->
+                    client.sendCollaborationTransferEvent(cookies, runtime, transport, scoped,
+                            LeaseTransferEventBridge.EventKind.START, 0L, "TRANSFER_STARTED"));
+            Assert.assertTrue(collaborationBodies.size() > 3);
+            String failed = collaborationBodies.get(collaborationBodies.size() - 1);
+            Assert.assertEquals(firstStart.replace("\"STARTED\"", "\"FAILED\"")
+                    .replace("TRANSFER_STARTED", "TRANSFER_START_AUDIT_FAILED"), failed);
+
             terminalStatus.set(503);
             try {
                 client.sendTerminalDisconnect(

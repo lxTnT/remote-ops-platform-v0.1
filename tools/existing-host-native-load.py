@@ -12,6 +12,10 @@ import tarfile
 import tempfile
 
 
+STOCK_GUACD = "guacamole/guacd:1.6.0"
+GUACD_UPSTREAM = "1f664e08feae6e7d15d8146b78acab2e6fb470ae"
+
+
 class Blocked(Exception):
     pass
 
@@ -82,7 +86,8 @@ def validate_archive(path, row):
         # then checks config bytes against their own descriptor and legacy path.
     result = subprocess.run(
         [sys.executable, '-', str(path), row['image'], row['image_id'],
-         row.get('build_mode', ''), row['source_commit']],
+         row.get('build_mode', ''), row['source_commit'], row.get('patch_sha256', ''),
+         row.get('baseline_image_id', '')],
         input=archive_code, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     require(result.returncode == 0, 'ARCHIVE_PROVENANCE_INVALID')
 
@@ -98,7 +103,7 @@ def run(test_root, image_root, sidecar, tag):
     require(os.geteuid() == 0, 'NATIVE_LOAD_ARGUMENTS')
     patterns = (r'/opt/remote-ops-builder/[A-Za-z0-9_-]+/native-load-upgrade-[A-Za-z0-9_-]+',
                 r'/opt/remote-ops-builder/[A-Za-z0-9_-]+/outputs/offline-images',
-                r'/var/lib/remote-ops-release-inputs/[A-Za-z0-9_-]+/official-native-load\.json', r'fe012-v0\.9\.0-r[0-9]+')
+                r'/var/lib/remote-ops-release-inputs/[A-Za-z0-9_-]+/official-native-load\.json', r'(?:fe012-v0\.9\.0-r[0-9]+|(?:fe[0-9]+-)?v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)')
     require(all(re.fullmatch(pattern, value) for pattern, value in zip(patterns, (test_root, image_root, sidecar, tag))), 'NATIVE_LOAD_PATH_INVALID')
     test_root, image_root, sidecar = map(Path, (test_root, image_root, sidecar))
     protected(test_root.parent, directory=True)
@@ -114,12 +119,28 @@ def run(test_root, image_root, sidecar, tag):
     source = (snapshot / 'SOURCE-COMMIT.txt').read_text().strip()
     require(re.fullmatch(r'[a-f0-9]{40}', source), 'NATIVE_LOAD_SOURCE_INVALID')
     rows = json.loads((snapshot / 'MANIFEST.json').read_text())
-    require(isinstance(rows, list) and len(rows) == 8, 'NATIVE_LOAD_MANIFEST_INVALID')
+    require(isinstance(rows, list) and len(rows) == 8
+            and all(isinstance(row, dict) for row in rows), 'NATIVE_LOAD_MANIFEST_INVALID')
     expected = {'remote-ops/' + name + ':' + tag for name in ('api', 'gateway', 'frontend')}
-    # Keep identical to Get-OfficialNativeLoadImageSet in the package builder.
     expected.update({'mysql:8.4', 'mysql:8.0', 'guacamole/guacamole:1.6.0',
-                     'guacamole/guacd:1.6.0', 'nginx:1.27-alpine'})
-    require({row['image'] for row in rows} == expected, 'NATIVE_LOAD_MANIFEST_INVALID')
+                     STOCK_GUACD, 'nginx:1.27-alpine'})
+    patched_name = 'remote-ops/guacd:' + tag
+    actual = {row['image'] for row in rows}
+    if actual == (expected - {STOCK_GUACD}) | {patched_name}:
+        patched_guacd = next(row for row in rows if row['image'] == patched_name)
+        require(patched_guacd.get('build_mode') == 'guacd-patched'
+                and patched_guacd.get('repo_digest') == ''
+                and patched_guacd.get('baseline_reference') == STOCK_GUACD
+                and patched_guacd.get('baseline_original_revision') == GUACD_UPSTREAM
+                and re.fullmatch(r'sha256:[a-f0-9]{64}', patched_guacd.get('baseline_image_id', ''))
+                and patched_guacd['image_id'] != patched_guacd['baseline_image_id']
+                and re.fullmatch(r'[a-f0-9]{64}', patched_guacd.get('patch_sha256', '')),
+                'NATIVE_LOAD_MANIFEST_INVALID')
+    else:
+        require(actual == expected, 'NATIVE_LOAD_MANIFEST_INVALID')
+        patched_guacd = None
+    require(all('patch_sha256' not in row or row is patched_guacd for row in rows),
+            'NATIVE_LOAD_MANIFEST_INVALID')
     names = [row['archive'] for row in rows]
     require(len(set(names)) == 8 and all(re.fullmatch(r'[A-Za-z0-9_.-]+\.tar', name) for name in names)
             and set(names) == {path.name for path in image_root.glob('*.tar')}, 'ARCHIVE_COUNT_MISMATCH')
@@ -143,6 +164,15 @@ def run(test_root, image_root, sidecar, tag):
     for row in rows:
         require(docker('image', 'inspect', '--format', '{{.Id}}', row['image']) == row['image_id'], 'NATIVE_LOAD_IMAGE_ID_MISMATCH')
         images.append(dict(image=row['image'], image_id=row['image_id'], native_load='PASS'))
+    if patched_guacd is not None:
+        inspect = json.loads(docker('image', 'inspect', '--format', '{{json .}}', patched_name))
+        labels = inspect['Config']['Labels']
+        require(inspect['Os'] == 'linux' and inspect['Architecture'] == 'amd64'
+                and patched_name in inspect['RepoTags']
+                and labels.get('org.opencontainers.image.revision') == GUACD_UPSTREAM
+                and labels.get('org.remoteops.guacd.shared-drive.patch-sha256') == patched_guacd['patch_sha256']
+                and labels.get('org.remoteops.guacd.base-image-id') == patched_guacd['baseline_image_id'],
+                'NATIVE_LOAD_GUACD_PROVENANCE_MISMATCH')
     docker('info')
     evidence = dict(schema='fe012-official-native-load-v1', result='PASS', evidence_origin='COMPANY_OFFICIAL_NATIVE_LOAD',
                     load_method='docker-load', source_commit=source, image_tag=tag,

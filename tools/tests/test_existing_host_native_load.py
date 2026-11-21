@@ -27,7 +27,7 @@ INDEX = 'application/vnd.oci.image.index.v1+json'
 MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
 
 
-def make_archive(path, image, defect=None):
+def make_archive(path, image, defect=None, *, guacd_patch=None, stock_id=None):
     files = {}
 
     def blob(data, media):
@@ -36,9 +36,15 @@ def make_archive(path, image, defect=None):
         files['blobs/sha256/' + digest] = raw
         return dict(digest='sha256:' + digest, size=len(raw), mediaType=media)
 
-    config = blob(dict(os='linux', architecture='amd64', config={'Labels': {
-        'org.opencontainers.image.revision': COMMIT, 'com.remoteops.build.mode': ''}}),
-        'application/vnd.oci.image.config.v1+json')
+    labels = {'org.opencontainers.image.revision': COMMIT, 'com.remoteops.build.mode': ''}
+    if guacd_patch is not None:
+        labels = {
+            'org.opencontainers.image.revision': MODULE.GUACD_UPSTREAM,
+            'org.remoteops.guacd.shared-drive.patch-sha256': guacd_patch,
+            'org.remoteops.guacd.base-image-id': stock_id,
+        }
+    config = blob(dict(os='linux', architecture='amd64', config={'Labels': labels}),
+                  'application/vnd.oci.image.config.v1+json')
     layer = blob(b'layer bytes', 'application/vnd.oci.image.layer.v1.tar')
     oci_config = config
     if defect == 'config_descriptor':
@@ -111,7 +117,8 @@ class NativeLoadTests(unittest.TestCase):
                 (self.images / '0.tar').write_bytes(b'replaced after snapshot')
             return '29.1.3'
         if args[:2] == ('image', 'ls'):
-            return 'sha256:' + 'f' * 64 if self.conflict else self.rows[0]['image_id']
+            return ('sha256:' + 'f' * 64 if self.conflict else
+                    next(row['image_id'] for row in self.rows if row['image'] == args[-1]))
         if args[0] == 'load':
             if self.fail_load:
                 raise subprocess.CalledProcessError(1, 'mock docker')
@@ -120,7 +127,19 @@ class NativeLoadTests(unittest.TestCase):
             self.assertEqual(MODULE.digest(path), next(row['sha256'] for row in self.rows if row['archive'] == path.name))
             return 'Loaded'
         if args[:2] == ('image', 'inspect'):
-            return next(row['image_id'] for row in self.rows if row['image'] == args[-1])
+            row = next(row for row in self.rows if row['image'] == args[-1])
+            if args[3] == '{{json .}}':
+                return json.dumps({
+                    'Os': 'linux',
+                    'Architecture': 'amd64',
+                    'RepoTags': [row['image']],
+                    'Config': {'Labels': {
+                        'org.opencontainers.image.revision': MODULE.GUACD_UPSTREAM,
+                        'org.remoteops.guacd.shared-drive.patch-sha256': row['patch_sha256'],
+                        'org.remoteops.guacd.base-image-id': row['baseline_image_id'],
+                    }},
+                })
+            return row['image_id']
         if args == ('info',):
             if self.fail_health:
                 raise subprocess.CalledProcessError(1, 'mock docker')
@@ -151,6 +170,44 @@ class NativeLoadTests(unittest.TestCase):
             finally:
                 os.umask(previous)
             return stream.getvalue()
+
+    def setup_patched_guacd(self, *, archive_patch=None):
+        tag = 'v0.18.1-rc.1'
+        patch = 'a' * 64
+        self.args = (*self.args[:3], tag)
+        for idx, row in enumerate(self.rows):
+            if row['image'].startswith('remote-ops/'):
+                image = row['image'].split(':', 1)[0] + ':' + tag
+                self.rows[idx] = make_archive(self.images / row['archive'], image)
+            elif row['image'] == MODULE.STOCK_GUACD:
+                image = 'remote-ops/guacd:' + tag
+                candidate = make_archive(
+                    self.images / row['archive'], image, guacd_patch=archive_patch or patch,
+                    stock_id=row['image_id'],
+                )
+                candidate.update(
+                    build_mode='guacd-patched', repo_digest='', patch_sha256=patch,
+                    baseline_reference=row['image'],
+                    baseline_original_revision=MODULE.GUACD_UPSTREAM,
+                    baseline_image_id=row['image_id'],
+                )
+                self.rows[idx] = candidate
+        self.save_manifest()
+
+    def test_patched_guacd_exact_archive_and_loaded_provenance(self):
+        self.setup_patched_guacd()
+        self.assertIn('RESULT=PASS', self.invoke())
+        evidence = json.loads(self.sidecar.read_text())
+        self.assertIn('remote-ops/guacd:v0.18.1-rc.1', {
+            row['image'] for row in evidence['images']
+        })
+        self.assertEqual(sum(call[0] == 'load' for call in self.calls), 8)
+
+    def test_patched_guacd_label_mismatch_rejected_before_daemon(self):
+        self.setup_patched_guacd(archive_patch='b' * 64)
+        with self.assertRaisesRegex(MODULE.Blocked, 'ARCHIVE_PROVENANCE_INVALID'):
+            self.invoke()
+        self.assertFalse(self.calls)
 
     def test_oci_single_manifest_root_id_differs_from_config_and_loads_despite_cache(self):
         with tarfile.open(self.images / '0.tar') as archive:

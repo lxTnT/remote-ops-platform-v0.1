@@ -13,6 +13,9 @@ entry_count=0
 api_tag=""
 gateway_tag=""
 frontend_tag=""
+patched_guacd_tag=""
+stock_guacd="guacamole/guacd:1.6.0"
+guacd_upstream="1f664e08feae6e7d15d8146b78acab2e6fb470ae"
 
 fail() { echo "image provenance rejected: $*" >&2; exit 1; }
 t2_root="$(cd "$(dirname "$manifest")/.." && pwd)"
@@ -44,7 +47,8 @@ validate_loaded_archive() {
   fi
   local expected_source="$source_commit"
   if [[ "$image" == remote-ops/frontend:* ]]; then expected_source="$artifact_commit"; fi
-  "$python_bin" - "$archive_path" "$image" "$image_id" "$build_mode" "$expected_source" <<'PY'
+  "$python_bin" - "$archive_path" "$image" "$image_id" "$build_mode" "$expected_source" \
+    "${entry[patch_sha256]:-}" "${entry[baseline_image_id]}" <<'PY'
 import hashlib
 import json
 import re
@@ -52,7 +56,9 @@ import sys
 import tarfile
 
 
-archive_path, expected_image, expected_image_id, expected_build_mode, expected_commit = sys.argv[1:]
+archive_path, expected_image, expected_image_id, expected_build_mode, expected_commit = sys.argv[1:6]
+patch_sha256, stock_image_id = sys.argv[6:]
+guacd_upstream = "1f664e08feae6e7d15d8146b78acab2e6fb470ae"
 blob_pattern = re.compile(r"^blobs/sha256/([0-9a-f]{64})$")
 
 
@@ -155,8 +161,16 @@ with tarfile.open(archive_path, "r:") as archive:
         reject("config blob is invalid JSON")
     if config.get("architecture") != "amd64" or config.get("os") != "linux":
         reject("config does not describe linux/amd64")
-    if expected_image.startswith("remote-ops/"):
-        labels = ((config.get("config") or {}).get("Labels") or {})
+    labels = ((config.get("config") or {}).get("Labels") or {})
+    if expected_image.startswith("remote-ops/guacd:"):
+        if (
+            expected_build_mode != "guacd-patched"
+            or labels.get("org.opencontainers.image.revision") != guacd_upstream
+            or labels.get("org.remoteops.guacd.shared-drive.patch-sha256") != patch_sha256
+            or labels.get("org.remoteops.guacd.base-image-id") != stock_image_id
+        ):
+            reject("config patched guacd provenance does not match Manifest")
+    elif expected_image.startswith("remote-ops/"):
         if labels.get("org.opencontainers.image.revision") != expected_commit:
             reject("config revision does not match Manifest source commit")
         if labels.get("com.remoteops.build.mode") != expected_build_mode:
@@ -288,7 +302,7 @@ PY
 }
 
 validate_loaded_image() {
-  local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_tags actual_tag actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference source_alias source_alias_count image_repository
+  local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_tags actual_tag actual_revision actual_patch actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference source_alias source_alias_count image_repository
   archive_path="$(dirname "$manifest")/${entry[archive]}"
   [[ -r "$archive_path" ]] || fail "loaded image archive is missing: $image"
   if ! actual_archive_sha="$(sha256sum "$archive_path" | awk '{print $1}')"; then
@@ -302,6 +316,15 @@ validate_loaded_image() {
   actual_os="$(docker image inspect -f '{{.Os}}' "$image")" || fail "loaded image OS unavailable: $image"
   [[ "$actual_id" == "${entry[image_id]}" ]] || fail "loaded image ID differs from Manifest: $image"
   [[ "$actual_arch" == amd64 && "$actual_os" == linux ]] || fail "loaded image is not linux/amd64: $image"
+  if [[ "$image" == remote-ops/guacd:* ]]; then
+    actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+    actual_patch="$(docker image inspect -f '{{index .Config.Labels "org.remoteops.guacd.shared-drive.patch-sha256"}}' "$image")"
+    actual_baseline_id="$(docker image inspect -f '{{index .Config.Labels "org.remoteops.guacd.base-image-id"}}' "$image")"
+    [[ "$actual_revision" == "$guacd_upstream" && "$actual_patch" == "${entry[patch_sha256]}"
+       && "$actual_baseline_id" == "${entry[baseline_image_id]}" ]] || fail "loaded patched guacd provenance differs: $image"
+    actual_tags="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$image")"
+    grep -Fqx -- "$image" <<< "$actual_tags" || fail "loaded guacd final RepoTag is missing: $image"
+  fi
   if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* || "$image" == remote-ops/frontend:* ]]; then
     image_repository="${image%%:*}"
     actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
@@ -351,7 +374,22 @@ finish_entry() {
   is_sha_id "${entry[image_id]}" || fail "image ID is invalid: $image"
   is_sha "${entry[sha256]}" || fail "archive hash is invalid: $image"
   [[ "${entry[archive]}" =~ ^[A-Za-z0-9_.-]+\.tar$ ]] || fail "archive name is unsafe: $image"
+  if [[ "$image" != remote-ops/guacd:* && -v 'entry[patch_sha256]' ]]; then
+    fail "patch provenance belongs to versioned guacd only: $image"
+  fi
   case "$image" in
+    remote-ops/guacd:*)
+      [[ -z "$patched_guacd_tag" && "$has_t2" == 0 && ! -r "$t2_root/ARTIFACT-MANIFEST-V2.json" ]] \
+        || fail "unexpected or reused patched guacd: $image"
+      patched_guacd_tag="${image##*:}"
+      [[ "${entry[build_mode]}" == guacd-patched && -z "${entry[repo_digest]}"
+         && "${entry[baseline_reference]}" == "$stock_guacd"
+         && "${entry[baseline_original_revision]}" == "$guacd_upstream"
+         && "${entry[image_id]}" != "${entry[baseline_image_id]}" ]] \
+        || fail "patched guacd build mode or baseline differs: $image"
+      is_sha "${entry[patch_sha256]:-}" || fail "patched guacd digest is invalid: $image"
+      is_sha_id "${entry[baseline_image_id]}" || fail "patched guacd stock image ID is invalid: $image"
+      ;;
     remote-ops/api:*) api_tag="${image##*:}" ;;
     remote-ops/gateway:*) gateway_tag="${image##*:}" ;;
     remote-ops/frontend:*) frontend_tag="${image##*:}" ;;
@@ -401,7 +439,7 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     key="${BASH_REMATCH[1]}"
     value="${BASH_REMATCH[2]}"
     case "$key" in
-      image|image_id|platform|source_commit|repo_digest|build_mode|baseline_image_id|baseline_original_revision|baseline_reference|archive|sha256) ;;
+      image|image_id|platform|source_commit|repo_digest|build_mode|baseline_image_id|baseline_original_revision|baseline_reference|archive|sha256|patch_sha256) ;;
       *) fail "unknown Manifest field: $key" ;;
     esac
     [[ ! -v "entry[$key]" ]] || fail "duplicate Manifest field: $key"
@@ -412,7 +450,26 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
 done < "$manifest"
 
 finish_entry
+for required_image in mysql:8.4 mysql:8.0 guacamole/guacamole:1.6.0; do
+  [[ -v "seen_images[$required_image]" ]] || fail "Manifest lacks image: $required_image"
+done
+if [[ -n "$patched_guacd_tag" ]]; then
+  [[ "$patched_guacd_tag" == "$api_tag" && -n "$frontend_tag" && ! -v "seen_images[$stock_guacd]" ]] \
+    || fail "patched guacd tag or replacement differs"
+else
+  [[ -v "seen_images[$stock_guacd]" ]] || fail "Manifest lacks stock guacd"
+fi
+if [[ -r "$t2_root/VERSION.json" ]]; then
+  declared_guacd="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("guacd_image", ""))' "$t2_root/VERSION.json")" \
+    || fail "guacd declaration is invalid"
+  if [[ -n "$patched_guacd_tag" ]]; then
+    [[ "$declared_guacd" == "remote-ops/guacd:$patched_guacd_tag" ]] || fail "guacd declaration differs"
+  else
+    [[ -z "$declared_guacd" ]] || fail "unexpected guacd declaration"
+  fi
+fi
 if [[ -n "$frontend_tag" ]]; then
+  [[ -v 'seen_images[nginx:1.27-alpine]' ]] || fail "Manifest lacks nginx"
   [[ "$entry_count" == 8 ]] || fail "Manifest must contain exactly eight entries for FE-004"
   [[ -n "$api_tag" && "$api_tag" == "$gateway_tag" && "$gateway_tag" == "$frontend_tag" ]] || fail "API, Gateway and Frontend image tags differ or are missing"
 else

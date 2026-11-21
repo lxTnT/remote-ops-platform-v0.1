@@ -16,6 +16,7 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.api.workspaces import require_guacamole_event
+from app.collaboration import service as collaboration_service
 from app.core.config import get_settings
 from app.db.models import (
     FileTransferRecord,
@@ -27,6 +28,7 @@ from app.db.models import (
     TransferStatus,
     User,
     UserRole,
+    WorkspaceCollaboration,
     WorkspaceLease,
     WorkspaceLeaseStatus,
 )
@@ -80,6 +82,17 @@ class FileTransferRecordResponse(ApiModel):
     finished_at: datetime | None
 
 
+class CollaborationTransferContext(ApiModel):
+    """Transport identity authenticated and bound to the writer by Gateway."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    actor: Literal["owner", "guest"]
+    epoch: int = Field(gt=0, strict=True)
+    transport_id: UUID
+
+
 class FileTransferEventRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -97,6 +110,7 @@ class FileTransferEventRequest(ApiModel):
     )
     reason_code: str = Field(min_length=1, max_length=64)
     file_name_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    collaboration: CollaborationTransferContext | None = None
 
 
 def _no_store(response: Response) -> None:
@@ -224,16 +238,17 @@ def _locked_start_lease(session: Session, payload: FileTransferEventRequest) -> 
     )
     if intent is None or intent.status != GuacamoleLaunchIntentStatus.CONNECTED:
         raise _unauthorized_remote_event()
-    active = session.scalar(
-        select(RemoteSession.id)
-        .where(
-            RemoteSession.lease_id == lease.id,
-            RemoteSession.guacamole_session_id == payload.guacamole_session_id,
-            RemoteSession.disconnected_at.is_(None),
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    active_query = select(RemoteSession.id).where(
+        RemoteSession.lease_id == lease.id,
+        RemoteSession.guacamole_session_id == payload.guacamole_session_id,
+        RemoteSession.disconnected_at.is_(None),
     )
+    if intent.collaboration_tracking:
+        active_query = active_query.where(
+            RemoteSession.launch_reference == intent.launch_reference,
+            RemoteSession.connection_id == intent.connection_id,
+        )
+    active = session.scalar(active_query.with_for_update())
     if active is None:
         raise _unauthorized_remote_event()
     return lease
@@ -257,6 +272,101 @@ def _lease_for_event(session: Session, payload: FileTransferEventRequest) -> Wor
     if payload.status == "STARTED":
         return _locked_start_lease(session, payload)
     return lease
+
+
+def _collaboration_operator(
+    session: Session,
+    payload: FileTransferEventRequest,
+    context: CollaborationTransferContext,
+    *,
+    start_lease: WorkspaceLease | None = None,
+) -> UUID:
+    query = select(WorkspaceCollaboration).where(
+        WorkspaceCollaboration.id == context.id,
+        WorkspaceCollaboration.lease_id == payload.lease_id,
+        WorkspaceCollaboration.launch_reference == payload.launch_reference,
+        WorkspaceCollaboration.original_tunnel_id == payload.guacamole_session_id,
+    )
+    if start_lease is not None:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    collaboration = session.scalar(query)
+    if collaboration is None:
+        raise _unauthorized_remote_event()
+    if start_lease is not None:
+        # Gateway checks the authoritative writer, epoch and physical transport.
+        # App snapshots can lag that observation. Recheck the business identity
+        # and the original session while holding the lease admission fence.
+        owner_ms, guest_ms = collaboration_service.authorization(
+            session, collaboration, start_lease
+        )
+        if not owner_ms or (context.actor == "guest" and not guest_ms):
+            raise _unauthorized_remote_event()
+    return collaboration.owner_user_id if context.actor == "owner" else collaboration.guest_user_id
+
+
+def _tracked_original_operator(session: Session, payload: FileTransferEventRequest) -> UUID | None:
+    """Resolve the historical original identity after live admission ends."""
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent).where(
+            GuacamoleLaunchIntent.lease_id == payload.lease_id,
+            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
+            GuacamoleLaunchIntent.collaboration_tracking.is_(True),
+        )
+    )
+    if intent is None:
+        return None
+    actor = session.scalar(
+        select(WorkspaceLease.user_id)
+        .join(RemoteSession, RemoteSession.lease_id == WorkspaceLease.id)
+        .where(
+            WorkspaceLease.id == payload.lease_id,
+            RemoteSession.guacamole_session_id == payload.guacamole_session_id,
+            RemoteSession.launch_reference == payload.launch_reference,
+            RemoteSession.connection_id == intent.connection_id,
+        )
+    )
+    if actor is None:
+        raise _unauthorized_remote_event()
+    return actor
+
+
+def _historical_operator(session: Session, payload: FileTransferEventRequest) -> UUID | None:
+    if payload.collaboration is not None:
+        return _collaboration_operator(session, payload, payload.collaboration)
+    return _tracked_original_operator(session, payload)
+
+
+def _tracked_transfer_record(
+    session: Session,
+    payload: FileTransferEventRequest,
+    operator_id: UUID,
+) -> FileTransferRecord:
+    record = session.scalar(
+        select(FileTransferRecord).where(FileTransferRecord.transfer_id == payload.transfer_id)
+    )
+    if record is None:
+        raise ValueError("TRANSFER_NOT_FOUND")
+    if (
+        record.lease_id != payload.lease_id
+        or record.operator_id != operator_id
+        or record.direction != payload.direction
+        or record.extension != payload.extension.lower()
+        or record.file_name_digest != payload.file_name_digest
+    ):
+        raise ValueError("TRANSFER_EVENT_MISMATCH")
+    return record
+
+
+def _has_recorded_start(session: Session, payload: FileTransferEventRequest) -> bool:
+    """Check an exact tracked transfer after admission rollback."""
+    try:
+        operator_id = _historical_operator(session, payload)
+        if operator_id is None:
+            return False
+        _tracked_transfer_record(session, payload, operator_id)
+    except (AppError, ValueError):
+        return False
+    return True
 
 
 @router.get("/file-transfer/settings", response_model=FileTransferSettingResponse)
@@ -332,30 +442,58 @@ def receive_transfer_event(
     session: DBSession,
 ) -> FileTransferRecordResponse:
     del request
-    lease = _lease_for_event(session, payload)
     service = _service(session)
     try:
+        context = payload.collaboration
+        operator_id: UUID | None
         if payload.status == "STARTED":
+            lease = _lease_for_event(session, payload)
+            operator_id = lease.user_id
+            if context is not None:
+                operator_id = _collaboration_operator(session, payload, context, start_lease=lease)
             record = service.start(
                 lease=lease,
-                operator_id=lease.user_id,
+                operator_id=operator_id,
                 transfer_id=payload.transfer_id,
                 direction=payload.direction,
                 extension=payload.extension,
                 file_name_digest=payload.file_name_digest,
             )
         else:
-            record = service.terminal_by_transfer_id(
-                transfer_id=payload.transfer_id,
-                status=TransferStatus(payload.status),
-                byte_count=payload.byte_count,
-                reason_code=payload.reason_code,
-            )
-            if record.lease_id != lease.id or record.direction != payload.direction:
-                raise ValueError("TRANSFER_EVENT_MISMATCH")
+            operator_id = _historical_operator(session, payload)
+            if operator_id is not None:
+                # Terminal settlement survives revocation and requires the
+                # metadata admitted by the original START.
+                admitted = _tracked_transfer_record(session, payload, operator_id)
+                record = service.terminal(
+                    transfer_id=admitted.id,
+                    status=TransferStatus(payload.status),
+                    byte_count=payload.byte_count,
+                    reason_code=payload.reason_code,
+                )
+            else:
+                lease = _lease_for_event(session, payload)
+                record = service.terminal_by_transfer_id(
+                    transfer_id=payload.transfer_id,
+                    status=TransferStatus(payload.status),
+                    byte_count=payload.byte_count,
+                    reason_code=payload.reason_code,
+                )
+                if record.lease_id != lease.id or record.direction != payload.direction:
+                    raise ValueError("TRANSFER_EVENT_MISMATCH")
         session.commit()
-    except ValueError as error:
+    except (AppError, ValueError) as error:
         session.rollback()
+        if payload.status == "STARTED" and _has_recorded_start(session, payload):
+            # A lost START reply can be reconciled after closure. The non-2xx
+            # response never authorizes forwarding new file content.
+            raise AppError(
+                "COLLABORATION_TRANSFER_START_PRESENT",
+                "The tracked transfer start is already recorded",
+                409,
+            ) from error
+        if isinstance(error, AppError):
+            raise
         raise _translate_transfer_error(error) from error
     _no_store(response)
     return _record_response(record)

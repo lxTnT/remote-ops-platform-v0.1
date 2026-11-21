@@ -10,7 +10,10 @@ import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
@@ -865,6 +868,91 @@ public final class LeaseTransferStreamEpochTest {
             if (socket != null && socket.isOpen())
                 socket.close();
             LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void writableParticipantRequiresConfirmedDriveAndExplicitFileStreams()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<String> events = new ArrayList<>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        long statusVersion = Math.max(0, LeaseTransferRegistry.globalStateVersion());
+        LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(leaseId,
+                () -> new TransferStatus(false, statusVersion, true, "IN_USE",
+                        "TRANSFER_ALLOWED", Instant.now(), "LEASE"), executor, 60000);
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, bytes, reason) ->
+                        events.add(context.getDirection().name() + ":" + kind.name())),
+                leaseId, "synthetic-writer", null, monitor);
+        MemorySocket guacd = new MemorySocket(
+                new GuacamoleInstruction("filesystem", "0", "Shared Drive"),
+                new GuacamoleInstruction("sync", "42"));
+        AtomicBoolean live = new AtomicBoolean(true);
+        AtomicBoolean confirmed = new AtomicBoolean(false);
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        LeaseTransferSocket socket = protocol.decorate(guacd,
+                new CollaborationFileFilter(live::get, confirmed::get,
+                        () -> {
+                            protocol.startCollaborationStatusMonitor();
+                            confirmed.set(true);
+                        }));
+        try {
+            GuacamoleReader reader = socket.getReader();
+            GuacamoleWriter writer = socket.getWriter();
+            Assert.assertArrayEquals(new char[0], reader.read());
+            writer.writeInstruction(new GuacamoleInstruction("get", "0", "first.txt"));
+            Assert.assertTrue(guacd.writes.isEmpty());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
+            Assert.assertEquals("filesystem", reader.readInstruction().getOpcode());
+
+            writer.writeInstruction(new GuacamoleInstruction("put", "3", "1", "text/plain",
+                    "blocked.txt"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "1", "aGk="));
+            Assert.assertTrue(guacd.writes.isEmpty());
+            writer.writeInstruction(new GuacamoleInstruction("put", "0", "1", "text/plain",
+                    "allowed.txt"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "1", "aGk="));
+            writer.writeInstruction(new GuacamoleInstruction("end", "1"));
+            guacd.reads.add(new GuacamoleInstruction("ack", "1", "ok", "0"));
+            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+            Assert.assertTrue(guacd.containsInstruction("blob", "1"));
+
+            writer.writeInstruction(new GuacamoleInstruction("get", "0", "explicit.txt"));
+            guacd.reads.add(new GuacamoleInstruction("file", "2", "text/plain", "automatic.txt"));
+            guacd.reads.add(new GuacamoleInstruction("blob", "2", "aGk="));
+            guacd.reads.add(new GuacamoleInstruction("body", "0", "3", "text/plain",
+                    "unsolicited.txt"));
+            guacd.reads.add(new GuacamoleInstruction("body", "0", "4", "text/plain",
+                    "explicit.txt"));
+            guacd.reads.add(new GuacamoleInstruction("blob", "4", "aGk="));
+            guacd.reads.add(new GuacamoleInstruction("end", "4"));
+            Assert.assertEquals("4", reader.readInstruction().getArgs().get(1));
+            Assert.assertEquals("4", reader.readInstruction().getArgs().get(0));
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(Arrays.asList("UPLOAD:START", "UPLOAD:COMPLETE",
+                    "DOWNLOAD:START", "DOWNLOAD:COMPLETE"), events);
+
+            writer.writeInstruction(new GuacamoleInstruction("file", "5", "text/plain",
+                    "cancelled.txt"));
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            LeaseTransferRegistry.applyTransferStatus(leaseId,
+                    new TransferStatus(false, statusVersion, false, "DISCONNECTED",
+                            "TRANSFER_DENIED", Instant.now(), "LEASE"), monitor.generation());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals("UPLOAD:CANCEL", events.get(events.size() - 1));
+
+            live.set(false);
+            writer.writeInstruction(new GuacamoleInstruction("file", "6", "text/plain",
+                    "denied.txt"));
+            Assert.assertFalse(guacd.containsInstruction("file", "6"));
+        }
+        finally {
+            socket.close();
+            executor.shutdownNow();
         }
     }
 

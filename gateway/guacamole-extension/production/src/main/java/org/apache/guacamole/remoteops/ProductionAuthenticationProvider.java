@@ -136,13 +136,11 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                         new CollaborationConnection(connectionIdentifier, resolved.grant, cookies));
             }
             final LeaseDrivePolicy policy = resolved.result.getDrivePolicy();
-            final String ticket = cookies.getTicket();
-            final String browserSession = cookies.getBrowserSession();
             final String operatorId = authenticatedUser.getIdentifier();
             final UUID leaseId = resolved.result.getLeaseId();
             final boolean killSwitch = resolved.result.isKillSwitchEnabled();
             final boolean policyEnabled = policy.isUploadEnabled() || policy.isDownloadEnabled();
-            final boolean trackCollaboration = collaborationEnabled && !policyEnabled
+            final boolean trackCollaboration = collaborationEnabled
                     && resolved.result.isCollaborationTracking();
             LeaseTransferRegistry.initializeLease(leaseId.toString(), !killSwitch && policyEnabled);
             return new LeaseTransferUserContext(
@@ -152,35 +150,9 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                             connectionIdentifier,
                             connectionIdentifier,
                             resolved.configuration,
-                            guacamoleSessionId -> {
-                                LeaseTransferPathResolver pathResolver = null;
-                                if (policy.getDrivePath() != null) {
-                                    try {
-                                        pathResolver = LeaseTransferPathResolver.fromDrivePath(
-                                                policy.getDrivePath());
-                                    }
-                                    catch (IllegalArgumentException ignored) {
-                                        // Keep RDP available.  Each own file
-                                        // stream will fail closed on path proof.
-                                        pathResolver = LeaseTransferPathResolver.unavailable();
-                                    }
-                                }
-                                LeaseTransferStatusMonitor monitor =
-                                        new LeaseTransferStatusMonitor(
-                                                leaseId.toString(), gateway, ticket,
-                                                browserSession,
-                                                ProductionTunnelEventListener
-                                                        .transferStatusExecutor(),
-                                                transferStatusPollMillis);
-                                return new LeaseTransferProtocol(
-                                        policy,
-                                        new LeaseTransferEventBridge(
-                                                gateway, ticket, browserSession, guacamoleSessionId),
-                                        leaseId.toString(),
-                                        operatorId,
-                                        pathResolver,
-                                        monitor);
-                            }, gateway, trackCollaboration ? cookies : null));
+                            new LeaseTransferProtocol.Recipe(policy, leaseId, operatorId,
+                                    transferStatusPollMillis),
+                            gateway, cookies, trackCollaboration));
         }
         catch (Exception ignored) {
             return null;

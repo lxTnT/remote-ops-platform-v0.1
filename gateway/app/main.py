@@ -34,6 +34,7 @@ from app.schemas import (
     ExtensionSessionStatusRequest,
     ExtensionSessionStatusResponse,
     ExtensionTransferEventRequest,
+    ExtensionTransferStatusRequest,
     ExtensionTransferStatusResponse,
     LaunchRequest,
     LaunchResponse,
@@ -369,7 +370,12 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             expected,
             "GUACAMOLE_EXTENSION_UNAUTHORIZED",
         )
-        event = service.extension_transfer_event(payload)
+        if payload.collaboration_runtime_id is None:
+            event = service.extension_transfer_event(payload)
+        elif collaboration is not None:
+            event = collaboration.transfer_event(payload)
+        else:
+            raise GatewayError("COLLABORATION_UNAVAILABLE", "Collaboration is unavailable", 503)
         no_store(response)
         return ExtensionEventResponse(event_id=event.event_id, status=event.status)
 
@@ -378,7 +384,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         response_model=ExtensionTransferStatusResponse,
     )
     def extension_transfer_status(
-        payload: ExtensionSessionStatusRequest,
+        payload: ExtensionTransferStatusRequest,
         response: Response,
         x_guacamole_extension_key: str | None = Header(default=None),
     ) -> ExtensionTransferStatusResponse:
@@ -392,10 +398,20 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             expected,
             "GUACAMOLE_EXTENSION_UNAUTHORIZED",
         )
-        status = service.extension_transfer_status(
-            raw_ticket=payload.browser_ticket,
-            browser_session=payload.browser_session,
-        )
+        if payload.collaboration_runtime_id is None:
+            status = service.extension_transfer_status(
+                raw_ticket=payload.browser_ticket,
+                browser_session=payload.browser_session,
+            )
+        elif collaboration is not None:
+            try:
+                lease_id, reference = collaboration.transfer_status_scope(payload)
+            except GatewayError as error:
+                status = service.lease_unsafe_transfer_status(error.code)
+            else:
+                status = service.transfer_status_for_launch(lease_id, reference)
+        else:
+            raise GatewayError("COLLABORATION_UNAVAILABLE", "Collaboration is unavailable", 503)
         no_store(response)
         return _extension_transfer_status(status)
 

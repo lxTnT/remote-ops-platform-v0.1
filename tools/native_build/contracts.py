@@ -15,11 +15,15 @@ IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 IMAGE_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 LOCK_PATH = Path("/run/lock/remote-ops-native-candidate.lock")
+STOCK_GUACD_IMAGE = "guacamole/guacd:1.6.0"
+GUACD_UPSTREAM_COMMIT = "1f664e08feae6e7d15d8146b78acab2e6fb470ae"
+GUACD_PATCH_PATH = "gateway/guacd/shared-drive.patch"
+GUACD_PATCH_MODE = "guacd-patched"
 OFFICIAL_IMAGES: tuple[str, ...] = (
     "mysql:8.4",
     "mysql:8.0",
     "guacamole/guacamole:1.6.0",
-    "guacamole/guacd:1.6.0",
+    STOCK_GUACD_IMAGE,
     "nginx:1.27-alpine",
 )
 CUSTOM_IMAGES: tuple[str, ...] = ("api", "gateway", "frontend")
@@ -47,6 +51,8 @@ PUBLIC_ERROR_MESSAGES = {
     "LEGACY_REFERENCE_HASH_MISMATCH": "approved legacy reference hash differs",
     "LEGACY_REFERENCE_CHANGED": "approved legacy reference changed while it was read",
     "MAVEN_CACHE_MISSING": "fixed Maven cache volume is unavailable",
+    "PATCHED_GUACD_INVALID": "versioned guacd image input is invalid or differs from its provenance",
+    "PATCHED_GUACD_PROFILE_UNSUPPORTED": "patched guacd requires full native build without a legacy reference",
 }
 
 
@@ -75,6 +81,7 @@ class BuildRequest:
     reuse_mode: str = 'full'
     reuse_from: Path | None = None
     reuse_from_sha256: str | None = None
+    patched_guacd_image_id: str | None = None
 
     @property
     def validation_profile(self) -> str:
@@ -94,12 +101,18 @@ class BuildRequest:
     def frontend_target(self) -> str:
         return f"remote-ops/frontend:{self.image_tag}"
 
+    @property
+    def guacd_target(self) -> str:
+        return f"remote-ops/guacd:{self.image_tag}"
+
     def as_input_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["output_directory"] = str(self.output_directory)
         value["repository"] = str(self.repository)
         value.pop("plan", None)
         value.pop("resume_run", None)
+        if self.patched_guacd_image_id is None:
+            value.pop("patched_guacd_image_id")
         value["validation_profile"] = self.validation_profile
         if value.get("legacy_reference") is not None:
             value["legacy_reference"] = str(value["legacy_reference"])
@@ -232,6 +245,13 @@ def validate_request(
             "LEGACY_REFERENCE_INVALID",
             "legacy reference SHA-256 must be lowercase hexadecimal",
         )
+    if request.patched_guacd_image_id is not None:
+        if not IMAGE_ID.fullmatch(request.patched_guacd_image_id):
+            raise NativeBuildError("PATCHED_GUACD_INVALID", "expected a full lowercase image ID")
+        if request.reuse_mode != "full" or request.validation_profile != "native":
+            raise NativeBuildError(
+                "PATCHED_GUACD_PROFILE_UNSUPPORTED", "patched guacd cannot reuse comparison material"
+            )
     if request.resume_run is not None and not RUN_ID.fullmatch(request.resume_run):
         raise NativeBuildError("RESUME_RUN_INVALID", "resume run must be a lowercase UUID hex string")
     return request

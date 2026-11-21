@@ -304,6 +304,17 @@ final class LeaseTransferInterpreter {
                 && !FILESYSTEM_INDEX_MIME.equals(args.get(2));
     }
 
+    boolean knownFileDataStream(LeaseTransferSocket socket, String streamValue,
+            boolean server) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        synchronized (gate) {
+            return hasTransfer(socket, server ? LeaseTransferEventBridge.Direction.DOWNLOAD
+                    : LeaseTransferEventBridge.Direction.UPLOAD, stream)
+                    || hasMetadata(socket, stream,
+                            server ? MetadataDataDirection.SERVER : MetadataDataDirection.CLIENT);
+        }
+    }
+
     private boolean observeServerInstruction(LeaseTransferSocket socket,
             GuacamoleInstruction instruction) throws GuacamoleException {
         requireInstruction(instruction);

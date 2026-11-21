@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,10 +16,11 @@ from test_proxmox_adapter import proxmox_db as _proxmox_db
 
 from app.api import file_transfers
 from app.api.errors import AppError
-from app.core.config import ProxmoxRefreshSettings
+from app.core.config import ProxmoxRefreshSettings, get_settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
+    AuthSession,
     EnvironmentType,
     FileTransferOutbox,
     FileTransferRecord,
@@ -35,6 +37,7 @@ from app.db.models import (
     User,
     UserRole,
     UserStatus,
+    WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -142,6 +145,27 @@ def transfer_fixture(session: Session) -> TransferFixture:
     return TransferFixture(lease, intent, remote_session, user)
 
 
+@pytest.fixture
+def tracked_transfer_fixture(
+    session: Session, transfer_fixture: TransferFixture
+) -> TransferFixture:
+    fixture = transfer_fixture
+    fixture.lease.status = WorkspaceLeaseStatus.IN_USE
+    fixture.intent.collaboration_tracking = True
+    fixture.remote_session.guacamole_session_id = str(uuid4())
+    fixture.remote_session.launch_reference = fixture.intent.launch_reference
+    fixture.remote_session.connection_id = fixture.intent.connection_id
+    fixture.remote_session.connect_event_id = uuid4()
+    fixture.remote_session.ticket_digest = "c" * 64
+    fixture.remote_session.browser_session_digest = "d" * 64
+    instance = session.get(WorkspaceInstance, fixture.lease.workspace_instance_id)
+    assert instance is not None
+    instance.collaboration_enabled = True
+    instance.guacamole_connection_id = fixture.intent.connection_id
+    session.commit()
+    return fixture
+
+
 def _service(session: Session, tmp_path: Any) -> FileTransferService:
     # Keep tests independent from the host volume.  The production threshold
     # remains 80%; this is a deliberately healthy synthetic probe result.
@@ -223,6 +247,213 @@ def _counts(session: Session, lease_id: UUID) -> tuple[int, int, int]:
             or 0
         ),
     )
+
+
+def test_joined_transfer_audits_guest_and_settles_after_release(
+    session: Session,
+    tracked_transfer_fixture: TransferFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = tracked_transfer_fixture
+    settings = get_settings()
+    monkeypatch.setattr(settings, "collaboration_enabled", True)
+    monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", True)
+    monkeypatch.setattr(settings, "browser_transport_mode", "https")
+    service = _service(session, tmp_path)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    guest = User(name="transfer-guest", role=UserRole.OPERATOR, status=UserStatus.ACTIVE)
+    session.add(guest)
+    session.flush()
+    owner_auth = AuthSession(
+        user_id=fixture.user.id, token_hash="e" * 64, expires_at=now + timedelta(minutes=5)
+    )
+    guest_auth = AuthSession(
+        user_id=guest.id, token_hash="f" * 64, expires_at=now + timedelta(minutes=5)
+    )
+    session.add_all([owner_auth, guest_auth])
+    session.flush()
+    collaboration = WorkspaceCollaboration(
+        lease_id=fixture.lease.id,
+        instance_id=fixture.lease.workspace_instance_id,
+        remote_session_id=fixture.remote_session.id,
+        active_parent_id=fixture.remote_session.id,
+        launch_reference=fixture.intent.launch_reference,
+        original_tunnel_id=fixture.remote_session.guacamole_session_id,
+        owner_user_id=fixture.user.id,
+        owner_auth_session_id=owner_auth.id,
+        guest_user_id=guest.id,
+        guest_auth_session_id=guest_auth.id,
+        invitation_expires_at=now + timedelta(minutes=3),
+        state="active",
+        # The application has yet to observe Gateway's new writer and epoch.
+        epoch=1,
+    )
+    session.add(collaboration)
+    session.commit()
+    context = file_transfers.CollaborationTransferContext(
+        id=collaboration.id, actor="guest", epoch=2, transport_id=uuid4()
+    )
+    payload = _payload(fixture).model_copy(update={"collaboration": context})
+    started = _receive(session, payload, monkeypatch, service)
+    assert started.operator_id == guest.id
+    assert started.status == TransferStatus.STARTED
+    assert _receive(session, payload, monkeypatch, service).id == started.id
+
+    terminal = payload.model_copy(
+        update={
+            "status": "CANCELLED",
+            "reason_code": "COLLABORATION_TRANSPORT_CLOSED",
+        }
+    )
+    for tampering in (
+        {"collaboration": context.model_copy(update={"actor": "owner"})},
+        {"file_name_digest": "b" * 64},
+        {"extension": "pdf"},
+        {"direction": TransferDirection.DOWNLOAD},
+    ):
+        with pytest.raises(AppError, match="does not match") as error:
+            _receive(session, terminal.model_copy(update=tampering), monkeypatch, service)
+        assert error.value.code == "TRANSFER_EVENT_MISMATCH"
+    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+
+    guest_auth.revoked_at = now
+    session.commit()
+    with pytest.raises(AppError) as error:
+        _receive(
+            session,
+            payload.model_copy(
+                update={
+                    "transfer_id": "guest-after-revocation",
+                    "direction": TransferDirection.DOWNLOAD,
+                }
+            ),
+            monkeypatch,
+            service,
+        )
+    assert error.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    fixture.lease.status = WorkspaceLeaseStatus.RELEASED
+    fixture.remote_session.disconnected_at = now
+    collaboration.state = "closed"
+    collaboration.active_parent_id = None
+    session.commit()
+
+    with pytest.raises(AppError) as exact:
+        _receive(session, payload, monkeypatch, service)
+    assert (exact.value.code, exact.value.status_code) == (
+        "COLLABORATION_TRANSFER_START_PRESENT",
+        409,
+    )
+    with pytest.raises(AppError) as wrong_actor:
+        _receive(
+            session,
+            payload.model_copy(
+                update={"collaboration": context.model_copy(update={"actor": "owner"})}
+            ),
+            monkeypatch,
+            service,
+        )
+    assert wrong_actor.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+    settled = _receive(session, terminal, monkeypatch, service)
+    assert settled.operator_id == guest.id
+    assert settled.status == TransferStatus.CANCELLED
+    assert _receive(session, terminal, monkeypatch, service).id == settled.id
+    assert _counts(session, fixture.lease.id) == (1, 2, 2)
+    assert session.scalars(
+        select(AuditLog.actor_user_id).where(AuditLog.object_id == settled.id)
+    ).all() == [guest.id, guest.id]
+
+
+def test_tracked_original_settles_only_its_exact_historical_session(
+    session: Session,
+    tracked_transfer_fixture: TransferFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = tracked_transfer_fixture
+    service = _service(session, tmp_path)
+    payload = _payload(fixture)
+    started = _receive(session, payload, monkeypatch, service)
+    assert started.operator_id == fixture.lease.user_id
+    fixture.lease.status = WorkspaceLeaseStatus.EXPIRED
+    fixture.remote_session.disconnected_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    fixture.intent.status = GuacamoleLaunchIntentStatus.EXPIRED
+    session.commit()
+
+    with pytest.raises(AppError) as exact:
+        _receive(session, payload, monkeypatch, service)
+    assert (exact.value.code, exact.value.status_code) == (
+        "COLLABORATION_TRANSFER_START_PRESENT",
+        409,
+    )
+    for tampering in (
+        {"transfer_id": "unknown-transfer"},
+        {"file_name_digest": "b" * 64},
+        {"guacamole_session_id": str(uuid4())},
+    ):
+        with pytest.raises(AppError) as mismatch:
+            _receive(session, payload.model_copy(update=tampering), monkeypatch, service)
+        assert mismatch.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+
+    terminal = payload.model_copy(
+        update={"status": "CANCELLED", "reason_code": "COLLABORATION_TRANSPORT_CLOSED"}
+    )
+    with pytest.raises(AppError) as error:
+        _receive(
+            session,
+            terminal.model_copy(update={"guacamole_session_id": str(uuid4())}),
+            monkeypatch,
+            service,
+        )
+    assert error.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    with pytest.raises(AppError) as error:
+        _receive(
+            session,
+            terminal.model_copy(update={"transfer_id": "untouched-transfer"}),
+            monkeypatch,
+            service,
+        )
+    assert error.value.code == "TRANSFER_NOT_FOUND"
+    settled = _receive(session, terminal, monkeypatch, service)
+    assert settled.status == TransferStatus.CANCELLED
+    assert _receive(session, terminal, monkeypatch, service).id == started.id
+    assert _counts(session, fixture.lease.id) == (1, 2, 2)
+
+
+def test_tracked_start_replay_reports_terminal_record_without_readmission(
+    session: Session,
+    tracked_transfer_fixture: TransferFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = tracked_transfer_fixture
+    service = _service(session, tmp_path)
+    payload = _payload(fixture)
+    _receive(session, payload, monkeypatch, service)
+    _receive(
+        session,
+        payload.model_copy(update={"status": "COMPLETED", "reason_code": "TRANSFER_COMPLETED"}),
+        monkeypatch,
+        service,
+    )
+
+    with pytest.raises(AppError) as exact:
+        _receive(session, payload, monkeypatch, service)
+    assert (exact.value.code, exact.value.status_code) == (
+        "COLLABORATION_TRANSFER_START_PRESENT",
+        409,
+    )
+    with pytest.raises(AppError) as mismatch:
+        _receive(
+            session,
+            payload.model_copy(update={"extension": "pdf"}),
+            monkeypatch,
+            service,
+        )
+    assert mismatch.value.code == "TRANSFER_ID_REUSED"
+    assert _counts(session, fixture.lease.id) == (1, 2, 2)
 
 
 def test_valid_start_replay_completion_and_late_terminal_are_idempotent(

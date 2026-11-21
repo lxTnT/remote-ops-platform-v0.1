@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.client import EventSendResult
 from app.collaboration import CollaborationCoordinator
 from app.collaboration_schemas import (
     Actor,
@@ -21,12 +22,15 @@ from app.collaboration_schemas import (
     OrdinaryOpen,
     ReceiptKind,
 )
+from app.collaboration_transfer import START_PRESENT
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import BrowserSessionRow, BrowserTicketRow, EventRow, LaunchRow
+from app.schemas import ExtensionTransferEventRequest, ExtensionTransferStatusRequest
 from app.security import digest
+from app.service import EventWorker
 from app.sql_store import SqlAlchemyStore
-from app.store import utcnow
+from app.store import EventState, utcnow
 
 
 class Control:
@@ -35,6 +39,8 @@ class Control:
         self.guest_max_age_ms = 10_000
         self.deliveries: list[CollaborationClosed] = []
         self.delivery_failed = False
+        self.transfer_deliveries: list[dict[str, object]] = []
+        self.transfer_error: GatewayError | None = None
 
     def collaboration_authorization(
         self, *, collaboration_id: UUID, lease_id: UUID, launch_reference: str
@@ -45,6 +51,13 @@ class Control:
             owner_max_age_ms=10_000,
             guest_max_age_ms=self.guest_max_age_ms,
         )
+
+    def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult:
+        assert event_type == "transfer"
+        if self.transfer_error is not None:
+            raise self.transfer_error
+        self.transfer_deliveries.append(payload)
+        return EventSendResult(status_code=200)
 
     def collaboration_closed(self, payload: CollaborationClosed) -> None:
         if self.delivery_failed:
@@ -478,3 +491,237 @@ def test_non_opted_launch_creates_no_ordinary_reservation_or_collaboration(tmp_p
     assert denied.value.code == "COLLABORATION_LAUNCH_NOT_ELIGIBLE"
     scope.coordinator.guard_legacy_launch(scope.launch)
     scope.coordinator.guard_legacy_browser(scope.ordinary.browser_session, reconnect=True)
+
+
+def transfer_start(
+    scope: Scope, transport: UUID, ticket: str, browser_session: str
+) -> ExtensionTransferEventRequest:
+    return ExtensionTransferEventRequest(
+        guacamole_session_id=str(transport),
+        collaboration_runtime_id=scope.runtime,
+        browser_ticket=ticket,
+        browser_session=browser_session,
+        transfer_id=str(uuid4()),
+        status="STARTED",
+        direction="UPLOAD",
+        extension="txt",
+        reason_code="TRANSFER_STARTED",
+        file_name_digest="a" * 64,
+    )
+
+
+@pytest.mark.parametrize("direction", ["UPLOAD", "DOWNLOAD"])
+def test_control_interrupts_old_writer_and_waits_for_audit_before_grant(
+    scope: Scope, direction: str
+) -> None:
+    event = transfer_start(
+        scope, scope.original, scope.ordinary.browser_ticket, scope.ordinary.browser_session
+    ).model_copy(update={"direction": direction})
+    original = scope.coordinator.transfer_event(event)
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+    assert worker.run_once().event_id == original.event_id
+    delivered = scope.coordinator.transfer_event(event)
+    assert delivered.event_id == original.event_id and delivered.status is EventState.DELIVERED
+    assert "collaboration" not in delivered.body
+
+    scope.promote()
+    observer, observer_cookies = scope.admit("guest", 1)
+    scope.receipt(observer.reservation_id, "opened")
+    observer_transfer = transfer_start(
+        scope,
+        observer.reservation_id,
+        observer_cookies.browser_ticket,
+        observer_cookies.browser_session,
+    )
+    with pytest.raises(GatewayError) as denied:
+        scope.coordinator.transfer_event(observer_transfer)
+    assert denied.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
+
+    switch = scope.command("control", target="guest", epoch=1)
+    assert scope.coordinator.operation(switch).state == "switching"
+    assert str(scope.original) in scope.poll().close_transport_ids.split(",")
+    late_start = event.model_copy(update={"transfer_id": str(uuid4())})
+    with pytest.raises(GatewayError) as frozen:
+        scope.coordinator.transfer_event(late_start)
+    assert frozen.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
+    with pytest.raises(GatewayError) as stale_replay:
+        scope.coordinator.transfer_event(event)
+    assert stale_replay.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
+
+    scope.receipt(observer.reservation_id, "closed", command=switch.operation_id)
+    with pytest.raises(GatewayError) as pending:
+        scope.receipt(scope.original, "closed", command=switch.operation_id)
+    assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
+    assert scope.read().epoch == 1
+    with pytest.raises(GatewayError):
+        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
+
+    cancellation = worker.run_once()
+    assert cancellation is not None
+    assert cancellation.predecessor_key == original.event_key
+    assert cancellation.body["status"] == "CANCELLED"
+    assert cancellation.body["direction"] == direction
+    assert cancellation.body["reason_code"] == "COLLABORATION_TRANSPORT_CLOSED"
+    assert scope.read().epoch == 2
+    scope.receipt(scope.original, "closed", command=switch.operation_id)
+
+    writer, cookies = scope.admit("guest", 2, observer_cookies.browser_session)
+    scope.receipt(writer.reservation_id, "opened", epoch=2)
+    member_event = transfer_start(
+        scope, writer.reservation_id, cookies.browser_ticket, cookies.browser_session
+    ).model_copy(update={"direction": direction})
+    with pytest.raises(GatewayError) as wrong_runtime:
+        scope.coordinator.transfer_event(
+            member_event.model_copy(update={"collaboration_runtime_id": uuid4()})
+        )
+    assert wrong_runtime.value.code == "COLLABORATION_TRANSFER_CONTEXT_INVALID"
+    with pytest.raises(GatewayError) as wrong_ticket:
+        scope.coordinator.transfer_event(
+            member_event.model_copy(update={"browser_ticket": scope.ordinary.browser_ticket})
+        )
+    assert wrong_ticket.value.code == "COLLABORATION_TRANSFER_CONTEXT_INVALID"
+
+    status = ExtensionTransferStatusRequest(
+        browser_ticket=cookies.browser_ticket,
+        browser_session=cookies.browser_session,
+        collaboration_runtime_id=scope.runtime,
+        guacamole_session_id=writer.reservation_id,
+    )
+    assert scope.coordinator.transfer_status_scope(status) == (scope.lease, scope.launch)
+    guest_start = scope.coordinator.transfer_event(member_event)
+    assert guest_start.body["guacamole_session_id"] == str(scope.original)
+    assert guest_start.body["collaboration"] == {
+        "id": str(scope.id),
+        "actor": "guest",
+        "epoch": 2,
+        "transport_id": str(writer.reservation_id),
+    }
+    assert worker.run_once().event_id == guest_start.event_id
+
+    stop = scope.command("stop", stop=uuid4())
+    scope.coordinator.operation(stop)
+    scope.store.revoke_launch(
+        launch_reference=scope.launch, lease_id=scope.lease, expires_at=utcnow()
+    )
+    with pytest.raises(GatewayError):
+        scope.coordinator.transfer_status_scope(status)
+    finished = member_event.model_copy(
+        update={"status": "CANCELLED", "reason_code": "TUNNEL_CLOSED"}
+    )
+    terminal = scope.coordinator.transfer_event(finished)
+    assert scope.coordinator.transfer_event(finished).event_id == terminal.event_id
+    assert terminal.predecessor_key == guest_start.event_key
+    with pytest.raises(GatewayError) as conflict:
+        scope.coordinator.transfer_event(finished.model_copy(update={"status": "COMPLETED"}))
+    assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
+    assert worker.run_once().event_id == terminal.event_id
+    assert [payload["status"] for payload in scope.control.transfer_deliveries] == [
+        "STARTED",
+        "CANCELLED",
+        "STARTED",
+        "CANCELLED",
+    ]
+
+
+@pytest.mark.parametrize("prior_unknown", [False, True])
+def test_control_distinguishes_rejected_and_uncertain_file_start(
+    scope: Scope, prior_unknown: bool
+) -> None:
+    scope.promote()
+    start = transfer_start(
+        scope, scope.original, scope.ordinary.browser_ticket, scope.ordinary.browser_session
+    )
+    ready = scope.coordinator.transfer_event(start)
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+    now = utcnow()
+    if prior_unknown:
+        scope.control.transfer_error = GatewayError("COMMIT_RESULT_UNKNOWN", "Unknown", 503)
+        assert worker.run_once(now=now).event_id == ready.event_id
+        now += timedelta(seconds=scope.coordinator.settings.backoff_seconds[0] + 1)
+    scope.control.transfer_error = GatewayError("REMOTE_EVENT_UNAUTHORIZED", "Rejected", 401)
+    assert worker.run_once(now=now).event_id == ready.event_id
+    replay = scope.coordinator.transfer_event(start)
+
+    switch = scope.command("control", target="guest", epoch=1)
+    assert scope.coordinator.operation(switch).state == "switching"
+    if prior_unknown:
+        assert replay.status is EventState.MANUAL_HOLD
+        with pytest.raises(GatewayError) as pending:
+            scope.receipt(scope.original, "closed", command=switch.operation_id)
+        assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
+        assert scope.read().state == "switching"
+    else:
+        assert replay.status is EventState.DEAD_LETTER
+        scope.receipt(scope.original, "closed", command=switch.operation_id)
+        assert scope.read().epoch == 2
+
+
+def test_recovered_start_audit_settles_close_without_readmission(scope: Scope) -> None:
+    scope.promote()
+    start = transfer_start(
+        scope, scope.original, scope.ordinary.browser_ticket, scope.ordinary.browser_session
+    )
+    ready = scope.coordinator.transfer_event(start)
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+
+    now = utcnow()
+    scope.control.transfer_error = GatewayError("COMMIT_RESULT_UNKNOWN", "Unknown", 503)
+    assert worker.run_once(now=now).event_id == ready.event_id
+    assert scope.store.find_event(ready.event_key).status is EventState.RETRYABLE
+
+    now += timedelta(seconds=scope.coordinator.settings.backoff_seconds[0] + 1)
+    scope.control.transfer_error = GatewayError(START_PRESENT, "Audit start exists", 409)
+    assert worker.run_once(now=now).event_id == ready.event_id
+    audit = scope.store.find_event(ready.event_key)
+    assert audit.status is EventState.DELIVERED
+    assert audit.last_error_code == START_PRESENT
+    with pytest.raises(GatewayError) as denied:
+        scope.coordinator.transfer_event(start)
+    assert denied.value.code == START_PRESENT
+
+    switch = scope.command("control", target="guest", epoch=1)
+    assert scope.coordinator.operation(switch).state == "switching"
+    with pytest.raises(GatewayError) as pending:
+        scope.receipt(scope.original, "closed", command=switch.operation_id)
+    assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
+
+    scope.control.transfer_error = None
+    terminal = worker.run_once(now=now + timedelta(seconds=1))
+    assert terminal.predecessor_key == ready.event_key
+    assert terminal.body["status"] == "CANCELLED"
+    assert scope.read().epoch == 2
+
+
+
+@pytest.mark.parametrize("close_first", [False, True])
+def test_definitely_unadmitted_start_leaves_no_ready_terminal(
+    scope: Scope, close_first: bool
+) -> None:
+    scope.promote()
+    start = transfer_start(
+        scope, scope.original, scope.ordinary.browser_ticket, scope.ordinary.browser_session
+    )
+    original = scope.coordinator.transfer_event(start)
+    failed = start.model_copy(
+        update={"status": "FAILED", "reason_code": "TRANSFER_START_AUDIT_FAILED"}
+    )
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+
+    if close_first:
+        switch = scope.command("control", target="guest", epoch=1)
+        assert scope.coordinator.operation(switch).state == "switching"
+        scope.receipt(scope.original, "closed", command=switch.operation_id)
+        assert scope.read().epoch == 2
+        assert scope.store.find_event(original.event_key).status is EventState.CANCELLED
+        with pytest.raises(GatewayError) as denied:
+            scope.coordinator.transfer_event(failed)
+        assert denied.value.code == "TRANSFER_START_NOT_ADMITTED"
+        assert worker.run_once() is None
+    else:
+        terminal = scope.coordinator.transfer_event(failed)
+        scope.control.transfer_error = GatewayError("REMOTE_EVENT_UNAUTHORIZED", "Rejected", 401)
+        assert worker.run_once().event_id == original.event_id
+        assert scope.store.find_event(original.event_key).status is EventState.DEAD_LETTER
+        assert worker.run_once() is None
+        assert scope.store.find_event(terminal.event_key).status is EventState.CANCELLED
+        assert scope.coordinator.transfer_event(failed).event_id == terminal.event_id

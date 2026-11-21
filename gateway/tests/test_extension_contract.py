@@ -560,6 +560,46 @@ def test_extension_transfer_event_persists_only_filename_digest() -> None:
     assert str(UUID(lease_id)) == persisted.body["lease_id"]
 
 
+def test_legacy_transfer_event_cannot_admit_a_tracked_launch() -> None:
+    service, store, _control, _lease_id, launch_reference = _issued_service(tracking=True)
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    client = TestClient(create_app(service.settings, configured_service=service))
+    headers = {"X-Guacamole-Extension-Key": "extension-secret-test-04"}
+    transport_id = str(uuid4())
+    bindings = {
+        "browser_ticket": redirect.ticket,
+        "browser_session": redirect.browser_session,
+    }
+    response = client.post(
+        "/v1/extension/transfer-events",
+        headers=headers,
+        json={
+            **bindings,
+            "guacamole_session_id": transport_id,
+            "transfer_id": str(uuid4()),
+            "direction": "UPLOAD",
+            "status": "STARTED",
+            "extension": "txt",
+            "reason_code": "TRANSFER_STARTED",
+            "file_name_digest": "a" * 64,
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "COLLABORATION_TRANSPORT_REQUIRED"
+    assert not store.events
+    partial_status = client.post(
+        "/v1/extension/transfer-status",
+        headers=headers,
+        json={**bindings, "guacamole_session_id": transport_id},
+    )
+    assert partial_status.status_code == 422
+
+
 def test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed() -> None:
     service, store, _control, _lease_id, launch_reference = _issued_service()
     redirect = service.redeem(

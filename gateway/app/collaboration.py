@@ -28,6 +28,12 @@ from app.collaboration_schemas import (
     OrdinaryEnd,
     OrdinaryOpen,
 )
+from app.collaboration_transfer import (
+    append_transfer_event,
+    settle_closed_transfers,
+    transfer_body,
+    transfer_replay,
+)
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import (
@@ -39,9 +45,10 @@ from app.models import (
     EventRow,
     LaunchRow,
 )
+from app.schemas import ExtensionTransferEventRequest, ExtensionTransferStatusRequest
 from app.security import derived_opaque, digest
 from app.sql_store import SqlAlchemyStore
-from app.store import EventState, LaunchState, TicketState, utcnow
+from app.store import EventState, LaunchState, OutboxEvent, TicketState, utcnow
 
 _TERMINAL = frozenset({"closed", "never_opened"})
 _POSSIBLE = frozenset({"reserved", "open"})
@@ -196,6 +203,161 @@ class CollaborationCoordinator:
         ):
             raise _conflict()
 
+    @staticmethod
+    def _transfer_context(
+        session: Session,
+        transport_id: UUID,
+        runtime_id: UUID,
+        browser_ticket: str,
+        browser_session: str,
+    ) -> tuple[LaunchRow, CollaborationRow | None, CollaborationTransportRow]:
+        reference = session.scalar(
+            select(CollaborationTransportRow.launch_reference).where(
+                CollaborationTransportRow.id == transport_id
+            )
+        )
+        launch = _locked_launch(session, reference) if reference is not None else None
+        if launch is None or not launch.collaboration_tracking:
+            raise _conflict("COLLABORATION_TRANSFER_CONTEXT_INVALID")
+        row = locked_collaboration(session, launch.launch_reference)
+        transport = session.get(CollaborationTransportRow, transport_id, with_for_update=True)
+        if (
+            transport is None
+            or transport.launch_reference != launch.launch_reference
+            or transport.runtime_id != runtime_id
+            or transport.source not in {"ordinary", "member"}
+            or transport.browser_ticket_digest != digest(browser_ticket)
+            or transport.browser_session_digest != digest(browser_session)
+            or transport.collaboration_id != (row.id if row else None)
+            or (row is not None and row.runtime_id != runtime_id)
+        ):
+            raise _conflict("COLLABORATION_TRANSFER_CONTEXT_INVALID")
+        return launch, row, transport
+
+    def _require_transfer_writer(
+        self,
+        session: Session,
+        launch: LaunchRow,
+        row: CollaborationRow | None,
+        transport: CollaborationTransportRow,
+    ) -> None:
+        if (
+            launch.state != LaunchState.ISSUED.value
+            or not transport.writable
+            or transport.state not in _POSSIBLE
+        ):
+            raise _conflict("COLLABORATION_TRANSFER_NOT_WRITER")
+        if row is not None:
+            writer_unchanged = row.state == "active" or (
+                row.state == "switching" and row.command_kind == "leave"
+            )
+            preparing_original = row.state == "preparing" and row.original_tunnel_id == transport.id
+            if not self._enabled() or (
+                not preparing_original
+                and not (
+                    writer_unchanged
+                    and row.writer == transport.actor
+                    and row.selected_writer == transport.actor
+                    and (transport.actor != "guest" or not row.guest_departed)
+                )
+            ):
+                raise _conflict("COLLABORATION_TRANSFER_NOT_WRITER")
+        if transport.source == "member":
+            if row is None or transport.epoch != row.epoch or transport.state != "open":
+                raise _conflict("COLLABORATION_TRANSFER_NOT_WRITER")
+        else:
+            self._require_live_ordinary_writer(session, launch, transport)
+
+    @staticmethod
+    def _require_live_ordinary_writer(
+        session: Session, launch: LaunchRow, transport: CollaborationTransportRow
+    ) -> None:
+        ticket = session.get(
+            BrowserTicketRow, transport.browser_ticket_digest, with_for_update=True
+        )
+        browser = (
+            session.get(BrowserSessionRow, ticket.session_id, with_for_update=True)
+            if ticket is not None
+            else None
+        )
+        if (
+            ticket is None
+            or ticket.state != TicketState.CONSUMED.value
+            or ticket.launch_reference != launch.launch_reference
+            or browser is None
+            or browser.session_digest != transport.browser_session_digest
+            or not browser.active
+            or browser.expires_at <= _now()
+        ):
+            raise _conflict("COLLABORATION_TRANSFER_NOT_WRITER")
+        if not _connected(session, transport, launch.lease_id):
+            raise GatewayError(
+                "COLLABORATION_TRANSFER_AWAITING_CONNECT",
+                "Collaboration transfer requires an observed connection",
+                503,
+            )
+
+    def transfer_event(self, payload: ExtensionTransferEventRequest) -> OutboxEvent:
+        try:
+            transport_id = UUID(payload.guacamole_session_id)
+        except ValueError as error:
+            raise _conflict("COLLABORATION_TRANSFER_CONTEXT_INVALID") from error
+        runtime_id = payload.collaboration_runtime_id
+        if runtime_id is None:
+            raise _conflict("COLLABORATION_TRANSFER_CONTEXT_INVALID")
+        binding = transport_id, runtime_id, payload.browser_ticket, payload.browser_session
+        with self.store.sessions.begin() as session:
+            launch, row, transport = self._transfer_context(session, *binding)
+            body = transfer_body(launch, row, transport, payload)
+            replay = transfer_replay(
+                session, transport.id, payload.transfer_id, payload.status, body
+            )
+            if payload.status != "STARTED":
+                return self.store._event(
+                    replay or append_transfer_event(session, launch, transport, payload, body)
+                )
+            self._require_transfer_writer(session, launch, row, transport)
+            if row is None:
+                return self.store._event(
+                    replay or append_transfer_event(session, launch, transport, payload, body)
+                )
+        # Do not hold SQL locks while asking the application about session
+        # authorization. Reacquire the launch lock to fence control changes.
+        authorization = self._authorization(row)
+        checked_at = monotonic()
+        with self.store.sessions.begin() as session:
+            launch, current, transport = self._transfer_context(session, *binding)
+            body = transfer_body(launch, current, transport, payload)
+            replay = transfer_replay(
+                session, transport.id, payload.transfer_id, payload.status, body
+            )
+            self._require_transfer_writer(session, launch, current, transport)
+            authorization = _discount_authorization(authorization, checked_at)
+            if (
+                current is None
+                or current.id != row.id
+                or not authorization.owner_valid
+                or (transport.actor == "guest" and not authorization.guest_valid)
+            ):
+                raise _conflict("COLLABORATION_AUTHORIZATION_EXPIRED")
+            return self.store._event(
+                replay or append_transfer_event(session, launch, transport, payload, body)
+            )
+
+    def transfer_status_scope(self, request: ExtensionTransferStatusRequest) -> tuple[UUID, str]:
+        if request.guacamole_session_id is None or request.collaboration_runtime_id is None:
+            raise _conflict("COLLABORATION_TRANSFER_CONTEXT_INVALID")
+        with self.store.sessions.begin() as session:
+            launch, row, transport = self._transfer_context(
+                session,
+                request.guacamole_session_id,
+                request.collaboration_runtime_id,
+                request.browser_ticket,
+                request.browser_session,
+            )
+            self._require_transfer_writer(session, launch, row, transport)
+            return launch.lease_id, launch.launch_reference
+
     def operation(self, request: CollaborationOperation) -> CollaborationSnapshot:
         if request.kind not in {"stop", "inspect", "leave"}:
             self._require_enabled()
@@ -221,6 +383,10 @@ class CollaborationCoordinator:
                     CollaborationOperationRow, request.operation_id, with_for_update=True
                 )
                 observed = previous is not None and previous.collaboration_id == row.id
+                phase = (row.state, row.epoch)
+                self._advance_closed(session, row)
+                if phase != (row.state, row.epoch):
+                    row.revision += 1
                 result = _snapshot(row, previous.grant_id if observed and previous else None)
                 result.operation_observed = observed
             else:
@@ -411,6 +577,10 @@ class CollaborationCoordinator:
                 item.state = "never_opened"
             if item.state not in _TERMINAL:
                 raise _conflict("COLLABORATION_MEMBER_TRANSPORT_BUSY")
+            if not settle_closed_transfers(session, item):
+                raise GatewayError(
+                    "COLLABORATION_TRANSFER_DRAIN_PENDING", "File transfer is settling", 503
+                )
         reservation_id = uuid4()
         session.add(
             CollaborationTransportRow(
@@ -452,11 +622,21 @@ class CollaborationCoordinator:
             return
         if row.command_kind != "stop" and row.state != "switching":
             return
-        ids = [UUID(value) for value in row.close_transport_ids.split(",") if value]
-        for transport_id in ids:
-            item = session.get(CollaborationTransportRow, transport_id, with_for_update=True)
-            if item is None or item.state not in _TERMINAL:
-                return
+        ids = {UUID(value) for value in row.close_transport_ids.split(",") if value}
+        drained = True
+        for item in _transports(session, row.launch_reference):
+            if item.id in ids:
+                if item.state not in _TERMINAL:
+                    drained = False
+                    ids.remove(item.id)
+                    continue
+                ids.remove(item.id)
+            if item.state in _TERMINAL and (
+                item.epoch == row.epoch or (row.epoch == 1 and item.id == row.original_tunnel_id)
+            ):
+                drained = settle_closed_transfers(session, item) and drained
+        if ids or not drained:
+            return
         if row.command_kind == "stop":
             if row.runtime_id is not None and row.desktop_retired:
                 row.state = "closed"
@@ -546,19 +726,29 @@ class CollaborationCoordinator:
                 and request.epoch == row.epoch
                 and request.stop_generation == row.stop_generation
             )
+            audit_drained = True
             previous_state = (row.state, row.writer, row.epoch, transport.state)
             if request.kind == "promoted":
                 self._promote(session, row, transport, request, command_matches)
             elif request.kind == "original_closed":
                 if transport.id != row.original_tunnel_id:
                     raise _conflict()
-                if not (command_matches and row.command_kind == "prepare"):
-                    raise _conflict()
-                transport.state = "closed"
-                transport.close_command_id = request.command_id
-                transport.close_epoch = request.epoch
-                row.state = "unknown"
-                row.command_kind = None
+                replay = (
+                    transport.state == "closed"
+                    and transport.close_command_id is not None
+                    and transport.close_command_id == request.command_id
+                    and transport.close_epoch == request.epoch
+                    and request.stop_generation is None
+                )
+                if not replay:
+                    if not (command_matches and row.command_kind == "prepare"):
+                        raise _conflict()
+                    transport.state = "closed"
+                    transport.close_command_id = request.command_id
+                    transport.close_epoch = request.epoch
+                    row.state = "unknown"
+                    row.command_kind = None
+                audit_drained = settle_closed_transfers(session, transport)
             elif request.kind == "opened":
                 self._opened(row, transport, request)
             elif request.kind == "desktop_retired":
@@ -573,12 +763,17 @@ class CollaborationCoordinator:
                 self._advance_closed(session, row)
             else:
                 self._closed(session, row, transport, request, command_matches)
+                audit_drained = settle_closed_transfers(session, transport)
                 self._advance_closed(session, row)
             if previous_state != (row.state, row.writer, row.epoch, transport.state):
                 row.revision += 1
             has_witness = row.witness_id is not None
         if has_witness:
             self._deliver_witness(request.collaboration_id)
+        if not audit_drained:
+            raise GatewayError(
+                "COLLABORATION_TRANSFER_DRAIN_PENDING", "File transfer is settling", 503
+            )
 
     @staticmethod
     def _promote(
@@ -769,7 +964,9 @@ class CollaborationCoordinator:
             ):
                 raise _conflict()
             if any(
-                item.state in _POSSIBLE for item in _transports(session, launch.launch_reference)
+                item.state in _POSSIBLE
+                or (item.state in _TERMINAL and not settle_closed_transfers(session, item))
+                for item in _transports(session, launch.launch_reference)
             ):
                 raise _conflict("COLLABORATION_ORDINARY_TRANSPORT_BUSY")
             session.add(
@@ -806,21 +1003,25 @@ class CollaborationCoordinator:
                 or transport.browser_ticket_digest != ticket.ticket_digest
             ):
                 raise _conflict()
-            if transport.state == request.kind:
-                return
-            if transport.state != "reserved":
-                raise _conflict()
-            transport.state = request.kind
-            transport.close_epoch = transport.epoch
-            if row is not None:
-                row.revision += 1
-                if row.state == "preparing":
-                    row.state = "unknown"
-                    row.command_kind = None
-                elif row.state == "stopping":
-                    self._advance_closed(session, row)
+            if transport.state != request.kind:
+                if transport.state != "reserved":
+                    raise _conflict()
+                transport.state = request.kind
+                transport.close_epoch = transport.epoch
+                if row is not None:
+                    row.revision += 1
+                    if row.state == "preparing":
+                        row.state = "unknown"
+                        row.command_kind = None
+            audit_drained = settle_closed_transfers(session, transport)
+            if row is not None and row.state == "stopping":
+                self._advance_closed(session, row)
         if row is not None and row.witness_id is not None:
             self._deliver_witness(row.id)
+        if not audit_drained:
+            raise GatewayError(
+                "COLLABORATION_TRANSFER_DRAIN_PENDING", "File transfer is settling", 503
+            )
 
     def guard_legacy_browser(self, browser_cookie: str | None, *, reconnect: bool = False) -> None:
         if not browser_cookie:

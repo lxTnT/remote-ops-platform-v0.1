@@ -23,11 +23,16 @@ if str(TESTS) not in sys.path:
 from runtime_release.config import (  # noqa: E402
     COLLABORATION_ENABLED_KEY,
     COLLABORATION_ROLE_KEYS,
+    COLLABORATION_FILES_KEY,
+    COLLABORATION_FILES_ROLE_KEY,
+    GUACD_IMAGE_KEY,
+    STOCK_GUACD_IMAGE,
     CONTROLLED_CAPABILITY_KEY,
     DEFAULT_SCHEMA,
     SubprocessComposeRenderer,
     RoleSnapshot,
     _collaboration_roles,
+    _collaboration_file_roles,
     build_compose_render,
     decode_compose_serialized_value,
     import_actual,
@@ -61,6 +66,43 @@ def test_collaboration_role_projection_from_existing_snapshot(enabled):
         services["gateway"]["environment"][COLLABORATION_ROLE_KEYS["gateway"]] = enabled
         with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_INVALID"):
             _collaboration_roles(roles, {"services": services}, compose, {**values, "BROWSER_TRANSPORT_MODE": "http"})
+
+
+def test_collaboration_files_requires_versioned_guacd_and_both_backend_roles():
+    compose = (ROOT / "deploy/p2-003/docker-compose.yml").read_text(encoding="utf-8")
+    role_key = COLLABORATION_FILES_ROLE_KEY
+    roles = {role: RoleSnapshot(role, {}) for role in ("api", "revoke-worker")}
+    image = "remote-ops/guacd:v0.18.1-rc.1"
+    values = {
+        "API_IMAGE": "remote-ops/api:v0.18.1-rc.1",
+        GUACD_IMAGE_KEY: image,
+        COLLABORATION_FILES_KEY: "true",
+    }
+    services = {
+        "api": {"environment": {role_key: "true"}},
+        "revoke-worker": {"environment": {role_key: "true"}},
+        "guacd": {"image": image},
+    }
+    projected = _collaboration_file_roles(roles, {"services": services}, compose, values)
+    assert all(snapshot.environment[role_key] == "true" for snapshot in projected.values())
+    with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_FILES_INVALID"):
+        _collaboration_file_roles(roles, {"services": services}, compose, {
+            **values, GUACD_IMAGE_KEY: STOCK_GUACD_IMAGE,
+        })
+    services["revoke-worker"]["environment"].clear()
+    with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_FILES_INVALID"):
+        _collaboration_file_roles(roles, {"services": services}, compose, values)
+
+
+def test_historical_collaboration_compose_removes_file_capability_projection():
+    roles = {
+        "api": RoleSnapshot("api", {COLLABORATION_FILES_ROLE_KEY: "true"}),
+        "revoke-worker": RoleSnapshot("revoke-worker", {COLLABORATION_FILES_ROLE_KEY: "true"}),
+    }
+    rendered = {"services": {"api": {}, "revoke-worker": {}, "guacd": {"image": STOCK_GUACD_IMAGE}}}
+    projected = _collaboration_file_roles(roles, rendered, "historical", {})
+    assert all(COLLABORATION_FILES_ROLE_KEY not in snapshot.environment
+               for snapshot in projected.values())
 
 
 class ComposeReadbackGateTests(unittest.TestCase):

@@ -23,6 +23,7 @@ import org.apache.guacamole.protocol.GuacamoleStatus;
 /** Owns a tracked closeable handle before connecting or entering the guacd handshake. */
 final class CollaborationGuacdSocket implements GuacamoleSocket {
 
+    static final String SHARED_DRIVE_ARGUMENT = "remoteops-shared-drive";
     private final Socket transport = new Socket();
     private GuacamoleReader reader;
     private GuacamoleWriter writer;
@@ -57,8 +58,26 @@ final class CollaborationGuacdSocket implements GuacamoleSocket {
             transport.connect(remote, 15000);
             transport.setSoTimeout(15000);
             transport.setTcpNoDelay(true);
-            reader = new ReaderGuacamoleReader(new InputStreamReader(
-                    transport.getInputStream(), StandardCharsets.UTF_8));
+            InputStreamReader input = new InputStreamReader(
+                    transport.getInputStream(), StandardCharsets.UTF_8);
+            if ("true".equals(configuration.getParameter(SHARED_DRIVE_ARGUMENT))) {
+                reader = new ReaderGuacamoleReader(input) {
+                    private boolean checked;
+
+                    @Override
+                    public GuacamoleInstruction readInstruction() throws GuacamoleException {
+                        GuacamoleInstruction instruction = super.readInstruction();
+                        if (!checked) {
+                            requireSharedDriveSupport(instruction);
+                            checked = true;
+                        }
+                        return instruction;
+                    }
+                };
+            }
+            else {
+                reader = new ReaderGuacamoleReader(input);
+            }
             writer = new WriterGuacamoleWriter(new OutputStreamWriter(
                     transport.getOutputStream(), StandardCharsets.UTF_8));
         }
@@ -66,6 +85,13 @@ final class CollaborationGuacdSocket implements GuacamoleSocket {
             throw new GuacamoleServerException("Unable to open the tracked guacd transport", failure);
         }
         return new ConfiguredGuacamoleSocket(this, configuration, information);
+    }
+
+    static void requireSharedDriveSupport(GuacamoleInstruction response)
+            throws GuacamoleException {
+        if (response == null || !"args".equals(response.getOpcode())
+                || !response.getArgs().contains(SHARED_DRIVE_ARGUMENT))
+            throw new GuacamoleServerException("Shared Drive support is unavailable on this peer");
     }
 
     Endpoint boundEndpoint() {

@@ -28,6 +28,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-baseline-image", required=True, help="fixed local API baseline image")
     parser.add_argument("--gateway-baseline-image", required=True, help="fixed local Gateway baseline image")
     parser.add_argument(
+        "--patched-guacd-image-id",
+        help="replace stock guacd with the exact local remote-ops/guacd candidate image ID",
+    )
+    parser.add_argument(
         "--legacy-reference",
         type=Path,
         help="optional approved legacy reference JSON; together with its hash selects migration-compare",
@@ -56,6 +60,7 @@ def _request(args: argparse.Namespace) -> BuildRequest:
         resume_run=args.resume_run,
         legacy_reference=args.legacy_reference,
         legacy_reference_sha256=args.legacy_reference_sha256,
+        patched_guacd_image_id=getattr(args, "patched_guacd_image_id", None),
         reuse_mode=getattr(args,'reuse_mode','full'),reuse_from=getattr(args,'reuse_from',None),reuse_from_sha256=getattr(args,'reuse_from_sha256',None),
     )
 

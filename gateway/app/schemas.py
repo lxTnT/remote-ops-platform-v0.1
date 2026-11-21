@@ -263,6 +263,8 @@ class ExtensionEventResponse(StrictModel):
 class ExtensionTransferEventRequest(StrictModel):
     """Authenticated exact protocol transfer event from the Java extension."""
 
+    collaboration_runtime_id: UUID | None = None
+
     browser_ticket: str = Field(min_length=1, max_length=512)
     browser_session: str = Field(min_length=1, max_length=512)
     guacamole_session_id: str = Field(min_length=1, max_length=255)
@@ -284,6 +286,17 @@ class ExtensionTransferEventRequest(StrictModel):
 class ExtensionSessionStatusRequest(StrictModel):
     browser_ticket: str = Field(min_length=1, max_length=512)
     browser_session: str = Field(min_length=1, max_length=512)
+
+
+class ExtensionTransferStatusRequest(ExtensionSessionStatusRequest):
+    collaboration_runtime_id: UUID | None = None
+    guacamole_session_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def require_complete_transport_binding(self) -> ExtensionTransferStatusRequest:
+        if (self.collaboration_runtime_id is None) != (self.guacamole_session_id is None):
+            raise ValueError("collaboration transport binding is incomplete")
+        return self
 
 
 class ExtensionSessionStatusResponse(StrictModel):

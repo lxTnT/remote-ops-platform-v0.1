@@ -19,6 +19,7 @@ from pydantic import AnyHttpUrl, SecretStr
 from app.adapters import FakeGuacamoleAdapter, GuacamoleAdapter, HandoffRequest, HandoffResult
 from app.canonical import canonical_json_bytes
 from app.client import ControlClient, EventSendResult
+from app.collaboration_transfer import START_PRESENT
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import LaunchRow
@@ -913,6 +914,24 @@ def test_control_client_marks_known_transfer_context_failure_as_lease_scoped() -
         client.transfer_status(lease_id=uuid4(), launch_reference="remote-launch:test")
     assert error.value.code == "GUACAMOLE_BROWSER_SESSION_REVOKED"
     assert error.value.failure_scope == "LEASE"
+
+
+def test_control_client_preserves_only_scoped_transfer_start_presence() -> None:
+    service, _, _ = make_service()
+
+    def audit_presence_opener(request: Request, **kwargs: object) -> NoReturn:
+        del kwargs
+        body = json.dumps({"error": {"code": START_PRESENT}}).encode("utf-8")
+        raise HTTPError(request.full_url, 409, "audit presence", Message(), io.BytesIO(body))
+
+    client = ControlClient(service.settings, opener=audit_presence_opener)
+    with pytest.raises(GatewayError) as audit:
+        client.send_event(event_type="transfer", payload={"status": "STARTED"})
+    assert audit.value.code == START_PRESENT
+    assert audit.value.status_code == 409
+    with pytest.raises(GatewayError) as unrelated:
+        client.send_event(event_type="connect", payload={})
+    assert unrelated.value.code == "CONTROL_API_UNAVAILABLE"
 
 
 def test_sql_outbox_restart_sends_the_persisted_canonical_bytes(tmp_path: Path) -> None:

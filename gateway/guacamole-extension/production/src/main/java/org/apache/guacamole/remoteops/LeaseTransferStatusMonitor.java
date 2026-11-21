@@ -108,6 +108,12 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             markUnavailable("TRANSFER_STATUS_UNAVAILABLE");
     }
 
+    long generation() {
+        synchronized (lifecycleLock) {
+            return monitorGeneration;
+        }
+    }
+
     private void checkOnce() {
         if (closed.get())
             return;

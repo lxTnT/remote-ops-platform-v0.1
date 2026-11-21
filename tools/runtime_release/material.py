@@ -37,11 +37,14 @@ _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ACCEPTED_NATIVE_STATES = {"PASS", "SUCCESS", "SUCCEEDED", "COMPLETE", "COMPLETED"}
 _UNKNOWN_NATIVE_STATES = {"UNKNOWN", "RUNNING", "PENDING", "IN_PROGRESS", "INCOMPLETE"}
 _IMAGE_SUFFIXES = ("api", "gateway", "frontend")
+STOCK_GUACD_IMAGE = "guacamole/guacd:1.6.0"
+GUACD_UPSTREAM = "1f664e08feae6e7d15d8146b78acab2e6fb470ae"
+GUACD_PATCH = "gateway/guacd/shared-drive.patch"
 _OFFICIAL_IMAGES = (
     "mysql:8.4",
     "mysql:8.0",
     "guacamole/guacamole:1.6.0",
-    "guacamole/guacd:1.6.0",
+    STOCK_GUACD_IMAGE,
     "nginx:1.27-alpine",
 )
 _STATIC_RESERVED = {
@@ -546,6 +549,85 @@ def _validate_native_jar_sidecar(record, validation, raw, output, jar_path, jar_
     require({key: value for key, value in export_rows[0].items() if key != "kind"} == expected_export)
 
 
+def _guacd_manifest_row(
+    rows: list[dict[str, Any]],
+    tag: str,
+    error_code: str,
+) -> dict[str, Any] | None:
+    stock = {
+        *(f"remote-ops/{name}:{tag}" for name in _IMAGE_SUFFIXES),
+        *_OFFICIAL_IMAGES,
+    }
+    patched_name = f"remote-ops/guacd:{tag}"
+    images = {str(row.get("image", "")) for row in rows}
+    if images == stock and all("patch_sha256" not in row for row in rows):
+        return None
+    if images != (stock - {STOCK_GUACD_IMAGE}) | {patched_name}:
+        _fail(error_code)
+    if any("patch_sha256" in row for row in rows if row.get("image") != patched_name):
+        _fail(error_code)
+    patched = next(row for row in rows if row.get("image") == patched_name)
+    if (
+        patched.get("build_mode") != "guacd-patched"
+        or patched.get("repo_digest") != ""
+        or patched.get("baseline_reference") != STOCK_GUACD_IMAGE
+        or patched.get("baseline_original_revision") != GUACD_UPSTREAM
+        or not _IMAGE_ID.fullmatch(str(patched.get("image_id", "")))
+        or not _IMAGE_ID.fullmatch(str(patched.get("baseline_image_id", "")))
+        or patched.get("image_id") == patched.get("baseline_image_id")
+        or not _HEX64.fullmatch(str(patched.get("patch_sha256", "")))
+    ):
+        _fail(error_code)
+    return patched
+
+
+def _verify_guacd_native_binding(record: Mapping[str, Any], row: Mapping[str, Any]) -> None:
+    snapshot = record.get("input_snapshot", {})
+    columns = (
+        "image_id", "platform", "build_mode", "baseline_image_id",
+        "baseline_original_revision", "baseline_reference", "patch_sha256",
+    )
+    try:
+        receipt = snapshot["official_images"][row["image"]]
+        inspect = receipt["inspect"]
+        labels = inspect["Config"]["Labels"]
+        matches = (
+            snapshot["patched_guacd_image_id"] == row["image_id"]
+            and all(receipt.get(column) == row[column] for column in columns)
+            and inspect["Id"] == row["image_id"]
+            and inspect["Architecture"] == "amd64"
+            and inspect["Os"] == "linux"
+            and row["image"] in inspect["RepoTags"]
+            and labels["org.opencontainers.image.revision"] == GUACD_UPSTREAM
+            and labels["org.remoteops.guacd.shared-drive.patch-sha256"] == row["patch_sha256"]
+            and labels["org.remoteops.guacd.base-image-id"] == row["baseline_image_id"]
+        )
+    except (TypeError, KeyError, AttributeError):
+        matches = False
+    if not matches:
+        _fail("NATIVE_GUACD_INPUT_MISMATCH")
+
+
+def _verify_guacd_patch_source(
+    source_root: Path, source_context: Path, source_commit: str, patch_sha256: str
+) -> None:
+    if (source_root / ".git").exists():
+        try:
+            checked = subprocess.run(
+                ["git", "-C", str(source_root), "show", f"{source_commit}:{GUACD_PATCH}"],
+                capture_output=True, timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            _fail("GUACD_PATCH_SOURCE_MISMATCH")
+        if checked.returncode != 0:
+            _fail("GUACD_PATCH_SOURCE_MISMATCH")
+        patch = checked.stdout
+    else:
+        patch = _ordinary(source_context / GUACD_PATCH)
+    if not patch or sha256(patch) != patch_sha256:
+        _fail("GUACD_PATCH_SOURCE_MISMATCH")
+
+
 def _validate_native(
     record: Mapping[str, Any], output: Path, expected_source: str
 ) -> dict[str, Any]:
@@ -643,13 +725,11 @@ def _validate_native(
         or any(not isinstance(row, dict) for row in rows)
     ):
         _fail("NATIVE_MANIFEST_INVALID")
-    expected_images = {
-        *(f"remote-ops/{name}:{tag}" for name in _IMAGE_SUFFIXES),
-        *_OFFICIAL_IMAGES,
-    }
-    actual_images = {str(row.get("image", "")) for row in rows}
-    if actual_images != expected_images:
-        _fail("NATIVE_MANIFEST_INVALID")
+    patched_guacd = _guacd_manifest_row(rows, tag, "NATIVE_MANIFEST_INVALID")
+    if patched_guacd is not None:
+        if t2_doc is not None or record.get("validation_profile", "native") != "native":
+            _fail("NATIVE_GUACD_PROFILE_UNSUPPORTED")
+        _verify_guacd_native_binding(record, patched_guacd)
     if t2_doc is not None:
         try:t2_entries=proof.validate_document(t2_doc,expected_source,rows,root=output,revoked=proof.revocations(t2_revocation_raw))
         except (proof.ProofError,OSError,ValueError,KeyError,TypeError):_fail('NATIVE_T2_PROOF_INVALID')
@@ -769,6 +849,7 @@ def _validate_native(
         "source_commit": expected_source,
         "manifest_sha256": sha256(manifest_raw),
         "manifest_rows": rows,
+        "patched_guacd": patched_guacd,
         "archives": tuple(sorted(archives)),
         "jar_path": jar_path,
         "jar_sha256": jar_hash,
@@ -1250,21 +1331,28 @@ def _manifest_bytes(root: Path) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -> None:
+def _verify_image_set(
+    layout: Layout, expected_source: str, expected_tag: str, version_record: Mapping[str, Any]
+) -> None:
     image_root = layout.root / "offline-images"
     if not image_root.is_dir():
         _fail("MATERIAL_IMAGES_MISSING")
     manifest = _read_json(image_root / "MANIFEST.json")
-    if not isinstance(manifest, list) or len(manifest) != 8:
+    if (
+        not isinstance(manifest, list)
+        or len(manifest) != 8
+        or any(not isinstance(row, dict) for row in manifest)
+    ):
         _fail("MATERIAL_IMAGES_INVALID")
-    expected = {
-        *(f"remote-ops/{name}:{expected_tag}" for name in _IMAGE_SUFFIXES),
-        *_OFFICIAL_IMAGES,
-    }
-    if {
-        str(row.get("image", "")) for row in manifest if isinstance(row, dict)
-    } != expected:
-        _fail("MATERIAL_IMAGES_INVALID")
+    patched_guacd = _guacd_manifest_row(manifest, expected_tag, "MATERIAL_IMAGES_INVALID")
+    if patched_guacd is None:
+        if "guacd_image" in version_record:
+            _fail("VERSION_GUACD_IMAGE_INVALID")
+    elif (
+        version_record.get("guacd_image") != patched_guacd["image"]
+        or "artifact_manifest" in version_record
+    ):
+        _fail("VERSION_GUACD_IMAGE_INVALID")
     archives: set[str] = set()
     for row in manifest:
         if (
@@ -1571,7 +1659,7 @@ def verify_release(
     materials = record.get("static_materials")
     if roles != expected_materials or materials != expected_materials:
         _fail("VERSION_STATIC_MATERIALS_INVALID")
-    _verify_image_set(layout, layout.source_commit, tag)
+    _verify_image_set(layout, layout.source_commit, tag, record)
     guac_db_image = _guac_runtime_image(layout.root / "templates" / "docker-compose.yml")
     if record.get("guac_db_image") != guac_db_image or (
         guac_db_image is None and "guac_db_image" in record
@@ -1675,6 +1763,11 @@ def prepare_release(
         native["archive_digest"],
         native["source_receipt"],
     )
+    patched_guacd = native["patched_guacd"]
+    if patched_guacd is not None:
+        _verify_guacd_patch_source(
+            source_root_path, source_context, source_commit, patched_guacd["patch_sha256"]
+        )
     if native['t2_document'] is not None:
         from . import artifact_proof as proof
         try:
@@ -1721,6 +1814,8 @@ def prepare_release(
         "static_material_roles": roles,
         "static_materials": sorted(static),
     }
+    if patched_guacd is not None:
+        version_record["guacd_image"] = patched_guacd["image"]
     guac_db_image = _guac_runtime_image(source_context / "deploy" / "p2-003" / "docker-compose.yml")
     if guac_db_image is not None:
         version_record["guac_db_image"] = guac_db_image

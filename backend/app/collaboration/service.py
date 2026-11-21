@@ -152,8 +152,7 @@ def launch_tracking_allowed(
     if (
         not enabled()
         or not instance.collaboration_enabled
-        or lease.file_upload_enabled
-        or lease.file_download_enabled
+        or not _file_policy_supported(lease)
     ):
         return False
     owner = session.get(User, lease.user_id)
@@ -165,6 +164,12 @@ def launch_tracking_allowed(
     )
 
 
+def _file_policy_supported(lease: WorkspaceLease) -> bool:
+    return get_settings().collaboration_file_transfer_enabled or not (
+        lease.file_upload_enabled or lease.file_download_enabled
+    )
+
+
 def _eligible_instance(
     session: Session, lease: WorkspaceLease, *, lock: bool = False
 ) -> WorkspaceInstance | None:
@@ -173,8 +178,7 @@ def _eligible_instance(
         or lease.status != WorkspaceLeaseStatus.IN_USE
         or lease.expected_end_at <= utcnow()
         or lease.disconnect_requested_at is not None
-        or lease.file_upload_enabled
-        or lease.file_download_enabled
+        or not _file_policy_supported(lease)
     ):
         return None
     query = select(WorkspaceInstance).where(WorkspaceInstance.id == lease.workspace_instance_id)

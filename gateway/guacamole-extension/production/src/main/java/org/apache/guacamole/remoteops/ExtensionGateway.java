@@ -43,6 +43,11 @@ public interface ExtensionGateway {
         throw new UnsupportedOperationException("transfer status source is unavailable");
     }
 
+    default TransferStatus collaborationTransferStatus(CookieClaims cookies, UUID runtime,
+            UUID transport) throws Exception {
+        throw new UnsupportedOperationException("collaboration transfer status unavailable");
+    }
+
     void sendEvent(
             String ticket,
             String browserSession,
@@ -95,6 +100,12 @@ public interface ExtensionGateway {
             String reasonCode,
             String fileNameDigest) throws Exception {
         throw new UnsupportedOperationException("transfer event sink is unavailable");
+    }
+
+    default void sendCollaborationTransferEvent(CookieClaims cookies, UUID runtime, UUID transport,
+            LeaseTransferEventBridge.EventContext context, LeaseTransferEventBridge.EventKind kind,
+            long byteCount, String reasonCode) throws Exception {
+        throw new UnsupportedOperationException("collaboration transfer event sink unavailable");
     }
 
     /** Typed terminal delivery classification consumed by the listener. */

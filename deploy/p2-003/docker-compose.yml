@@ -57,6 +57,7 @@ services:
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
       APP_COLLABORATION_ENABLED: ${REMOTE_OPS_COLLABORATION_ENABLED:-false}
+      APP_COLLABORATION_FILE_TRANSFER_ENABLED: ${REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED:-false}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -307,6 +308,7 @@ services:
       FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_COLLABORATION_ENABLED: ${REMOTE_OPS_COLLABORATION_ENABLED:-false}
+      APP_COLLABORATION_FILE_TRANSFER_ENABLED: ${REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED:-false}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
@@ -555,7 +557,7 @@ services:
     command: ["sh", "-ec", "if mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" -e \"SHOW TABLES LIKE 'guacamole_connection';\" | grep -q guacamole_connection; then exit 0; fi; mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" < /schema/initdb.sql"]
 
   guacd:
-    image: guacamole/guacd:1.6.0
+    image: ${REMOTE_OPS_GUACD_IMAGE:-guacamole/guacd:1.6.0}
     restart: unless-stopped
     user: "1000:1000"
     environment: {LOG_LEVEL: info}

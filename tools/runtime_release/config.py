@@ -33,6 +33,11 @@ from .core import (
 
 CONTROLLED_CAPABILITY_KEY = "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED"
 COLLABORATION_ENABLED_KEY = "REMOTE_OPS_COLLABORATION_ENABLED"
+COLLABORATION_FILES_KEY = "REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED"
+COLLABORATION_FILES_ROLE_KEY = "APP_COLLABORATION_FILE_TRANSFER_ENABLED"
+GUACD_IMAGE_KEY = "REMOTE_OPS_GUACD_IMAGE"
+STOCK_GUACD_IMAGE = "guacamole/guacd:1.6.0"
+COLLABORATION_FILES_ROLES = frozenset({"api", "revoke-worker"})
 COLLABORATION_ROLE_KEYS = {
     "api": "APP_COLLABORATION_ENABLED",
     "revoke-worker": "APP_COLLABORATION_ENABLED",
@@ -170,6 +175,8 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 # silently generated from a shell scan at runtime.
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
     COLLABORATION_ENABLED_KEY,
+    COLLABORATION_FILES_KEY,
+    GUACD_IMAGE_KEY,
     "APP_RESOURCE_ONBOARDING_ENABLED",
     "APP_RESOURCE_ONBOARDING_SOCKET_PATH",
     "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
@@ -233,6 +240,8 @@ GENERATED_KEYS = frozenset(
         "API_IMAGE",
         "GATEWAY_IMAGE",
         "FRONTEND_IMAGE",
+        COLLABORATION_FILES_KEY,
+        GUACD_IMAGE_KEY,
         "FE012_21_IMAGE_REVISION",
         "FE012_21_PACKAGE_PROVENANCE_FILE",
         "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
@@ -284,6 +293,7 @@ BOOL_KEYS = frozenset(
         'APP_LDAP_ENABLED',
         "APP_RESOURCE_ONBOARDING_ENABLED",
         COLLABORATION_ENABLED_KEY,
+        COLLABORATION_FILES_KEY,
         "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
         "APP_FILE_TRANSFER_ENABLED",
@@ -426,7 +436,8 @@ class ConfigSchema:
                         'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED',
                         'RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY','RESOURCE_ONBOARDING_SOCKET_GID',
                         'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
-                        'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256'}:
+                        'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256',
+                        COLLABORATION_FILES_KEY, GUACD_IMAGE_KEY}:
                 continue  # Optional extension is absent in historical examples/revisions.
             if spec.value_type == "bool":
                 value: Any = False
@@ -885,6 +896,8 @@ ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_RESOURCE_ONB
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED'}
 for _role, _key in COLLABORATION_ROLE_KEYS.items():
     ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {_key}
+for _role in COLLABORATION_FILES_ROLES:
+    ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {COLLABORATION_FILES_ROLE_KEY}
 
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
@@ -1675,6 +1688,7 @@ MATERIAL_ROLE_IMAGE_PROJECTIONS = {
     ),
     "GATEWAY_IMAGE": frozenset({"gateway-migrate", "gateway", "gateway-worker"}),
     "FRONTEND_IMAGE": frozenset({"frontend"}),
+    GUACD_IMAGE_KEY: frozenset({"guacd"}),
 }
 
 # The role snapshot seam requires the twelve always-present runtime services.
@@ -1755,6 +1769,7 @@ def project_generated_material_role_expectations(
         "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
         "GUACAMOLE_EXTENSION_JAR_SHA256",
         "OFFLINE_IMAGE_DIR",
+        COLLABORATION_FILES_KEY,
     }
     if any(key in changed and key not in allowed for key in GENERATED_KEYS):
         raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
@@ -1766,7 +1781,7 @@ def project_generated_material_role_expectations(
     for key, roles in MATERIAL_ROLE_IMAGE_PROJECTIONS.items():
         if key not in changed:
             continue
-        image = target.get(key)
+        image = target.get(key, STOCK_GUACD_IMAGE if key == GUACD_IMAGE_KEY else None)
         if not image:
             raise _error("CONFIG_GENERATED_VALUE_MISSING")
         for role in roles:
@@ -3885,6 +3900,41 @@ def _collaboration_roles(roles, rendered, compose_text, values):
     return result
 
 
+def _collaboration_file_roles(roles, rendered, compose_text, values):
+    declared = "${" + COLLABORATION_FILES_KEY + ":-false}" in compose_text
+    image = values.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE)
+    enabled = values.get(COLLABORATION_FILES_KEY, "false")
+    api_image = values.get("API_IMAGE", "")
+    tag = api_image.removeprefix("remote-ops/api:")
+    if enabled not in {"true", "false"} or (
+        enabled == "true" and (
+            not declared or tag == api_image or not tag
+            or image != f"remote-ops/guacd:{tag}"
+        )
+    ) or (enabled == "false" and image != STOCK_GUACD_IMAGE):
+        raise _error("CONFIG_COLLABORATION_FILES_INVALID")
+    services = rendered.get("services", {})
+    if declared:
+        if not COLLABORATION_FILES_ROLES <= services.keys():
+            raise _error("CONFIG_COLLABORATION_FILES_INVALID")
+        if services.get("guacd", {}).get("image") != image:
+            raise _error("CONFIG_COLLABORATION_FILES_INVALID")
+    result = dict(roles)
+    for role, service in services.items():
+        expected = enabled if declared and role in COLLABORATION_FILES_ROLES else None
+        actual = (service.get("environment") or {}).get(COLLABORATION_FILES_ROLE_KEY)
+        if actual != expected:
+            raise _error("CONFIG_COLLABORATION_FILES_INVALID")
+        if role in result and role in COLLABORATION_FILES_ROLES:
+            snapshot = result[role]
+            environment = dict(snapshot.environment)
+            environment.pop(COLLABORATION_FILES_ROLE_KEY, None)
+            if expected is not None:
+                environment[COLLABORATION_FILES_ROLE_KEY] = expected
+            result[role] = replace(snapshot, environment=environment)
+    return result
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -3944,15 +3994,17 @@ def build_compose_render(
     if policy_rendered:
         render_role_values = _certificate_policy_roles(render_role_values, mapping_values, force=True)
     render_role_values = _ldap_roles(render_role_values, mapping_values)
-    render_role_values = _collaboration_roles(
-        render_role_values, rendered, compose_text, parse_env(env_text, schema=schema)
+    env_values = parse_env(env_text, schema=schema)
+    render_role_values = _collaboration_roles(render_role_values, rendered, compose_text, env_values)
+    render_role_values = _collaboration_file_roles(
+        render_role_values, rendered, compose_text, env_values
     )
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,
         render_role_values or {},
         project_directory=render_source.version_root if render_source is not None else None,
-        env_values=parse_env(env_text, schema=schema),
+        env_values=env_values,
     )
     return RenderedConfiguration(
         compose_text=compose_text,

@@ -171,6 +171,15 @@ public final class LeaseTransferRegistry {
         }
     }
 
+    /** A collaboration writer starts its monitor only after its opened receipt. */
+    static void bindStatusMonitor(Target target, long generation) {
+        synchronized (ADMISSION_LOCK) {
+            if (LIVE_SOCKETS.contains(target)
+                    && isCurrentStatusMonitorLocked(target.transferLeaseId(), generation))
+                TARGET_MONITOR_GENERATIONS.put(target, generation);
+        }
+    }
+
     static void registerActivitySource(ActivitySource source) {
         if (source != null) {
             synchronized (ACTIVITY_LOCK) {

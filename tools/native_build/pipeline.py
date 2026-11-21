@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import json
 import stat
 import shutil
@@ -16,7 +17,9 @@ from .contracts import (
     MAVEN_DIGEST_REFERENCE,
     MAVEN_OFFLINE_IMAGE_ID,
     MAVEN_OFFLINE_REFERENCE,
+    GUACD_PATCH_PATH,
     OFFICIAL_IMAGES,
+    STOCK_GUACD_IMAGE,
     BuildRequest,
     NativeBuildError,
     commit_exists,
@@ -37,6 +40,7 @@ from .images import (
     cleanup_stage_tags,
     export_archives,
     inspect_official_images,
+    inspect_patched_guacd,
     inspect_official_image,
     load_legacy_reference,
     prepare_rebase_context,
@@ -215,6 +219,21 @@ class NativeCandidateBuilder:
                         value = None
                 if value is not None:
                     checks["official_images"][image] = value
+            if self.request.patched_guacd_image_id is not None:
+                def guacd_plan():
+                    patch = subprocess.run(
+                        ["git", "-C", str(self.request.repository), "show",
+                         f"{self.request.source_commit}:{GUACD_PATCH_PATH}"],
+                        capture_output=True, timeout=30, check=False,
+                    )
+                    stock = checks["official_images"].get(STOCK_GUACD_IMAGE)
+                    if patch.returncode != 0 or stock is None:
+                        raise NativeBuildError("PATCHED_GUACD_INVALID", "frozen patch or stock image missing")
+                    return inspect_patched_guacd(
+                        self.docker, self.request.guacd_target, self.request.patched_guacd_image_id,
+                        hashlib.sha256(patch.stdout).hexdigest(), stock,
+                    )
+                checks["patched_guacd"] = check("patched_guacd", guacd_plan)
             def maven_plan():
                 if self.docker.image_present(MAVEN_DIGEST_REFERENCE):
                     inspect = self.docker.image_inspect(MAVEN_DIGEST_REFERENCE)
@@ -289,6 +308,9 @@ class NativeCandidateBuilder:
             "offline": True,
             "reuse_enabled": False,
         }
+        if self.request.patched_guacd_image_id is not None:
+            checks["input_snapshot"]["patched_guacd_image_id"] = self.request.patched_guacd_image_id
+            checks["input_snapshot"]["patched_guacd"] = checks.get("patched_guacd")
         checks["input_digest"] = digest_json(checks["input_snapshot"])
         return {"schema_version": 1, "status": "PLAN", "checks": checks}
 
@@ -452,6 +474,8 @@ class NativeCandidateBuilder:
             "api_baseline": asdict(api),
             "gateway_baseline": asdict(gateway),
             "official_images": {key: dict(value) for key, value in official.items()},
+            **({"patched_guacd_image_id": self.request.patched_guacd_image_id}
+               if self.request.patched_guacd_image_id is not None else {}),
             "platform": "linux/amd64",
             "offline": True,
             "reuse_enabled": False,
@@ -732,8 +756,13 @@ class NativeCandidateBuilder:
         if manifest != exported.get("manifest"):
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "complete manifest differs from private export receipt")
         fields = {"image", "image_id", "platform", "source_commit", "repo_digest", "build_mode", "baseline_image_id", "baseline_original_revision", "baseline_reference", "archive", "sha256"}
-        if any(not isinstance(row, dict) or set(row) != fields for row in manifest):
-            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest fields differ from the legacy contract")
+        patched_tag = self.request.guacd_target if self.request.patched_guacd_image_id else None
+        if any(
+            not isinstance(row, dict)
+            or set(row) != (fields | {"patch_sha256"} if row.get("image") == patched_tag else fields)
+            for row in manifest
+        ):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest fields differ from the build contract")
         manifest_by_image = {row["image"]: row for row in manifest}
         if len(manifest_by_image) != 8:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest image identities are duplicated")
@@ -758,7 +787,8 @@ class NativeCandidateBuilder:
             archive = output / name
             if not archive.is_file() or archive.is_symlink() or sha256_file(archive) != str(row.get("sha256", "")):
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output archive differs from its receipt")
-            if manifest_by_image.get(row.get("image")) != {key: row.get(key) for key in fields}:
+            row_fields = fields | {"patch_sha256"} if row.get("image") == patched_tag else fields
+            if manifest_by_image.get(row.get("image")) != {key: row.get(key) for key in row_fields}:
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output manifest differs from its receipt")
         source_commit = output / "SOURCE-COMMIT.txt"
         if not source_commit.is_file() or source_commit.read_text(encoding="ascii").strip() != self.request.source_commit:
@@ -925,6 +955,13 @@ class NativeCandidateBuilder:
             current_phase = "SOURCE"
             frozen = self._create_or_load_source()
             api_baseline, gateway_baseline, official = self._preflight()
+            if request.patched_guacd_image_id is not None:
+                patch_digest = sha256_file(frozen.context / GUACD_PATCH_PATH)
+                stock = official.pop(STOCK_GUACD_IMAGE)
+                official[request.guacd_target] = inspect_patched_guacd(
+                    self.docker, request.guacd_target, request.patched_guacd_image_id,
+                    patch_digest, stock,
+                )
             if request.legacy_reference is not None or request.legacy_reference_sha256 is not None:
                 self.legacy_reference = self._load_reference()
             snapshot = self._input_snapshot(frozen, api_baseline, gateway_baseline, official)

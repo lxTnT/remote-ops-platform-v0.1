@@ -76,13 +76,14 @@ class GatewayFixture:
 
 
 @pytest.mark.parametrize(
-    ("enabled", "mode", "instance_opt_in", "file_policy", "expect_tracking"),
+    ("enabled", "mode", "instance_opt_in", "file_policy", "file_collaboration", "expect_tracking"),
     [
-        (True, "https", True, False, True),
-        (False, "https", True, False, False),
-        (True, "http", True, False, False),
-        (True, "https", False, False, False),
-        (True, "https", True, True, False),
+        (True, "https", True, False, False, True),
+        (False, "https", True, False, False, False),
+        (True, "http", True, False, False, False),
+        (True, "https", False, False, False, False),
+        (True, "https", True, True, False, False),
+        (True, "https", True, True, True, True),
     ],
 )
 def test_launch_tracking_requires_an_eligible_instance_and_lease(
@@ -92,6 +93,7 @@ def test_launch_tracking_requires_an_eligible_instance_and_lease(
     mode,
     instance_opt_in,
     file_policy,
+    file_collaboration,
     expect_tracking,
 ):
     class LaunchProvider(FakeGuacamoleProvider):
@@ -101,6 +103,7 @@ def test_launch_tracking_requires_an_eligible_instance_and_lease(
 
     settings = get_settings()
     monkeypatch.setattr(settings, "collaboration_enabled", enabled)
+    monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", file_collaboration)
     monkeypatch.setattr(settings, "browser_transport_mode", mode)
     owner, _admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:

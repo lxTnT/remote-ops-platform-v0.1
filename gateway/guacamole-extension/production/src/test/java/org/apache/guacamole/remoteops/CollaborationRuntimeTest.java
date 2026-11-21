@@ -389,6 +389,128 @@ public class CollaborationRuntimeTest {
         assertThrows(GuacamoleException.class, reservation::begin);
     }
 
+    @Test(timeout = 10000)
+    public void fileCapableTransportRequiresAnExplicitGuacdHandshakeArgument() throws Exception {
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            GuacamoleConfiguration configuration = guacd.configuration();
+            configuration.setParameter(CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT, "true");
+            CollaborationGuacdSocket stock = new CollaborationGuacdSocket();
+            try {
+                assertThrows(GuacamoleException.class,
+                        () -> stock.open(configuration, new GuacamoleClientInformation()));
+            }
+            finally {
+                stock.close();
+            }
+            guacd.supportsSharedDrive = true;
+            CollaborationGuacdSocket patched = new CollaborationGuacdSocket();
+            try {
+                patched.open(configuration, new GuacamoleClientInformation());
+                assertEquals("true", guacd.nextConnection().parameters.get(3));
+            }
+            finally {
+                patched.close();
+            }
+        }
+        assertEquals("true", CollaborationRuntime.joinConfiguration(EXISTING_DESKTOP, false, true)
+                .getParameter(CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT));
+        assertEquals("true", CollaborationRuntime.joinConfiguration(EXISTING_DESKTOP, true, true)
+                .getParameter(CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT));
+        assertNull(CollaborationRuntime.joinConfiguration(EXISTING_DESKTOP, false)
+                .getParameter(CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT));
+    }
+
+    @Test(timeout = 15000)
+    public void fileWriterChecksCurrentScopeAfterOpenedReceiptBeforeDriveAdvertisement()
+            throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
+        LeaseTransferProtocol.Recipe recipe = new LeaseTransferProtocol.Recipe(
+                new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        "/transfer/0123456789abcdefghijklmn", false),
+                gateway.lease, "synthetic-owner", 60000);
+        CollaborationRuntime.Original original = runtime.reserveOriginal(
+                gateway.original, gateway, COOKIES, recipe);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            guacd.supportsSharedDrive = true;
+            original.open(guacd.configuration(), new GuacamoleClientInformation());
+            guacd.nextConnection();
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(), VALID);
+            original.connected();
+            Connected anchor = guacd.nextConnection();
+            assertEquals(Arrays.asList("true", "true", "false", "true"), anchor.parameters);
+            gateway.witness("promoted", gateway.anchor, gateway.command.commandId);
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(), VALID);
+
+            CollaborationWire.Grant grant = gateway.grant(0, true);
+            CollaborationRuntime.ParticipantTunnel writer = runtime.openParticipant(
+                    grant, COOKIES, new GuacamoleClientInformation());
+            try {
+                Connected joined = guacd.nextConnection();
+                assertEquals(Arrays.asList("false", "true", "false", "true"), joined.parameters);
+                assertTrue(gateway.fileWriterOrder.isEmpty());
+                assertDisplayOnly(writer);
+                assertEquals("filesystem", writer.getSocket().getReader().readInstruction().getOpcode());
+                assertEquals("opened", gateway.fileWriterOrder.poll());
+                assertEquals("status", gateway.fileWriterOrder.poll());
+                writer.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "get", "0", "/"));
+                assertEquals("get", joined.nextInput().getOpcode());
+            }
+            finally {
+                writer.close();
+            }
+        }
+        finally {
+            original.close();
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void rawWriterClosesWithoutWaitingForTransferCancellationCallback() throws Exception {
+        ExecutorService cleanup = Executors.newSingleThreadExecutor();
+        CountDownLatch cancelling = new CountDownLatch(1);
+        CountDownLatch acknowledge = new CountDownLatch(1);
+        String lease = UUID.randomUUID().toString();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(lease, true);
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, false, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        "/transfer/0123456789abcdefghijklmn", false),
+                new LeaseTransferEventBridge((context, kind, bytes, reason) -> {
+                    if (kind == LeaseTransferEventBridge.EventKind.CANCEL) {
+                        cancelling.countDown();
+                        assertTrue(acknowledge.await(5, TimeUnit.SECONDS));
+                    }
+                }), lease, "synthetic-operator");
+        CollaborationRuntime.Transport transport = new CollaborationRuntime.Transport(
+                UUID.randomUUID(), true, 1);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            ConfiguredGuacamoleSocket raw = transport.begin().open(
+                    guacd.configuration(), new GuacamoleClientInformation());
+            Connected connected = guacd.nextConnection();
+            LeaseTransferSocket socket = protocol.decorate(raw);
+            assertTrue(transport.attachTransfers(socket, cleanup));
+            assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "1", "text/plain", "partial.txt")));
+            assertEquals(1, protocol.activeTransferCount());
+            assertTrue(transport.close());
+            assertEquals("closed", transport.proof());
+            assertTrue(connected.closed.await(2, TimeUnit.SECONDS));
+            assertTrue(cancelling.await(2, TimeUnit.SECONDS));
+            assertFalse(socket.isActive());
+            assertThrows(GuacamoleException.class, () -> protocol.observeClient(socket,
+                    new GuacamoleInstruction("blob", "1", "aGk=")));
+        }
+        finally {
+            acknowledge.countDown();
+            transport.close();
+            cleanup.shutdown();
+            assertTrue(cleanup.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
     @Test
     public void nestedDisplayStreamsKeepPixelsAndDropDataChannels() throws Exception {
         CollaborationDisplayFilter filter = new CollaborationDisplayFilter();
@@ -434,6 +556,7 @@ public class CollaborationRuntimeTest {
         final UUID original = UUID.randomUUID();
         final UUID anchor = UUID.randomUUID();
         final UUID collaboration = UUID.randomUUID();
+        final UUID lease = UUID.randomUUID();
         private final BlockingQueue<CollaborationWire.Receipt> receipts = new LinkedBlockingQueue<>();
         private final AtomicInteger polls = new AtomicInteger();
         private final BlockingQueue<String> promotionOrder = new LinkedBlockingQueue<>();
@@ -441,6 +564,8 @@ public class CollaborationRuntimeTest {
         private CountDownLatch resumeAfterFirstPoll;
         private final BlockingQueue<String> legacyEvents = new LinkedBlockingQueue<>();
         private final BlockingQueue<String> terminalOrder = new LinkedBlockingQueue<>();
+        private final BlockingQueue<String> fileWriterOrder = new LinkedBlockingQueue<>();
+        private volatile UUID openedTransport;
         private volatile boolean failOrdinaryEnd;
         private RedeemResult normalRedeem;
         private UUID runtime;
@@ -486,7 +611,21 @@ public class CollaborationRuntimeTest {
             if ("closed".equals(receipt.kind) && original.equals(receipt.transportId)
                     && receipt.commandId == null)
                 promotionOrder.add("original-closed");
+            if ("opened".equals(receipt.kind)) {
+                openedTransport = receipt.transportId;
+                fileWriterOrder.add("opened");
+            }
             receipts.add(receipt);
+        }
+
+        @Override
+        public TransferStatus collaborationTransferStatus(CookieClaims cookies, UUID runtime,
+                UUID transport) {
+            assertEquals(this.runtime, runtime);
+            assertEquals(openedTransport, transport);
+            fileWriterOrder.add("status");
+            return new TransferStatus(false, 0, true, "IN_USE", "TRANSFER_ALLOWED",
+                    Instant.now(), "LEASE");
         }
 
         @Override
@@ -504,7 +643,7 @@ public class CollaborationRuntimeTest {
 
         CollaborationWire.Grant grant(long epoch, boolean writable) {
             return new CollaborationWire.Grant(collaboration, runtime, epoch, UUID.randomUUID(),
-                    true, writable, original, Instant.now().plusSeconds(30), UUID.randomUUID());
+                    true, writable, original, Instant.now().plusSeconds(30), lease);
         }
 
         CollaborationWire.Receipt witness(String kind, UUID transport, UUID commandId)
@@ -547,6 +686,7 @@ public class CollaborationRuntimeTest {
                 new LinkedBlockingQueue<>();
         volatile GuacamoleInstruction retirementReply;
         volatile boolean holdJoinedFrames;
+        volatile boolean supportsSharedDrive;
         private final ServerSocket listener = new ServerSocket(0, 10, InetAddress.getLoopbackAddress());
         private final ExecutorService workers = Executors.newCachedThreadPool(task -> {
             Thread thread = new Thread(task, "loopback-guacd");
@@ -600,14 +740,20 @@ public class CollaborationRuntimeTest {
                     observedSelections.add(selected);
                     return;
                 }
-                writer.writeInstruction(new GuacamoleInstruction("args", "read-only", "disable-paste",
-                        "enable-drive"));
+                writer.writeInstruction(supportsSharedDrive
+                        ? new GuacamoleInstruction("args", "read-only", "disable-paste",
+                                "enable-drive", CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT)
+                        : new GuacamoleInstruction("args", "read-only", "disable-paste",
+                                "enable-drive"));
                 GuacamoleInstruction message;
                 do {
                     message = reader.readInstruction();
                 } while (!"connect".equals(message.getOpcode()));
                 connected = new Connected(selected, message.getArgs(), writer);
                 writer.writeInstruction(new GuacamoleInstruction("ready", EXISTING_DESKTOP));
+                if (supportsSharedDrive && Arrays.asList("false", "true", "false", "true")
+                        .equals(message.getArgs()))
+                    writer.writeInstruction(new GuacamoleInstruction("filesystem", "0", "Shared Drive"));
                 if (!holdJoinedFrames || "rdp".equals(selected))
                     writeDisplayFrame(writer);
                 connections.add(connected);
