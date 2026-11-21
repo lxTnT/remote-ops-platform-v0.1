@@ -374,6 +374,7 @@ export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
   credential_update_available?: boolean
   /** True when current lease/session facts block credential correction. */
   active_facts?: boolean
+  collaboration_enabled?: boolean
   /** Source marker retained for a subsequent credential-only operation. */
   pve_selection_marker?: string | null
 }
@@ -446,6 +447,7 @@ export type WorkspaceInstancePatchInput = Partial<
 > & {
   pool_id?: string | null
   dedicated_environment_id?: string | null
+  collaboration_enabled?: boolean
 }
 
 export interface WorkspaceReuseVerificationInput {
@@ -730,6 +732,60 @@ export interface WorkspaceLease {
   file_transfer_available?: boolean
   file_transfer_reason_code?: string | null
   file_transfer_drive_path?: string | null
+  collaboration_available?: boolean
+}
+
+export type CollaborationRole = 'owner' | 'guest'
+
+export interface CollaborationSession {
+  id: string
+  lease_id: string
+  role: CollaborationRole
+  state: string
+  epoch: number
+  writer: CollaborationRole | null
+  owner_display_name: string
+  guest_display_name: string
+  capabilities: {
+    connect: boolean
+    transfer: boolean
+    reclaim: boolean
+    leave: boolean
+    end: boolean
+  }
+}
+
+export interface CollaborationInvitation {
+  id: string
+  lease_id: string
+  owner_display_name: string
+  expires_at: string
+}
+
+export interface CollaborationOperation {
+  operation_id: string
+  collaboration: CollaborationSession
+  handoff_path?: '/guacamole/' | null
+}
+
+export interface CollaborationApi {
+  status(): Promise<{
+    enabled: boolean
+    invitations: CollaborationInvitation[]
+    collaborations: CollaborationSession[]
+  }>
+  pairingCode(): Promise<{ code: string; expires_at: string }>
+  confirmRecipient(leaseId: string, code: string): Promise<{
+    confirmation_id: string
+    display_name: string
+    expires_at: string
+  }>
+  invite(leaseId: string, confirmationId: string, key: string): Promise<CollaborationOperation>
+  accept(invitationId: string, key: string): Promise<CollaborationOperation>
+  connect(id: string, epoch: number, key: string): Promise<CollaborationOperation>
+  control(id: string, epoch: number, target: CollaborationRole, key: string): Promise<CollaborationOperation>
+  leave(id: string, key: string): Promise<CollaborationOperation>
+  end(id: string, release: boolean, key: string): Promise<CollaborationOperation>
 }
 
 export interface FileTransferSettings {
@@ -1087,6 +1143,22 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T
 }
 
+function collaborationLeasePath(leaseId: string): string {
+  return `/api/v1/leases/${encodeURIComponent(leaseId)}/collaboration`
+}
+
+function collaborationPath(id: string): string {
+  return `/api/v1/collaborations/${encodeURIComponent(id)}`
+}
+
+function collaborationPost<T>(path: string, body: object, key?: string): Promise<T> {
+  return request<T>(path, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: key ? { 'Idempotency-Key': key } : undefined,
+  })
+}
+
 async function requestBrowserRedirect(
   path: string,
   init: RequestInit,
@@ -1122,6 +1194,7 @@ async function requestBrowserRedirect(
 }
 
 export interface PlatformApi {
+  collaboration?: CollaborationApi
   getAuthMethods?(): Promise<AuthMethods>
   loginDomain?(username: string, password: string): Promise<CurrentUser>
   lookupDirectoryUser?(username: string): Promise<DirectoryUser>
@@ -1267,6 +1340,24 @@ export interface PlatformApi {
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
+  collaboration: {
+    status: () => request('/api/v1/me/collaborations'),
+    pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
+    confirmRecipient: (leaseId, code) =>
+      collaborationPost(`${collaborationLeasePath(leaseId)}/recipient-confirmations`, { code }),
+    invite: (leaseId, confirmationId, key) =>
+      collaborationPost(`${collaborationLeasePath(leaseId)}/invitations`, {
+        confirmation_id: confirmationId,
+      }, key),
+    accept: (invitationId, key) =>
+      collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/accept`, {}, key),
+    connect: (id, epoch, key) =>
+      collaborationPost(`${collaborationPath(id)}/connections`, { expected_epoch: epoch }, key),
+    control: (id, epoch, target, key) =>
+      collaborationPost(`${collaborationPath(id)}/control`, { expected_epoch: epoch, target }, key),
+    leave: (id, key) => collaborationPost(`${collaborationPath(id)}/leave`, {}, key),
+    end: (id, release, key) => collaborationPost(`${collaborationPath(id)}/end`, { release }, key),
+  },
   getAuthMethods: () => request<AuthMethods>('/api/v1/auth/methods'),
   loginDomain: async (username, password) => {
     const result = await request<{ authenticated: boolean; user: CurrentUser }>(

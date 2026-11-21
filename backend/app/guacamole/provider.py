@@ -76,6 +76,7 @@ class GuacamoleProvider(Protocol):
         launch_reference: str,
         expires_at: datetime,
         catalog_digest: str | None = None,
+        collaboration_tracking: bool = False,
     ) -> GuacamoleLaunch:
         """Create/replay a constrained, short-lived pending entry.
 
@@ -104,8 +105,10 @@ class UnavailableGuacamoleProvider:
         launch_reference: str,
         expires_at: datetime,
         catalog_digest: str | None = None,
+        collaboration_tracking: bool = False,
     ) -> GuacamoleLaunch:
         del connection_id, lease_id, launch_reference, expires_at, catalog_digest
+        del collaboration_tracking
         raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE)
 
     def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
@@ -228,6 +231,7 @@ class HttpGuacamoleGatewayProvider:
         launch_reference: str,
         expires_at: datetime,
         catalog_digest: str | None = None,
+        collaboration_tracking: bool = False,
     ) -> GuacamoleLaunch:
         if (
             not connection_id.strip()
@@ -235,15 +239,21 @@ class HttpGuacamoleGatewayProvider:
             or not launch_reference.strip()
             or len(launch_reference) > 255
             or (catalog_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", catalog_digest))
+            or (catalog_digest is not None and collaboration_tracking)
         ):
             raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
+        if collaboration_tracking and not (
+            self._settings.collaboration_enabled
+            and self._settings.browser_transport_mode == "https"
+        ):
+            raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED)
         gateway_url = self._settings.guacamole_gateway_url
         gateway_key = self._settings.guacamole_gateway_key
         if gateway_url is None or gateway_key is None:
             raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED)
         endpoint = _safe_gateway_url(gateway_url)
         context = self._configured_ssl_context()
-        body = {
+        body: dict[str, str | bool] = {
             "connection_id": connection_id,
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
@@ -254,6 +264,8 @@ class HttpGuacamoleGatewayProvider:
         # instead of adding an ambiguous JSON null field.
         if catalog_digest is not None:
             body["catalog_digest"] = catalog_digest
+        if collaboration_tracking:
+            body["collaboration_tracking"] = True
         request_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
         request = Request(
             endpoint,
@@ -407,7 +419,9 @@ class FakeGuacamoleProvider:
         launch_reference: str,
         expires_at: datetime,
         catalog_digest: str | None = None,
+        collaboration_tracking: bool = False,
     ) -> GuacamoleLaunch:
+        del collaboration_tracking
         self.calls.append((connection_id, lease_id, launch_reference, expires_at, catalog_digest))
         reason = self.failures.get(connection_id)
         if reason is not None:

@@ -94,6 +94,14 @@ if (( host_only )); then
   env_value() {
     layout_env_value_file "$compose_env" "$1"
   }
+  collaboration_enabled="$(env_value REMOTE_OPS_COLLABORATION_ENABLED)"
+  collaboration_enabled="${collaboration_enabled:-false}"
+  [[ "$collaboration_enabled" == "false" || "$collaboration_enabled" == "true" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=COLLABORATION_SCHEMA_INVALID" >&2; exit 1; }
+  if [[ "$collaboration_enabled" == "true" && "$(env_value BROWSER_TRANSPORT_MODE)" != "https" ]]; then
+    echo "FE012_21_PREFLIGHT=FAIL REASON=COLLABORATION_SCHEMA_INVALID" >&2
+    exit 1
+  fi
   package_capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
   package_capabilities="${package_capabilities:-v1,receipt,manual_hold}"
   [[ "$package_capabilities" == "v1,receipt,manual_hold" ]] \
@@ -159,6 +167,7 @@ if (( host_only )); then
     config --format json >"$rendered_config" \
     || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_RENDER_UNAVAILABLE" >&2; exit 1; }
   FE012_21_RENDERED_COMPOSE_CONFIG="$rendered_config" \
+    FE010_PACKAGE_ENABLED="$collaboration_enabled" \
     FE012_21_MANIFEST_FILE="$manifest" \
     FE012_21_IMAGE_REVISION="$revision" \
     python3 - <<'PY'
@@ -184,6 +193,20 @@ except (OSError, UnicodeDecodeError, json.JSONDecodeError):
 services = compose.get("services")
 if not isinstance(services, dict):
     reject("COMPOSE_CONTRACT_INVALID")
+
+collaboration_enabled = os.environ.get("FE010_PACKAGE_ENABLED", "false")
+collaboration_roles = {
+    "api": "APP_COLLABORATION_ENABLED",
+    "revoke-worker": "APP_COLLABORATION_ENABLED",
+    "gateway": "GATEWAY_COLLABORATION_ENABLED",
+    "guacamole": "REMOTE_OPS_COLLABORATION_ENABLED",
+}
+for role, key in collaboration_roles.items():
+    configured = (services.get(role, {}).get("environment") or {}).get(key)
+    if configured is None and collaboration_enabled == "false":
+        continue  # Historical bundles had no collaboration role settings.
+    if configured != collaboration_enabled:
+        reject("COLLABORATION_SCHEMA_INVALID")
 
 contracts = {
     "app-migrate": ("api", ["alembic", "upgrade", "head"]),
@@ -250,6 +273,7 @@ PY
   [[ -z "${FE012_21_HOST_DATABASE_URL:-}" || "${FE012_21_HOST_DATABASE_URL}" == "$host_url" ]] \
     || { echo "FE012_21_PREFLIGHT=FAIL REASON=CALLER_DATABASE_OVERRIDE" >&2; exit 1; }
 
+FE010_PACKAGE_ENABLED="$collaboration_enabled" \
 FE012_21_HOST_ROLE="$role" FE012_21_HOST_DATABASE_URL="$host_url" python3 - <<'PY'
 import os
 import sys
@@ -268,7 +292,8 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = {"20261029_0027"} if role == "backend" else {"0003_fe01221_event_contract"}
+expected_revisions = ({"20261029_0027", "20261121_0028"} if role == "backend"
+                      else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
     "SCHEMA_COLUMNS_MISSING",
@@ -280,10 +305,11 @@ known_reasons = {
     "LEGACY_RELEASING_FENCE_BLOCKER",
     "LEGACY_EVENT_IDENTITY_BLOCKER",
     "CONTROL_SCHEMA_UNAVAILABLE",
+    "COLLABORATION_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -721,7 +747,7 @@ def require_backend_control_schema(
         or not _null_default(marker.get("default"))
     ):
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261029_0027":
+    if revision in BACKEND_SCHEMA_REVISIONS:
         columns = reflected["proxmox_refresh_control"]
         if not columns.keys() >= _RUNTIME_COLUMNS:
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -771,6 +797,74 @@ def _require_index(inspector, table, name, columns, unique):
         raise RuntimeError("SCHEMA_INDEX_INVALID")
 
 
+def require_collaboration_schema(inspector, role, revision, *, enabled):
+    next_head = "20261121_0028" if role == "backend" else "0004_fe010_collaboration"
+    if revision != next_head:
+        if enabled:
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        return
+    required = {
+        "collaboration_pairing_codes": "id digest user_id auth_session_id expires_at consumed_at",
+        "collaboration_recipient_confirmations": (
+            "id lease_id owner_auth_session_id remote_session_id pairing_code_id expires_at"
+        ),
+        "workspace_collaborations": (
+            "id lease_id instance_id remote_session_id active_parent_id launch_reference original_tunnel_id "
+            "owner_user_id owner_auth_session_id guest_user_id guest_auth_session_id guest_left_at state "
+            "invitation_expires_at epoch gateway_revision writer last_operation_id activated_at "
+            "stop_generation stop_operation_id close_witness_id close_runtime_generation release_after_close "
+            "created_at updated_at"
+        ),
+        "collaboration_operations": "id collaboration_id auth_session_id key_digest fingerprint kind created_at",
+    } if role == "backend" else {
+        "gateway_collaborations": (
+            "id lease_id launch_reference original_tunnel_id runtime_id anchor_id state epoch revision "
+            "selected_writer writer guest_departed command_id command_kind command_target close_transport_ids "
+            "stop_generation desktop_retired witness_id witness_delivered"
+        ),
+        "gateway_collaboration_transports": (
+            "id launch_reference collaboration_id runtime_id epoch actor writable state source "
+            "browser_session_digest browser_ticket_digest expires_at close_command_id close_epoch close_stop_generation"
+        ),
+        "gateway_collaboration_operations": (
+            "id collaboration_id fingerprint kind grant_id command_epoch close_transport_ids stop_generation result"
+        ),
+    }
+    unique = {
+        "collaboration_pairing_codes": {("digest",)},
+        "collaboration_recipient_confirmations": {("lease_id", "owner_auth_session_id", "pairing_code_id")},
+        "workspace_collaborations": {("active_parent_id",)},
+        "collaboration_operations": {("auth_session_id", "key_digest")},
+    } if role == "backend" else {
+        "gateway_collaborations": {("launch_reference",), ("original_tunnel_id",)},
+    }
+    for table, names in required.items():
+        if not inspector.has_table(table):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        columns = {column["name"]: column for column in inspector.get_columns(table)}
+        if not set(names.split()) <= set(columns):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        identifier = columns["id"]
+        if (identifier["nullable"] or not isinstance(identifier["type"], (types.BINARY, types.LargeBinary))
+                or getattr(identifier["type"], "length", None) != 16
+                or inspector.get_pk_constraint(table).get("constrained_columns") != ["id"]):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        uniques = {tuple(item.get("column_names") or ()) for item in inspector.get_unique_constraints(table)}
+        uniques.update(tuple(item.get("column_names") or ()) for item in inspector.get_indexes(table)
+                       if _matches_unique(item.get("unique"), True))
+        if not unique.get(table, set()) <= uniques:
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+    flag_table, flag_name = (("workspace_instances", "collaboration_enabled") if role == "backend"
+                             else ("gateway_launches", "collaboration_tracking"))
+    if not inspector.has_table(flag_table):
+        raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+    flag = {col["name"]: col for col in inspector.get_columns(flag_table)}.get(flag_name, {})
+    if (not isinstance(flag.get("type"), (types.Boolean, mysql.TINYINT))
+            or flag.get("nullable") is not False
+            or str(flag.get("default")).strip("'\"()") != "0"):
+        raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+
+
 try:
     engine = create_engine(os.environ["FE012_21_HOST_DATABASE_URL"], pool_pre_ping=True)
     with engine.begin() as connection:
@@ -800,6 +894,9 @@ try:
         heads = list(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
         if len(heads) != 1 or heads[0] not in expected_revisions:
             raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
+        require_collaboration_schema(
+            inspector, role, heads[0], enabled=os.environ.get("FE010_PACKAGE_ENABLED") == "true"
+        )
         if role == "backend":
             require_backend_control_schema(inspector, connection, heads[0])
             _require_index(
@@ -901,10 +998,11 @@ known_reasons = {
     "LEGACY_RELEASING_FENCE_BLOCKER",
     "LEGACY_EVENT_IDENTITY_BLOCKER",
     "CONTROL_SCHEMA_UNAVAILABLE",
+    "COLLABORATION_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1342,7 +1440,7 @@ def require_backend_control_schema(
         or not _null_default(marker.get("default"))
     ):
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261029_0027":
+    if revision in BACKEND_SCHEMA_REVISIONS:
         columns = reflected["proxmox_refresh_control"]
         if not columns.keys() >= _RUNTIME_COLUMNS:
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -1392,13 +1490,82 @@ def _require_index(inspector, table, name, columns, unique):
         raise RuntimeError("SCHEMA_INDEX_INVALID")
 
 
+def require_collaboration_schema(inspector, role, revision, *, enabled):
+    next_head = "20261121_0028" if role == "backend" else "0004_fe010_collaboration"
+    if revision != next_head:
+        if enabled:
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        return
+    required = {
+        "collaboration_pairing_codes": "id digest user_id auth_session_id expires_at consumed_at",
+        "collaboration_recipient_confirmations": (
+            "id lease_id owner_auth_session_id remote_session_id pairing_code_id expires_at"
+        ),
+        "workspace_collaborations": (
+            "id lease_id instance_id remote_session_id active_parent_id launch_reference original_tunnel_id "
+            "owner_user_id owner_auth_session_id guest_user_id guest_auth_session_id guest_left_at state "
+            "invitation_expires_at epoch gateway_revision writer last_operation_id activated_at "
+            "stop_generation stop_operation_id close_witness_id close_runtime_generation release_after_close "
+            "created_at updated_at"
+        ),
+        "collaboration_operations": "id collaboration_id auth_session_id key_digest fingerprint kind created_at",
+    } if role == "backend" else {
+        "gateway_collaborations": (
+            "id lease_id launch_reference original_tunnel_id runtime_id anchor_id state epoch revision "
+            "selected_writer writer guest_departed command_id command_kind command_target close_transport_ids "
+            "stop_generation desktop_retired witness_id witness_delivered"
+        ),
+        "gateway_collaboration_transports": (
+            "id launch_reference collaboration_id runtime_id epoch actor writable state source "
+            "browser_session_digest browser_ticket_digest expires_at close_command_id close_epoch close_stop_generation"
+        ),
+        "gateway_collaboration_operations": (
+            "id collaboration_id fingerprint kind grant_id command_epoch close_transport_ids stop_generation result"
+        ),
+    }
+    unique = {
+        "collaboration_pairing_codes": {("digest",)},
+        "collaboration_recipient_confirmations": {("lease_id", "owner_auth_session_id", "pairing_code_id")},
+        "workspace_collaborations": {("active_parent_id",)},
+        "collaboration_operations": {("auth_session_id", "key_digest")},
+    } if role == "backend" else {
+        "gateway_collaborations": {("launch_reference",), ("original_tunnel_id",)},
+    }
+    for table, names in required.items():
+        if not inspector.has_table(table):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        columns = {column["name"]: column for column in inspector.get_columns(table)}
+        if not set(names.split()) <= set(columns):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        identifier = columns["id"]
+        if (identifier["nullable"] or not isinstance(identifier["type"], (types.BINARY, types.LargeBinary))
+                or getattr(identifier["type"], "length", None) != 16
+                or inspector.get_pk_constraint(table).get("constrained_columns") != ["id"]):
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+        uniques = {tuple(item.get("column_names") or ()) for item in inspector.get_unique_constraints(table)}
+        uniques.update(tuple(item.get("column_names") or ()) for item in inspector.get_indexes(table)
+                       if _matches_unique(item.get("unique"), True))
+        if not unique.get(table, set()) <= uniques:
+            raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+    flag_table, flag_name = (("workspace_instances", "collaboration_enabled") if role == "backend"
+                             else ("gateway_launches", "collaboration_tracking"))
+    if not inspector.has_table(flag_table):
+        raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+    flag = {col["name"]: col for col in inspector.get_columns(flag_table)}.get(flag_name, {})
+    if (not isinstance(flag.get("type"), (types.Boolean, mysql.TINYINT))
+            or flag.get("nullable") is not False
+            or str(flag.get("default")).strip("'\"()") != "0"):
+        raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
+
+
 try:
     url = os.environ.get("APP_DATABASE_URL") or os.environ.get("GATEWAY_DATABASE_URL")
     if not url:
         raise RuntimeError("DATABASE_URL_MISSING")
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
-    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20261029_0027"}
+    expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
+                          else {"20261029_0027", "20261121_0028"})
     required = (
         {
             "gateway_event_outbox": {
@@ -1452,6 +1619,12 @@ try:
         heads = list(conn.execute(text("SELECT version_num FROM alembic_version")).scalars())
         if len(heads) != 1 or heads[0] not in expected_revisions:
             raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
+        require_collaboration_schema(
+            inspector, "gateway" if is_gateway else "backend", heads[0],
+            enabled=(os.environ.get("FE012_21_PREFLIGHT_MODE") == "FORWARD_MIGRATION"
+                     or os.environ.get("GATEWAY_COLLABORATION_ENABLED" if is_gateway
+                                       else "APP_COLLABORATION_ENABLED") == "true"),
+        )
         if not is_gateway:
             require_backend_control_schema(inspector, conn, heads[0])
             _require_index(

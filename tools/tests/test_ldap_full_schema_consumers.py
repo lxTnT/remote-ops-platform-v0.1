@@ -10,6 +10,7 @@ from copy import deepcopy
 from io import StringIO
 from pathlib import Path
 import re
+import runpy
 import subprocess
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ SCRIPT = "deploy/p2-003/scripts/fe012-21-contract-preflight.sh"
 BROKEN_COMMIT = "83657ea51cf1af5de7d0de7e4a93334a681ca7bd"
 BASE_COMMIT = "5685456b48573148df7ee5478423ceecd5265a56"
 REVISION = "20261029_0027"
+COLLABORATION_REVISION = "20261121_0028"
 CONSTANTS = ("BACKEND_SCHEMA_REVISIONS", "_ONBOARDING_COLUMNS", "_ONBOARDING_UNIQUES")
 
 
@@ -45,7 +47,9 @@ def git_source(commit, path=SCRIPT):
 
 
 def reflected_type(kind):
-    if isinstance(kind, UUIDBinary):
+    if isinstance(kind, UUIDBinary) or (
+        isinstance(kind, sa.types.TypeDecorator) and isinstance(kind.impl, sa.types.BINARY)
+    ):
         return mysql.BINARY(16)
     if isinstance(kind, sa.Enum):
         return mysql.ENUM(*kind.enums)
@@ -67,9 +71,9 @@ def reflected_type(kind):
 class Inspector:
     """MySQL reflection shapes from independently declared application models."""
 
-    def __init__(self):
+    def __init__(self, tables=None):
         self.bind = SimpleNamespace(dialect=mysql.dialect())
-        self.tables = Base.metadata.tables
+        self.tables = tables if tables is not None else Base.metadata.tables
         self.columns = {}
         self.visited = set()
         for name, table in self.tables.items():
@@ -191,6 +195,7 @@ class Connection:
             "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status IN ('UNKNOWN','MANUAL_HOLD')",
             "SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL AND (connect_event_id IS NULL OR connection_id IS NULL OR launch_reference IS NULL OR ticket_digest IS NULL OR browser_session_digest IS NULL)",
             "SELECT COUNT(*) FROM workspace_leases WHERE status = 'RELEASING' AND (release_generation IS NULL OR release_binding_fingerprint IS NULL)",
+            "SELECT COUNT(*) FROM gateway_event_outbox WHERE event_type IN ('connect','disconnect') AND (ticket_digest IS NULL OR browser_session_digest IS NULL)",
         }:
             return Rows([0])
         raise AssertionError("Unexpected synthetic SQL statement: " + query)
@@ -203,7 +208,7 @@ class Connection:
 
 
 def execute_consumer(
-    source, mode, tmp_path, monkeypatch, *, inspector=None, connection=None
+    source, mode, tmp_path, monkeypatch, *, inspector=None, connection=None, role="backend"
 ):
     inspector = inspector or Inspector()
     connection = connection or Connection()
@@ -225,9 +230,11 @@ def execute_consumer(
         ),
     )
     monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
-    monkeypatch.setenv("APP_DATABASE_URL", "synthetic://no-driver-or-socket")
+    monkeypatch.delenv("APP_DATABASE_URL", raising=False)
+    role_url = "APP_DATABASE_URL" if role == "backend" else "GATEWAY_DATABASE_URL"
+    monkeypatch.setenv(role_url, "synthetic://no-driver-or-socket")
     monkeypatch.setenv("APP_LDAP_ENABLED", "false")
-    monkeypatch.setenv("FE012_21_HOST_ROLE", "backend")
+    monkeypatch.setenv("FE012_21_HOST_ROLE", role)
     monkeypatch.setenv("FE012_21_HOST_DATABASE_URL", "synthetic://no-driver-or-socket")
     monkeypatch.setenv("FE012_21_PREFLIGHT_MODE", "SERVICE")
     marker = tmp_path / "schema.ready"
@@ -279,6 +286,56 @@ def test_complete_backend27_consumers_pass_with_ldap_off(mode, tmp_path, monkeyp
         assert marker.read_text(encoding="ascii") == "FE012_21_SCHEMA_READY_V1\n"
     else:
         assert not marker.exists()
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("drift", ["none", "missing_witness", "wrong_default", "old_head"])
+def test_complete_backend28_consumer_validates_collaboration_schema(mode, drift, tmp_path, monkeypatch):
+    inspector, connection = Inspector(), Connection()
+    connection.revision = REVISION if drift == "old_head" else COLLABORATION_REVISION
+    monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    if drift == "missing_witness":
+        inspector.columns["workspace_collaborations"] = [
+            column for column in inspector.columns["workspace_collaborations"]
+            if column["name"] != "close_witness_id"
+        ]
+    elif drift == "wrong_default":
+        for column in inspector.columns["workspace_instances"]:
+            if column["name"] == "collaboration_enabled":
+                column["default"] = "1"
+    code, _stdout, stderr, *_rest = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection,
+    )
+    if drift == "none":
+        assert code == 0 and not stderr, stderr
+    else:
+        assert code == 1 and "REASON=COLLABORATION_SCHEMA_INVALID" in stderr
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("drift", ["none", "missing_desktop_proof", "old_head"])
+def test_complete_gateway04_consumer_validates_collaboration_schema(mode, drift, tmp_path, monkeypatch):
+    model_types = runpy.run_path(str(ROOT / "gateway/app/models.py"))
+    inspector = Inspector(model_types["Base"].metadata.tables)
+    connection = Connection()
+    connection.revision = "0003_fe01221_event_contract" if drift == "old_head" else "0004_fe010_collaboration"
+    monkeypatch.setenv("GATEWAY_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    if drift == "missing_desktop_proof":
+        inspector.columns["gateway_collaborations"] = [
+            column for column in inspector.columns["gateway_collaborations"]
+            if column["name"] != "desktop_retired"
+        ]
+    code, _stdout, stderr, *_rest = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection, role="gateway",
+    )
+    if drift == "none":
+        assert code == 0 and not stderr, stderr
+    else:
+        assert code == 1 and "REASON=COLLABORATION_SCHEMA_INVALID" in stderr
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])
@@ -383,6 +440,6 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     )
     _, original = schema_definitions(consumers(git_source(BASE_COMMIT))["host"])
     assert host[1] == backend
-    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION})
+    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION, COLLABORATION_REVISION})
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]

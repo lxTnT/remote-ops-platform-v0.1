@@ -26,6 +26,7 @@ final class RuntimeSettings {
     private final ConnectionCatalog catalog;
     private final int sessionStatusPollMillis;
     private final int transferStatusPollMillis;
+    private final boolean collaborationEnabled;
 
     private RuntimeSettings(
             String ticketCookieName,
@@ -33,13 +34,15 @@ final class RuntimeSettings {
             ExtensionGateway gateway,
             ConnectionCatalog catalog,
             int sessionStatusPollMillis,
-            int transferStatusPollMillis) {
+            int transferStatusPollMillis,
+            boolean collaborationEnabled) {
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.gateway = gateway;
         this.catalog = catalog;
         this.sessionStatusPollMillis = sessionStatusPollMillis;
         this.transferStatusPollMillis = transferStatusPollMillis;
+        this.collaborationEnabled = collaborationEnabled;
     }
 
     static RuntimeSettings load() throws Exception {
@@ -59,7 +62,8 @@ final class RuntimeSettings {
                 gateway,
                 catalog,
                 integerEnv("REMOTE_OPS_SESSION_STATUS_POLL_MILLIS", 2000),
-                integerEnv("REMOTE_OPS_TRANSFER_STATUS_POLL_MILLIS", 2000));
+                integerEnv("REMOTE_OPS_TRANSFER_STATUS_POLL_MILLIS", 2000),
+                "true".equalsIgnoreCase(optionalEnv("REMOTE_OPS_COLLABORATION_ENABLED", "false")));
     }
 
     String getTicketCookieName() {
@@ -84,6 +88,10 @@ final class RuntimeSettings {
 
     int getTransferStatusPollMillis() {
         return transferStatusPollMillis;
+    }
+
+    boolean isCollaborationEnabled() {
+        return collaborationEnabled;
     }
 
     private static String requiredEnv(String name) {

@@ -375,6 +375,7 @@ const instanceForm = reactive({
   vm_ip: '',
   guacamole_connection_id: '',
   status: 'PROVISIONING' as WorkspaceInstanceStatus,
+  collaboration_enabled: false,
   poolReadyConfirmed: false,
 })
 const registrationVms = ref<RegistrationVm[]>([])
@@ -1133,6 +1134,7 @@ function resetInstanceForm(): void {
     vm_ip: '',
     guacamole_connection_id: '',
     status: 'PROVISIONING' as WorkspaceInstanceStatus,
+    collaboration_enabled: false,
     poolReadyConfirmed: false,
   })
 }
@@ -1771,6 +1773,7 @@ function applySelectedInstance(instance: WorkspaceInstanceAdmin): void {
     instance.dedicated_environment_id ?? ''
   instanceForm.vm_name = instance.vm_name
   instanceForm.status = instance.status
+  instanceForm.collaboration_enabled = instance.collaboration_enabled ?? false
 }
 
 async function loadInstanceDetail(
@@ -2137,6 +2140,11 @@ function instancePayload(): Record<string, unknown> {
     vm_name: instanceForm.vm_name.trim(),
   }
   const currentStatus = selectedInstance.value?.status
+  const currentCollaboration = selectedInstance.value?.collaboration_enabled
+  if (instanceMode.value === 'edit' && currentCollaboration !== undefined &&
+    instanceForm.collaboration_enabled !== currentCollaboration) {
+    payload.collaboration_enabled = instanceForm.collaboration_enabled
+  }
   if (
     instanceMode.value === 'create' ||
     (currentStatus &&
@@ -3685,6 +3693,19 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.vm_name'] }}
             </p></label
           >
+          <label
+            v-if="instanceMode === 'edit' && selectedInstance?.collaboration_enabled !== undefined"
+            for="instance-collaboration"
+          >
+            <input
+              id="instance-collaboration"
+              v-model="instanceForm.collaboration_enabled"
+              type="checkbox"
+              :disabled="instanceFormLocked || selectedInstance?.active_facts || !statusCanBeEdited()"
+            />
+            允许两人协作
+            <span class="muted">平台启用协作后，仅允许未启用文件中转的租约使用。</span>
+          </label>
           <label for="instance-status"
             >状态<select
               id="instance-status"

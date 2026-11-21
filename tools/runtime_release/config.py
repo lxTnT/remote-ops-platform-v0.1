@@ -32,6 +32,13 @@ from .core import (
 
 
 CONTROLLED_CAPABILITY_KEY = "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED"
+COLLABORATION_ENABLED_KEY = "REMOTE_OPS_COLLABORATION_ENABLED"
+COLLABORATION_ROLE_KEYS = {
+    "api": "APP_COLLABORATION_ENABLED",
+    "revoke-worker": "APP_COLLABORATION_ENABLED",
+    "gateway": "GATEWAY_COLLABORATION_ENABLED",
+    "guacamole": COLLABORATION_ENABLED_KEY,
+}
 CONFIG_SCHEMA_VERSION = 2
 CURRENT_CONFIG_FILE = "current-config.json"
 ACTIVE_SELECTION_FILE = "active-deployment.json"
@@ -162,6 +169,7 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 # the old .env.example.  They are intentionally explicit instead of being
 # silently generated from a shell scan at runtime.
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
+    COLLABORATION_ENABLED_KEY,
     "APP_RESOURCE_ONBOARDING_ENABLED",
     "APP_RESOURCE_ONBOARDING_SOCKET_PATH",
     "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
@@ -275,6 +283,7 @@ BOOL_KEYS = frozenset(
     {
         'APP_LDAP_ENABLED',
         "APP_RESOURCE_ONBOARDING_ENABLED",
+        COLLABORATION_ENABLED_KEY,
         "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
         "APP_FILE_TRANSFER_ENABLED",
@@ -874,6 +883,8 @@ for _service_role in SERVICE_PREFLIGHT_ROLES:
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_RESOURCE_ONBOARDING_ENABLED', 'APP_RESOURCE_ONBOARDING_SOCKET_PATH'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED'}
+for _role, _key in COLLABORATION_ROLE_KEYS.items():
+    ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {_key}
 
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
@@ -3096,6 +3107,7 @@ def create_plan(
                      and k in {'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED'})
                     or (role == 'api' and k == _COMPANY_CERTIFICATE_POLICY_KEY)
                     or (role == 'api' and k in _ONBOARDING_ENV)
+                    or k == COLLABORATION_ROLE_KEYS.get(role)
                 )}
             if role == 'api' and binding:
                 value['volumes'] = [v for v in value['volumes'] if v['target'] != _ONBOARDING_TARGET]
@@ -3846,6 +3858,33 @@ def _validate_ldap_render(rendered, values):
                 raise _error("CONFIG_LDAP_INVALID")
 
 
+def _collaboration_roles(roles, rendered, compose_text, values):
+    value = values.get(COLLABORATION_ENABLED_KEY, "false")
+    if value not in {"false", "true"}:
+        raise _error("CONFIG_COLLABORATION_INVALID")
+    declared = "${" + COLLABORATION_ENABLED_KEY + ":-false}" in compose_text
+    if value == "true" and (not declared or values.get("BROWSER_TRANSPORT_MODE") != "https"):
+        raise _error("CONFIG_COLLABORATION_INVALID")
+    services = rendered.get("services", {})
+    if declared and not COLLABORATION_ROLE_KEYS.keys() <= services.keys():
+        raise _error("CONFIG_COLLABORATION_INVALID")
+    result = dict(roles)
+    all_role_keys = set(COLLABORATION_ROLE_KEYS.values())
+    for role, service in services.items():
+        key = COLLABORATION_ROLE_KEYS.get(role)
+        expected = {key: value} if declared and key else {}
+        actual = {name: val for name, val in (service.get("environment") or {}).items()
+                  if name in all_role_keys}
+        if actual != expected:
+            raise _error("CONFIG_COLLABORATION_INVALID")
+        if role in result:
+            snapshot = result[role]
+            environment = {name: val for name, val in snapshot.environment.items()
+                           if name not in all_role_keys}
+            result[role] = replace(snapshot, environment={**environment, **expected})
+    return result
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -3905,6 +3944,9 @@ def build_compose_render(
     if policy_rendered:
         render_role_values = _certificate_policy_roles(render_role_values, mapping_values, force=True)
     render_role_values = _ldap_roles(render_role_values, mapping_values)
+    render_role_values = _collaboration_roles(
+        render_role_values, rendered, compose_text, parse_env(env_text, schema=schema)
+    )
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(
         rendered,

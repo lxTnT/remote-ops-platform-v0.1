@@ -3,6 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  type CollaborationApi,
+  type CollaborationOperation,
+  type CollaborationSession,
   type PlatformApi,
   type WorkspaceLease,
   type WorkspaceLeasePage,
@@ -98,6 +101,100 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
+  const ownerSession: CollaborationSession = {
+    id: 'collaboration-1',
+    lease_id: activeLease.id,
+    role: 'owner',
+    state: 'active',
+    epoch: 3,
+    writer: 'owner',
+    owner_display_name: operator.name,
+    guest_display_name: '研发甲',
+    capabilities: { connect: true, transfer: true, reclaim: false, leave: false, end: true },
+  }
+
+  function collaborationApi(overrides: Partial<CollaborationApi> = {}): CollaborationApi {
+    return {
+      status: vi.fn().mockResolvedValue({ enabled: true, invitations: [], collaborations: [] }),
+      pairingCode: vi.fn(),
+      confirmRecipient: vi.fn(),
+      invite: vi.fn(),
+      accept: vi.fn(),
+      connect: vi.fn(),
+      control: vi.fn(),
+      leave: vi.fn(),
+      end: vi.fn(),
+      ...overrides,
+    }
+  }
+
+  it('requires the owner to confirm the displayed recipient before sending an invitation', async () => {
+    const invite = vi.fn().mockResolvedValue({
+      operation_id: 'invite-op',
+      collaboration: { ...ownerSession, state: 'invited' },
+    })
+    const confirmRecipient = vi.fn().mockResolvedValue({
+      display_name: '研发甲',
+      confirmation_id: 'verified-recipient',
+      expires_at: '2026-08-11T02:00:00Z',
+    })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [{ ...activeLease, status: 'IN_USE', collaboration_available: true }],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      collaboration: collaborationApi({ invite, confirmRecipient }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
+    await button('发起协作').trigger('click')
+    const input = wrapper.get('input[autocomplete="off"]')
+    await input.setValue('abcd-efgh')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(confirmRecipient).toHaveBeenCalledWith(activeLease.id, 'abcd-efgh')
+    expect(wrapper.text()).toContain('研发甲')
+    expect(invite).not.toHaveBeenCalled()
+
+    await input.setValue('abcd-xyz0')
+    expect(button('确认邀请')).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await button('确认邀请').trigger('click')
+    await flushPromises()
+    expect(invite).toHaveBeenCalledWith(activeLease.id, 'verified-recipient', expect.any(String))
+    wrapper.unmount()
+  })
+
+  it('ignores a successful desktop handoff response after the signed-in identity changes', async () => {
+    let deliver!: (result: CollaborationOperation) => void
+    const connect = vi.fn(() => new Promise<CollaborationOperation>((resolve) => { deliver = resolve }))
+    const api = apiWith({
+      collaboration: collaborationApi({
+        status: vi.fn().mockResolvedValue({
+          enabled: true,
+          invitations: [],
+          collaborations: [ownerSession],
+        }),
+        connect,
+      }),
+    })
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '打开协作桌面')!.trigger('click')
+    expect(connect).toHaveBeenCalledWith(ownerSession.id, ownerSession.epoch, expect.any(String))
+    await wrapper.setProps({ user: { ...operator, id: 'different-user' } })
+    deliver({ operation_id: 'connect-op', collaboration: ownerSession, handoff_path: '/guacamole/' })
+    await flushPromises()
+    expect(open).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each([
     ['connect', 'LEASED', '进入工作空间', '进入远程桌面', 'launchLease'],
     ['reconnect', 'DISCONNECTED', '重连', '重连远程桌面', 'launchLease'],

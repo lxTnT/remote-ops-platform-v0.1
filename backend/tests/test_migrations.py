@@ -328,7 +328,8 @@ _LEGACY_REVISION = "20260814_0016"
 _TRANSFER_REVISION = "20260901_0021"
 _REFRESH_REVISION = "20260912_0022"
 _EVENT_CONTRACT_REVISION = "20260913_0023"
-_BACKEND_HEAD = "20261019_0026"
+_LDAP_REVISION = "20261029_0027"
+_BACKEND_HEAD = "20261121_0028"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1023,6 +1024,78 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             tmp_path,
             rollback_empty_identity=True,
         )
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_collaboration_migration_preserves_existing_workspaces_and_audit(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'collaboration.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    try:
+        command.upgrade(config, _REFRESH_REVISION)
+        _seed_terminal_migration_evidence(engine)
+        command.upgrade(config, _LDAP_REVISION)
+        before = _migration_evidence_snapshot(engine)
+        historical_launch = "legacy-launch-v1"
+        launch_intents = Table("guacamole_launch_intents", MetaData(), autoload_with=engine)
+        with engine.begin() as connection:
+            connection.execute(
+                launch_intents.insert().values(
+                    id=uuid.uuid4().bytes,
+                    lease_id=before["workspace_leases"][0]["id"],
+                    idempotency_key_hash="a" * 64,
+                    request_fingerprint="b" * 64,
+                    connection_id="legacy-connection",
+                    launch_reference=historical_launch,
+                    status="EXPIRED",
+                    expires_at=datetime(2026, 8, 21),
+                )
+            )
+
+        command.upgrade(config, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        inspector = inspect(engine)
+        assert {
+            "collaboration_operations",
+            "collaboration_pairing_codes",
+            "collaboration_recipient_confirmations",
+            "workspace_collaborations",
+        } <= set(inspector.get_table_names())
+        assert any(
+            constraint["column_names"] == ["active_parent_id"]
+            for constraint in inspector.get_unique_constraints("workspace_collaborations")
+        )
+        after = _migration_evidence_snapshot(engine)
+        assert after["workspace_instances"][0].pop("collaboration_enabled") is False
+        assert after == before
+
+        with engine.begin() as connection:
+            launch = connection.execute(
+                text("SELECT launch_reference, collaboration_tracking FROM guacamole_launch_intents")
+            ).one()
+            assert launch == (historical_launch, 0)
+            connection.execute(
+                models.CollaborationOperation.__table__.insert().values(
+                    id=uuid.uuid4(),
+                    collaboration_id=uuid.uuid4(),
+                    auth_session_id=uuid.uuid4(),
+                    key_digest="a" * 64,
+                    fingerprint="b" * 64,
+                    kind="end",
+                )
+            )
+        with pytest.raises(RuntimeError, match="retain collaboration audit data"):
+            command.downgrade(config, _LDAP_REVISION)
+        command.upgrade(config, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT kind FROM collaboration_operations")).all() == [
+                ("end",),
+            ]
     finally:
         engine.dispose()
         get_settings.cache_clear()

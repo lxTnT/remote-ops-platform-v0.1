@@ -15,6 +15,7 @@ from app.config import get_settings
 
 _GATEWAY_BASE_REVISION = "0002_catalog_binding"
 _GATEWAY_EVENT_CONTRACT_REVISION = "0003_fe01221_event_contract"
+_GATEWAY_COLLABORATION_REVISION = "0004_fe010_collaboration"
 
 
 def _configure(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Config:
@@ -96,11 +97,38 @@ def test_gateway_migration_upgrade_downgrade_and_reupgrade_on_sqlite(tmp_path, m
     database_url = f"sqlite:///{(tmp_path / 'gateway-migration.db').as_posix()}"
     config = _configure(database_url, monkeypatch)
     try:
-        assert ScriptDirectory.from_config(config).get_heads() == [_GATEWAY_EVENT_CONTRACT_REVISION]
+        assert ScriptDirectory.from_config(config).get_heads() == [_GATEWAY_COLLABORATION_REVISION]
         command.upgrade(config, _GATEWAY_BASE_REVISION)
         _assert_base(database_url)
         command.upgrade(config, _GATEWAY_EVENT_CONTRACT_REVISION)
         _assert_head(database_url)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_gateway_collaboration_upgrade_preserves_applied_history(tmp_path, monkeypatch) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'gateway-collaboration.db').as_posix()}"
+    config = _configure(database_url, monkeypatch)
+    try:
+        command.upgrade(config, _GATEWAY_EVENT_CONTRACT_REVISION)
+        command.upgrade(config, "head")
+        engine = create_engine(database_url)
+        try:
+            assert {
+                "gateway_collaborations",
+                "gateway_collaboration_operations",
+                "gateway_collaboration_transports",
+                "gateway_event_outbox",
+            } <= set(inspect(engine).get_table_names())
+            with pytest.raises(RuntimeError, match="preserve collaboration and closure evidence"):
+                command.downgrade(config, _GATEWAY_EVENT_CONTRACT_REVISION)
+            with engine.connect() as connection:
+                assert (
+                    connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                    == _GATEWAY_COLLABORATION_REVISION
+                )
+        finally:
+            engine.dispose()
     finally:
         get_settings.cache_clear()
 

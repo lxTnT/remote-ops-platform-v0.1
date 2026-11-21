@@ -13,6 +13,7 @@ public final class RedeemResult {
     private final Instant expiresAt;
     private final LeaseDrivePolicy drivePolicy;
     private final boolean killSwitchEnabled;
+    private final boolean collaborationTracking;
 
     public RedeemResult(
             String connectionId,
@@ -33,6 +34,19 @@ public final class RedeemResult {
             Instant expiresAt,
             LeaseDrivePolicy drivePolicy,
             boolean killSwitchEnabled) {
+        this(connectionId, leaseId, launchReference, operation, expiresAt, drivePolicy,
+                killSwitchEnabled, false);
+    }
+
+    RedeemResult(
+            String connectionId,
+            UUID leaseId,
+            String launchReference,
+            String operation,
+            Instant expiresAt,
+            LeaseDrivePolicy drivePolicy,
+            boolean killSwitchEnabled,
+            boolean collaborationTracking) {
         this.connectionId = require(connectionId, "connectionId");
         if (leaseId == null)
             throw new IllegalArgumentException("leaseId is required");
@@ -46,6 +60,7 @@ public final class RedeemResult {
         this.expiresAt = expiresAt;
         this.drivePolicy = drivePolicy;
         this.killSwitchEnabled = killSwitchEnabled;
+        this.collaborationTracking = collaborationTracking;
     }
 
     public String getConnectionId() {
@@ -74,6 +89,10 @@ public final class RedeemResult {
 
     public boolean isKillSwitchEnabled() {
         return killSwitchEnabled;
+    }
+
+    boolean isCollaborationTracking() {
+        return collaborationTracking;
     }
 
     private static String require(String value, String name) {

@@ -1545,7 +1545,10 @@ def verify_release(
     for contract in schema_contract:
         graph = contract.get("revisions")
         if graph is None:
-            if contract["heads"] in (["20261016_0025"], ["20261019_0026"], ["20261029_0027"]):
+            if contract["heads"] in (
+                ["20261016_0025"], ["20261019_0026"], ["20261029_0027"],
+                ["20261121_0028"], ["0004_fe010_collaboration"],
+            ):
                 _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
             continue
         if not isinstance(graph, dict) or not graph or any(

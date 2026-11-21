@@ -1,0 +1,297 @@
+import { onBeforeUnmount, ref } from 'vue'
+
+import {
+  ApiError,
+  type CollaborationApi,
+  type CollaborationInvitation,
+  type CollaborationOperation,
+  type CollaborationSession,
+} from '@/api/platform'
+import { createUuid } from '@/uuid'
+
+type CollaborationStatus = Awaited<ReturnType<CollaborationApi['status']>>
+type Recipient = Awaited<ReturnType<CollaborationApi['confirmRecipient']>>
+
+export function collaborationStateLabel(session: CollaborationSession): string {
+  if (session.state === 'invited') return '等待对方接受邀请'
+  if (session.state === 'preparing') return '正在接入当前桌面'
+  if (session.state === 'stopping') return '结束中，工作空间仍占用'
+  if (session.state === 'closed') return '协作已结束'
+  if (session.state !== 'active' || !session.writer) return '控制待确认'
+  return session.writer === session.role
+    ? '你正在控制桌面'
+    : `${session.writer === 'owner' ? session.owner_display_name : session.guest_display_name} 正在控制桌面`
+}
+
+function collaborationError(error: unknown): string {
+  if (
+    error instanceof ApiError &&
+    ['COLLABORATION_BROWSER_CONFLICT', 'GUACAMOLE_SESSION_CONFLICT'].includes(
+      error.code,
+    )
+  ) {
+    return '此浏览器已有活动的远程桌面。请在原会话中断开，或使用独立的浏览器配置。'
+  }
+  if (error instanceof ApiError && error.status === 409) {
+    return '会话状态已变化，请刷新后继续。'
+  }
+  return '协作操作暂时无法完成，请刷新状态后重试。'
+}
+
+export function useSessionCollaboration(
+  getApi: () => CollaborationApi | undefined,
+  reloadLeases: () => void,
+  canOpenDesktop: () => boolean,
+) {
+  const status = ref<CollaborationStatus>({
+    enabled: false,
+    invitations: [],
+    collaborations: [],
+  })
+  const error = ref('')
+  const stale = ref(false)
+  const working = ref(false)
+  const pairing = ref<{ code: string; expires_at: string } | null>(null)
+  const inviteLease = ref<string | null>(null)
+  const pairingInput = ref('')
+  const recipient = ref<Recipient | null>(null)
+  const endSession = ref<string | null>(null)
+  const keys = new Map<string, string>()
+  let revision = 0
+  let timer: number | undefined
+  let active = false
+  let refreshing = false
+
+  function schedule() {
+    if (timer !== undefined) window.clearTimeout(timer)
+    if (!active || !status.value.enabled) return
+    const hasAction =
+      status.value.invitations.length > 0 ||
+      status.value.collaborations.length > 0
+    timer = window.setTimeout(() => void refresh(), hasAction ? 3000 : 10000)
+  }
+
+  async function refresh() {
+    const api = getApi()
+    if (!active || !api || working.value || refreshing) {
+      schedule()
+      return
+    }
+    const snapshot = revision
+    refreshing = true
+    try {
+      const next = await api.status()
+      if (snapshot === revision && active) {
+        status.value = next
+        stale.value = false
+      }
+    } catch {
+      if (snapshot === revision && status.value.enabled) stale.value = true
+    } finally {
+      refreshing = false
+      if (snapshot !== revision && active && !working.value) {
+        void refresh()
+      } else {
+        schedule()
+      }
+    }
+  }
+
+  function stop() {
+    revision += 1
+    active = false
+    if (timer !== undefined) window.clearTimeout(timer)
+    timer = undefined
+    keys.clear()
+    status.value = { enabled: false, invitations: [], collaborations: [] }
+    working.value = false
+    pairing.value = null
+    error.value = ''
+    stale.value = false
+    endSession.value = null
+    setInviteLease(null)
+  }
+
+  function start() {
+    stop()
+    if (!getApi()) return
+    active = true
+    void refresh()
+  }
+
+  function setInviteLease(leaseId: string | null) {
+    inviteLease.value = leaseId
+    pairingInput.value = ''
+    recipient.value = null
+  }
+
+  async function action<T>(
+    send: (api: CollaborationApi) => Promise<T>,
+    apply: (value: T) => void,
+  ) {
+    const api = getApi()
+    if (!active || !api || working.value) return
+    const snapshot = ++revision
+    working.value = true
+    error.value = ''
+    try {
+      const result = await send(api)
+      if (snapshot === revision) apply(result)
+    } catch (failure) {
+      if (snapshot === revision) error.value = collaborationError(failure)
+    } finally {
+      if (snapshot === revision) {
+        working.value = false
+        void refresh()
+      }
+    }
+  }
+
+  function operation(
+    identity: string,
+    send: (
+      api: CollaborationApi,
+      key: string,
+    ) => Promise<CollaborationOperation>,
+    apply?: (value: CollaborationOperation) => void,
+  ) {
+    return action(
+      async (api) => {
+        const key = keys.get(identity) ?? createUuid()
+        keys.set(identity, key)
+        return send(api, key)
+      },
+      (result) => {
+        keys.delete(identity)
+        const next = result.collaboration
+        status.value = {
+          ...status.value,
+          collaborations: [
+            ...status.value.collaborations.filter(
+              (session) => session.id !== next.id,
+            ),
+            next,
+          ],
+        }
+        apply?.(result)
+        reloadLeases()
+      },
+    )
+  }
+
+  function generateCode() {
+    return action(
+      (api) => api.pairingCode(),
+      (value) => {
+        pairing.value = value
+      },
+    )
+  }
+
+  function confirmRecipient(leaseId: string) {
+    const code = pairingInput.value.trim()
+    return action(
+      (api) => api.confirmRecipient(leaseId, code),
+      (value) => {
+        if (inviteLease.value === leaseId && pairingInput.value.trim() === code)
+          recipient.value = value
+      },
+    )
+  }
+
+  function invite(leaseId: string) {
+    const confirmation = recipient.value
+    if (!confirmation || inviteLease.value !== leaseId) return
+    return operation(
+      `invite:${leaseId}:${confirmation.confirmation_id}`,
+      (api, key) => api.invite(leaseId, confirmation.confirmation_id, key),
+      () => setInviteLease(null),
+    )
+  }
+
+  function accept(invitation: CollaborationInvitation) {
+    return operation(`accept:${invitation.id}`, (api, key) =>
+      api.accept(invitation.id, key),
+    )
+  }
+
+  function connect(session: CollaborationSession) {
+    return operation(
+      `connect:${session.id}:${session.epoch}`,
+      (api, key) => api.connect(session.id, session.epoch, key),
+      (result) => {
+        if (
+          !canOpenDesktop() ||
+          result.handoff_path !== '/guacamole/' ||
+          result.collaboration.id !== session.id ||
+          result.collaboration.role !== session.role ||
+          result.collaboration.epoch !== session.epoch ||
+          result.collaboration.state !== 'active'
+        )
+          return
+        try {
+          // The server already checked the same-origin desktop context before
+          // replacing its HttpOnly browser cookies.
+          window.localStorage.removeItem('GUAC_AUTH_TOKEN')
+        } catch {
+          // Browser storage can be unavailable in a private profile.
+        }
+        const opened = window.open('about:blank', '_blank')
+        if (!opened) {
+          window.location.assign('/guacamole/')
+          return
+        }
+        opened.opener = null
+        opened.location.replace('/guacamole/')
+      },
+    )
+  }
+
+  function control(session: CollaborationSession, target: 'owner' | 'guest') {
+    return operation(
+      `control:${session.id}:${session.epoch}:${target}`,
+      (api, key) => api.control(session.id, session.epoch, target, key),
+    )
+  }
+
+  function leave(session: CollaborationSession) {
+    return operation(`leave:${session.id}`, (api, key) =>
+      api.leave(session.id, key),
+    )
+  }
+
+  function end(session: CollaborationSession, release: boolean) {
+    return operation(
+      `end:${session.id}:${release}`,
+      (api, key) => api.end(session.id, release, key),
+      () => {
+        endSession.value = null
+      },
+    )
+  }
+
+  onBeforeUnmount(stop)
+  return {
+    status,
+    error,
+    stale,
+    working,
+    pairing,
+    inviteLease,
+    pairingInput,
+    recipient,
+    endSession,
+    start,
+    stop,
+    refresh,
+    setInviteLease,
+    generateCode,
+    confirmRecipient,
+    invite,
+    accept,
+    connect,
+    control,
+    leave,
+    end,
+  }
+}

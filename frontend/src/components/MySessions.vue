@@ -13,6 +13,7 @@ import type {
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { collaborationStateLabel, useSessionCollaboration } from '@/sessionCollaboration'
 import {
   clearRememberedLease,
   closeHandoffWindow,
@@ -81,6 +82,46 @@ let mutationRevision = 0
 let actionViewRevision = 0
 let activeLoadCount = 0
 let latestLoadSequence = 0
+
+const {
+  status: collaborationStatus,
+  error: collaborationError,
+  stale: collaborationStale,
+  working: collaborationWorking,
+  pairing,
+  inviteLease,
+  pairingInput,
+  recipient,
+  endSession,
+  start: startCollaboration,
+  refresh: refreshCollaboration,
+  setInviteLease,
+  generateCode,
+  confirmRecipient,
+  invite,
+  accept,
+  connect: connectCollaboration,
+  control,
+  leave,
+  end: endCollaboration,
+} = useSessionCollaboration(
+  () => props.user.role === 'OPERATOR' ? props.api.collaboration : undefined,
+  () => void load(offset.value, 'auto', true),
+  () => scope.value === 'current',
+)
+
+const ownedCollaborations = computed(() => new Map(collaborationStatus.value.collaborations
+  .filter((session) => session.role === 'owner' && session.state !== 'closed')
+  .map((session) => [session.lease_id, session])))
+const guestCollaborations = computed(() => collaborationStatus.value.collaborations
+  .filter((session) => session.role === 'guest' && !['invited', 'closed'].includes(session.state)))
+
+watch(pairingInput, () => { recipient.value = null }, { flush: 'sync' })
+
+function refreshSessions() {
+  void refreshCollaboration()
+  void polling.refreshManually()
+}
 
 const historyHasFilters = computed(() =>
   Boolean(historyStatus.value || historyFrom.value || historyTo.value),
@@ -694,6 +735,7 @@ watch(
   ([, owner, role], [, previousOwner, previousRole]) => {
     invalidateActionView()
     if (owner !== previousOwner || role !== previousRole) {
+      if (mounted) startCollaboration()
       leases.value = []
       total.value = 0
       freshness.value = null
@@ -709,6 +751,7 @@ watch(
 
 onMounted(() => {
   mounted = true
+  startCollaboration()
   resetSessionShortcut()
   void load().finally(() => {
     if (mounted) polling.start()
@@ -764,11 +807,71 @@ onBeforeUnmount(() => {
         class="secondary-button"
         type="button"
         :disabled="requestInFlight"
-        @click="polling.refreshManually"
+        @click="refreshSessions"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
     </div>
+
+    <section
+      v-if="scope === 'current' && collaborationStatus.enabled"
+      class="session-card collaboration-panel"
+      aria-labelledby="collaboration-invitations-title"
+    >
+      <h2 id="collaboration-invitations-title">协作邀请</h2>
+      <div class="session-actions">
+        <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
+          生成配对码
+        </button>
+        <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="refreshCollaboration">
+          刷新协作状态
+        </button>
+      </div>
+      <p v-if="pairing" role="status">
+        配对码 <strong>{{ pairing.code }}</strong>，有效至 {{ formatDate(pairing.expires_at) }}。请发给当前桌面的持有人。
+      </p>
+      <div v-for="invitation in collaborationStatus.invitations" :key="invitation.id" class="collaboration-row">
+        <p>{{ invitation.owner_display_name }} 邀请你旁观远程桌面</p>
+        <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="accept(invitation)">
+          接受邀请
+        </button>
+      </div>
+    </section>
+    <p v-if="scope === 'current' && (collaborationError || collaborationStale)" class="notice error-notice" role="alert">
+      {{ collaborationError || '协作状态暂时无法刷新。' }}
+    </p>
+    <section
+      v-if="scope === 'current' && guestCollaborations.length"
+      class="session-card collaboration-panel"
+      aria-labelledby="active-collaboration-title"
+    >
+      <h2 id="active-collaboration-title">协作中</h2>
+      <div v-for="session in guestCollaborations" :key="session.id" class="collaboration-row">
+        <p role="status">
+          {{ session.owner_display_name }} 的桌面 · {{ collaborationStale ? '控制待确认' : collaborationStateLabel(session) }}
+        </p>
+        <div class="session-actions">
+          <button
+            v-if="session.capabilities.connect"
+            class="primary-button"
+            type="button"
+            :disabled="collaborationWorking || collaborationStale"
+            @click="connectCollaboration(session)"
+          >
+            打开协作桌面
+          </button>
+          <button
+            v-if="session.capabilities.leave"
+            class="secondary-button"
+            type="button"
+            :disabled="collaborationWorking"
+            @click="leave(session)"
+          >
+            退出协作
+          </button>
+        </div>
+      </div>
+    </section>
 
     <p
       v-if="freshness || freshnessIsStale"
@@ -1025,7 +1128,7 @@ onBeforeUnmount(() => {
         </dl>
         <div v-if="scope === 'current'" class="session-actions">
           <button
-            v-if="canEnter(lease)"
+            v-if="canEnter(lease) && (!ownedCollaborations.has(lease.id) || ownedCollaborations.get(lease.id)?.state === 'invited')"
             class="primary-button"
             type="button"
             :disabled="working.has(lease.id)"
@@ -1077,6 +1180,107 @@ onBeforeUnmount(() => {
             {{ working.has(lease.id) ? '释放中…' : '释放' }}
           </button>
         </div>
+        <template v-if="scope === 'current'">
+          <div v-if="ownedCollaborations.has(lease.id)" class="collaboration-panel">
+            <template v-for="session in [ownedCollaborations.get(lease.id)!]" :key="session.id">
+              <h3>桌面协作 · {{ session.guest_display_name }}</h3>
+              <p role="status">{{ collaborationStale ? '控制待确认' : collaborationStateLabel(session) }}</p>
+              <div class="session-actions">
+                <button
+                  v-if="session.capabilities.connect"
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking || collaborationStale"
+                  @click="connectCollaboration(session)"
+                >
+                  打开协作桌面
+                </button>
+                <button
+                  v-if="session.capabilities.transfer"
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking || collaborationStale"
+                  @click="control(session, 'guest')"
+                >
+                  移交控制
+                </button>
+                <button
+                  v-if="session.capabilities.reclaim"
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking || collaborationStale"
+                  @click="control(session, 'owner')"
+                >
+                  收回控制
+                </button>
+                <button
+                  v-if="session.capabilities.end && endSession !== session.id"
+                  class="secondary-button danger-button"
+                  type="button"
+                  :disabled="collaborationWorking"
+                  @click="endSession = session.id"
+                >
+                  结束协作
+                </button>
+              </div>
+              <div v-if="endSession === session.id && session.capabilities.end" class="collaboration-panel">
+                <p>结束后，两人的远程桌面都会断开。</p>
+                <div class="session-actions">
+                  <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="endSession = null">
+                    取消
+                  </button>
+                  <button
+                    class="secondary-button"
+                    type="button"
+                    :disabled="collaborationWorking"
+                    @click="endCollaboration(session, false)"
+                  >
+                    结束并保留租约
+                  </button>
+                  <button
+                    class="secondary-button danger-button"
+                    type="button"
+                    :disabled="collaborationWorking"
+                    @click="endCollaboration(session, true)"
+                  >
+                    结束协作并释放
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+          <div v-else-if="collaborationStatus.enabled && lease.collaboration_available" class="collaboration-panel">
+            <button
+              v-if="inviteLease !== lease.id"
+              class="secondary-button"
+              type="button"
+              :disabled="collaborationWorking"
+              @click="setInviteLease(lease.id)"
+            >
+              发起协作
+            </button>
+            <template v-else>
+              <form class="session-actions" @submit.prevent="confirmRecipient(lease.id)">
+                <label>
+                  对方的配对码
+                  <input v-model="pairingInput" type="text" maxlength="32" autocomplete="off" :disabled="collaborationWorking" />
+                </label>
+                <button class="secondary-button" type="submit" :disabled="collaborationWorking || !pairingInput.trim()">
+                  核对受邀人
+                </button>
+                <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="setInviteLease(null)">
+                  取消
+                </button>
+              </form>
+              <div v-if="recipient" class="collaboration-row">
+                <p>邀请 <strong>{{ recipient.display_name }}</strong> 旁观当前桌面？</p>
+                <button class="primary-button" type="button" :disabled="collaborationWorking" @click="invite(lease.id)">
+                  确认邀请
+                </button>
+              </div>
+            </template>
+          </div>
+        </template>
         <p
           v-if="scope === 'current' && lease.status === 'UNKNOWN'"
           class="muted"
@@ -1205,5 +1409,15 @@ onBeforeUnmount(() => {
 .action-failure-reference {
   flex-basis: 100%;
   order: 1;
+}
+.collaboration-panel {
+  margin-block: 0.75rem;
+}
+.collaboration-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
 }
 </style>

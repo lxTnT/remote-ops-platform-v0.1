@@ -1,0 +1,665 @@
+package org.apache.guacamole.remoteops;
+
+import static org.junit.Assert.*;
+
+import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.io.GuacamoleReader;
+import org.apache.guacamole.io.GuacamoleWriter;
+import org.apache.guacamole.io.ReaderGuacamoleReader;
+import org.apache.guacamole.io.WriterGuacamoleWriter;
+import org.apache.guacamole.net.DelegatingGuacamoleTunnel;
+import org.apache.guacamole.net.GuacamoleTunnel;
+import org.apache.guacamole.net.RequestDetails;
+import org.apache.guacamole.net.SimpleGuacamoleTunnel;
+import org.apache.guacamole.net.auth.Credentials;
+import org.apache.guacamole.net.auth.UserContext;
+import org.apache.guacamole.net.event.TunnelCloseEvent;
+import org.apache.guacamole.net.event.TunnelConnectEvent;
+import org.apache.guacamole.protocol.GuacamoleClientInformation;
+import org.apache.guacamole.protocol.GuacamoleConfiguration;
+import org.apache.guacamole.protocol.GuacamoleInstruction;
+import org.apache.guacamole.protocol.GuacamoleStatus;
+import org.apache.guacamole.protocol.ConfiguredGuacamoleSocket;
+import org.junit.Test;
+
+public class CollaborationRuntimeTest {
+
+    private static final String EXISTING_DESKTOP = "$existing-connection";
+    private static final CollaborationWire.Authorization VALID =
+            new CollaborationWire.Authorization(true, true, 10000, 10000);
+    private static final CollaborationWire.Authorization DENIED =
+            new CollaborationWire.Authorization(false, false, 0, 0);
+    private static final CookieClaims COOKIES = CookieClaims.fromCookies(
+            Arrays.asList(new Cookie("ticket", "synthetic"), new Cookie("session", "synthetic")),
+            "ticket", "session");
+
+    @Test(timeout = 20000)
+    public void existingDesktopRemainsAnchoredAcrossTransferAndExactStop() throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
+        CollaborationRuntime.Original original = runtime.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                gateway, "ticket", "session");
+        Credentials credentials = credentials();
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            ConfiguredGuacamoleSocket first = original.open(guacd.configuration(),
+                    new GuacamoleClientInformation());
+            GuacamoleTunnel originalTunnel = new DelegatingGuacamoleTunnel(
+                    new SimpleGuacamoleTunnel(first) {
+                        @Override
+                        public UUID getUUID() {
+                            return gateway.original;
+                        }
+                    });
+            Connected primary = guacd.nextConnection();
+            assertEquals("rdp", primary.selected);
+
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(), VALID);
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, originalTunnel));
+            Connected anchor = guacd.nextConnection();
+            assertEquals(EXISTING_DESKTOP, anchor.selected);
+            assertEquals(Arrays.asList("true", "true", "false"), anchor.parameters);
+            assertEquals("sync", anchor.nextInput().getOpcode());
+            gateway.witness("promoted", gateway.anchor, gateway.command.commandId);
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(), VALID);
+
+            CollaborationWire.Grant observerGrant = gateway.grant(0, false);
+            CollaborationRuntime.ParticipantTunnel observer = runtime.openParticipant(
+                    observerGrant, COOKIES, new GuacamoleClientInformation());
+            Connected observerSocket = guacd.nextConnection();
+            GuacamoleTunnel wrappedObserver = new DelegatingGuacamoleTunnel(observer);
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, wrappedObserver));
+            assertDisplayOnly(observer);
+            assertEquals(EXISTING_DESKTOP, observerSocket.selected);
+            assertEquals(Arrays.asList("true", "true", "false"), observerSocket.parameters);
+            writeInput(observer);
+            assertEquals("sync", observerSocket.nextInput().getOpcode());
+            assertThrows(GuacamoleException.class, () -> runtime.openParticipant(observerGrant,
+                    COOKIES, new GuacamoleClientInformation()));
+
+            gateway.command = gateway.command("control", 0, null,
+                    Arrays.asList(gateway.original), VALID);
+            gateway.witness("closed", gateway.original, gateway.command.commandId);
+            assertTrue(primary.closed.await(5, TimeUnit.SECONDS));
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, originalTunnel));
+            assertFalse(anchor.closed.await(50, TimeUnit.MILLISECONDS));
+
+            gateway.command = gateway.command("none", 1, null, Arrays.asList(), VALID);
+            CollaborationWire.Grant writerGrant = gateway.grant(1, true);
+            CollaborationRuntime.ParticipantTunnel writer = runtime.openParticipant(
+                    writerGrant, COOKIES, new GuacamoleClientInformation());
+            Connected writerSocket = guacd.nextConnection();
+            GuacamoleTunnel wrappedWriter = new DelegatingGuacamoleTunnel(writer);
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, wrappedWriter));
+            GuacamoleWriter joiningWriter = writer.getSocket().getWriter();
+            joiningWriter.writeInstruction(new GuacamoleInstruction("key", "65", "1"));
+            assertDisplayOnly(writer);
+            assertEquals(EXISTING_DESKTOP, writerSocket.selected);
+            assertEquals(Arrays.asList("false", "true", "false"), writerSocket.parameters);
+            writeInput(writer);
+            assertEquals("key", writerSocket.nextInput().getOpcode());
+            assertEquals("mouse", writerSocket.nextInput().getOpcode());
+            assertEquals("sync", writerSocket.nextInput().getOpcode());
+
+            UUID pending = UUID.randomUUID();
+            UUID stop = UUID.randomUUID();
+            guacd.retirementReply = new GuacamoleInstruction("args", "still-registered");
+            gateway.command = gateway.command("stop", 1, stop,
+                    Arrays.asList(gateway.anchor, observerGrant.reservationId,
+                            writerGrant.reservationId, pending), DENIED);
+            UUID commandId = gateway.command.commandId;
+            CollaborationWire.Receipt absent = gateway.witness("never_opened", pending, commandId);
+            assertEquals(stop, absent.stopGeneration);
+            assertTrue(anchor.closed.await(5, TimeUnit.SECONDS));
+            assertTrue(observerSocket.closed.await(5, TimeUnit.SECONDS));
+            assertTrue(writerSocket.closed.await(5, TimeUnit.SECONDS));
+            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
+            assertFalse(gateway.receipts.stream().anyMatch(receipt ->
+                    "desktop_retired".equals(receipt.kind)));
+            guacd.retirementReply = new GuacamoleInstruction("error", "Not found",
+                    Integer.toString(GuacamoleStatus.RESOURCE_NOT_FOUND.getGuacamoleStatusCode()));
+            CollaborationWire.Receipt retired = gateway.witness("desktop_retired", gateway.original,
+                    commandId);
+            assertEquals(stop, retired.stopGeneration);
+            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
+            assertTrue(guacd.observationUnexpectedInstructions.isEmpty());
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedObserver));
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedWriter));
+            assertEquals("connect", gateway.legacyEvents.poll());
+            assertTrue(gateway.legacyEvents.isEmpty());
+        }
+        finally {
+            original.close();
+            gateway.command = gateway.command("finished", 1, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void originalCloseWinsOverPreparedAnchor() throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime.Original original = CollaborationRuntime.INSTANCE.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            original.open(guacd.configuration(), new GuacamoleClientInformation());
+            Connected primary = guacd.nextConnection();
+            assertTrue(original.beginClosing());
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(), VALID);
+            original.close();
+            gateway.witness("original_closed", gateway.original, gateway.command.commandId);
+            assertTrue(primary.closed.await(5, TimeUnit.SECONDS));
+            assertNull(guacd.connections.poll(100, TimeUnit.MILLISECONDS));
+            assertFalse(original.isPromoted());
+        }
+        finally {
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 12000)
+    public void shortGuestAuthorizationLeavesOwnerAndAnchorAlive() throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
+        CollaborationRuntime.Original original = runtime.reserveOriginal(gateway.original,
+                gateway, COOKIES);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            original.open(guacd.configuration(), new GuacamoleClientInformation());
+            Connected primary = guacd.nextConnection();
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(), VALID);
+            original.connected();
+            Connected anchor = guacd.nextConnection();
+            gateway.witness("promoted", gateway.anchor, gateway.command.commandId);
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(), VALID);
+
+            CollaborationRuntime.ParticipantTunnel guest = runtime.openParticipant(
+                    gateway.grant(0, false), COOKIES, new GuacamoleClientInformation());
+            Connected guestSocket = guacd.nextConnection();
+            assertDisplayOnly(guest);
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(),
+                    new CollaborationWire.Authorization(true, true, 10000, 100));
+            assertTrue("short guest authorization should close only its exact socket",
+                    guestSocket.closed.await(4, TimeUnit.SECONDS));
+            assertEquals(1, primary.closed.getCount());
+            assertEquals(1, anchor.closed.getCount());
+
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(), DENIED);
+            assertTrue(primary.closed.await(4, TimeUnit.SECONDS));
+            assertTrue(anchor.closed.await(4, TimeUnit.SECONDS));
+        }
+        finally {
+            original.close();
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void stalledAnchorAllowsAuthorizationRefreshAndStopsWithoutAFrame() throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime.Original original = CollaborationRuntime.INSTANCE.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            guacd.holdJoinedFrames = true;
+            original.open(guacd.configuration(), new GuacamoleClientInformation());
+            Connected primary = guacd.nextConnection();
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(),
+                    new CollaborationWire.Authorization(true, true, 3500, 3500));
+            original.connected();
+            Connected anchor = guacd.nextConnection();
+            assertEquals(EXISTING_DESKTOP, anchor.selected);
+            assertEquals("nop", anchor.nextInput().getOpcode());
+            long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (gateway.polls.get() < 3 && System.nanoTime() < waitUntil)
+                Thread.sleep(20);
+            assertTrue("authorization must refresh more than once before the first frame",
+                    gateway.polls.get() >= 3);
+            assertEquals(1, primary.closed.getCount());
+            assertEquals(1, anchor.closed.getCount());
+            assertFalse("READY without a display frame cannot promote", original.isPromoted());
+            assertNull("the pending reservation must not be opened again",
+                    guacd.connections.poll());
+
+            UUID stop = UUID.randomUUID();
+            gateway.command = gateway.command("stop", 0, stop,
+                    Arrays.asList(gateway.original, gateway.anchor), DENIED);
+            assertTrue(anchor.closed.await(4, TimeUnit.SECONDS));
+            assertTrue(primary.closed.await(4, TimeUnit.SECONDS));
+            CollaborationWire.Receipt receipt = gateway.witness("closed", gateway.anchor,
+                    gateway.command.commandId);
+            assertEquals(stop, receipt.stopGeneration);
+            assertFalse(original.isPromoted());
+        }
+        finally {
+            original.close();
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void originalCloseAfterFirstFrameWaitsForExactPromotionAcknowledgement() throws Exception {
+        TestGateway gateway = new TestGateway();
+        gateway.losePromotionAcknowledgement = true;
+        gateway.resumeAfterFirstPoll = new CountDownLatch(1);
+        CollaborationRuntime.Original original = CollaborationRuntime.INSTANCE.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                gateway, "ticket", "session");
+        Credentials credentials = credentials();
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            guacd.holdJoinedFrames = true;
+            ConfiguredGuacamoleSocket raw = original.open(guacd.configuration(),
+                    new GuacamoleClientInformation());
+            GuacamoleTunnel tunnel = new DelegatingGuacamoleTunnel(new SimpleGuacamoleTunnel(raw) {
+                @Override
+                public UUID getUUID() {
+                    return gateway.original;
+                }
+            });
+            Connected primary = guacd.nextConnection();
+            CollaborationWire.Command prepare = gateway.command("prepare", 0, null,
+                    Arrays.asList(), VALID);
+            gateway.command = prepare;
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, tunnel));
+            Connected anchor = guacd.nextConnection();
+            anchor.writer.writeInstruction(new GuacamoleInstruction("sync", "800"));
+            long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!original.isPromoted() && System.nanoTime() < waitUntil)
+                Thread.sleep(20);
+            assertTrue("the first frame must win the local ordering", original.isPromoted());
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, tunnel));
+            assertTrue(primary.closed.await(3, TimeUnit.SECONDS));
+            assertEquals(1, anchor.closed.getCount());
+            assertTrue(gateway.promotionOrder.isEmpty());
+
+            gateway.resumeAfterFirstPoll.countDown();
+            assertEquals("committed-reply-lost", gateway.promotionOrder.poll(4, TimeUnit.SECONDS));
+            assertEquals("promotion-acknowledged", gateway.promotionOrder.poll(4, TimeUnit.SECONDS));
+            assertEquals("original-closed", gateway.promotionOrder.poll(4, TimeUnit.SECONDS));
+            CollaborationWire.Receipt promoted = gateway.witness("promoted", gateway.anchor,
+                    prepare.commandId);
+            assertEquals(prepare.epoch, promoted.epoch);
+            assertEquals("connect", gateway.legacyEvents.poll());
+            assertTrue("v1 close must never resume after the local first frame wins",
+                    gateway.legacyEvents.isEmpty());
+        }
+        finally {
+            gateway.resumeAfterFirstPoll.countDown();
+            original.close();
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void unrelatedLegacyReconnectDoesNotTouchCollaborationEndpoints() throws Exception {
+        TestGateway gateway = new TestGateway();
+        gateway.normalRedeem = new RedeemResult("ordinary", UUID.randomUUID(), "normal-launch",
+                "RECONNECT", Instant.now().plusSeconds(30));
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            GuacamoleConfiguration settings = guacd.configuration();
+            String catalogText = "connection.ordinary.protocol=rdp\n"
+                    + "connection.ordinary.parameter.guacd-host="
+                    + settings.getParameter("guacd-host") + "\n"
+                    + "connection.ordinary.parameter.guacd-port="
+                    + settings.getParameter("guacd-port") + "\n";
+            ConnectionCatalog catalog = ConnectionCatalog.from(new ByteArrayInputStream(
+                    catalogText.getBytes(StandardCharsets.UTF_8)));
+            ProductionAuthenticationProvider provider = new ProductionAuthenticationProvider(
+                    gateway, catalog, "ticket", "session", true);
+            UserContext user = provider.getUserContext(provider.authenticateUser(credentials()));
+            assertNotNull(user);
+            GuacamoleTunnel tunnel = user.getConnectionDirectory().get("ordinary").connect(
+                    new GuacamoleClientInformation(), Collections.emptyMap());
+            Connected original = guacd.nextConnection();
+            try {
+                assertEquals("rdp", original.selected);
+                assertNull(runtimeOriginal(tunnel));
+            }
+            finally {
+                tunnel.close();
+            }
+            assertTrue(original.closed.await(4, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void optedInLegacyCloseWaitsForItsPhysicalWitness() throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime.Original original = CollaborationRuntime.INSTANCE.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                gateway, "ticket", "session");
+        Credentials credentials = credentials();
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            ConfiguredGuacamoleSocket raw = original.open(guacd.configuration(),
+                    new GuacamoleClientInformation());
+            GuacamoleTunnel tunnel = new DelegatingGuacamoleTunnel(new SimpleGuacamoleTunnel(raw) {
+                @Override
+                public UUID getUUID() {
+                    return gateway.original;
+                }
+            });
+            Connected peer = guacd.nextConnection();
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, tunnel));
+            gateway.failOrdinaryEnd = true;
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, tunnel));
+            assertTrue(peer.closed.await(3, TimeUnit.SECONDS));
+            assertTrue(gateway.terminalOrder.isEmpty());
+            gateway.failOrdinaryEnd = false;
+            assertEquals("ordinary-end", gateway.terminalOrder.poll(4, TimeUnit.SECONDS));
+            assertEquals("legacy-disconnect", gateway.terminalOrder.poll(4, TimeUnit.SECONDS));
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, tunnel));
+            assertTrue(gateway.terminalOrder.isEmpty());
+        }
+        finally {
+            original.close();
+        }
+    }
+
+    private static CollaborationRuntime.Original runtimeOriginal(GuacamoleTunnel tunnel) {
+        return CollaborationRuntime.INSTANCE.originalForEvent(tunnel.getUUID());
+    }
+
+    @Test
+    public void aFencedReservationCannotOpenLater() {
+        CollaborationRuntime.Transport reservation = new CollaborationRuntime.Transport(
+                UUID.randomUUID(), true, 0);
+        assertTrue(reservation.close());
+        assertEquals("never_opened", reservation.proof());
+        assertThrows(GuacamoleException.class, reservation::begin);
+    }
+
+    @Test
+    public void nestedDisplayStreamsKeepPixelsAndDropDataChannels() throws Exception {
+        CollaborationDisplayFilter filter = new CollaborationDisplayFilter();
+        String image = new GuacamoleInstruction("img", "3", "0", "0", "image/png", "0", "0")
+                .toString();
+        String pixels = new GuacamoleInstruction("blob", "3", "PIXELS").toString();
+        String blocked = new GuacamoleInstruction("clipboard", "4", "text/plain").toString()
+                + new GuacamoleInstruction("blob", "4", "BLOCKED").toString();
+        assertNull(filter.filter(new GuacamoleInstruction("nest", "7", image.substring(0, 6))));
+        assertEquals(Arrays.asList("7", image + pixels), filter.filter(new GuacamoleInstruction(
+                "nest", "7", image.substring(6) + blocked + pixels)).getArgs());
+    }
+
+    private static void assertDisplayOnly(CollaborationRuntime.ParticipantTunnel tunnel)
+            throws Exception {
+        GuacamoleReader reader = tunnel.getSocket().getReader();
+        assertEquals("img", reader.readInstruction().getOpcode());
+        assertEquals(Arrays.asList("7", "PIXELS"), reader.readInstruction().getArgs());
+        assertEquals("end", reader.readInstruction().getOpcode());
+        assertEquals("sync", reader.readInstruction().getOpcode());
+    }
+
+    private static void writeInput(CollaborationRuntime.ParticipantTunnel tunnel) throws Exception {
+        GuacamoleWriter writer = tunnel.getSocket().getWriter();
+        writer.writeInstruction(new GuacamoleInstruction("key", "65", "1"));
+        writer.writeInstruction(new GuacamoleInstruction("mouse", "20", "40", "1"));
+        writer.writeInstruction(new GuacamoleInstruction("clipboard", "0", "text/plain"));
+        writer.writeInstruction(new GuacamoleInstruction("file", "1", "application/octet-stream"));
+        writer.writeInstruction(new GuacamoleInstruction("blob", "1", "AAAA"));
+        writer.writeInstruction(new GuacamoleInstruction("sync", "123"));
+    }
+
+    private static Credentials credentials() {
+        HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
+                CollaborationRuntimeTest.class.getClassLoader(), new Class<?>[]{HttpServletRequest.class},
+                (proxy, method, args) -> "getCookies".equals(method.getName())
+                        ? new Cookie[]{new Cookie("ticket", "synthetic"), new Cookie("session", "synthetic")}
+                        : null);
+        return new Credentials("synthetic", null, new RequestDetails(request));
+    }
+
+    private static final class TestGateway implements ExtensionGateway {
+        final UUID original = UUID.randomUUID();
+        final UUID anchor = UUID.randomUUID();
+        final UUID collaboration = UUID.randomUUID();
+        private final BlockingQueue<CollaborationWire.Receipt> receipts = new LinkedBlockingQueue<>();
+        private final AtomicInteger polls = new AtomicInteger();
+        private final BlockingQueue<String> promotionOrder = new LinkedBlockingQueue<>();
+        private volatile boolean losePromotionAcknowledgement;
+        private CountDownLatch resumeAfterFirstPoll;
+        private final BlockingQueue<String> legacyEvents = new LinkedBlockingQueue<>();
+        private final BlockingQueue<String> terminalOrder = new LinkedBlockingQueue<>();
+        private volatile boolean failOrdinaryEnd;
+        private RedeemResult normalRedeem;
+        private UUID runtime;
+        volatile CollaborationWire.Command command;
+
+        @Override
+        public void collaborationOrdinaryOpen(CookieClaims cookies, UUID runtime, UUID transport) {
+            assertEquals(original, transport);
+            this.runtime = runtime;
+        }
+
+        @Override
+        public void collaborationOrdinaryEnd(CookieClaims cookies, UUID runtime, UUID transport,
+                String kind) throws Exception {
+            assertEquals(original, transport);
+            if (failOrdinaryEnd)
+                throw new java.io.IOException("synthetic ordinary-end outage");
+            terminalOrder.add("ordinary-end");
+        }
+
+        @Override
+        public CollaborationWire.Command collaborationPoll(UUID transport, UUID runtime)
+                throws Exception {
+            assertEquals(original, transport);
+            assertEquals(this.runtime, runtime);
+            if (polls.incrementAndGet() > 1 && resumeAfterFirstPoll != null)
+                assertTrue(resumeAfterFirstPoll.await(5, TimeUnit.SECONDS));
+            return command;
+        }
+
+        @Override
+        public void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
+            if ("promoted".equals(receipt.kind)) {
+                if (losePromotionAcknowledgement) {
+                    losePromotionAcknowledgement = false;
+                    assertEquals(command.commandId, receipt.commandId);
+                    command = command("none", command.epoch, null, Arrays.asList(), VALID);
+                    promotionOrder.add("committed-reply-lost");
+                    throw new java.io.IOException("synthetic lost promotion acknowledgement");
+                }
+                promotionOrder.add("promotion-acknowledged");
+            }
+            if ("closed".equals(receipt.kind) && original.equals(receipt.transportId)
+                    && receipt.commandId == null)
+                promotionOrder.add("original-closed");
+            receipts.add(receipt);
+        }
+
+        @Override
+        public CollaborationWire.Authorization collaborationReserve(CollaborationWire.Grant grant,
+                CookieClaims cookies) {
+            return VALID;
+        }
+
+        CollaborationWire.Command command(String kind, long epoch, UUID stop,
+                List<UUID> targets, CollaborationWire.Authorization authorization) {
+            UUID id = "none".equals(kind) || "finished".equals(kind) ? null : UUID.randomUUID();
+            return new CollaborationWire.Command(collaboration, id, original, anchor,
+                    epoch, kind, stop, authorization, targets);
+        }
+
+        CollaborationWire.Grant grant(long epoch, boolean writable) {
+            return new CollaborationWire.Grant(collaboration, runtime, epoch, UUID.randomUUID(),
+                    true, writable, original, Instant.now().plusSeconds(30), UUID.randomUUID());
+        }
+
+        CollaborationWire.Receipt witness(String kind, UUID transport, UUID commandId)
+                throws InterruptedException {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(7);
+            while (System.nanoTime() < until) {
+                CollaborationWire.Receipt receipt = receipts.poll(100, TimeUnit.MILLISECONDS);
+                if (receipt != null && kind.equals(receipt.kind) && transport.equals(receipt.transportId)
+                        && commandId.equals(receipt.commandId))
+                    return receipt;
+            }
+            throw new AssertionError("Missing exact transport witness: " + kind);
+        }
+
+        @Override
+        public RedeemResult redeem(String ticket, String browserSession, String catalogDigest) {
+            assertNotNull("unexpected legacy redemption", normalRedeem);
+            return normalRedeem;
+        }
+
+        @Override
+        public String sessionStatus(String ticket, String browserSession) {
+            return "ACTIVE";
+        }
+
+        @Override
+        public void sendEvent(String ticket, String browserSession, String eventType,
+                UUID guacamoleSessionId, String disconnectReason) {
+            assertEquals(original, guacamoleSessionId);
+            legacyEvents.add(eventType);
+            if ("disconnect".equals(eventType))
+                terminalOrder.add("legacy-disconnect");
+        }
+    }
+
+    private static final class GuacdFixture implements AutoCloseable {
+        final BlockingQueue<Connected> connections = new LinkedBlockingQueue<>();
+        final BlockingQueue<String> observedSelections = new LinkedBlockingQueue<>();
+        final BlockingQueue<GuacamoleInstruction> observationUnexpectedInstructions =
+                new LinkedBlockingQueue<>();
+        volatile GuacamoleInstruction retirementReply;
+        volatile boolean holdJoinedFrames;
+        private final ServerSocket listener = new ServerSocket(0, 10, InetAddress.getLoopbackAddress());
+        private final ExecutorService workers = Executors.newCachedThreadPool(task -> {
+            Thread thread = new Thread(task, "loopback-guacd");
+            thread.setDaemon(true);
+            return thread;
+        });
+
+        GuacdFixture() throws Exception {
+            workers.execute(() -> {
+                while (!listener.isClosed()) {
+                    try {
+                        Socket client = listener.accept();
+                        workers.execute(() -> handshake(client));
+                    }
+                    catch (java.io.IOException ignored) {
+                        return;
+                    }
+                }
+            });
+        }
+
+        GuacamoleConfiguration configuration() {
+            GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+            configuration.setProtocol("rdp");
+            configuration.setParameter("guacd-host", listener.getInetAddress().getHostAddress());
+            configuration.setParameter("guacd-port", Integer.toString(listener.getLocalPort()));
+            return configuration;
+        }
+
+        Connected nextConnection() throws InterruptedException {
+            Connected connected = connections.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Socket did not finish the guacd handshake", connected);
+            return connected;
+        }
+
+        private void handshake(Socket client) {
+            Connected connected = null;
+            try (Socket owned = client) {
+                GuacamoleReader reader = new ReaderGuacamoleReader(new InputStreamReader(
+                        owned.getInputStream(), StandardCharsets.UTF_8));
+                GuacamoleWriter writer = new WriterGuacamoleWriter(new OutputStreamWriter(
+                        owned.getOutputStream(), StandardCharsets.UTF_8));
+                GuacamoleInstruction selection = reader.readInstruction();
+                String selected = selection.getArgs().get(0);
+                GuacamoleInstruction observation = retirementReply;
+                if (observation != null) {
+                    writer.writeInstruction(observation);
+                    GuacamoleInstruction extra = reader.readInstruction();
+                    if (extra != null)
+                        observationUnexpectedInstructions.add(extra);
+                    observedSelections.add(selected);
+                    return;
+                }
+                writer.writeInstruction(new GuacamoleInstruction("args", "read-only", "disable-paste",
+                        "enable-drive"));
+                GuacamoleInstruction message;
+                do {
+                    message = reader.readInstruction();
+                } while (!"connect".equals(message.getOpcode()));
+                connected = new Connected(selected, message.getArgs(), writer);
+                writer.writeInstruction(new GuacamoleInstruction("ready", EXISTING_DESKTOP));
+                if (!holdJoinedFrames || "rdp".equals(selected))
+                    writeDisplayFrame(writer);
+                connections.add(connected);
+                while ((message = reader.readInstruction()) != null)
+                    connected.input.add(message);
+            }
+            catch (Exception ignored) {
+                // Real TCP close/EOF is independently checked on each fixture peer.
+            }
+            finally {
+                if (connected != null)
+                    connected.closed.countDown();
+            }
+        }
+
+        private static void writeDisplayFrame(GuacamoleWriter writer) throws GuacamoleException {
+            writer.writeInstruction(new GuacamoleInstruction("clipboard", "2", "text/plain"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "2", "CLIPBOARD"));
+            writer.writeInstruction(new GuacamoleInstruction("end", "2"));
+            writer.writeInstruction(new GuacamoleInstruction("audio", "4", "audio/ogg"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "4", "AUDIO"));
+            writer.writeInstruction(new GuacamoleInstruction("end", "4"));
+            writer.writeInstruction(new GuacamoleInstruction("img", "7", "0", "0", "image/png", "0", "0"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "7", "PIXELS"));
+            writer.writeInstruction(new GuacamoleInstruction("end", "7"));
+            writer.writeInstruction(new GuacamoleInstruction("sync", "800"));
+        }
+
+        @Override
+        public void close() throws Exception {
+            listener.close();
+            workers.shutdownNow();
+        }
+    }
+
+    private static final class Connected {
+        final String selected;
+        final List<String> parameters;
+        final GuacamoleWriter writer;
+        final CountDownLatch closed = new CountDownLatch(1);
+        final BlockingQueue<GuacamoleInstruction> input = new LinkedBlockingQueue<>();
+
+        Connected(String selected, List<String> parameters, GuacamoleWriter writer) {
+            this.selected = selected;
+            this.parameters = parameters;
+            this.writer = writer;
+        }
+
+        GuacamoleInstruction nextInput() throws InterruptedException {
+            GuacamoleInstruction received = input.poll(3, TimeUnit.SECONDS);
+            assertNotNull("Expected an allowed Guacamole instruction", received);
+            return received;
+        }
+    }
+}

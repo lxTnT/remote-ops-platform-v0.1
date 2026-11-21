@@ -9,6 +9,35 @@ public interface ExtensionGateway {
 
     String sessionStatus(String ticket, String browserSession) throws Exception;
 
+    default CollaborationWire.Command collaborationPoll(UUID originalTunnel,
+            UUID runtime) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
+    default void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
+    default CollaborationWire.Grant collaborationRedeem(CookieClaims cookies,
+            String catalogDigest) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
+    default CollaborationWire.Authorization collaborationReserve(CollaborationWire.Grant grant,
+            CookieClaims cookies) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
+    default void collaborationOrdinaryOpen(CookieClaims cookies, UUID runtime,
+            UUID transport) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
+    default void collaborationOrdinaryEnd(CookieClaims cookies, UUID runtime,
+            UUID transport, String kind) throws Exception {
+        throw new UnsupportedOperationException("collaboration control unavailable");
+    }
+
     /** Fetch uncached, versioned transfer admission state for this browser launch. */
     default TransferStatus transferStatus(String ticket, String browserSession) throws Exception {
         throw new UnsupportedOperationException("transfer status source is unavailable");

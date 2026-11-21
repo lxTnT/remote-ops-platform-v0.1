@@ -17,6 +17,7 @@ from app.models import (
     BrowserSessionRow,
     BrowserTicketRow,
     ClaimRow,
+    CollaborationRow,
     EventRow,
     LaunchRow,
 )
@@ -82,6 +83,7 @@ class SqlAlchemyStore:
             lease_id=row.lease_id,
             connection_id=row.connection_id,
             catalog_digest=row.catalog_digest,
+            collaboration_tracking=row.collaboration_tracking,
             expires_at=_aware(row.expires_at),
             fingerprint=row.fingerprint,
             state=LaunchState(row.state),
@@ -97,6 +99,7 @@ class SqlAlchemyStore:
         catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
+        collaboration_tracking: bool = False,
     ) -> LaunchRecord:
         with self.sessions() as session:
             now = utcnow()
@@ -107,13 +110,14 @@ class SqlAlchemyStore:
             )
             if row:
                 if row.state == LaunchState.REVOKED.value:
-                    if _aware(row.expires_at) <= now:
+                    if _aware(row.expires_at) <= now and not row.collaboration_tracking:
                         session.query(BrowserSessionRow).filter(
                             BrowserSessionRow.launch_reference == launch_reference
                         ).update({"active": 0}, synchronize_session=False)
                         row.lease_id = lease_id
                         row.connection_id = connection_id
                         row.catalog_digest = catalog_digest
+                        row.collaboration_tracking = collaboration_tracking
                         row.expires_at = _naive(expires_at)
                         row.fingerprint = fingerprint
                         row.state = LaunchState.ISSUED.value
@@ -134,6 +138,7 @@ class SqlAlchemyStore:
                         row.lease_id != lease_id,
                         row.connection_id != connection_id,
                         row.catalog_digest != catalog_digest,
+                        row.collaboration_tracking != collaboration_tracking,
                         _aware(row.expires_at) != expires_at,
                         row.fingerprint != fingerprint,
                     ]
@@ -147,6 +152,7 @@ class SqlAlchemyStore:
                 lease_id=lease_id,
                 connection_id=connection_id,
                 catalog_digest=catalog_digest,
+                collaboration_tracking=collaboration_tracking,
                 expires_at=_naive(expires_at),
                 fingerprint=fingerprint,
                 created_at=_naive(utcnow()),
@@ -164,13 +170,14 @@ class SqlAlchemyStore:
                 if existing is None:
                     raise
                 if existing.state == LaunchState.REVOKED.value:
-                    if _aware(existing.expires_at) <= now:
+                    if _aware(existing.expires_at) <= now and not existing.collaboration_tracking:
                         session.query(BrowserSessionRow).filter(
                             BrowserSessionRow.launch_reference == launch_reference
                         ).update({"active": 0}, synchronize_session=False)
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest
+                        existing.collaboration_tracking = collaboration_tracking
                         existing.expires_at = _naive(expires_at)
                         existing.fingerprint = fingerprint
                         existing.state = LaunchState.ISSUED.value
@@ -194,6 +201,7 @@ class SqlAlchemyStore:
                         existing.lease_id != lease_id,
                         existing.connection_id != connection_id,
                         existing.catalog_digest != catalog_digest,
+                        existing.collaboration_tracking != collaboration_tracking,
                         _aware(existing.expires_at) != expires_at,
                         existing.fingerprint != fingerprint,
                     ]
@@ -251,6 +259,18 @@ class SqlAlchemyStore:
                         raise GatewayError(
                             "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
                         ) from None
+            if row.collaboration_tracking:
+                collaboration = session.scalar(
+                    select(CollaborationRow)
+                    .where(CollaborationRow.launch_reference == launch_reference)
+                    .with_for_update()
+                )
+                if collaboration is not None and collaboration.state not in {"stopping", "closed"}:
+                    raise GatewayError(
+                        "COLLABORATION_STOP_REQUIRED",
+                        "Collaboration closure has not been fenced",
+                        503,
+                    )
             row.state = LaunchState.REVOKED.value
             if _aware(row.expires_at) < expires_at:
                 row.expires_at = _naive(expires_at)

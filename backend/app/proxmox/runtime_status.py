@@ -33,6 +33,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.errors import AppError
 from app.db.models import AuditLog, ProxmoxRefreshControl
+from app.proxmox.schema_contract import BACKEND_SCHEMA_REVISIONS
 
 logger = logging.getLogger(__name__)
 MODES = frozenset(
@@ -492,7 +493,7 @@ def read_status(session: Session) -> dict[str, Any]:
                 .mappings()
                 .one_or_none()
             )
-        if row is None or row["head_count"] != 1 or row["head"] != "20261029_0027":
+        if row is None or row["head_count"] != 1 or row["head"] not in BACKEND_SCHEMA_REVISIONS:
             raise unavailable()
         return project_status(typing_cast(Mapping[str, Any], row), row["server_time"])
     except AppError:

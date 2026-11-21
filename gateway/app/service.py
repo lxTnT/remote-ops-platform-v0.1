@@ -53,6 +53,7 @@ class GatewayStore(Protocol):
         catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
+        collaboration_tracking: bool = False,
     ) -> LaunchRecord: ...
 
     def revoke_launch(
@@ -218,6 +219,7 @@ class ExtensionRedeem:
     file_transfer_drive_path: str | None = None
     file_transfer_create_drive_path: bool = True
     file_transfer_kill_switch_enabled: bool = True
+    collaboration_tracking: bool = False
 
 
 def _canonical_hash(payload: Mapping[str, object]) -> str:
@@ -350,23 +352,27 @@ class GatewayService:
         launch_reference: str,
         expires_at: datetime,
         catalog_digest: str | None = None,
+        collaboration_tracking: bool = False,
     ) -> LaunchRecord:
         now = utcnow()
         expiry = _utc(expires_at)
         if expiry <= now or expiry > now + timedelta(seconds=self.settings.launch_ttl_seconds + 2):
             raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
-        payload = {
+        payload: dict[str, object] = {
             "connection_id": connection_id,
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "expires_at": expiry.isoformat().replace("+00:00", "Z"),
             "catalog_digest": catalog_digest,
         }
+        if collaboration_tracking:
+            payload["collaboration_tracking"] = True
         return self.store.issue_launch(
             launch_reference=launch_reference,
             lease_id=lease_id,
             connection_id=connection_id,
             catalog_digest=catalog_digest,
+            collaboration_tracking=collaboration_tracking,
             expires_at=expiry,
             fingerprint=_canonical_hash(payload),
         )
@@ -954,6 +960,7 @@ class GatewayService:
             launch_reference=launch.launch_reference,
             operation=Operation(ticket.operation),
             expires_at=_utc(launch.expires_at),
+            collaboration_tracking=launch.collaboration_tracking,
             file_upload_enabled=policy.file_upload_enabled,
             file_download_enabled=policy.file_download_enabled,
             file_transfer_label=policy.file_transfer_label,

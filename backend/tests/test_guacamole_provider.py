@@ -75,6 +75,39 @@ def test_http_gateway_provider_sends_only_fixed_post_contract(tmp_path: Path) ->
     }
 
 
+def test_http_gateway_provider_sends_tracking_only_on_explicit_opt_in(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"browser_transport_mode": "https", "collaboration_enabled": True},
+    )
+    captured: list[dict[str, object]] = []
+
+    def opener(request, **_kwargs):  # type: ignore[no-untyped-def]
+        captured.append(json.loads(request.data))
+        return _Response(b'{"launch_reference":"remote-launch:tracking"}')
+
+    provider = HttpGuacamoleGatewayProvider(settings, opener=opener)
+    provider.launch(
+        connection_id="synthetic-connection",
+        lease_id=uuid.uuid4(),
+        launch_reference="remote-launch:tracking",
+        expires_at=datetime(2026, 8, 2, 1, 2, 3),
+        collaboration_tracking=True,
+    )
+    assert captured[0]["collaboration_tracking"] is True
+
+    settings.collaboration_enabled = False
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:tracking",
+            expires_at=datetime(2026, 8, 2, 1, 2, 3),
+            collaboration_tracking=True,
+        )
+    assert error.value.reason == GuacamoleFailureReason.NOT_CONFIGURED
+    assert len(captured) == 1
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -283,9 +316,7 @@ def test_revoke_reason_contract_includes_housekeeping_and_rejects_unknown(tmp_pa
     def opener(request, *, timeout, context):  # type: ignore[no-untyped-def]
         del timeout, context
         calls.append(json.loads(request.data))
-        return _Response(
-            b'{"launch_reference":"remote-launch:one","status":"REVOKED"}'
-        )
+        return _Response(b'{"launch_reference":"remote-launch:one","status":"REVOKED"}')
 
     provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
     provider.revoke(

@@ -27,6 +27,7 @@ from app.db.models import (
     ProxmoxStatus,
     RemoteEnvironment,
     User,
+    UserRole,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -180,6 +181,7 @@ class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
     model_config = ConfigDict(extra="forbid")
 
     workspace_instance_id: UUID
+    collaboration_enabled: bool
     proxmox_node: str
     proxmox_vm_id: int
     vm_ip: str | None
@@ -371,6 +373,7 @@ class WorkspaceInstancePatch(ApiModel):
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
+    collaboration_enabled: bool | None = None
 
     @field_validator("compatibility_key", "vm_ip", "guacamole_connection_id", mode="before")
     @classmethod
@@ -381,7 +384,7 @@ class WorkspaceInstancePatch(ApiModel):
     def validate_status(self) -> WorkspaceInstancePatch:
         if "status" in self.model_fields_set and self.status is None:
             raise ValueError("status cannot be null")
-        required_fields = {"proxmox_node", "proxmox_vm_id", "vm_name"}
+        required_fields = {"proxmox_node", "proxmox_vm_id", "vm_name", "collaboration_enabled"}
         null_required_fields = {
             field
             for field in required_fields & self.model_fields_set
@@ -558,6 +561,7 @@ class WorkspaceLeaseResponse(ApiModel):
     workspace_instance_id: UUID
     remote_environment_id: UUID
     user_id: UUID
+    collaboration_available: bool = False
     # Read-only status projection. Persistence remains constrained to the
     # WorkspaceLeaseStatus enum, but a legacy/imported value must still be
     # visible as a diagnostic instead of taking down the whole list endpoint.
@@ -888,6 +892,7 @@ def serialize_workspace_instance_admin(
     return WorkspaceInstanceAdminResponse(
         **_instance_response(instance).model_dump(),
         workspace_instance_id=instance.id,
+        collaboration_enabled=instance.collaboration_enabled,
         proxmox_node=instance.proxmox_node,
         proxmox_vm_id=instance.proxmox_vm_id,
         vm_ip=instance.vm_ip,
@@ -932,6 +937,7 @@ def _safe_lease_status(value: object) -> str:
 def _lease_response(
     lease: WorkspaceLease,
     *,
+    can_collaborate: bool = False,
     historical_binding: dict[str, Any] | None = None,
     navigation_hospital_ids: set[UUID] | None = None,
 ) -> WorkspaceLeaseResponse:
@@ -952,12 +958,14 @@ def _lease_response(
             "file_transfer_available",
             "file_transfer_reason_code",
             "file_transfer_drive_path",
+            "collaboration_available",
         }
     )
     values["status"] = _safe_lease_status(getattr(lease, "status", None))
     hospital = lease.remote_environment.hospital if lease.remote_environment is not None else None
     return WorkspaceLeaseResponse(
         **values,
+        collaboration_available=can_collaborate,
         binding_history_state="RECORDED" if historical_binding else "UNKNOWN",
         hospital_name=hospital.name if hospital is not None else None,
         hospital_id=(
@@ -2127,12 +2135,19 @@ def list_my_leases(
         if hospital_ids
         else set()
     )
+    from app.collaboration.service import collaboration_available
+
     return WorkspaceLeaseListResponse(
         items=[
             _lease_response(
                 lease,
                 historical_binding=historical_bindings.get(lease.id),
                 navigation_hospital_ids=navigation_hospital_ids,
+                can_collaborate=(
+                    isinstance(lease, WorkspaceLease)
+                    and user.role == UserRole.OPERATOR and lease.user_id == user.id
+                    and collaboration_available(session, lease)
+                ),
             )
             for lease in leases
         ],

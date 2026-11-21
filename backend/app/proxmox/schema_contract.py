@@ -6,7 +6,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -316,7 +316,7 @@ def _runtime_type(name: str, value: object) -> bool:
 def require_backend_control_schema(
     inspector: Inspector, connection: Connection | Session, revision: str
 ) -> None:
-    """Preserve control/C2 structures and require the current 0026 layout.
+    """Preserve the control and registration layout across additive revisions.
 
     Host and SERVICE preflights carry the same small validator inline because
     the host package does not import application code. Their original event
@@ -350,19 +350,18 @@ def require_backend_control_schema(
         or not _null_default(marker.get("default"))
     ):
         raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    if revision == "20261029_0027":
-        columns = reflected["proxmox_refresh_control"]
-        if not columns.keys() >= _RUNTIME_COLUMNS:
+    columns = reflected["proxmox_refresh_control"]
+    if not columns.keys() >= _RUNTIME_COLUMNS:
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    for name in _RUNTIME_COLUMNS:
+        column = columns[name]
+        if (
+            not _runtime_type(name, column.get("type"))
+            or column.get("nullable") is not True
+            or "default" not in column
+            or not _null_default(column.get("default"))
+        ):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-        for name in _RUNTIME_COLUMNS:
-            column = columns[name]
-            if (
-                not _runtime_type(name, column.get("type"))
-                or column.get("nullable") is not True
-                or "default" not in column
-                or not _null_default(column.get("default"))
-            ):
-                raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection)
     from app.auth_schema import require_ldap_schema
     require_ldap_schema(inspector, connection)

@@ -527,6 +527,7 @@ def cancel_guacamole_facts(
     preserve_committed_handoff: bool = False,
     required_for_release: bool = False,
     release_generation: int | None = None,
+    collaboration_stop_operation_id: UUID | None = None,
 ) -> None:
     """Cancel claims/intents and queue Gateway revokes in the caller transaction.
 
@@ -627,6 +628,16 @@ def cancel_guacamole_facts(
             if not preserve_intent:
                 intent.status = GuacamoleLaunchIntentStatus.EXPIRED
             references.add(intent.launch_reference)
+    if cancel_connected and reason in {
+        "USER_DISCONNECT", "LEASE_RELEASED", "FORCE_RELEASED", "LEASE_EXPIRED",
+    }:
+        from app.collaboration.service import request_stop
+
+        lease = session.get(WorkspaceLease, lease_id)
+        if lease is not None:
+            collaboration = request_stop(session, lease, collaboration_stop_operation_id)
+            if collaboration is not None:
+                references.add(collaboration.launch_reference)
     for reference in references:
         _queue_revoke(
             session,
@@ -725,6 +736,7 @@ def _execute_provider_launch(
             launch_reference=intent.launch_reference,
             expires_at=intent.expires_at,
             catalog_digest=intent.catalog_digest,
+            collaboration_tracking=intent.collaboration_tracking,
         )
         _validate_launch_result(result, expected_reference=intent.launch_reference)
     except GuacamoleProviderError as exc:
@@ -846,6 +858,17 @@ def _retry_failed_intent(
     settings = get_settings()
     if intent.attempts >= settings.guacamole_launch_max_attempts:
         raise AppError("GUACAMOLE_RETRY_LIMIT", "Guacamole launch retry limit reached", 409)
+    if intent.collaboration_tracking:
+        from app.collaboration.service import launch_tracking_allowed
+
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        if instance is None or not launch_tracking_allowed(session, lease, instance):
+            raise AppError(
+                "COLLABORATION_LAUNCH_DISABLED",
+                "Collaboration is unavailable for this launch",
+                409,
+            )
+        _validate_external_status(instance)
     intent.status = GuacamoleLaunchIntentStatus.PENDING
     intent.last_error_code = None
     intent.attempts += 1
@@ -890,6 +913,7 @@ def launch_lease(
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)
+        _assert_ordinary_admission(session, lease.id)
         _ensure_lease_not_expired(lease)
         if lease.status not in ACTIVE_LEASE_STATUSES:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
@@ -1048,12 +1072,17 @@ def launch_lease(
                 )
 
         _validate_external_status(instance)
+        from app.collaboration.service import launch_tracking_allowed
+
         intent = GuacamoleLaunchIntent(
             lease_id=lease.id,
             idempotency_key_hash=key_hash,
             request_fingerprint=fingerprint,
             connection_id=instance.guacamole_connection_id,
             catalog_digest=catalog_digest,
+            collaboration_tracking=(
+                catalog_digest is None and launch_tracking_allowed(session, lease, instance)
+            ),
             # A unique provisional value avoids cross-lease collisions on the
             # unique launch_reference constraint before the generated intent
             # UUID is available after flush.
@@ -1094,6 +1123,13 @@ def launch_lease(
         raise
 
 
+def _assert_ordinary_admission(session: Session, lease_id: UUID) -> None:
+    from app.collaboration.service import admission_fenced
+
+    if admission_fenced(session, lease_id):
+        raise AppError("COLLABORATION_CONNECTION_REQUIRED", "Use the collaboration connection", 409)
+
+
 def authorize_launch_claim(
     session: Session,
     *,
@@ -1113,6 +1149,7 @@ def authorize_launch_claim(
         raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
     assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
+    _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     if instance is None:
@@ -1221,6 +1258,7 @@ def commit_launch_claim(
 
     assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
+    _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
     intent = session.scalar(
         select(GuacamoleLaunchIntent)
@@ -1373,6 +1411,7 @@ def record_connect_event(
                     accepted_release_generation=receipt.accepted_release_generation,
                     current_release_generation=lease.release_generation,
                 )
+        _assert_ordinary_admission(session, lease.id)
         if (
             v1
             and session.scalar(
@@ -2195,6 +2234,23 @@ def record_disconnect_event(
             or remote_session.browser_session_digest != browser_session_digest
         ):
             raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        from app.collaboration.service import open_collaboration
+
+        collaboration = open_collaboration(session, lease.id, lock=True)
+        if collaboration is not None and remote_session.id == collaboration.remote_session_id:
+            if not v1 or collaboration.activated_at is not None:
+                raise AppError(
+                    "COLLABORATION_CLOSE_WITNESS_REQUIRED",
+                    "The collaboration coordinator must attest remote closure",
+                    409,
+                )
+            if collaboration.stop_generation is None:
+                # The original authenticated close won before promotion.
+                # Still fence any in-flight preparation while processing the
+                # legitimate ordinary event below.
+                cancel_guacamole_facts(
+                    session, lease_id=lease.id, reason="USER_DISCONNECT", cancel_connected=True,
+                )
         current_release_revoke: GuacamoleRevokeOutbox | None = None
         if v1 and lease.status == WorkspaceLeaseStatus.RELEASING:
             assert launch_reference is not None

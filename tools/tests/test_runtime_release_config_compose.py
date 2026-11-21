@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import pytest
+
 
 TOOLS = Path(__file__).parents[1]
 TESTS = Path(__file__).parent
@@ -19,9 +21,13 @@ if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
 from runtime_release.config import (  # noqa: E402
+    COLLABORATION_ENABLED_KEY,
+    COLLABORATION_ROLE_KEYS,
     CONTROLLED_CAPABILITY_KEY,
     DEFAULT_SCHEMA,
     SubprocessComposeRenderer,
+    RoleSnapshot,
+    _collaboration_roles,
     build_compose_render,
     decode_compose_serialized_value,
     import_actual,
@@ -29,10 +35,32 @@ from runtime_release.config import (  # noqa: E402
     render_role_expectations,
     synthetic_role_snapshots_from_compose,
 )
+from runtime_release.core import ReleaseError  # noqa: E402
 from test_runtime_release_config import (  # noqa: E402
     SOURCE,
     actual_env_text,
 )
+
+
+@pytest.mark.parametrize("enabled", ["false", "true"])
+def test_collaboration_role_projection_from_existing_snapshot(enabled):
+    compose = (ROOT / "deploy/p2-003/docker-compose.yml").read_text(encoding="utf-8")
+    roles = {role: RoleSnapshot(role, {}) for role in COLLABORATION_ROLE_KEYS}
+    services = {role: {"environment": {key: enabled}} for role, key in COLLABORATION_ROLE_KEYS.items()}
+    values = {"BROWSER_TRANSPORT_MODE": "https"}
+    if enabled == "true":
+        values[COLLABORATION_ENABLED_KEY] = enabled
+    result = _collaboration_roles(roles, {"services": services}, compose, values)
+    assert {role: dict(snapshot.environment) for role, snapshot in result.items()} == {
+        role: {key: enabled} for role, key in COLLABORATION_ROLE_KEYS.items()
+    }
+    services["gateway"]["environment"].clear()
+    with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_INVALID"):
+        _collaboration_roles(roles, {"services": services}, compose, values)
+    if enabled == "true":
+        services["gateway"]["environment"][COLLABORATION_ROLE_KEYS["gateway"]] = enabled
+        with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_INVALID"):
+            _collaboration_roles(roles, {"services": services}, compose, {**values, "BROWSER_TRANSPORT_MODE": "http"})
 
 
 class ComposeReadbackGateTests(unittest.TestCase):

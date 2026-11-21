@@ -569,6 +569,9 @@ class WorkspaceInstance(TimestampMixin, Base):
     vm_ip: Mapped[str | None] = mapped_column(String(45))
     guacamole_connection_id: Mapped[str | None] = mapped_column(String(255))
     registration_source_marker: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    collaboration_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     status: Mapped[WorkspaceInstanceStatus] = mapped_column(
         SAEnum(
             WorkspaceInstanceStatus,
@@ -1249,6 +1252,9 @@ class GuacamoleLaunchIntent(TimestampMixin, Base):
     # Guacamole extension proves that its currently loaded company-only
     # catalog has the same digest before returning a connection.
     catalog_digest: Mapped[str | None] = mapped_column(String(64))
+    collaboration_tracking: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[GuacamoleLaunchIntentStatus] = mapped_column(
         SAEnum(
@@ -1574,6 +1580,91 @@ class AuthSession(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="auth_sessions")
+
+
+class CollaborationPairingCode(Base):
+    __tablename__ = "collaboration_pairing_codes"
+    __table_args__ = table_args(
+        UniqueConstraint("digest", name="uq_collaboration_pairing_digest"),
+        Index("ix_collaboration_pairing_expiration", "auth_session_id", "expires_at"),
+    )
+
+    id = uuid_column()
+    digest: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    auth_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+
+class CollaborationRecipientConfirmation(Base):
+    __tablename__ = "collaboration_recipient_confirmations"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "owner_auth_session_id", "pairing_code_id",
+            name="uq_collaboration_recipient_binding",
+        ),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    owner_auth_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    remote_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    pairing_code_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+
+
+class WorkspaceCollaboration(TimestampMixin, Base):
+    __tablename__ = "workspace_collaborations"
+    __table_args__ = table_args(
+        UniqueConstraint("active_parent_id", name="uq_collaboration_active_parent"),
+        Index("ix_collaboration_lease_state", "lease_id", "state"),
+        Index("ix_collaboration_owner_state", "owner_user_id", "state"),
+        Index("ix_collaboration_guest_state", "guest_user_id", "state"),
+        CheckConstraint("owner_user_id <> guest_user_id", name="ck_collaboration_distinct_users"),
+        CheckConstraint("epoch >= 0", name="ck_collaboration_epoch"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    instance_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    remote_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    active_parent_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_tunnel_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    owner_auth_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    guest_user_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    guest_auth_session_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    guest_left_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    invitation_expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    gateway_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=-1)
+    writer: Mapped[str | None] = mapped_column(String(5))
+    last_operation_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    activated_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    stop_generation: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    stop_operation_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    close_witness_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    close_runtime_generation: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    release_after_close: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class CollaborationOperation(Base):
+    __tablename__ = "collaboration_operations"
+    __table_args__ = table_args(
+        UniqueConstraint("auth_session_id", "key_digest", name="uq_collaboration_operation_key"),
+        Index("ix_collaboration_operation_scope", "collaboration_id"),
+    )
+
+    id = uuid_column()
+    collaboration_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    auth_session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    key_digest: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
 
 
 __all__ = [

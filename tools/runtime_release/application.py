@@ -1373,7 +1373,7 @@ class RuntimeApplication:
         runtime_root=Path(active.source.version_root)
         material=self.material_verifier(self.version_root)
         schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
-        if schema.get('backend') not in (['20261019_0026'],['20261029_0027']):
+        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028']):
             _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
         if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
             _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')
@@ -1702,14 +1702,17 @@ class RuntimeApplication:
                 _fail('LEGACY_MIGRATION_PLAN_INVALID')
             self._accepted_legacy_layout(Path(str(active['version_root'])) / 'deploy/p2-003')
             services = MIGRATION_ROLES
-        elif profile != 'ordinary':
+        elif profile not in {'ordinary', 'retained-rollback'}:
             _fail('DEPLOY_PROFILE_INVALID')
-        if profile == "ordinary" and current is not None and self._complete_material_required:
+        if profile == 'retained-rollback' and (current is None or not self._complete_material_required):
+            _fail('SCHEMA_RETAINED_ROLLBACK_SOURCE_REQUIRED')
+        if profile in {"ordinary", "retained-rollback"} and current is not None and self._complete_material_required:
             self._require_guac_db_volume(
                 self.store.read_revision(current.revision), revision, material,
                 upgrade_services=services,
             )
-        if not services:
+        default_services = not services
+        if default_services:
             services = ('app-mysql', 'api', 'frontend', 'sync-worker', 'revoke-worker',
                         'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
             if parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) == 'true':
@@ -1733,9 +1736,12 @@ class RuntimeApplication:
                 "target_compose_sha256": sha256(compose_raw),
             },
         )
-        if profile=='ordinary' and current is not None and self._complete_material_required:
+        if profile in {'ordinary', 'retained-rollback'} and current is not None and self._complete_material_required:
             from .schema_transition import optional_plan
-            plan=optional_plan(plan,self.store.read_revision(current.revision))
+            plan=optional_plan(
+                plan, self.store.read_revision(current.revision),
+                default_services=default_services,
+            )
         result = {"operation_plan": plan.as_dict()}
         if output is not None:
             _write_private_json(output, result)
@@ -3828,18 +3834,41 @@ class RuntimeApplication:
             if plan.kind == 'config':
                 self._config_plan_from_mapping(plan.metadata['config_plan'])
             else:
+                profile = plan.metadata.get('profile', 'ordinary')
+                if profile not in {'ordinary', 'retained-rollback', 'legacy-migrate'}:
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_PROFILE_INVALID')
                 configured = read_private_json(root / 'config' / 'CONFIGURED.json')
                 if (configured.get('target_revision') != plan.target_revision
                         or configured.get('revision_fingerprint') != revision.fingerprint
                         or sha256(read_ordinary(root / '.env', private=True)) != plan.metadata.get('target_env_sha256')
                         or sha256(read_ordinary(root / 'docker-compose.yml', private=True)) != plan.metadata.get('target_compose_sha256')):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
-                if (plan.metadata.get("profile") == "ordinary" and current is not None
+                if (profile in {"ordinary", "retained-rollback"} and current is not None
                         and self._complete_material_required):
+                    source_revision = self.store.read_revision(current.revision)
                     self._require_guac_db_volume(
-                        self.store.read_revision(current.revision), revision, material,
+                        source_revision, revision, material,
                         upgrade_services=plan.services,
                     )
+                    from .schema_transition import fe010_schema_mode
+                    from .source_material import verify_bound_source
+
+                    source = verify_bound_source(
+                        Path(source_revision.source.version_root), source_revision.source,
+                    )
+                    schema_mode = fe010_schema_mode(
+                        {row["service"]: row for row in source.version_record["required_db_schemas"]},
+                        {row["service"]: row for row in material.version_record["required_db_schemas"]},
+                        plan.services,
+                    )
+                    if schema_mode:
+                        binding = plan.metadata.get("schema_transition", {})
+                        if (
+                            binding.get("version") != 2
+                            or (binding.get("mode") == "retained_rollback")
+                            != (schema_mode == "retained_rollback")
+                        ):
+                            return ActionOutcome('UNKNOWN', 'SCHEMA_PAIRED_TRANSITION_REQUIRED')
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
         except ReleaseError as exc:
             if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_')):

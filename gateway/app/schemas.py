@@ -5,7 +5,15 @@ from enum import Enum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from app.store import EventState
 
@@ -30,6 +38,7 @@ class LaunchRequest(StrictModel):
     launch_reference: str = Field(min_length=1, max_length=255)
     expires_at: datetime
     catalog_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    collaboration_tracking: StrictBool = False
 
     @field_validator("connection_id", "launch_reference")
     @classmethod
@@ -170,6 +179,7 @@ class ExtensionRedeemResponse(StrictModel):
     launch_reference: str = Field(min_length=1, max_length=255)
     operation: Operation
     expires_at: datetime
+    collaboration_tracking: StrictBool = False
     file_upload_enabled: bool = False
     file_download_enabled: bool = False
     file_transfer_label: str = "NO_FILE"

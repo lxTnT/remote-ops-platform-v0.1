@@ -87,10 +87,17 @@ class RuntimeApplicationTests(unittest.TestCase):
                 }).encode())
                 configured.chmod(0o600)
 
+            schema_contract = [
+                {"service": "backend", "heads": ["20261029_0027"]},
+                {"service": "gateway", "heads": ["0003_fe01221_event_contract"]},
+            ]
             with patch.object(app, "_validate_target_layout", return_value=SimpleNamespace(
-                version_record={"guac_db_image": "mysql:8.4"},
+                version_record={"guac_db_image": "mysql:8.4", "required_db_schemas": schema_contract},
             )), patch(
-                "runtime_release.schema_transition.optional_plan", side_effect=lambda plan, source: plan,
+                "runtime_release.schema_transition.optional_plan", side_effect=lambda plan, source, **kwargs: plan,
+            ), patch(
+                "runtime_release.source_material.verify_bound_source",
+                return_value=SimpleNamespace(version_record={"required_db_schemas": schema_contract}),
             ), patch("runtime_release.c2_producer.DockerSourceReader.service") as lookup, patch(
                 "runtime_release.c2_producer.DockerSourceReader.run", return_value=b"",
             ) as consumers:
@@ -108,6 +115,12 @@ class RuntimeApplicationTests(unittest.TestCase):
                 payload = app.deployplan(target_revision="target", services=("guac-db",))
                 plan = OperationPlan.from_value(payload["operation_plan"])
                 self.assertEqual(app._validate_operation_inputs(plan).status, "PASS")
+                bad_plan = plan.as_dict()
+                bad_plan["metadata"]["profile"] = "unrecognized"
+                self.assertEqual(
+                    app._validate_operation_inputs(OperationPlan.from_value(bad_plan)).code,
+                    "DEPLOY_PROFILE_INVALID",
+                )
                 consumers.assert_called_with(["ps", "-q", "--filter", f"volume={revision.values[key]}"])
                 consumers.return_value = b"unexpected-live-consumer\n"
                 self.assertEqual(app._validate_operation_inputs(plan).code, "DEPLOY_GUAC_DB_VOLUME_IN_USE")

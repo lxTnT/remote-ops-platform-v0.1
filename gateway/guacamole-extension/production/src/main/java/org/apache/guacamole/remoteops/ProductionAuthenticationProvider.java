@@ -1,11 +1,14 @@
 package org.apache.guacamole.remoteops;
 
 import java.util.Collections;
+import java.util.Date;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.net.GuacamoleTunnel;
 import org.apache.guacamole.net.auth.AbstractAuthenticatedUser;
 import org.apache.guacamole.net.auth.AbstractAuthenticationProvider;
+import org.apache.guacamole.net.auth.AbstractConnection;
 import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.AuthenticationProvider;
 import org.apache.guacamole.net.auth.Credentials;
@@ -14,6 +17,7 @@ import org.apache.guacamole.net.auth.UserContext;
 import org.apache.guacamole.net.auth.permission.ObjectPermissionSet;
 import org.apache.guacamole.net.auth.simple.SimpleObjectPermissionSet;
 import org.apache.guacamole.net.auth.simple.SimpleUser;
+import org.apache.guacamole.protocol.GuacamoleClientInformation;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
 
 /**
@@ -31,6 +35,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
     private final String ticketCookieName;
     private final String sessionCookieName;
     private final int transferStatusPollMillis;
+    private final boolean collaborationEnabled;
 
     /** Guacamole extension manifest constructor. */
     public ProductionAuthenticationProvider() {
@@ -49,6 +54,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                 ? RuntimeSettings.DEFAULT_SESSION_COOKIE : runtime.getSessionCookieName();
         transferStatusPollMillis = runtime == null
                 ? 2000 : runtime.getTransferStatusPollMillis();
+        collaborationEnabled = runtime != null && runtime.isCollaborationEnabled();
     }
 
     /** Injectable constructor used by local contract tests. */
@@ -57,6 +63,15 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
             ConnectionCatalog catalog,
             String ticketCookieName,
             String sessionCookieName) {
+        this(gateway, catalog, ticketCookieName, sessionCookieName, false);
+    }
+
+    ProductionAuthenticationProvider(
+            ExtensionGateway gateway,
+            ConnectionCatalog catalog,
+            String ticketCookieName,
+            String sessionCookieName,
+            boolean collaborationEnabled) {
         if (gateway == null || catalog == null || ticketCookieName == null
                 || sessionCookieName == null)
             throw new IllegalArgumentException("provider configuration is invalid");
@@ -65,6 +80,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.transferStatusPollMillis = 2000;
+        this.collaborationEnabled = collaborationEnabled;
     }
 
     @Override
@@ -77,6 +93,8 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
         ResolvedConnection resolved = resolve(credentials);
         if (resolved == null)
             return null;
+        if (resolved.grant != null)
+            return Collections.emptyMap();
         return Collections.singletonMap(resolved.result.getConnectionId(), resolved.configuration);
     }
 
@@ -99,7 +117,8 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                     : resolve(authenticatedUser.getCredentials());
             if (resolved == null)
                 return null;
-            final String connectionIdentifier = resolved.result.getConnectionId();
+            final String connectionIdentifier = resolved.grant == null
+                    ? resolved.result.getConnectionId() : resolved.grant.collaborationId.toString();
             User user = new SimpleUser(authenticatedUser.getIdentifier()) {
                 @Override
                 public ObjectPermissionSet getConnectionPermissions()
@@ -108,17 +127,23 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                             Collections.singleton(connectionIdentifier));
                 }
             };
-            final LeaseDrivePolicy policy = resolved.result.getDrivePolicy();
             CookieClaims cookies = CookieClaims.fromCredentials(
                     authenticatedUser.getCredentials(), ticketCookieName, sessionCookieName);
             if (cookies == null)
                 return null;
+            if (resolved.grant != null) {
+                return new LeaseTransferUserContext(this, user,
+                        new CollaborationConnection(connectionIdentifier, resolved.grant, cookies));
+            }
+            final LeaseDrivePolicy policy = resolved.result.getDrivePolicy();
             final String ticket = cookies.getTicket();
             final String browserSession = cookies.getBrowserSession();
             final String operatorId = authenticatedUser.getIdentifier();
             final UUID leaseId = resolved.result.getLeaseId();
             final boolean killSwitch = resolved.result.isKillSwitchEnabled();
             final boolean policyEnabled = policy.isUploadEnabled() || policy.isDownloadEnabled();
+            final boolean trackCollaboration = collaborationEnabled && !policyEnabled
+                    && resolved.result.isCollaborationTracking();
             LeaseTransferRegistry.initializeLease(leaseId.toString(), !killSwitch && policyEnabled);
             return new LeaseTransferUserContext(
                     this,
@@ -155,7 +180,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                                         operatorId,
                                         pathResolver,
                                         monitor);
-                            }));
+                            }, gateway, trackCollaboration ? cookies : null));
         }
         catch (Exception ignored) {
             return null;
@@ -170,8 +195,21 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
         if (cookies == null)
             return null;
         try {
-            RedeemResult result = gateway.redeem(
-                    cookies.getTicket(), cookies.getBrowserSession(), catalog.getDigest());
+            RedeemResult result;
+            try {
+                result = gateway.redeem(cookies.getTicket(), cookies.getBrowserSession(),
+                        catalog.getDigest());
+            }
+            catch (HttpGatewayClient.HttpStatusException deniedOrdinary) {
+                // Collaboration tickets live in a separate namespace. A
+                // valid ordinary redeem never needs a collaboration request.
+                if (!collaborationEnabled || deniedOrdinary.statusCode() != 409)
+                    return null;
+                CollaborationWire.Grant grant = gateway.collaborationRedeem(cookies,
+                        catalog.getDigest());
+                return grant != null && CollaborationRuntime.INSTANCE.owns(grant)
+                        ? new ResolvedConnection(grant) : null;
+            }
             if (result == null || !result.getExpiresAt().isAfter(java.time.Instant.now()))
                 return null;
             GuacamoleConfiguration configuration = catalog.configurationFor(
@@ -191,10 +229,68 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
     private static final class ResolvedConnection {
         private final RedeemResult result;
         private final GuacamoleConfiguration configuration;
+        private final CollaborationWire.Grant grant;
 
         private ResolvedConnection(RedeemResult result, GuacamoleConfiguration configuration) {
             this.result = result;
             this.configuration = configuration;
+            this.grant = null;
+        }
+
+        private ResolvedConnection(CollaborationWire.Grant grant) {
+            this.result = null;
+            this.configuration = null;
+            this.grant = grant;
+        }
+    }
+
+    private static final class CollaborationConnection extends AbstractConnection {
+
+        private final CollaborationWire.Grant grant;
+        private final CookieClaims cookies;
+        private volatile GuacamoleTunnel activeTunnel;
+        private volatile long lastActive;
+
+
+        CollaborationConnection(String identifier, CollaborationWire.Grant grant,
+                CookieClaims cookies) {
+            this.grant = grant;
+            this.cookies = cookies;
+            setIdentifier(identifier);
+            setName("RemoteOps");
+            setParentIdentifier("ROOT");
+            setConfiguration(new GuacamoleConfiguration());
+        }
+
+        @Override
+        public GuacamoleTunnel connect(GuacamoleClientInformation information,
+                Map<String, String> tokens) throws GuacamoleException {
+            GuacamoleTunnel tunnel = CollaborationRuntime.INSTANCE.openParticipant(grant, cookies,
+                    information == null ? new GuacamoleClientInformation() : information);
+            activeTunnel = tunnel;
+            lastActive = System.currentTimeMillis();
+            return tunnel;
+        }
+
+        @Override
+        public int getActiveConnections() {
+            GuacamoleTunnel tunnel = activeTunnel;
+            return tunnel != null && tunnel.isOpen() ? 1 : 0;
+        }
+
+        @Override
+        public Date getLastActive() {
+            return lastActive == 0 ? null : new Date(lastActive);
+        }
+
+        @Override
+        public Map<String, String> getAttributes() {
+            return Collections.emptyMap();
+        }
+
+        @Override
+        public void setAttributes(Map<String, String> attributes) {
+            // This scope has no editable connection properties.
         }
     }
 

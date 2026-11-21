@@ -95,7 +95,7 @@ def _parser() -> argparse.ArgumentParser:
     plan = deploy.add_parser("plan")
     plan.add_argument("--target-revision", required=True)
     plan.add_argument("--services", nargs="+", default=[])
-    plan.add_argument('--profile', choices=['ordinary', 'legacy-migrate'], default='ordinary')
+    plan.add_argument('--profile', choices=['ordinary', 'legacy-migrate', 'retained-rollback'], default='ordinary')
     plan.add_argument("--output", required=True)
     apply = deploy.add_parser("apply")
     apply.add_argument("--plan", required=True)

@@ -195,6 +195,7 @@ class LaunchRecord:
     fingerprint: str
     state: LaunchState = LaunchState.ISSUED
     created_at: datetime = field(default_factory=utcnow)
+    collaboration_tracking: bool = False
 
 
 @dataclass
@@ -392,18 +393,20 @@ class MemoryStore:
         catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
+        collaboration_tracking: bool = False,
     ) -> LaunchRecord:
         with self.lock:
             existing = self.launches.get(launch_reference)
             if existing:
                 if existing.state == LaunchState.REVOKED:
-                    if existing.expires_at <= utcnow():
+                    if existing.expires_at <= utcnow() and not existing.collaboration_tracking:
                         for session in self.sessions.values():
                             if session.launch_reference == launch_reference:
                                 session.active = False
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest
+                        existing.collaboration_tracking = collaboration_tracking
                         existing.expires_at = expires_at
                         existing.fingerprint = fingerprint
                         existing.state = LaunchState.ISSUED
@@ -421,6 +424,7 @@ class MemoryStore:
                     existing.lease_id != lease_id
                     or existing.connection_id != connection_id
                     or existing.catalog_digest != catalog_digest
+                    or existing.collaboration_tracking != collaboration_tracking
                     or existing.expires_at != expires_at
                     or existing.fingerprint != fingerprint
                 ):
@@ -433,6 +437,7 @@ class MemoryStore:
                 lease_id=lease_id,
                 connection_id=connection_id,
                 catalog_digest=catalog_digest,
+                collaboration_tracking=collaboration_tracking,
                 expires_at=expires_at,
                 fingerprint=fingerprint,
             )

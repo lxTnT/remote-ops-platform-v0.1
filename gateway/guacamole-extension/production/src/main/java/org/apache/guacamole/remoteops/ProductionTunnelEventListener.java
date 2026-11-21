@@ -118,6 +118,30 @@ public final class ProductionTunnelEventListener implements Listener {
         GuacamoleTunnel tunnel = tunnelEvent.getTunnel();
         if (tunnel == null || tunnel.getUUID() == null)
             throw new GuacamoleException("Tunnel event has no tunnel UUID");
+        UUID tunnelId = tunnel.getUUID();
+        // Guacamole can wrap the concrete tunnel before publishing an event.
+        // Only the server-provided UUID may resolve an already-owned handle.
+        CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
+        CollaborationRuntime.ParticipantTunnel participant = runtime.participantForEvent(tunnelId);
+        if (participant != null) {
+            if (disconnect)
+                participant.close();
+            else
+                participant.connected();
+            return;
+        }
+        if (runtime.wasClosedForEvent(tunnelId)) {
+            if (!disconnect)
+                throw new GuacamoleException("The collaboration transport has ended");
+            stopStatusChecks(tunnelId);
+            return;
+        }
+        CollaborationRuntime.Original original = runtime.originalForEvent(tunnelId);
+        if (disconnect && original != null && !original.beginClosing()) {
+            stopStatusChecks(tunnelId);
+            original.close();
+            return;
+        }
         Credentials credentials = ((CredentialEvent) event).getCredentials();
         CookieClaims cookies = CookieClaims.fromCredentials(
                 credentials, ticketCookieName, sessionCookieName);
@@ -135,15 +159,18 @@ public final class ProductionTunnelEventListener implements Listener {
             LOGGER.warn("REMOTE_OPS_EVENT_REJECTED reason=MISSING_BROWSER_COOKIES");
             throw new GuacamoleException("Tunnel event browser cookies are missing");
         }
-        UUID tunnelId = tunnel.getUUID();
         if (disconnect)
             stopStatusChecks(tunnelId);
         try {
             if (disconnect) {
-                sendDisconnectEvent(
-                        cookies.getTicket(),
-                        cookies.getBrowserSession(),
-                        tunnelId);
+                CookieClaims terminalCookies = cookies;
+                if (original == null) {
+                    sendDisconnectEvent(cookies.getTicket(), cookies.getBrowserSession(), tunnelId);
+                }
+                else {
+                    original.closeBeforeLegacyEvent(() -> sendDisconnectEvent(
+                            terminalCookies.getTicket(), terminalCookies.getBrowserSession(), tunnelId));
+                }
             }
             else {
                 gateway.sendEvent(
@@ -154,7 +181,9 @@ public final class ProductionTunnelEventListener implements Listener {
                         null);
             }
             if (!disconnect) {
-                startStatusChecks(tunnel, tunnelId, cookies);
+                if (original != null)
+                    original.connected();
+                startStatusChecks(tunnel, tunnelId, cookies, original);
             }
             LOGGER.info("REMOTE_OPS_EVENT_ACCEPTED type={}",
                     disconnect ? "disconnect" : "connect");
@@ -222,10 +251,15 @@ public final class ProductionTunnelEventListener implements Listener {
     }
 
     private void startStatusChecks(
-            final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies) {
+            final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies,
+            final CollaborationRuntime.Original original) {
         final Runnable check = new Runnable() {
             @Override
             public void run() {
+                if (original != null && original.isPromoted()) {
+                    stopStatusChecks(tunnelId);
+                    return;
+                }
                 boolean closed = revocationMonitor.checkOnce(
                         gateway,
                         cookies.getTicket(),

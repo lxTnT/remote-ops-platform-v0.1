@@ -15,6 +15,7 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from app.canonical import canonical_json_bytes
+from app.collaboration_schemas import CollaborationAuthorization, CollaborationClosed
 from app.config import Settings
 from app.errors import GatewayError
 from app.schemas import (
@@ -145,6 +146,36 @@ class ControlClient:
             raise GatewayError(
                 "CONTROL_API_UNAVAILABLE", "Control API request failed", 503
             ) from exc
+
+    def collaboration_authorization(
+        self, *, collaboration_id: UUID, lease_id: UUID, launch_reference: str
+    ) -> CollaborationAuthorization:
+        body = self._json(
+            "/api/v1/guacamole/collaboration/authorization",
+            {
+                "collaboration_id": str(collaboration_id),
+                "lease_id": str(lease_id),
+                "launch_reference": launch_reference,
+            },
+            key="X-Guacamole-Control-Key",
+        )
+        try:
+            return CollaborationAuthorization.model_validate(body)
+        except ValidationError as error:
+            raise GatewayError(
+                "COLLABORATION_CONTROL_INVALID", "Collaboration authorization was rejected", 503
+            ) from error
+
+    def collaboration_closed(self, payload: CollaborationClosed) -> None:
+        body = self._json(
+            "/api/v1/guacamole/collaboration/closed",
+            payload.model_dump(mode="json"),
+            key="X-Guacamole-Control-Key",
+        )
+        if body.get("acknowledged") is not True:
+            raise GatewayError(
+                "COLLABORATION_CONTROL_INVALID", "Collaboration closure was not acknowledged", 503
+            )
 
     def authorize(
         self,

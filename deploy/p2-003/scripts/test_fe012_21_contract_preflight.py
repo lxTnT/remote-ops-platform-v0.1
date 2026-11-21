@@ -110,6 +110,27 @@ def test_compose_render_null_entrypoints_are_defaults_for_all_contract_services(
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_compose_collaboration_enablement_requires_consistent_roles(tmp_path, monkeypatch, mismatch):
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    compose, manifest = _compose_fixture(revision)
+    services = compose["services"]
+    for role in ("api", "revoke-worker"):
+        services[role]["environment"]["APP_COLLABORATION_ENABLED"] = "true"
+    services["gateway"]["environment"]["GATEWAY_COLLABORATION_ENABLED"] = (
+        "false" if mismatch else "true"
+    )
+    services["guacamole"] = {"environment": {"REMOTE_OPS_COLLABORATION_ENABLED": "true"}}
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    validator = tmp_path / "compose-contract.py"
+    validator.write_text(_compose_validator_source(), encoding="utf-8")
+    result = _run_compose_validator(validator, compose, manifest, revision, tmp_path)
+    if mismatch:
+        assert result.returncode == 1 and "REASON=COLLABORATION_SCHEMA_INVALID" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("service", sorted(_COMPOSE_CONTRACTS))
 @pytest.mark.parametrize(
     "override", ["/bin/sh", "", []], ids=["non-null", "empty-string", "empty-list"]

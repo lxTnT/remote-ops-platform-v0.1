@@ -1,0 +1,563 @@
+"""Cookie-authenticated collaboration flow and Gateway-only evidence endpoints."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.api.auth import _current_user
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.api.workspaces import require_guacamole_control
+from app.collaboration import service
+from app.collaboration.gateway import CollaborationGateway, Command, Member, Snapshot
+from app.core.config import get_settings
+from app.db.models import (
+    AuthSession,
+    CollaborationOperation,
+    User,
+    UserRole,
+    WorkspaceCollaboration,
+    WorkspaceLease,
+    utcnow,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["workspace-collaboration"])
+DBSession = Annotated[Session, Depends(get_db)]
+OperationKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RecipientRequest(Body):
+    code: str = Field(min_length=10, max_length=10)
+
+
+class InviteRequest(Body):
+    confirmation_id: UUID
+
+
+class ConnectionRequest(Body):
+    expected_epoch: int = Field(ge=0)
+
+
+class ControlRequest(ConnectionRequest):
+    target: Member
+
+
+class EndRequest(Body):
+    release: bool = False
+
+
+class AuthorizationRequest(Body):
+    collaboration_id: UUID
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+
+
+class ClosureRequest(AuthorizationRequest):
+    original_tunnel_id: UUID
+    stop_generation: UUID
+    operation_id: UUID
+    runtime_generation: UUID
+    witness_id: UUID
+
+
+class CapabilityResponse(Body):
+    connect: bool
+    transfer: bool
+    reclaim: bool
+    leave: bool
+    end: bool
+
+
+class CollaborationResponse(Body):
+    id: UUID
+    lease_id: UUID
+    role: Member
+    state: Literal["invited", "preparing", "active", "switching", "stopping", "closed", "unknown"]
+    epoch: int
+    writer: Member | None
+    owner_display_name: str
+    guest_display_name: str
+    capabilities: CapabilityResponse
+
+
+class OperationResponse(Body):
+    operation_id: UUID
+    collaboration: CollaborationResponse
+    handoff_path: Literal["/guacamole/"] | None = None
+
+
+class PairingResponse(Body):
+    code: str
+    expires_at: datetime
+
+
+class RecipientResponse(Body):
+    confirmation_id: UUID
+    display_name: str
+    expires_at: datetime
+
+
+class InvitationResponse(Body):
+    id: UUID
+    lease_id: UUID
+    owner_display_name: str
+    expires_at: datetime
+
+
+class OverviewResponse(Body):
+    enabled: bool
+    invitations: list[InvitationResponse] = Field(default_factory=list)
+    collaborations: list[CollaborationResponse] = Field(default_factory=list)
+
+
+def _operator(request: Request, session: DBSession) -> tuple[AuthSession, User]:
+    token, user = _current_user(session, request)
+    if user.role != UserRole.OPERATOR:
+        raise service.reject("OPERATOR_REQUIRED", "An operator account is required", 403)
+    if user.local_credentials is not None and user.local_credentials.password_must_change:
+        raise AppError("PASSWORD_CHANGE_REQUIRED", "Password change is required", 403)
+    return token, user
+
+
+Operator = Annotated[tuple[AuthSession, User], Depends(_operator)]
+
+
+def _gateway() -> CollaborationGateway:
+    return CollaborationGateway(get_settings())
+
+
+Gateway = Annotated[CollaborationGateway, Depends(_gateway)]
+
+
+def _private(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+def _operation_response(
+    session: Session,
+    row: WorkspaceCollaboration,
+    op: CollaborationOperation,
+    user_id: UUID,
+    *,
+    handed_off: bool = False,
+    confirmed: bool = True,
+) -> OperationResponse:
+    return OperationResponse(
+        operation_id=op.id,
+        collaboration=CollaborationResponse.model_validate(
+            service.view(session, row, user_id, confirmed=confirmed)
+        ),
+        handoff_path="/guacamole/" if handed_off else None,
+    )
+
+
+@router.post("/collaboration/pairing-codes")
+def pairing_code(response: Response, session: DBSession, actor: Operator) -> PairingResponse:
+    _private(response)
+    token, user = actor
+    code, expires = service.issue_pairing(session, token, user.id)
+    return PairingResponse(code=code, expires_at=expires.replace(tzinfo=timezone.utc))
+
+
+@router.post("/leases/{lease_id}/collaboration/recipient-confirmations")
+def recipient_confirmation(
+    lease_id: UUID,
+    payload: RecipientRequest,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+) -> RecipientResponse:
+    _private(response)
+    token, user = actor
+    confirmation, guest = service.confirm_recipient(session, lease_id, token, user.id, payload.code)
+    return RecipientResponse(
+        confirmation_id=confirmation.id,
+        display_name=guest.name,
+        expires_at=confirmation.expires_at.replace(tzinfo=timezone.utc),
+    )
+
+
+@router.post("/leases/{lease_id}/collaboration/invitations")
+def invitation(
+    lease_id: UUID,
+    payload: InviteRequest,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    key: OperationKey,
+) -> OperationResponse:
+    _private(response)
+    token, user = actor
+    row, op = service.invite(session, lease_id, token, user.id, key, payload.confirmation_id)
+    return _operation_response(session, row, op, user.id)
+
+
+def _observe(
+    session: Session,
+    gateway: CollaborationGateway,
+    row: WorkspaceCollaboration,
+    payload: Command,
+) -> tuple[WorkspaceCollaboration, Snapshot | None]:
+    observed_operation_id = row.last_operation_id
+    row_id = row.id
+    session.commit()  # The Gateway independently requests app-side authorization.
+    try:
+        snapshot = gateway.operation(payload)
+    except AppError as error:
+        if payload.kind == "prepare" and error.code == "COLLABORATION_ORIGINAL_NOT_OPEN":
+            service.reject_unstarted_preparation(session, payload)
+        if error.status_code == 409 and payload.kind != "inspect":
+            session.rollback()
+            raise
+        snapshot = None
+    if snapshot is None:
+        session.rollback()
+        refreshed = session.get(WorkspaceCollaboration, row_id)
+        assert refreshed is not None
+        # Do not extrapolate the last writer when the transport read is stale.
+        return refreshed, None
+    if (
+        snapshot.state == "closed"
+        and payload.kind == "inspect"
+        and (
+            snapshot.witness_id
+            and snapshot.runtime_generation
+            and snapshot.stop_generation
+            and snapshot.stop_operation_id
+        )
+    ):
+        service.closure_seen(
+            session,
+            collaboration_id=row_id,
+            lease_id=payload.lease_id,
+            launch_reference=payload.launch_reference,
+            original_tunnel_id=payload.original_tunnel_id,
+            stop_generation=snapshot.stop_generation,
+            operation_id=snapshot.stop_operation_id,
+            runtime_generation=snapshot.runtime_generation,
+            witness_id=snapshot.witness_id,
+        )
+    return service.apply_snapshot(
+        session,
+        row_id,
+        snapshot,
+        observed_operation_id=observed_operation_id,
+    ), snapshot
+
+
+def _member_action(
+    collaboration_id: UUID,
+    *,
+    kind: str,
+    session: Session,
+    response: Response,
+    actor: tuple[AuthSession, User],
+    gateway: CollaborationGateway,
+    key: str,
+    **parameters: Any,
+) -> OperationResponse:
+    _private(response)
+    token, user = actor
+    row, op, payload = service.prepare_action(
+        session,
+        collaboration_id,
+        token,
+        user.id,
+        key,
+        kind,
+        **parameters,
+    )
+    member: Member = "owner" if row.owner_user_id == user.id else "guest"
+    confirmed = True
+    if payload is not None:
+        row, snapshot = _observe(session, gateway, row, payload)
+        confirmed = snapshot is not None
+    elif row.state not in {"invited", "closed"}:
+        # An idempotent replay only reads the original operation's transport state.
+        row, snapshot = _observe(
+            session,
+            gateway,
+            row,
+            service.command(row, "inspect", operation_id=op.id, actor=member),
+        )
+        confirmed = snapshot is not None
+    return _operation_response(session, row, op, user.id, confirmed=confirmed)
+
+
+@router.post("/collaboration/invitations/{invitation_id}/accept")
+def accept_invitation(
+    invitation_id: UUID,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+    key: OperationKey,
+) -> OperationResponse:
+    return _member_action(
+        invitation_id,
+        kind="accept",
+        session=session,
+        response=response,
+        actor=actor,
+        gateway=gateway,
+        key=key,
+    )
+
+
+@router.get("/me/collaborations")
+def my_collaborations(
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+) -> OverviewResponse:
+    _private(response)
+    token, user = actor
+    rows = session.scalars(
+        select(WorkspaceCollaboration)
+        .where(
+            WorkspaceCollaboration.active_parent_id.is_not(None),
+            or_(
+                WorkspaceCollaboration.owner_auth_session_id == token.id,
+                WorkspaceCollaboration.guest_auth_session_id == token.id,
+                (WorkspaceCollaboration.guest_user_id == user.id)
+                & (WorkspaceCollaboration.state == "invited"),
+            ),
+        )
+        .order_by(WorkspaceCollaboration.created_at.desc())
+        .limit(20)
+    ).all()
+    result = OverviewResponse(enabled=service.enabled())
+    for row in rows:
+        confirmed = True
+        member: Member = "owner" if row.owner_user_id == user.id else "guest"
+        if row.state == "invited":
+            if row.invitation_expires_at <= utcnow() or not result.enabled:
+                continue
+            if member == "guest":
+                lease = session.get(WorkspaceLease, row.lease_id)
+                owner = session.get(User, row.owner_user_id)
+                if (
+                    lease is not None
+                    and owner is not None
+                    and service.collaboration_available_for_invite(
+                        session,
+                        lease,
+                        row,
+                    )
+                ):
+                    result.invitations.append(
+                        InvitationResponse(
+                            id=row.id,
+                            lease_id=row.lease_id,
+                            owner_display_name=owner.name,
+                            expires_at=row.invitation_expires_at.replace(tzinfo=timezone.utc),
+                        )
+                    )
+                continue
+        elif row.guest_left_at is not None and member == "guest":
+            continue
+        elif row.last_operation_id or row.stop_operation_id:
+            query_id = row.stop_operation_id if row.state == "stopping" else row.last_operation_id
+            if query_id is not None:
+                row, snapshot = _observe(
+                    session,
+                    gateway,
+                    row,
+                    service.command(row, "inspect", operation_id=query_id, actor=member),
+                )
+                confirmed = snapshot is not None
+        if row.state != "closed":
+            result.collaborations.append(
+                CollaborationResponse.model_validate(
+                    service.view(session, row, user.id, confirmed=confirmed)
+                )
+            )
+    return result
+
+
+@router.post("/collaborations/{collaboration_id}/connections")
+def collaboration_connection(
+    collaboration_id: UUID,
+    payload: ConnectionRequest,
+    request: Request,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+    key: OperationKey,
+) -> OperationResponse:
+    _private(response)
+    token, user = actor
+    user_id = user.id
+    row, op, transport = service.prepare_action(
+        session,
+        collaboration_id,
+        token,
+        user_id,
+        key,
+        "grant",
+        expected_epoch=payload.expected_epoch,
+    )
+    if transport is None:
+        # An old response can be read back but cannot refresh a browser
+        # credential or mint another one-shot transport reservation.
+        return _operation_response(session, row, op, user_id)
+    row, snapshot = _observe(session, gateway, row, transport)
+    if (
+        snapshot is None
+        or snapshot.grant_reference is None
+        or snapshot.epoch != payload.expected_epoch
+    ):
+        return _operation_response(session, row, op, user_id, confirmed=snapshot is not None)
+    lease, row, member = service.lock_for_member(session, collaboration_id, token, user_id)
+    owner_ms, guest_ms = service.authorization(session, row, lease)
+    if not owner_ms or (member == "guest" and not guest_ms) or row.epoch != payload.expected_epoch:
+        raise service.reject("CONTROL_CONFLICT", "Collaboration permission has changed")
+    settings = get_settings()
+    session.commit()
+    handoff = gateway.browser_handoff(
+        snapshot.grant_reference,
+        request.cookies.get(settings.collaboration_browser_cookie_name),
+    )
+    lease, row, member = service.lock_for_member(session, collaboration_id, token, user_id)
+    owner_ms, guest_ms = service.authorization(session, row, lease)
+    if not owner_ms or (member == "guest" and not guest_ms) or row.epoch != payload.expected_epoch:
+        raise service.reject("CONTROL_CONFLICT", "Collaboration permission has changed")
+    for name, value in (
+        (settings.collaboration_browser_cookie_name, handoff.browser_session),
+        (settings.collaboration_ticket_cookie_name, handoff.browser_ticket),
+    ):
+        response.set_cookie(
+            name,
+            value,
+            max_age=handoff.max_age_seconds,
+            httponly=True,
+            secure=True,
+            samesite="strict",
+        )
+    return _operation_response(session, row, op, user_id, handed_off=True)
+
+
+@router.post("/collaborations/{collaboration_id}/control")
+def change_control(
+    collaboration_id: UUID,
+    payload: ControlRequest,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+    key: OperationKey,
+) -> OperationResponse:
+    return _member_action(
+        collaboration_id,
+        kind="control",
+        session=session,
+        response=response,
+        actor=actor,
+        gateway=gateway,
+        key=key,
+        target=payload.target,
+        expected_epoch=payload.expected_epoch,
+    )
+
+
+@router.post("/collaborations/{collaboration_id}/leave")
+def leave(
+    collaboration_id: UUID,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+    key: OperationKey,
+) -> OperationResponse:
+    return _member_action(
+        collaboration_id,
+        kind="leave",
+        session=session,
+        response=response,
+        actor=actor,
+        gateway=gateway,
+        key=key,
+    )
+
+
+@router.post("/collaborations/{collaboration_id}/end")
+def end(
+    collaboration_id: UUID,
+    payload: EndRequest,
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+    gateway: Gateway,
+    key: OperationKey,
+) -> OperationResponse:
+    return _member_action(
+        collaboration_id,
+        kind="end",
+        session=session,
+        response=response,
+        actor=actor,
+        gateway=gateway,
+        key=key,
+        release=payload.release,
+    )
+
+
+@router.post(
+    "/guacamole/collaboration/authorization",
+    dependencies=[Depends(require_guacamole_control)],
+)
+def gateway_authorization(
+    payload: AuthorizationRequest,
+    response: Response,
+    session: DBSession,
+) -> dict[str, bool | int]:
+    _private(response)
+    row = session.get(WorkspaceCollaboration, payload.collaboration_id)
+    lease = session.get(WorkspaceLease, payload.lease_id)
+    owner = guest = 0
+    if (
+        row is not None
+        and lease is not None
+        and row.lease_id == lease.id
+        and (row.launch_reference == payload.launch_reference)
+    ):
+        owner, guest = service.authorization(session, row, lease)
+        if not owner and row.state in {"preparing", "active", "switching", "unknown"}:
+            service.reconcile_owner_revocation(session, row)
+    return {
+        "owner_valid": owner > 0,
+        "guest_valid": guest > 0,
+        "owner_max_age_ms": min(10000, owner),
+        "guest_max_age_ms": min(10000, guest),
+    }
+
+
+@router.post(
+    "/guacamole/collaboration/closed",
+    dependencies=[Depends(require_guacamole_control)],
+)
+def gateway_closed(
+    payload: ClosureRequest,
+    response: Response,
+    session: DBSession,
+) -> dict[str, bool]:
+    _private(response)
+    service.closure_seen(
+        session,
+        **payload.model_dump(exclude={"original_tunnel_id"}),
+        original_tunnel_id=str(payload.original_tunnel_id),
+    )
+    return {"acknowledged": True}

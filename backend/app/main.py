@@ -8,6 +8,7 @@ from app import __version__
 from app.api.admin_workspaces import router as admin_workspaces_router
 from app.api.auth import router as auth_router
 from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
+from app.api.collaboration import router as collaboration_router
 from app.api.domain_auth import router as domain_auth_router
 from app.api.errors import error_response, register_error_handlers
 from app.api.file_transfers import router as file_transfers_router
@@ -83,6 +84,7 @@ def create_app() -> FastAPI:
     application.include_router(remote_environments_router)
     application.include_router(file_transfers_router)
     application.include_router(workspaces_router)
+    application.include_router(collaboration_router)
     application.include_router(admin_workspaces_router)
     application.include_router(p2_003e_acceptance_router)
     application.include_router(proxmox_refresh_router)

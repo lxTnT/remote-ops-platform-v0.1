@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     # A fourth direction key is only available to the Guacamole extension.
     # ``None`` is intentionally fail-closed for the pre-production scaffold.
     extension_key: SecretStr | None = None
+    collaboration_enabled: bool = False
     browser_allowed_origins: list[AnyHttpUrl] = Field(default_factory=list)
     browser_transport_mode: BrowserTransportMode = "http"
     browser_cookie_secure: bool = False

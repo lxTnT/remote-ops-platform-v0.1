@@ -253,7 +253,9 @@ def _external_session_may_exist(session: Session, lease_id: UUID) -> bool:
     an otherwise clean DISCONNECTED lease could never expire.
     """
 
-    if _active_session_exists(session, lease_id):
+    from app.collaboration.service import admission_fenced
+
+    if admission_fenced(session, lease_id) or _active_session_exists(session, lease_id):
         return True
     sessions_exist = (
         session.scalar(select(RemoteSession.id).where(RemoteSession.lease_id == lease_id).limit(1))
@@ -773,6 +775,12 @@ def _free_instance(
     lease_id: UUID | None = None,
     reuse_status: WorkspaceReuseStatus | None = None,
 ) -> None:
+    from app.collaboration.service import admission_fenced
+
+    if lease_id is not None and admission_fenced(session, lease_id):
+        raise AppError(
+            "COLLABORATION_CLOSE_PENDING", "Collaboration connections are still being closed", 409
+        )
     slot_delete = delete(WorkspaceLeaseSlot).where(
         WorkspaceLeaseSlot.workspace_instance_id == instance.id
     )
@@ -1952,6 +1960,13 @@ def complete_release(
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
 
+    from app.collaboration.service import admission_fenced
+
+    if admission_fenced(session, lease.id):
+        raise AppError(
+            "COLLABORATION_CLOSE_PENDING", "Collaboration connections are still being closed", 409
+        )
+
     # A normal release gives protocol-observed streams a bounded opportunity
     # to finish. Force and expiry paths are different safety fences and cancel
     # immediately. No transfer watcher or browser signal is used here: the
@@ -2082,6 +2097,10 @@ def complete_release(
         settings=effective_settings,
         proxmox_refresh_deadline=refresh_deadline,
     )
+    if admission_fenced(session, lease.id):
+        raise AppError(
+            "COLLABORATION_CLOSE_PENDING", "Collaboration connections are still being closed", 409
+        )
     previous_status = lease.status
     release_origin_status = _release_origin_status(
         session,

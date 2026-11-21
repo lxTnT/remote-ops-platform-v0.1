@@ -1,9 +1,27 @@
 from __future__ import annotations
 
+from typing import cast
+
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import RedirectResponse
 
 from app.adapters import DeferredGuacamoleAdapter, FixedPathGuacamoleAdapter, GuacamoleAdapter
+from app.collaboration import CollaborationControl, CollaborationCoordinator
+from app.collaboration_schemas import (
+    CollaborationAdmission,
+    CollaborationCommand,
+    CollaborationCookies,
+    CollaborationHandoff,
+    CollaborationOperation,
+    CollaborationPoll,
+    CollaborationReceipt,
+    CollaborationRedeem,
+    CollaborationReserve,
+    CollaborationReserved,
+    CollaborationSnapshot,
+    OrdinaryEnd,
+    OrdinaryOpen,
+)
 from app.config import Settings, get_settings
 from app.errors import GatewayError, register_error_handlers
 from app.schemas import (
@@ -122,6 +140,13 @@ def rotate_browser_cookie(
 
 
 def _register_routes(application: FastAPI, settings: Settings, service: GatewayService) -> None:
+    collaboration = None
+    if isinstance(service.store, SqlAlchemyStore):
+        collaboration = CollaborationCoordinator(
+            settings, service.store, cast(CollaborationControl, service.control)
+        )
+        _register_collaboration_routes(application, settings, collaboration)
+
     @application.get("/health")
     def health(response: Response) -> dict[str, str]:
         no_store(response)
@@ -162,6 +187,9 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         payload: RedeemRequest,
         request: Request,
     ) -> RedirectResponse:
+        if collaboration is not None:
+            collaboration.guard_legacy_browser(request.cookies.get(settings.browser_cookie_name))
+            collaboration.guard_legacy_launch(payload.launch_reference)
         result = service.redeem(
             launch_reference=payload.launch_reference,
             attempt_id=payload.redeem_attempt_id,
@@ -205,6 +233,10 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
 
     @application.post("/v1/browser/sessions/reconnect")
     def reconnect(payload: ReconnectRequest, request: Request) -> RedirectResponse:
+        if collaboration is not None:
+            collaboration.guard_legacy_browser(
+                request.cookies.get(settings.browser_cookie_name), reconnect=True
+            )
         result = service.reconnect(
             browser_cookie=request.cookies.get(settings.browser_cookie_name),
             attempt_id=payload.reconnect_attempt_id,
@@ -251,7 +283,11 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         no_store(response)
         return {"event_id": str(event.event_id), "status": event.status.value}
 
-    @application.post("/v1/extension/redeem", response_model=ExtensionRedeemResponse)
+    @application.post(
+        "/v1/extension/redeem",
+        response_model=ExtensionRedeemResponse,
+        response_model_exclude_unset=True,
+    )
     def extension_redeem(
         payload: ExtensionRedeemRequest,
         response: Response,
@@ -273,7 +309,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             catalog_digest=payload.catalog_digest,
         )
         no_store(response)
-        return ExtensionRedeemResponse(
+        redemption = ExtensionRedeemResponse(
             connection_id=result.connection_id,
             lease_id=result.lease_id,
             launch_reference=result.launch_reference,
@@ -287,6 +323,9 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             file_transfer_create_drive_path=result.file_transfer_create_drive_path,
             file_transfer_kill_switch_enabled=result.file_transfer_kill_switch_enabled,
         )
+        if result.collaboration_tracking:
+            redemption.collaboration_tracking = True
+        return redemption
 
     @application.post("/v1/extension/events", response_model=ExtensionEventResponse)
     def extension_event(
@@ -382,6 +421,102 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         )
         no_store(response)
         return ExtensionSessionStatusResponse(status=status)
+
+
+def _register_collaboration_routes(
+    application: FastAPI,
+    settings: Settings,
+    coordinator: CollaborationCoordinator,
+) -> None:
+    def require_launch_key(key: str | None) -> None:
+        require_key(key, settings.gateway_key.get_secret_value(), "GATEWAY_UNAUTHORIZED")
+
+    def require_extension_key(key: str | None) -> None:
+        expected = settings.extension_key.get_secret_value() if settings.extension_key else None
+        require_key(key, expected, "GUACAMOLE_EXTENSION_UNAUTHORIZED")
+
+    @application.post("/v1/collaboration/operations")
+    def operation(
+        request: CollaborationOperation,
+        response: Response,
+        x_remote_ops_gateway_key: str | None = Header(default=None),
+    ) -> CollaborationSnapshot:
+        require_launch_key(x_remote_ops_gateway_key)
+        no_store(response)
+        return coordinator.operation(request)
+
+    @application.post("/v1/collaboration/browser-handoff")
+    def handoff(
+        request: CollaborationHandoff,
+        response: Response,
+        x_remote_ops_gateway_key: str | None = Header(default=None),
+    ) -> CollaborationCookies:
+        require_launch_key(x_remote_ops_gateway_key)
+        no_store(response)
+        return coordinator.browser_handoff(request)
+
+    @application.post("/v1/extension/collaboration/poll")
+    def poll(
+        request: CollaborationPoll,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> CollaborationCommand:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        return coordinator.poll(request)
+
+    @application.post("/v1/extension/collaboration/receipt")
+    def receipt(
+        request: CollaborationReceipt,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        coordinator.receipt(request)
+        return {"acknowledged": True}
+
+    @application.post("/v1/extension/collaboration/redeem")
+    def redeem(
+        request: CollaborationRedeem,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> CollaborationAdmission:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        return coordinator.redeem(request)
+
+    @application.post("/v1/extension/collaboration/reserve")
+    def reserve(
+        request: CollaborationReserve,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> CollaborationReserved:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        return coordinator.reserve(request)
+
+    @application.post("/v1/extension/collaboration/ordinary-open")
+    def ordinary_open(
+        request: OrdinaryOpen,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        coordinator.ordinary_open(request)
+        return {"reserved": True}
+
+    @application.post("/v1/extension/collaboration/ordinary-end")
+    def ordinary_end(
+        request: OrdinaryEnd,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        require_extension_key(x_guacamole_extension_key)
+        no_store(response)
+        coordinator.ordinary_end(request)
+        return {"acknowledged": True}
 
 
 settings = get_settings()

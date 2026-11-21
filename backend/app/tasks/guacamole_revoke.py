@@ -63,12 +63,21 @@ def _finalize_releasing_leases(
     ``complete_release`` remains the authoritative per-lease final gate.
     """
 
+    from app.collaboration.gateway import CollaborationGateway
+    from app.collaboration.service import reconcile_workspaces, recover_close_witness
     from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
     from app.workspaces.service import complete_release
 
     finalized = 0
     try:
         effective_settings = settings or get_settings()
+        recover_close_witness(session, CollaborationGateway(effective_settings))
+        reconcile_workspaces(
+            session,
+            limit=effective_settings.workspace_release_finalize_batch_size,
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
         refresh_deadline = proxmox_refresh_deadline
         if proxmox_provider is not None and refresh_deadline is None:
             refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
@@ -222,6 +231,21 @@ def run_revoke_once(
     )
 
     try:
+        from app.collaboration.gateway import CollaborationGateway
+        from app.collaboration.service import stop_for_revoke
+
+        stop = stop_for_revoke(session, lease_id, launch_reference)
+        session.commit()
+        if stop is not None:
+            try:
+                snapshot = CollaborationGateway(settings).operation(stop)
+            except AppError as error:
+                raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE) from error
+            if (
+                snapshot.state not in {"stopping", "closed"}
+                or snapshot.stop_generation != stop.stop_generation
+            ):
+                raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE)
         provider.revoke(
             lease_id=lease_id,
             launch_reference=launch_reference,

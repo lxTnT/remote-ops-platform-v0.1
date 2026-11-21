@@ -126,7 +126,6 @@ def deployment(tmp_path, monkeypatch):
     app.version_root = new
     app.environment = "synthetic"
     app._complete_material_required = True
-    app._validate_target_layout = lambda *_: None
     app.store = NS(
         current=lambda: NS(revision="base"),
         read_revision=lambda name: base if name == "base" else target,
@@ -150,6 +149,9 @@ def deployment(tmp_path, monkeypatch):
         "backend": {"heads": ["20261016_0025"]},
         "gateway": {"heads": ["gateway-head"]},
     }
+    app._validate_target_layout = lambda *_: NS(version_record={
+        "required_db_schemas": [{"service": k, **v} for k, v in contracts.items()]
+    })
     monkeypatch.setattr(
         "runtime_release.source_material.verify_bound_source",
         lambda *_: NS(
@@ -209,6 +211,24 @@ def test_same_head_deploy_refuses_active_current_and_accepts_staged_runtime(depl
         target_revision="target", services=("api", "guacamole"), need_drain=()
     )["operation_plan"]
     assert "schema_transition" not in plan["metadata"] and c.state.reads > 0
+
+
+def test_saved_deploy_without_profile_cannot_bypass_fe010_retained_gate(deployment, monkeypatch):
+    from runtime_release.operations import OperationPlan
+
+    c = deployment
+    raw = c.app.deployplan(
+        target_revision="target", services=("api", "guacamole"), need_drain=()
+    )["operation_plan"]
+    raw["metadata"].pop("profile")
+    material = NS(version_record={"required_db_schemas": [
+        {"service": "backend", "heads": ["20261121_0028"]},
+        {"service": "gateway", "heads": ["0004_fe010_collaboration"]},
+    ]})
+    c.app._validate_target_layout = lambda *_: material
+    monkeypatch.setattr("runtime_release.source_material.verify_bound_source", lambda *_: material)
+    result = c.app._validate_operation_inputs(OperationPlan.from_value(raw))
+    assert (result.status, result.code) == ("UNKNOWN", "SCHEMA_PAIRED_TRANSITION_REQUIRED")
 
 
 @pytest.mark.parametrize("kind", ["deploy", "config"])

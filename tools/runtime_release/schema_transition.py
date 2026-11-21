@@ -1,4 +1,4 @@
-"""Optional, finite normal-deploy transition. Only Backend 0024 -> 0025.
+"""Finite normal-deploy database transitions.
 
 Issued effects are confirmed from their exact native identities on resume;
 an absent receipt never authorizes replay. Historical plans omit this module.
@@ -24,6 +24,10 @@ from .core import (
 )
 from .config import parse_env
 from .schema_versions import (
+    BACKEND_0027,
+    BACKEND_0028,
+    GATEWAY_0003,
+    GATEWAY_0004,
     require_schema_source_commit,
     schema_pair,
     spec_schema_pair,
@@ -31,6 +35,7 @@ from .schema_versions import (
 from .material import verify_release
 from .schema_native import (
     NativeSchemaTransition,
+    FE010_WRITERS,
     SOURCE_HEAD,
     TARGET_HEAD,
     WRITERS,
@@ -146,29 +151,46 @@ def material_schema(root):
     return release, result
 
 
-def optional_plan(plan, source_revision, *, docker="docker"):
-    source_root = Path(source_revision.source.version_root)
-    target_root = Path(plan.version_root)
-    from .source_material import verify_bound_source
+def _migration_intent(plan, binding, backup):
+    return {
+        "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
+        "backup_sha256": backup["sha256"],
+        "database": binding["database"],
+        "image_id": binding["target"]["image_id"],
+        "container_name": binding["migration_container"],
+        "source_head": binding["source"]["head"],
+        "target_head": binding["target"]["head"],
+    }
 
-    old = verify_bound_source(source_root, source_revision.source)
-    source = {x["service"]: x for x in old.version_record["required_db_schemas"]}
-    new, target = material_schema(target_root)
-    if (
-        source["backend"]["heads"] == target["backend"]["heads"]
-        and source["gateway"]["heads"] == target["gateway"]["heads"]
+
+def _same_migration(first, second):
+    return {k: v for k, v in first.items() if k != "confirmed_at_ns"} == {
+        k: v for k, v in second.items() if k != "confirmed_at_ns"
+    }
+
+
+def fe010_schema_mode(source, target, services):
+    """Keep ordinary deploy from bypassing the same-head writer fence."""
+    source_heads = tuple(tuple(source[role]["heads"]) for role in ("backend", "gateway"))
+    target_heads = tuple(tuple(target[role]["heads"]) for role in ("backend", "gateway"))
+    old = ((BACKEND_0027,), (GATEWAY_0003,))
+    new = ((BACKEND_0028,), (GATEWAY_0004,))
+    if not any(
+        BACKEND_0028 in pair[0] or GATEWAY_0004 in pair[1]
+        for pair in (source_heads, target_heads)
     ):
-        return plan
-    if (
-        len(source["backend"]["heads"]) != 1
-        or len(target["backend"]["heads"]) != 1
-        or source["gateway"]["heads"] != target["gateway"]["heads"]
-        or plan.metadata.get("profile") != "ordinary"
-    ):
+        return None
+    if (source_heads, target_heads) == (old, new):
+        return "dual_upgrade"
+    if (source_heads, target_heads) != (new, new):
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
-    source_head, target_head = schema_pair(source["backend"]["heads"][0], target["backend"]["heads"][0])
-    require_schema_source_commit(source_head, target_head, source_revision.source.source_commit)
-    graph = target["backend"].get("revisions")
+    if set(services) & (set(FE010_WRITERS) | set(DATA) | {"app-migrate", "gateway-migrate"}):
+        return "retained_rollback"
+    return None
+
+
+def _migration_graph(contract, source_head, target_head):
+    graph = contract.get("revisions")
     if not isinstance(graph, dict) or graph.get(target_head) != source_head:
         fail("SCHEMA_MIGRATION_GRAPH_INVALID")
     seen = set()
@@ -178,8 +200,55 @@ def optional_plan(plan, source_revision, *, docker="docker"):
             fail("SCHEMA_MIGRATION_GRAPH_INVALID")
         seen.add(cursor)
         cursor = graph[cursor]
+    return sha256(canonical_bytes(graph))
+
+
+def optional_plan(plan, source_revision, *, docker="docker", default_services=False):
+    source_root = Path(source_revision.source.version_root)
+    target_root = Path(plan.version_root)
+    from .source_material import verify_bound_source
+
+    old = verify_bound_source(source_root, source_revision.source)
+    source = {x["service"]: x for x in old.version_record["required_db_schemas"]}
+    new, target = material_schema(target_root)
+    if set(source) != {"backend", "gateway"} or any(
+        len(contract["heads"]) != 1 for contract in source.values()
+    ):
+        fail("SCHEMA_MATERIAL_CONTRACT_INVALID")
+    mode = fe010_schema_mode(source, target, plan.services)
+    retained = plan.metadata.get("profile") == "retained-rollback" or mode == "retained_rollback"
+    if retained:
+        plan = replace(plan, metadata={**plan.metadata, "profile": "retained-rollback"})
+    if (
+        not retained
+        and source["backend"]["heads"] == target["backend"]["heads"]
+        and source["gateway"]["heads"] == target["gateway"]["heads"]
+    ):
+        return plan
+    if plan.metadata.get("profile") not in {"ordinary", "retained-rollback"}:
+        fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
+    if retained:
+        if (source_head, target_head) != (BACKEND_0028, BACKEND_0028):
+            fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    else:
+        schema_pair(source_head, target_head)
+    require_schema_source_commit(source_head, target_head, source_revision.source.source_commit)
+    paired = retained or (source_head, target_head) == (BACKEND_0027, BACKEND_0028)
+    old_gateway = source["gateway"]["heads"][0]
+    new_gateway = target["gateway"]["heads"][0]
+    if paired and (old_gateway, new_gateway) != (GATEWAY_0004 if retained else GATEWAY_0003, GATEWAY_0004):
+        fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    if not paired and old_gateway != new_gateway:
+        fail("SCHEMA_TRANSITION_UNSUPPORTED")
+    if paired and default_services:
+        # Fresh-install defaults include data roles. A paired migration owns
+        # only the writers and must preserve every existing data container.
+        plan = replace(plan, services=tuple(dict.fromkeys((
+            *(service for service in plan.services if service not in DATA), *WRITERS,
+        ))))
     spec = {
-        "version": 1,
+        "version": 2 if paired else 1,
         "source": {
             "root": str(source_root),
             "source_commit": source_revision.source.source_commit,
@@ -189,12 +258,24 @@ def optional_plan(plan, source_revision, *, docker="docker"):
             "root": str(target_root),
             "source_commit": plan.source_commit,
             "head": target_head,
-            "graph_sha256": sha256(canonical_bytes(graph)),
+            "graph_sha256": None if retained else _migration_graph(target["backend"], source_head, target_head),
         },
-        "gateway_head": source["gateway"]["heads"][0],
+        "gateway_head": old_gateway,
         "migration_container": "remoteops-c2-migrate-" + plan.operation_id,
         "database": {},
     }
+    if retained:
+        spec["mode"] = "retained_rollback"
+    if paired:
+        spec["gateway"] = {
+            "database": {},
+            "source": {"head": old_gateway},
+            "target": {
+                "head": new_gateway,
+                "graph_sha256": None if retained else _migration_graph(target["gateway"], old_gateway, new_gateway),
+            },
+            "migration_container": "remoteops-fe010-gateway-migrate-" + plan.operation_id,
+        }
     temporary = replace(plan, metadata={**plan.metadata, "schema_transition": spec})
     native = NativeSchemaTransition(
         temporary,
@@ -204,13 +285,6 @@ def optional_plan(plan, source_revision, *, docker="docker"):
     spec["database"] = native.identity(native.service("app-mysql"))
     if native.schema()["head"] != source_head:
         fail("SCHEMA_SOURCE_HEAD_MISMATCH")
-    source_api = native.service("api")
-    source_labels = source_api["Config"].get("Labels") or {}
-    if (
-        source_labels.get("org.opencontainers.image.revision")
-        != source_revision.source.source_commit
-    ):
-        fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
     target_env = parse_env(read_ordinary(target_root / ".env", private=True).decode())
     if (
         target_env["COMPOSE_PROJECT_NAME"] != plan.project
@@ -219,7 +293,10 @@ def optional_plan(plan, source_revision, *, docker="docker"):
         fail("SCHEMA_PROJECT_MISMATCH")
     if target_env.get("APP_REGISTRATION_ENABLED", "false") != "false":
         fail("SCHEMA_C2_MUST_BE_STAGED")
-    target_image = json.loads(native.run(["image", "inspect", target_env["API_IMAGE"]]))
+    if paired and target_env.get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
+        fail("SCHEMA_FE010_MUST_BE_DISABLED")
+    if retained and native.values.get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
+        fail("SCHEMA_FE010_MUST_BE_DISABLED")
     manifest = json.loads(
         read_ordinary(target_root / "offline-images" / "MANIFEST.json")
     )
@@ -228,20 +305,37 @@ def optional_plan(plan, source_revision, *, docker="docker"):
         actual = json.loads(native.run(["image", "inspect", tag]))
         if len(actual) != 1 or actual[0]["Id"] != image_id:
             fail("SCHEMA_TARGET_IMAGE_MISMATCH")
-    if not target_image or target_image[0].get("Id") != expected.get(
-        target_env["API_IMAGE"]
-    ):
-        fail("SCHEMA_TARGET_IMAGE_MISMATCH")
-    if (
-        len(target_image) != 1
-        or (target_image[0]["Config"].get("Labels") or {}).get(
+    bindings = [("api", "API_IMAGE", spec)]
+    if paired:
+        gateway = spec["gateway"]
+        if any(target_env.get(key) != native.values.get(key) for key in (
+            "APP_MYSQL_DATABASE", "APP_MYSQL_USER", "GATEWAY_MYSQL_DATABASE", "GATEWAY_MYSQL_USER",
+        )):
+            fail("SCHEMA_DATABASE_CONFIG_CHANGED")
+        gateway["database"] = native.identity(native.service("gateway-db"))
+        if gateway["database"]["id"] == spec["database"]["id"]:
+            fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
+        if native.gateway().schema()["head"] != old_gateway:
+            fail("SCHEMA_SOURCE_HEAD_MISMATCH")
+        bindings.append(("gateway", "GATEWAY_IMAGE", gateway))
+    for role, image_key, binding in bindings:
+        source_role = native.service(role)
+        if (source_role["Config"].get("Labels") or {}).get(
             "org.opencontainers.image.revision"
-        )
-        != plan.source_commit
-    ):
-        fail("SCHEMA_TARGET_IMAGE_MISMATCH")
-    spec["source"]["image_id"] = source_api["Image"]
-    spec["target"]["image_id"] = target_image[0]["Id"]
+        ) != source_revision.source.source_commit:
+            fail("SCHEMA_SOURCE_IMAGE_MISMATCH")
+        tag = target_env[image_key]
+        target_image = json.loads(native.run(["image", "inspect", tag]))
+        if (
+            len(target_image) != 1
+            or target_image[0].get("Id") != expected.get(tag)
+            or (target_image[0]["Config"].get("Labels") or {}).get(
+                "org.opencontainers.image.revision"
+            ) != plan.source_commit
+        ):
+            fail("SCHEMA_TARGET_IMAGE_MISMATCH")
+        binding["source"]["image_id"] = source_role["Image"]
+        binding["target"]["image_id"] = target_image[0]["Id"]
     for axis, root in [("source", source_root), ("target", target_root)]:
         for key, path in [
             ("h_sha256", "scripts/fe012-21-contract-preflight.sh"),
@@ -528,6 +622,90 @@ class SchemaTransition:
         self.save(context)
         return receipt
 
+    def backup_databases(self, context, high, native, plan):
+        spec = plan.metadata["schema_transition"]
+        native.confirm_stopped(context["schema_source_baseline"])
+        context["schema_backup"] = self.effect(
+            context, high, "backup",
+            {"database": spec["database"], "head": spec["source"]["head"]},
+            native.backup, native.read_backup,
+        )
+        if spec["version"] == 2:
+            gateway = native.gateway()
+            binding = spec["gateway"]
+            context["schema_gateway_backup"] = self.effect(
+                context, high, "gateway-backup",
+                {"database": binding["database"], "head": binding["source"]["head"]},
+                gateway.backup, gateway.read_backup,
+            )
+
+    def migrate_databases(self, context, high, native, plan):
+        """Recover only issued identities, then migrate each role exactly once."""
+        spec = plan.metadata["schema_transition"]
+        if spec["version"] == 1:
+            native.confirm_stopped(context["schema_source_baseline"])
+            native.read_backup()
+            context["schema_migration_receipt"] = self.effect(
+                context, high, "migration",
+                _migration_intent(plan, spec, context["schema_backup"]),
+                native.issue_migration, native.confirm_migration,
+            )
+            native.assert_data(context["schema_data_baseline"])
+            return
+
+        members = (
+            (native, spec, "backup", "migration", "schema_backup", "schema_migration_receipt"),
+            (native.gateway(), spec["gateway"], "gateway-backup", "gateway-migration",
+             "schema_gateway_backup", "schema_gateway_migration_receipt"),
+        )
+        effects = context.get("schema_effects", {})
+        # Check both protected backups before either permanent DDL operation.
+        for role, binding, backup_name, _, backup_key, _ in members:
+            record = effects.get(backup_name, {})
+            backup = context[backup_key]
+            if (
+                record.get("state") != "CONFIRMED"
+                or record.get("intent") != {"database": binding["database"], "head": binding["source"]["head"]}
+                or record.get("receipt") != backup
+                or role.read_backup() != backup
+            ):
+                fail("SCHEMA_PAIRED_BACKUP_UNCONFIRMED")
+
+        # A previous process may have exited between issuing the command and
+        # recording its native receipt. Read back those one-shots before
+        # the stopped-writer event audit examines their Docker lifecycle.
+        for role, binding, _, migration_name, backup_key, receipt_key in members:
+            issued = effects.get(migration_name)
+            if issued is None:
+                if role.migration_object() is not None or role.schema()["head"] != binding["source"]["head"]:
+                    fail("SCHEMA_PAIRED_UNISSUED_STATE_CHANGED")
+                continue
+            intent = _migration_intent(plan, binding, context[backup_key])
+            if issued.get("intent") != intent:
+                fail("SCHEMA_EFFECT_INTENT_CHANGED")
+            high.assert_valid()
+            fresh = role.confirm_migration()
+            if issued.get("state") == "CONFIRMED":
+                if not _same_migration(fresh, issued["receipt"]):
+                    fail("SCHEMA_PAIRED_MIGRATION_CHANGED")
+            elif issued.get("state") == "ISSUED":
+                issued.update(state="CONFIRMED", receipt=fresh)
+                self.save(context)
+            else:
+                fail("SCHEMA_PAIRED_EFFECT_INVALID")
+            context[receipt_key] = issued["receipt"]
+
+        for role, binding, _, migration_name, backup_key, receipt_key in members:
+            native.confirm_stopped(context["schema_source_baseline"])
+            native.assert_data(context["schema_data_baseline"])
+            context[receipt_key] = self.effect(
+                context, high, migration_name,
+                _migration_intent(plan, binding, context[backup_key]),
+                role.issue_migration, role.confirm_migration,
+            )
+        native.assert_data(context["schema_data_baseline"])
+        native.confirm_stopped(context["schema_source_baseline"])
+
     def issued_target_basis(self, context, native, plan):
         """The original pre-up preservation gates precede the durable up intent.
 
@@ -536,6 +714,9 @@ class SchemaTransition:
         its original migration/backup/phase evidence and retained physical data.
         """
         spec = plan.metadata["schema_transition"]
+        if spec.get("mode") == "retained_rollback":
+            self.confirm_retained_databases(context, native, plan, target_issued=True)
+            return
         self.source_head, self.target_head = spec_schema_pair(spec)
         effects = context.get("schema_effects", {})
         if not isinstance(effects, dict):
@@ -550,15 +731,11 @@ class SchemaTransition:
             effects.get("stop-writers", {}),
         )):
             fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
-        expected_migration = {
-            "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
-            "backup_sha256": backup.get("sha256") if isinstance(backup, dict) else None,
-            "database": spec["database"], "image_id": spec["target"]["image_id"],
-            "container_name": spec["migration_container"],
-            "source_head": self.source_head, "target_head": self.target_head,
-        }
+        expected_migration = _migration_intent(plan, spec, backup) if (
+            isinstance(backup, dict) and backup.get("sha256")
+        ) else None
         if (
-            context.get("schema_phase") != "MIGRATION_CONFIRMED"
+            context.get("schema_phase") not in {"MIGRATION_CONFIRMED", "DATABASES_CONFIRMED"}
             or up.get("state") not in {"ISSUED", "CONFIRMED"}
             or up.get("intent") != {"target": spec["target"], "services": list(plan.services)}
             or not isinstance(backup, dict) or not backup.get("sha256")
@@ -586,12 +763,73 @@ class SchemaTransition:
             fail("SCHEMA_TARGET_UP_PRIOR_PROOF_INVALID")
         if native.read_backup() != backup:
             fail("SCHEMA_TARGET_UP_BACKUP_CHANGED")
-        fresh = native.confirm_migration()
-        def stable(value):
-            return {k: v for k, v in value.items() if k != "confirmed_at_ns"}
-        if stable(fresh) != stable(migration):
+        if not _same_migration(native.confirm_migration(), migration):
             fail("SCHEMA_TARGET_UP_MIGRATION_CHANGED")
+        if spec["version"] == 2:
+            binding = spec["gateway"]
+            gateway = native.gateway()
+            gateway_backup = context.get("schema_gateway_backup")
+            gateway_migration = context.get("schema_gateway_migration_receipt")
+            if (
+                not isinstance(gateway_backup, dict) or not gateway_backup.get("sha256")
+                or not isinstance(gateway_migration, dict)
+                or data["data_objects"].get("gateway-db") != binding["database"]
+                or data.get("gateway_schema", {}).get("head") != binding["source"]["head"]
+                or not data.get("gateway_data")
+                or effects.get("gateway-backup", {}).get("state") != "CONFIRMED"
+                or effects["gateway-backup"].get("receipt") != gateway_backup
+                or effects.get("gateway-migration", {}).get("state") != "CONFIRMED"
+                or effects["gateway-migration"].get("intent") != _migration_intent(plan, binding, gateway_backup)
+                or effects["gateway-migration"].get("receipt") != gateway_migration
+                or gateway.read_backup() != gateway_backup
+                or not _same_migration(gateway.confirm_migration(), gateway_migration)
+            ):
+                fail("SCHEMA_TARGET_UP_GATEWAY_PROOF_CHANGED")
         native.assert_objects(data)
+
+    def confirm_retained_databases(self, context, native, plan, *, target_issued=False):
+        """A code rollback keeps both new database schemas and their rows."""
+        spec = plan.metadata["schema_transition"]
+        gateway = native.gateway()
+        effects = context.get("schema_effects", {})
+        source = context["schema_source_baseline"]
+        data = context["schema_data_baseline"]
+        if (
+            "migration" in effects
+            or "gateway-migration" in effects
+            or native.migration_object() is not None
+            or gateway.migration_object() is not None
+            or native.schema()["head"] != spec["target"]["head"]
+            or gateway.schema()["head"] != spec["gateway"]["target"]["head"]
+            or effects.get("stop-writers", {}).get("state") != "CONFIRMED"
+            or effects["stop-writers"]["receipt"].get("writers_stopped") is not True
+            or effects["stop-writers"]["intent"] != source["writers"]
+            or data["data_objects"] != source["data_objects"]
+            or data["data_objects"].get("app-mysql") != spec["database"]
+            or data["data_objects"].get("gateway-db") != spec["gateway"]["database"]
+            or not valid_data_lifetimes(data)
+        ):
+            fail("SCHEMA_RETAINED_ROLLBACK_UNCONFIRMED")
+        receipt = {
+            "data_baseline_sha256": sha256(canonical_bytes(data)),
+            "application_head": spec["target"]["head"],
+            "gateway_head": spec["gateway"]["target"]["head"],
+            "migration_issued": False,
+        }
+        if target_issued:
+            up = effects.get("target-up", {})
+            if (
+                context.get("schema_phase") != "DATABASES_CONFIRMED"
+                or context.get("schema_retained_receipt") != receipt
+                or up.get("state") not in {"ISSUED", "CONFIRMED"}
+                or up.get("intent") != {"target": spec["target"], "services": list(plan.services)}
+            ):
+                fail("SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID")
+            native.assert_objects(data)
+        else:
+            native.confirm_stopped(source)
+            native.assert_data(data)
+        return receipt
 
     def restore_source(self, context, high, native, plan):
         from .operations import _observe, _outcome
@@ -601,9 +839,18 @@ class SchemaTransition:
         self.source_head, self.target_head = spec_schema_pair(spec)
         if (
             context.get("schema_effects", {}).get("migration") is not None
+            or context.get("schema_effects", {}).get("target-up") is not None
             or native.migration_object() is not None
         ):
             fail("SCHEMA_SOURCE_RESTORE_DDL_NOT_PROVEN_UNISSUED")
+        if spec["version"] == 2:
+            gateway = native.gateway()
+            if (
+                context.get("schema_effects", {}).get("gateway-migration") is not None
+                or gateway.migration_object() is not None
+                or gateway.schema()["head"] != spec["gateway"]["source"]["head"]
+            ):
+                fail("SCHEMA_SOURCE_RESTORE_DDL_NOT_PROVEN_UNISSUED")
         if native.schema()["head"] != self.source_head:
             fail("SCHEMA_SOURCE_RESTORE_SCHEMA_CHANGED")
         if engine.revision_store is not None:
@@ -904,6 +1151,8 @@ class SchemaTransition:
         plan = OperationPlan.from_value(context["plan"])
         spec = plan.metadata["schema_transition"]
         self.source_head, self.target_head = spec_schema_pair(spec)
+        paired = spec.get("version") == 2
+        retained = spec.get("mode") == "retained_rollback"
         if context.get("status") == "ABORTED_SOURCE_RESTORED":
             return engine._result(context)
         if (
@@ -913,7 +1162,8 @@ class SchemaTransition:
             return engine._result(context)
         if (
             plan.kind != "deploy"
-            or spec.get("version") != 1
+            or spec.get("version") not in {1, 2}
+            or (plan.metadata.get("profile") == "retained-rollback") != retained
             or spec["source"]["head"] != self.source_head
             or spec["target"]["head"] != self.target_head
         ):
@@ -929,6 +1179,10 @@ class SchemaTransition:
             != "remoteops-c2-migrate-" + plan.operation_id
         ):
             fail("SCHEMA_TRANSITION_IDENTITY_INVALID")
+        if paired and spec["gateway"]["migration_container"] != (
+            "remoteops-fe010-gateway-migrate-" + plan.operation_id
+        ):
+            fail("SCHEMA_TRANSITION_IDENTITY_INVALID")
         native = self.native_factory(
             plan, engine.journal_dir / plan.operation_id / "schema-transition"
         )
@@ -939,6 +1193,11 @@ class SchemaTransition:
             if hasattr(native, 'bind_stop_lock'):
                 native.bind_stop_lock(high)
             if native.identity(native.service("app-mysql")) != spec["database"]:
+                fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
+            if paired and (
+                native.identity(native.service("gateway-db")) != spec["gateway"]["database"]
+                or spec["gateway"]["database"]["id"] == spec["database"]["id"]
+            ):
                 fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
             # Immutable input files remain fenced at every continuation.
             for axis in ("source", "target"):
@@ -952,6 +1211,9 @@ class SchemaTransition:
                         root / name,
                         private=name.startswith(".") or name == "docker-compose.yml",
                     )
+                    if paired and name == ".env" and (axis == "target" or retained):
+                        if parse_env(raw.decode()).get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
+                            fail("SCHEMA_FE010_MUST_BE_DISABLED")
                     if sha256(raw) != spec[axis][key]:
                         values = parse_env(raw.decode()) if name == ".env" else {}
                         values.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", None)
@@ -982,11 +1244,26 @@ class SchemaTransition:
                 )
                 if result.status != "PASS" or native.schema()["head"] != self.source_head:
                     fail("SCHEMA_SOURCE_VALIDATION_FAILED")
+                if paired and native.gateway().schema()["head"] != spec["gateway"]["source"]["head"]:
+                    fail("SCHEMA_SOURCE_VALIDATION_FAILED")
                 # Target validation before DDL is material-only, never target SERVICE.
                 target, contracts = material_schema(Path(plan.version_root))
                 if target.layout.source_commit != plan.source_commit or contracts[
                     "backend"
                 ]["heads"] != [self.target_head]:
+                    fail("SCHEMA_TARGET_MATERIAL_CHANGED")
+                if paired and (
+                    contracts["gateway"]["heads"] != [spec["gateway"]["target"]["head"]]
+                ):
+                    fail("SCHEMA_TARGET_MATERIAL_CHANGED")
+                if paired and not retained and (
+                    _migration_graph(contracts["backend"], self.source_head, self.target_head)
+                    != spec["target"]["graph_sha256"]
+                    or _migration_graph(
+                        contracts["gateway"], spec["gateway"]["source"]["head"],
+                        spec["gateway"]["target"]["head"],
+                    ) != spec["gateway"]["target"]["graph_sha256"]
+                ):
                     fail("SCHEMA_TARGET_MATERIAL_CHANGED")
                 observed = engine._with_admission(_observe(engine.adapter.observe()))
                 if observed.admission is None or observed.inflight is not False:
@@ -1049,46 +1326,31 @@ class SchemaTransition:
                 self.save(context, "WRITERS_DRAINED")
                 phase = "WRITERS_DRAINED"
             if phase == "WRITERS_DRAINED":
-                native.confirm_stopped(context["schema_source_baseline"])
-                context["schema_backup"] = self.effect(
-                    context,
-                    high,
-                    "backup",
-                    {"database": spec["database"], "head": self.source_head},
-                    native.backup,
-                    native.read_backup,
-                )
-                self.save(context, "BACKUP_CONFIRMED")
-                phase = "BACKUP_CONFIRMED"
+                if retained:
+                    context["schema_retained_receipt"] = self.confirm_retained_databases(context, native, plan)
+                    phase = "DATABASES_CONFIRMED"
+                else:
+                    self.backup_databases(context, high, native, plan)
+                    phase = "BACKUP_CONFIRMED"
+                self.save(context, phase)
             if phase == "BACKUP_CONFIRMED":
-                native.confirm_stopped(context["schema_source_baseline"])
-                native.read_backup()
-                intent = {
-                    "plan_sha256": sha256(canonical_bytes(plan.as_dict())),
-                    "backup_sha256": context["schema_backup"]["sha256"],
-                    "database": spec["database"],
-                    "image_id": spec["target"]["image_id"],
-                    "container_name": spec["migration_container"],
-                    "source_head": self.source_head,
-                    "target_head": self.target_head,
-                }
-                context["schema_migration_receipt"] = self.effect(
-                    context,
-                    high,
-                    "migration",
-                    intent,
-                    native.issue_migration,
-                    native.confirm_migration,
-                )
-                native.assert_data(context["schema_data_baseline"])
-                self.save(context, "MIGRATION_CONFIRMED")
-                phase = "MIGRATION_CONFIRMED"
-            if phase == "MIGRATION_CONFIRMED":
+                if retained:
+                    fail("SCHEMA_RETAINED_ROLLBACK_PHASE_INVALID")
+                self.migrate_databases(context, high, native, plan)
+                phase = "DATABASES_CONFIRMED" if paired else "MIGRATION_CONFIRMED"
+                self.save(context, phase)
+            if phase in {"MIGRATION_CONFIRMED", "DATABASES_CONFIRMED"}:
                 previous_up = context.get("schema_effects", {}).get("target-up")
                 if previous_up is None:
-                    native.confirm_migration()
-                    native.confirm_stopped(context["schema_source_baseline"])
-                    native.assert_data(context["schema_data_baseline"])
+                    if retained:
+                        if self.confirm_retained_databases(context, native, plan) != context.get("schema_retained_receipt"):
+                            fail("SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID")
+                    else:
+                        native.confirm_migration()
+                        if paired:
+                            native.gateway().confirm_migration()
+                        native.confirm_stopped(context["schema_source_baseline"])
+                        native.assert_data(context["schema_data_baseline"])
                     engine._bind_target(context)
                     result = _outcome(engine.adapter.validate_deployment(plan, "before"))
                     if result.status != "PASS":
@@ -1106,7 +1368,7 @@ class SchemaTransition:
 
                 def up():
                     services = engine._services_for_state(
-                        tuple(x for x in plan.services if x != "app-migrate"),
+                        tuple(x for x in plan.services if x not in {"app-migrate", "gateway-migrate"}),
                         context["admission_before"],
                     )
                     with high.control(engine.control_lock_path):

@@ -136,6 +136,9 @@ class Settings(BaseSettings):
     guacamole_gateway_key: SecretStr | None = None
     guacamole_gateway_ca_cert_file: str | None = None
     guacamole_gateway_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    collaboration_enabled: bool = False
+    collaboration_browser_cookie_name: str = "remote_ops_browser_session"
+    collaboration_ticket_cookie_name: str = "remote_ops_guacamole_ticket"
     guacamole_launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
     guacamole_redeem_claim_ttl_seconds: int = Field(default=30, ge=5, le=120)
     guacamole_launch_max_attempts: int = Field(default=3, ge=1, le=5)

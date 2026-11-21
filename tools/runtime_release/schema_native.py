@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -34,12 +35,30 @@ from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0
 SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
 WRITERS = ("api", "sync-worker", "revoke-worker", "proxmox-refresh-worker")
+FE010_WRITERS = ("guacamole", "gateway", "gateway-worker", *WRITERS)
 DATA = ("app-mysql", "gateway-db", "guac-db", "guacd")
+FE010_BACKEND_HEAD = "20261121_0028"
+FE010_GATEWAY_SOURCE = "0003_fe01221_event_contract"
+FE010_GATEWAY_HEAD = "0004_fe010_collaboration"
 LEGACY_SOURCE = "a60e446f5d46bad32cf2c326b1da2c3d42fab8c6"
 LEGACY_API_IMAGE = "sha256:54492cd6d30583925d3170004602d73ab2e727255ee82edd4a1e358acc9a8257"
 LEGACY_COMMANDS = {
     "sync-worker": ["python", "-m", "app.tasks.feishu_sync_scheduler"],
     "revoke-worker": ["remote-ops-guacamole-revoke-worker"],
+}
+PAIRED_INTERRUPT_WORKERS = {
+    "gateway-worker": (
+        ["/usr/local/bin/remote-ops-gateway-entrypoint"],
+        ["python", "-m", "app.worker"],
+    ),
+    "sync-worker": (
+        ["/usr/local/bin/remote-ops-app-entrypoint"],
+        ["python", "-m", "app.tasks.feishu_sync_scheduler"],
+    ),
+    "revoke-worker": (
+        ["/usr/local/bin/remote-ops-app-entrypoint"],
+        ["remote-ops-guacamole-revoke-worker"],
+    ),
 }
 
 
@@ -54,6 +73,120 @@ def _stop_stdout_matches(raw, cid):
         (cid + "\n").encode(),
         ("Flag --time has been deprecated, use --timeout instead\n" + cid + "\n").encode(),
     )
+
+
+def _v1_event_text(value, maximum):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= maximum
+        and value == value.strip(" \t")
+        and not any(ord(char) < 0x20 for char in value)
+    )
+
+
+def _dormant_v1_pair(raw):
+    """Recognize one immutable rejected CONNECT and its unattempted dependent."""
+    try:
+        rows = [json.loads(bytes.fromhex(line.decode("ascii"))) for line in raw.splitlines()]
+        if len(rows) != 2 or not all(isinstance(row, dict) for row in rows):
+            return None
+        by_type = {row["event_type"]: row for row in rows}
+        first, second = by_type["connect"], by_type["disconnect"]
+        if (
+            first["status"] != "DEAD_LETTER" or first["attempts"] != 1
+            or first["error_class"] != "REMOTE_EVENT_UNAUTHORIZED"
+            or first["error_code"] != "REMOTE_EVENT_UNAUTHORIZED"
+            or first["http_status"] not in (None, 401, 403)
+            or first["predecessor"] is not None
+            or second["status"] != "READY" or second["attempts"] != 0
+            or any(second[key] is not None for key in ("error_class", "error_code", "http_status"))
+            or second["predecessor"] != first["event_key"]
+            or any(row["no_delivery_or_worker"] != 1 for row in rows)
+        ):
+            return None
+
+        bodies = []
+        times = []
+        for row in (first, second):
+            event_id = str(uuid.UUID(row["event_id"]))
+            lease_id = str(uuid.UUID(row["lease_id"]))
+            if any(re.fullmatch(r"[0-9a-f]{64}", row[key]) is None
+                   for key in ("ticket_digest", "browser_digest", "body_sha256")):
+                return None
+            if not all(_v1_event_text(row[key], 255)
+                       for key in ("launch_reference", "session_id")):
+                return None
+            if row["event_key"] != (
+                f'{row["event_type"]}|{lease_id}|{row["launch_reference"]}|{row["session_id"]}'
+            ):
+                return None
+            body = json.loads(row["body"])
+            connection = body["connection_id"]
+            if not _v1_event_text(connection, 255):
+                return None
+            expected = {
+                "canonicalization_version": "v1", "event_type": row["event_type"].upper(),
+                "event_id": event_id, "lease_id": lease_id, "connection_id": connection,
+                "launch_reference": row["launch_reference"], "guacamole_session_id": row["session_id"],
+                "ticket_digest": row["ticket_digest"], "browser_session_digest": row["browser_digest"],
+            }
+            if row is second:
+                reason = body["disconnect_reason"]
+                if reason is not None and not _v1_event_text(reason, 64):
+                    return None
+                expected["disconnect_reason"] = reason
+            canonical = json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if row["body"] != canonical or sha256(canonical.encode("utf-8")) != row["body_sha256"]:
+                return None
+            bodies.append(expected)
+            stamp = datetime.fromisoformat(row["created_at"])
+            if stamp.tzinfo != timezone.utc:
+                return None
+            times.append(stamp)
+        if times[0] > times[1] or bodies[0]["event_id"] == bodies[1]["event_id"]:
+            return None
+        if any(bodies[0][key] != bodies[1][key] for key in (
+            "lease_id", "connection_id", "launch_reference", "guacamole_session_id",
+            "ticket_digest", "browser_session_digest",
+        )):
+            return None
+        return bodies[0], bodies[1], times[1]
+    except (KeyError, TypeError, ValueError, AttributeError, UnicodeError):
+        return None
+
+
+def _utf8_sql_literal(value):
+    # Metadata comes from database rows, never interpolate it as SQL syntax.
+    return "X'" + value.encode("utf-8").hex() + "'"
+
+
+def _tcp_table_idle(raw):
+    lines = raw.splitlines()
+    header = lines[0].split() if lines else []
+    if header[:4] not in (["sl", "local_address", "rem_address", "st"],
+                          ["sl", "local_address", "remote_address", "st"]):
+        return False
+    for line in lines[1:]:
+        fields = line.split()
+        # LISTEN and TIME_WAIT do not have an application-owned peer.
+        if len(fields) < 4 or fields[3].upper() not in {"0A", "06"}:
+            return False
+    return True
+
+
+def _proc_no_tcp_connections(pid):
+    """Read only the exact container network namespace."""
+    if type(pid) is not int or pid <= 1:
+        return False
+    root = Path("/proc") / str(pid) / "net"
+    ns_file = root.parent / "ns/net"
+    before = ns_file.readlink()
+    if before == Path("/proc/self/ns/net").readlink():
+        return False
+    for family in ("tcp", "tcp6"):
+        if not _tcp_table_idle((root / family).read_text(encoding="ascii")):
+            return False
+    return ns_file.readlink() == before
 
 
 class _DockerUnixConnection(http.client.HTTPConnection):
@@ -184,6 +317,13 @@ class _StopEventRecorder:
 
 
 class NativeSchemaTransition:
+    database_role = "app-mysql"
+    database_name_key = "APP_MYSQL_DATABASE"
+    database_user_key = "APP_MYSQL_USER"
+    root_password_file = "/run/secrets/app_db_root_password"
+    backup_file = "backend.sql"
+    migration_role = "app-migrate"
+
     def __init__(self, plan, directory: Path, *, docker="docker", runner=None):
         self.plan = plan
         self.spec = plan.metadata["schema_transition"]
@@ -199,6 +339,27 @@ class NativeSchemaTransition:
                 Path(self.spec["source"]["root"]) / ".env", private=True
             ).decode()
         )
+
+    @property
+    def writers(self):
+        return FE010_WRITERS if self.paired else WRITERS
+
+    @property
+    def paired(self):
+        return getattr(self, "spec", {}).get("version") == 2
+
+    @property
+    def retained_rollback(self):
+        return getattr(self, "spec", {}).get("mode") == "retained_rollback"
+
+    @property
+    def quiescence_directory(self):
+        return self.directory
+
+    def gateway(self):
+        if self.spec.get("version") != 2:
+            fail("SCHEMA_GATEWAY_TRANSITION_NOT_BOUND")
+        return NativeGatewaySchemaTransition(self)
 
     def run(self, args, *, timeout=30, stdout=None):
         try:
@@ -281,7 +442,7 @@ class NativeSchemaTransition:
             self.identity(row) != db
             or not row["State"]["Running"]
             or labels.get("com.docker.compose.project") != self.plan.project
-            or labels.get("com.docker.compose.service") != "app-mysql"
+            or labels.get("com.docker.compose.service") != self.database_role
         ):
             fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
         return [
@@ -290,10 +451,10 @@ class NativeSchemaTransition:
             "sh",
             "-eu",
             "-c",
-            'MYSQL_PWD="$(cat /run/secrets/app_db_root_password)"; export MYSQL_PWD; exec mysql --protocol=TCP --host=127.0.0.1 --user=root --batch --skip-column-names "$@"',
+            f'MYSQL_PWD="$(cat {self.root_password_file})"; export MYSQL_PWD; exec mysql --protocol=TCP --host=127.0.0.1 --user=root --batch --skip-column-names "$@"',
             "remoteops-schema-read",
             "--connect-timeout=5",
-            "--database=" + self.values["APP_MYSQL_DATABASE"],
+            "--database=" + self.values[self.database_name_key],
             "--execute=SET SESSION lock_wait_timeout=30;SET SESSION MAX_EXECUTION_TIME=60000;"
             + query,
         ]
@@ -310,13 +471,39 @@ class NativeSchemaTransition:
             fail("SCHEMA_HEAD_UNAVAILABLE")
         if rows[0] == BACKEND_0024 and len(rows) == 1:
             return {"head": BACKEND_0024, "marker": None}
-        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
-            if rows[0] in {BACKEND_0026, BACKEND_0027}:
+        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+            if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema()
-            if rows[0] == BACKEND_0027:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD}:
                 self._validate_ldap_schema()
+            if rows[0] == FE010_BACKEND_HEAD:
+                self._validate_fe010_layout(
+                    ("workspace_collaborations", "collaboration_pairing_codes",
+                     "collaboration_recipient_confirmations", "collaboration_operations"),
+                    (("workspace_instances", "collaboration_enabled"),
+                     ("guacamole_launch_intents", "collaboration_tracking")),
+                )
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
+
+    def _validate_fe010_layout(self, tables, flags):
+        """Require the new durable storage before a retained head is accepted."""
+        table_names = ",".join("'" + table + "'" for table in tables)
+        rows = self.sql(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+            "AND ENGINE='InnoDB' AND TABLE_COLLATION LIKE 'utf8mb4%' AND TABLE_NAME IN ("
+            + table_names + ");"
+        ).strip()
+        if rows != str(len(tables)).encode():
+            fail("SCHEMA_FE010_LAYOUT_INVALID")
+        for table, column in flags:
+            setting = self.sql(
+                "SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='" + table
+                + "' AND COLUMN_NAME='" + column + "';"
+            ).strip()
+            if setting != b"tinyint(1)\tNO\t0":
+                fail("SCHEMA_FE010_LAYOUT_INVALID")
 
     def _validate_onboarding_schema(self):
         """Read the exact additive 026 layout without importing target writers."""
@@ -530,7 +717,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
-        if getattr(self,'source_head',SOURCE_HEAD)==BACKEND_0026:
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD}:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
             # a terminal owning lease and the independent global session,
@@ -544,28 +731,46 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
+        if self.retained_rollback:
+            queries.append(
+                "SELECT COUNT(*) FROM workspace_collaborations "
+                "WHERE active_parent_id IS NOT NULL OR BINARY state<>'closed' OR release_after_close<>0 "
+                "OR (activated_at IS NOT NULL AND (stop_generation IS NULL OR stop_operation_id IS NULL "
+                "OR close_witness_id IS NULL OR close_runtime_generation IS NULL))"
+            )
         # Schema-specific queue names/columns are fixed in this source, never supplied by a caller.
         raw = self.sql(";".join(queries) + ";").decode().splitlines()
         if raw != ["0"] * len(queries):
             fail("SCHEMA_WRITER_ACTIVITY_PRESENT")
+        if self.paired:
+            self.gateway().assert_no_activity()
+
+    def data_projection_exclusions(self):
+        source_head = getattr(self, "source_head", SOURCE_HEAD)
+        if source_head == BACKEND_0024:
+            return " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='registration_source_marker')"
+        if source_head == BACKEND_0025:
+            # The 025 marker is existing business provenance. Only the two
+            # additive 026 tables are absent from the source data projection.
+            return " AND TABLE_NAME NOT IN ('resource_onboarding_operations','guacamole_maintenance_fence')"
+        if source_head == BACKEND_0026:
+            return (" AND TABLE_NAME NOT IN ('ldap_identity_states','ldap_source_limits','auth_admin_guard')"
+                    " AND NOT (TABLE_NAME='auth_sessions' AND COLUMN_NAME IN ('ldap_verified_at','ldap_identity_key'))")
+        if source_head == BACKEND_0027:
+            return (
+                " AND TABLE_NAME NOT IN ('workspace_collaborations','collaboration_pairing_codes',"
+                "'collaboration_recipient_confirmations','collaboration_operations')"
+                " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='collaboration_enabled')"
+                " AND NOT (TABLE_NAME='guacamole_launch_intents' AND COLUMN_NAME='collaboration_tracking')"
+            )
+        return ""
 
     def data_digest(self):
         """Stream deterministic existing columns; no row values are stored/logged."""
-        source_head = getattr(self, "source_head", SOURCE_HEAD)
-        if source_head == BACKEND_0024:
-            exclusions = " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='registration_source_marker')"
-        elif source_head == BACKEND_0025:
-            # The 025 marker is existing business provenance. Only the two
-            # additive 026 tables are absent from the source data projection.
-            exclusions = " AND TABLE_NAME NOT IN ('resource_onboarding_operations','guacamole_maintenance_fence')"
-        else:
-            # Preserve all existing 026 business/onboarding rows. Only the
-            # reviewed additive 027 fields/tables are absent on the source.
-            exclusions = (" AND TABLE_NAME NOT IN ('ldap_identity_states','ldap_source_limits','auth_admin_guard')"
-                          " AND NOT (TABLE_NAME='auth_sessions' AND COLUMN_NAME IN ('ldap_verified_at','ldap_identity_key'))")
         rows = (
             self.sql(
-                "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'alembic_version'" + exclusions + " ORDER BY TABLE_NAME,ORDINAL_POSITION;"
+                "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'alembic_version'"
+                + self.data_projection_exclusions() + " ORDER BY TABLE_NAME,ORDINAL_POSITION;"
             )
             .decode()
             .splitlines()
@@ -617,21 +822,31 @@ class NativeSchemaTransition:
     def snapshot(self):
         self.assert_writer_inventory()
         self.assert_no_activity()
-        return {
+        result = {
             "schema": self.schema(),
             "data": self.data_digest(),
             "data_objects": {role: self.identity(self.service(role)) for role in DATA},
             "data_lifetimes": {
                 role: self._stop_state(self.service(role)) for role in DATA
             },
-            "writers": {role: self.identity(self.service(role)) for role in WRITERS},
+            "writers": {role: self.identity(self.service(role)) for role in self.writers},
         }
+        if self.paired:
+            gateway = self.gateway()
+            result["gateway_schema"] = gateway.schema()
+            result["gateway_data"] = gateway.data_digest()
+        return result
 
     def assert_writer_inventory(self):
-        expected = {self.service(role)["Id"] for role in WRITERS} | {
+        expected = {self.service(role)["Id"] for role in self.writers} | {
             self.spec["database"]["id"]
         }
-        for network in self.spec["database"]["networks"]:
+        networks = set(self.spec["database"]["networks"])
+        if self.paired:
+            gateway_db = self.spec["gateway"]["database"]
+            expected.add(gateway_db["id"])
+            networks.update(gateway_db["networks"])
+        for network in networks:
             ids = (
                 self.run(["ps", "-q", "--no-trunc", "--filter", "network=" + network])
                 .decode()
@@ -640,6 +855,8 @@ class NativeSchemaTransition:
             for cid in ids:
                 if cid in expected:
                     continue
+                if self.paired:
+                    fail("SCHEMA_UNPLANNED_DATABASE_WRITER")
                 row = self.inspect(cid)
                 env = dict(
                     x.split("=", 1) for x in row["Config"].get("Env", []) if "=" in x
@@ -779,6 +996,26 @@ class NativeSchemaTransition:
             fail("SCHEMA_STOP_DAEMON_PROOF_MISSING")
         return records[0]
 
+    def _writer_stop_signal(self, role, state):
+        if not self.paired or role not in PAIRED_INTERRUPT_WORKERS:
+            return 15
+        entrypoint, command = PAIRED_INTERRUPT_WORKERS[role]
+        source = self.spec["gateway"]["source"] if role == "gateway-worker" else self.spec["source"]
+        if (
+            state["entrypoint"] != entrypoint
+            or state["cmd"] != command
+            or state["stop_signal"] not in (None, "", "SIGTERM", "15")
+            or state["identity"]["image_id"] != source["image_id"]
+        ):
+            fail("SCHEMA_PAIRED_STOP_SOURCE_MISMATCH")
+        # Python's default SIGINT handler is effective for a worker running as
+        # PID 1 even if it has no handler installed for SIGTERM.
+        return 2
+
+    def _writer_stop_argv(self, cid, signal):
+        override = ["--signal", "SIGINT"] if signal == 2 else []
+        return [self.docker, "stop", *override, "--time", "60", cid]
+
     def stop_writers(self, baseline, *, parent_lock=None):
         if parent_lock is None:
             fail("SCHEMA_STOP_PARENT_LOCK_REQUIRED")
@@ -790,7 +1027,7 @@ class NativeSchemaTransition:
         self.assert_objects(baseline)
         disable = self._assert_disable_proof()
         policy = self._legacy_stop_policy()
-        rows = {role: self.service(role) for role in WRITERS}
+        rows = {role: self.service(role) for role in self.writers}
         source_scope = None
         if policy:
             from .source_material import verify_source_workers
@@ -825,6 +1062,8 @@ class NativeSchemaTransition:
                     != LEGACY_SOURCE
                 ):
                     fail("SCHEMA_LEGACY_STOP_SOURCE_MISMATCH")
+        writer_states = {role: self._stop_state(row) for role, row in rows.items()}
+        signals = {role: self._writer_stop_signal(role, state) for role, state in writer_states.items()}
         recorder = self._start_stop_recorder()
         intent = {
             "version": 1,
@@ -836,12 +1075,12 @@ class NativeSchemaTransition:
             "legacy_policy": policy,
             "disable_proof_sha256": disable,
             "high_lock_path": str(parent_lock.path),
-            "writer_states": {
-                role: self._stop_state(row) for role, row in rows.items()
-            },
+            "writer_states": writer_states,
             "stop_parameters": {"seconds": 60, "default_signal": 15},
             "event_ready": recorder.ready,
         }
+        if self.paired:
+            intent["paired_stop_signals"] = signals
         atomic_write(
             self.directory / "writer-stop-intent.json",
             canonical_bytes(intent),
@@ -857,7 +1096,7 @@ class NativeSchemaTransition:
                 "operation_id": self.plan.operation_id,
                 "role": role,
                 "intent_sha256": sha256(canonical_bytes(intent)),
-                "argv": [self.docker, "stop", "--time", "60", row["Id"]],
+                "argv": self._writer_stop_argv(row["Id"], signals[role]),
                 "issued_at_ns": time.time_ns(),
             }
             atomic_write(
@@ -900,10 +1139,10 @@ class NativeSchemaTransition:
                 "oom": post["State"].get("OOMKilled"),
                 "events": [e for e in events if e["id"] == row["Id"]],
                 "event_path": str(recorder.path),
-                "kind": "NATIVE_EXIT_ZERO",
+                "kind": "NATIVE_SIGINT_STOP" if signals[role] == 2 else "NATIVE_EXIT_ZERO",
             }
             if record["exit_code"] == 137:
-                if not policy or role not in LEGACY_COMMANDS:
+                if self.paired or not policy or role not in LEGACY_COMMANDS:
                     fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
                 record["force_proof"] = self._daemon_force_proof(
                     row["Id"], invocation["issued_at_ns"], end
@@ -962,9 +1201,16 @@ class NativeSchemaTransition:
         ]
         self.assert_writer_inventory()
         self.assert_objects(baseline)
-        for role in WRITERS:
+        if self.paired and intent.get("paired_stop_signals") != {
+            role: self._writer_stop_signal(role, intent["writer_states"][role])
+            for role in self.writers
+        }:
+            fail("SCHEMA_PAIRED_STOP_SIGNAL_CHANGED")
+        for role in self.writers:
             row = self.service(role)
             initial = intent["writer_states"][role]
+            post = self._stop_state(row)
+            expected_signal = self._writer_stop_signal(role, initial)
             if (
                 self.identity(row) != baseline["writers"][role]
                 or row["State"]["Running"]
@@ -973,6 +1219,9 @@ class NativeSchemaTransition:
                 or row["State"].get("OOMKilled") is not False
                 or row["State"].get("StartedAt") != initial["started_at"]
                 or row.get("RestartCount") != initial["restart_count"]
+                or self.paired and any(
+                    post[key] != initial[key] for key in ("entrypoint", "cmd", "stop_signal", "stop_timeout")
+                )
             ):
                 fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
             if not initial["running"]:
@@ -991,7 +1240,8 @@ class NativeSchemaTransition:
                 or invocation.get("operation_id") != self.plan.operation_id
                 or invocation.get("role") != role
                 or invocation.get("argv")
-                != [self.docker, "stop", "--time", "60", row["Id"]]
+                != self._writer_stop_argv(row["Id"], expected_signal)
+                or expected_signal == 2 and result.get("kind") != "NATIVE_SIGINT_STOP"
                 or result.get("native_exit") != 0
                 or not _stop_stdout_matches(
                     read_ordinary(
@@ -1024,7 +1274,7 @@ class NativeSchemaTransition:
                 if x["action"] == "kill"
             ]
             dies = [x for x in events if x["action"] == "die"]
-            expected_kills = [15, 9] if row["State"]["ExitCode"] == 137 else [15]
+            expected_kills = [expected_signal, 9] if row["State"]["ExitCode"] == 137 else [expected_signal]
             if (
                 any(
                     x.get("id") != row["Id"]
@@ -1045,7 +1295,8 @@ class NativeSchemaTransition:
                 fail("SCHEMA_WRITER_STOP_NATIVE_EVENTS_INVALID")
             if row["State"]["ExitCode"] == 137:
                 if (
-                    not policy
+                    self.paired
+                    or not policy
                     or role not in LEGACY_COMMANDS
                     or result.get("kind") != "A60_CONTROLLED_NON_GRACEFUL_TERMINATED"
                     or not result.get("force_proof")
@@ -1056,14 +1307,20 @@ class NativeSchemaTransition:
                     or kills[1][1] - kills[0][1] < 59 * 10**9
                 ):
                     fail("SCHEMA_LEGACY_STOP_PROOF_INVALID")
-            elif row["State"]["ExitCode"] != 0:
+            elif row["State"]["ExitCode"] not in (
+                {0, 130} if expected_signal == 2 else {0, 143} if self.paired else {0}
+            ):
                 fail("SCHEMA_WRITER_STOP_UNCONFIRMED")
         if self.stop_events is not None:
             captured = persisted_events + self.stop_events.snapshot()
-            migration_events = {canonical_bytes(e): e for e in captured
-                                if e["role"] == "app-migrate"}
-            if migration_events:
-                self._confirm_migration_events(list(migration_events.values()))
+            migrations = {self.migration_role: self}
+            if self.paired:
+                gateway = self.gateway()
+                migrations[gateway.migration_role] = gateway
+            for role, migration in migrations.items():
+                migration_events = {canonical_bytes(e): e for e in captured if e["role"] == role}
+                if migration_events:
+                    migration._confirm_migration_events(list(migration_events.values()))
             for event in captured:
                 if event["action"] in [
                     "start",
@@ -1072,7 +1329,7 @@ class NativeSchemaTransition:
                     "pause",
                     "destroy",
                 ] and (
-                    event["role"] in (*WRITERS, *DATA)
+                    event["role"] in (*self.writers, *DATA)
                     or event["role"]
                     not in (
                         *DATA,
@@ -1080,21 +1337,14 @@ class NativeSchemaTransition:
                         "gateway",
                         "gateway-worker",
                         "guacamole",
-                        "app-migrate",  # Only the exact native CID passed the check above.
+                        *migrations,  # The exact native CID passed the check above.
                     )
                 ):
                     fail("SCHEMA_WRITER_RESTART_OR_FOREIGN_EFFECT")
         self.assert_no_activity()
-        user = self.values["APP_MYSQL_USER"].replace("'", "''")
-        if (
-            self.sql(
-                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER='"
-                + user
-                + "' AND ID<>CONNECTION_ID();"
-            ).strip()
-            != b"0"
-        ):
-            fail("SCHEMA_WRITER_CONNECTION_REMAINS")
+        self.assert_no_writer_connections()
+        if self.paired:
+            self.gateway().assert_no_writer_connections()
         receipt = {
             "writers_stopped": True,
             "identities_sha256": sha256(canonical_bytes(baseline["writers"])),
@@ -1117,22 +1367,32 @@ class NativeSchemaTransition:
             atomic_write(path, canonical_bytes(receipt), replace=False)
         return receipt
 
+    def assert_no_writer_connections(self):
+        user = self.values[self.database_user_key].replace("'", "''")
+        if self.sql(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER='"
+            + user + "' AND ID<>CONNECTION_ID();"
+        ).strip() != b"0":
+            fail("SCHEMA_WRITER_CONNECTION_REMAINS")
+
     def backup(self):
-        path = self.directory / "backend.sql"
+        path = self.directory / self.backup_file
         receipt = self.directory / "backup-result.json"
         if receipt.exists():
             return self.read_backup()
         if path.exists():
             fail("SCHEMA_BACKUP_UNCONFIRMED")
+        # Reuse the read path's exact container/role/volume assertion.
+        self.mysql_argv("SELECT 1;")
         args = [
             "exec",
             self.spec["database"]["id"],
             "sh",
             "-eu",
             "-c",
-            'MYSQL_PWD="$(cat /run/secrets/app_db_root_password)"; export MYSQL_PWD; exec mysqldump --protocol=TCP --host=127.0.0.1 --user=root --single-transaction --skip-lock-tables --hex-blob --routines --events --triggers --set-gtid-purged=OFF --no-tablespaces --databases "$@"',
+            f'MYSQL_PWD="$(cat {self.root_password_file})"; export MYSQL_PWD; exec mysqldump --protocol=TCP --host=127.0.0.1 --user=root --single-transaction --skip-lock-tables --hex-blob --routines --events --triggers --set-gtid-purged=OFF --no-tablespaces --databases "$@"',
             "remoteops-schema-backup",
-            self.values["APP_MYSQL_DATABASE"],
+            self.values[self.database_name_key],
         ]
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as output:
@@ -1161,12 +1421,16 @@ class NativeSchemaTransition:
 
     def read_backup(self):
         result = read_private_json(self.directory / "backup-result.json")
-        raw = read_ordinary(Path(result["path"]), private=True)
+        path = self.directory / self.backup_file
+        if result.get("path") != str(path):
+            fail("SCHEMA_BACKUP_CHANGED")
+        raw = read_ordinary(path, private=True)
         if (
             len(raw) != result["bytes"]
             or sha256(raw) != result["sha256"]
             or result["native_exit"] != 0
             or result["database"] != self.spec["database"]
+            or result.get("head") != self.source_head
         ):
             fail("SCHEMA_BACKUP_CHANGED")
         return result
@@ -1183,6 +1447,17 @@ class NativeSchemaTransition:
         except (OSError, subprocess.TimeoutExpired):
             fail("SCHEMA_MIGRATION_OBSERVATION_UNKNOWN")
         if r.returncode:
+            if self.paired:
+                missing = {
+                    f"Error: No such object: {name}",
+                    f"error: no such object: {name}",
+                    f"Error response from daemon: No such container: {name}",
+                }
+                if (
+                    r.returncode != 1 or r.stdout.strip() not in {b"", b"[]"}
+                    or r.stderr.decode(errors="replace").strip() not in missing
+                ):
+                    fail("SCHEMA_MIGRATION_OBSERVATION_UNKNOWN")
             return None
         rows = json.loads(r.stdout)
         if len(rows) != 1:
@@ -1193,20 +1468,15 @@ class NativeSchemaTransition:
             row["Image"] != self.spec["target"]["image_id"]
             or labels.get("remoteops.c2.operation") != self.plan.operation_id
             or labels.get("com.docker.compose.project") != self.plan.project
-            or labels.get("com.docker.compose.service") != "app-migrate"
+            or labels.get("com.docker.compose.service") != self.migration_role
             or labels.get("com.docker.compose.project.working_dir")
             != self.plan.version_root
         ):
             fail("SCHEMA_MIGRATION_IDENTITY_INVALID")
         return row
 
-    def _confirm_migration_events(self, events):
-        """No role-wide exception: only this issued one-shot's proven epoch."""
-        if any(not (self.directory / name).exists() for name in
-               ("migration-issued.json", "migration-result.json")):
-            fail("SCHEMA_MIGRATION_EVENT_UNISSUED")
+    def _read_migration_intent(self):
         issued = read_private_json(self.directory / "migration-issued.json")
-        proof = read_private_json(self.directory / "migration-result.json")
         if (issued.get("operation_id") != self.plan.operation_id
                 or issued.get("phase") != "MIGRATION_ISSUED"
                 or issued.get("plan_sha256") != sha256(canonical_bytes(self.plan.as_dict()))
@@ -1214,11 +1484,20 @@ class NativeSchemaTransition:
                 or issued.get("image_id") != self.spec["target"]["image_id"]
                 or issued.get("container_name") != self.spec["migration_container"]
                 or issued.get("stop_intent_sha256") != sha256(read_ordinary(
-                    self.directory / "writer-stop-intent.json", private=True))
+                    self.quiescence_directory / "writer-stop-intent.json", private=True))
                 or issued.get("quiescence_sha256") != sha256(read_ordinary(
-                    self.directory / "writer-quiescence-result.json", private=True))
+                    self.quiescence_directory / "writer-quiescence-result.json", private=True))
                 or issued.get("backup_sha256") != self.read_backup()["sha256"]):
             fail("SCHEMA_MIGRATION_EVENT_INTENT_INVALID")
+        return issued
+
+    def _confirm_migration_events(self, events):
+        """No role-wide exception: only this issued one-shot's proven epoch."""
+        if any(not (self.directory / name).exists() for name in
+               ("migration-issued.json", "migration-result.json")):
+            fail("SCHEMA_MIGRATION_EVENT_UNISSUED")
+        issued = self._read_migration_intent()
+        proof = read_private_json(self.directory / "migration-result.json")
         row = self.migration_object()
         if (row is None or row.get("RestartCount") != 0
                 or row["State"].get("Running") is not False
@@ -1267,7 +1546,11 @@ class NativeSchemaTransition:
         manifest = json.loads(read_ordinary(root / "offline-images/MANIFEST.json"))
         images = {item["image"]: item["image_id"] for item in manifest}
         for role in self.plan.services:
-            if role == "app-migrate" or role == "proxmox-refresh-worker" and not admission_before:
+            if (
+                role == "app-migrate"
+                or self.paired and role == "gateway-migrate"
+                or role == "proxmox-refresh-worker" and not admission_before
+            ):
                 continue
             row = self.service(role)
             if (row["State"].get("Running") is not True
@@ -1338,19 +1621,25 @@ class NativeSchemaTransition:
         from .source_material import validate_projected_container
 
         root, rendered = self._target_rendered()
-        rendered["services"]["app-migrate"]["image"] = self.spec["target"]["image_id"]
+        rendered["services"][self.migration_role]["image"] = self.spec["target"]["image_id"]
         validate_projected_container(
-            row, role="app-migrate", project=self.plan.project, root=root,
+            row, role=self.migration_role, project=self.plan.project, root=root,
             config_files=str(root / "docker-compose.yml") + "," + str(self.directory / "migration-compose.json"),
             rendered=rendered, image=self.inspect(self.spec["target"]["image_id"]))
 
     def issue_migration(self):
+        if self.retained_rollback:
+            fail("SCHEMA_ROLLBACK_DDL_FORBIDDEN")
+        if self.paired and (self.directory / "migration-issued.json").exists():
+            fail("SCHEMA_MIGRATION_ALREADY_ISSUED")
         if self.migration_object() is not None:
             fail("SCHEMA_MIGRATION_ALREADY_EXISTS")
+        if self.paired and self.schema()["head"] != self.source_head:
+            fail("SCHEMA_MIGRATION_SOURCE_HEAD_CHANGED")
         root = Path(self.plan.version_root)
         override = self.directory / "migration-compose.json"
         payload = canonical_bytes(
-            {"services": {"app-migrate": {"image": self.spec["target"]["image_id"]}}}
+            {"services": {self.migration_role: {"image": self.spec["target"]["image_id"]}}}
         )
         if override.exists():
             if read_ordinary(override, private=True) != payload:
@@ -1362,8 +1651,8 @@ class NativeSchemaTransition:
             "plan_sha256": sha256(canonical_bytes(self.plan.as_dict())),
             "database": self.spec["database"], "image_id": self.spec["target"]["image_id"],
             "container_name": self.spec["migration_container"],
-            "stop_intent_sha256": sha256(read_ordinary(self.directory / "writer-stop-intent.json", private=True)),
-            "quiescence_sha256": sha256(read_ordinary(self.directory / "writer-quiescence-result.json", private=True)),
+            "stop_intent_sha256": sha256(read_ordinary(self.quiescence_directory / "writer-stop-intent.json", private=True)),
+            "quiescence_sha256": sha256(read_ordinary(self.quiescence_directory / "writer-quiescence-result.json", private=True)),
             "backup_sha256": self.read_backup()["sha256"], "issued_at_ns": time.time_ns(),
         }), replace=False)
         self.run(
@@ -1388,7 +1677,7 @@ class NativeSchemaTransition:
                 self.spec["migration_container"],
                 "--label",
                 "remoteops.c2.operation=" + self.plan.operation_id,
-                "app-migrate",
+                self.migration_role,
             ],
             timeout=60,
         )
@@ -1399,14 +1688,23 @@ class NativeSchemaTransition:
         return self.confirm_migration()
 
     def confirm_migration(self):
+        if self.paired:
+            self._read_migration_intent()
         row = self.migration_object()
         if (
             row is None
             or row["State"]["Running"]
             or row["State"].get("Status") != "exited"
             or row["State"].get("ExitCode") != 0
+            or self.paired and (
+                row["State"].get("Pid") != 0
+                or row["State"].get("OOMKilled") is not False
+                or row.get("RestartCount") != 0
+            )
         ):
             fail("SCHEMA_MIGRATION_PROOF_UNAVAILABLE")
+        if self.paired:
+            self._verify_migration_execution(row)
         output = self.run(["logs", row["Id"]])
         if b"FE012_21_PREFLIGHT=PASS MODE=FORWARD_MIGRATION" not in output:
             fail("SCHEMA_MIGRATION_PROOF_UNAVAILABLE")
@@ -1432,7 +1730,6 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM auth_admin_guard WHERE id=1;"
                 "SELECT COUNT(*) FROM auth_sessions WHERE ldap_verified_at IS NOT NULL OR ldap_identity_key IS NOT NULL;").decode().splitlines()
             if initial != ['0','0','1','0']:fail('SCHEMA_LDAP_INITIAL_STATE_INVALID')
-        atomic_write(self.directory / "migration-output.private", output, mode=0o600)
         receipt = {
             "container_id": row["Id"],
             "image_id": row["Image"],
@@ -1444,10 +1741,24 @@ class NativeSchemaTransition:
             "database": self.spec["database"],
             "confirmed_at_ns": time.time_ns(),
         }
+        previous = self.directory / "migration-result.json"
+        output_path = self.directory / "migration-output.private"
+        if self.paired and previous.exists():
+            known = read_private_json(previous)
+            receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
+            if known != receipt or read_ordinary(output_path, private=True) != output:
+                fail("SCHEMA_MIGRATION_PROOF_CHANGED")
+            return known
+        if self.paired and output_path.exists():
+            if read_ordinary(output_path, private=True) != output:
+                fail("SCHEMA_MIGRATION_PROOF_CHANGED")
+        else:
+            atomic_write(output_path, output, mode=0o600)
         atomic_write(
-            self.directory / "migration-result.json",
+            previous,
             canonical_bytes(receipt),
             mode=0o600,
+            replace=not self.paired,
         )
         return receipt
 
@@ -1455,8 +1766,17 @@ class NativeSchemaTransition:
         self.assert_objects(baseline)
         if self.data_digest() != baseline["data"]:
             fail("SCHEMA_EXISTING_DATA_CHANGED")
+        if self.paired and self.gateway().data_digest() != baseline.get("gateway_data"):
+            fail("SCHEMA_GATEWAY_EXISTING_DATA_CHANGED")
 
     def assert_objects(self, baseline):
+        if self.paired and (
+            set(baseline.get("data_objects", {})) != set(DATA)
+            or set(baseline.get("data_lifetimes", {})) != set(DATA)
+            or baseline["data_objects"]["app-mysql"] != self.spec["database"]
+            or baseline["data_objects"]["gateway-db"] != self.spec["gateway"]["database"]
+        ):
+            fail("SCHEMA_DATA_IDENTITY_CHANGED")
         for role, identity in baseline["data_objects"].items():
             row = self.service(role)
             if self.identity(row) != identity or row["State"]["Running"] is not True:
@@ -1530,7 +1850,7 @@ class NativeSchemaTransition:
         return {"id": row["Id"], "image_id": row["Image"], "running": False}
 
     def restore_source_writers(self, baseline):
-        for role in WRITERS:
+        for role in self.writers:
             if role == "proxmox-refresh-worker":
                 continue
             row = self.service(role)
@@ -1541,13 +1861,13 @@ class NativeSchemaTransition:
         return {
             "source_writer_ids": {
                 r: baseline["writers"][r]["id"]
-                for r in WRITERS
+                for r in self.writers
                 if r != "proxmox-refresh-worker"
             }
         }
 
     def confirm_source_writers(self, baseline):
-        for role in WRITERS:
+        for role in self.writers:
             if role == "proxmox-refresh-worker":
                 continue
             row = self.service(role)
@@ -1559,7 +1879,193 @@ class NativeSchemaTransition:
         return {
             "source_writer_ids": {
                 r: baseline["writers"][r]["id"]
-                for r in WRITERS
+                for r in self.writers
                 if r != "proxmox-refresh-worker"
             }
         }
+
+
+class NativeGatewaySchemaTransition(NativeSchemaTransition):
+    """Gateway's one-shot under the same parent plan and writer fence."""
+
+    database_role = "gateway-db"
+    database_name_key = "GATEWAY_MYSQL_DATABASE"
+    database_user_key = "GATEWAY_MYSQL_USER"
+    root_password_file = "/run/secrets/gateway_db_root_password"
+    backup_file = "gateway.sql"
+    migration_role = "gateway-migrate"
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.plan = parent.plan
+        self.spec = parent.spec["gateway"]
+        self.source_head = self.spec["source"]["head"]
+        self.target_head = self.spec["target"]["head"]
+        expected_source = FE010_GATEWAY_HEAD if parent.retained_rollback else FE010_GATEWAY_SOURCE
+        if (self.source_head, self.target_head) != (expected_source, FE010_GATEWAY_HEAD):
+            fail("SCHEMA_GATEWAY_TRANSITION_NOT_BOUND")
+        self.directory = parent.directory / "gateway"
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        self.directory.chmod(0o700)
+        self.docker = parent.docker
+        self.runner = parent.runner
+        self.values = parent.values
+
+    @property
+    def paired(self):
+        return True
+
+    @property
+    def retained_rollback(self):
+        return self.parent.retained_rollback
+
+    @property
+    def quiescence_directory(self):
+        return self.parent.directory
+
+    def _target_rendered(self):
+        return self.parent._target_rendered()
+
+    def schema(self):
+        head = self.sql("SELECT version_num FROM alembic_version;").decode().splitlines()
+        if head not in ([FE010_GATEWAY_SOURCE], [FE010_GATEWAY_HEAD]):
+            fail("SCHEMA_GATEWAY_STATE_UNEXPECTED")
+        if head == [FE010_GATEWAY_HEAD]:
+            self._validate_fe010_layout(
+                ("gateway_collaborations", "gateway_collaboration_transports",
+                 "gateway_collaboration_operations"),
+                (("gateway_launches", "collaboration_tracking"),),
+            )
+        return {"head": head[0]}
+
+    def data_projection_exclusions(self):
+        if self.retained_rollback:
+            return ""
+        return (
+            " AND TABLE_NAME NOT IN ('gateway_collaborations','gateway_collaboration_transports',"
+            "'gateway_collaboration_operations')"
+            " AND NOT (TABLE_NAME='gateway_launches' AND COLUMN_NAME='collaboration_tracking')"
+        )
+
+    def _dormant_outbox_rows(self):
+        return self.sql(
+            "SELECT HEX(JSON_OBJECT("
+            "'event_id',LOWER(HEX(event_id)),'event_type',event_type,'event_key',event_key,"
+            "'lease_id',LOWER(HEX(lease_id)),'launch_reference',launch_reference,"
+            "'session_id',guacamole_session_id,'ticket_digest',ticket_digest,"
+            "'browser_digest',browser_session_digest,'body',body,'body_sha256',body_sha256,"
+            "'status',status,'attempts',attempts,'error_class',last_error_class,"
+            "'error_code',last_error_code,'http_status',last_error_http_status,"
+            "'predecessor',predecessor_key,'created_at',DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
+            "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
+            "AND lease_expires_at IS NULL,1,0))) FROM gateway_event_outbox "
+            "WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED') LIMIT 3;"
+        )
+
+    def _dormant_authorizations_closed(self, first, second):
+        lease = _utf8_sql_literal(first["lease_id"].replace("-", ""))
+        launch = _utf8_sql_literal(first["launch_reference"])
+        connection = _utf8_sql_literal(first["connection_id"])
+        session = _utf8_sql_literal(first["guacamole_session_id"])
+        ticket = _utf8_sql_literal(first["ticket_digest"])
+        browser = _utf8_sql_literal(first["browser_session_digest"])
+        event_ids = ",".join("UNHEX(" + _utf8_sql_literal(event["event_id"].replace("-", "")) + ")"
+                             for event in (first, second))
+        facts = self.sql(
+            "SELECT COUNT(*) FROM gateway_launches l "
+            "JOIN gateway_browser_sessions b ON BINARY b.launch_reference=BINARY l.launch_reference "
+            "AND b.lease_id=l.lease_id JOIN gateway_browser_tickets t ON t.session_id=b.id "
+            "AND BINARY t.launch_reference=BINARY l.launch_reference "
+            "WHERE l.lease_id=UNHEX(" + lease + ") AND BINARY l.launch_reference=" + launch +
+            " AND BINARY l.connection_id=" + connection + " AND BINARY t.ticket_digest=" + ticket +
+            " AND BINARY b.session_digest=" + browser +
+            " AND BINARY l.state='REVOKED' AND l.expires_at<=UTC_TIMESTAMP(6)"
+            " AND BINARY t.state='REVOKED' AND t.expires_at<=UTC_TIMESTAMP(6)"
+            " AND (t.handoff_claim_expires_at IS NULL OR t.handoff_claim_expires_at<=UTC_TIMESTAMP(6))"
+            " AND b.active=0 AND b.expires_at<=UTC_TIMESTAMP(6);"
+            "SELECT COUNT(*) FROM gateway_event_outbox WHERE BINARY guacamole_session_id=" + session +
+            " AND event_id NOT IN (" + event_ids + ");"
+        )
+        if facts.decode("ascii").splitlines() != ["1", "0"]:
+            return False
+        lease_id = "UNHEX(" + lease + ")"
+        linked = "lease_id=" + lease_id + " OR BINARY launch_reference=" + launch
+        tunnel = linked + " OR BINARY guacamole_session_id=" + session
+        backend = [
+            "SELECT COUNT(*) FROM workspace_leases WHERE id=" + lease_id,
+            "SELECT COUNT(*) FROM workspace_lease_slots WHERE lease_id=" + lease_id,
+            "SELECT COUNT(*) FROM remote_sessions WHERE " + tunnel +
+            " OR connect_event_id IN (" + event_ids + ") OR disconnect_event_id IN (" + event_ids + ")",
+            "SELECT COUNT(*) FROM guacamole_launch_intents WHERE " + linked,
+            "SELECT COUNT(*) FROM guacamole_launch_claims WHERE " + linked,
+            "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE " + linked,
+            "SELECT COUNT(*) FROM guacamole_event_receipts WHERE " + tunnel +
+            " OR event_id IN (" + event_ids + ")",
+        ]
+        app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
+        if app_head == [FE010_BACKEND_HEAD]:
+            backend.append(
+                "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
+                " OR BINARY original_tunnel_id=" + session
+            )
+        elif app_head != [BACKEND_0027]:
+            return False
+        return self.parent.sql(";".join(backend) + ";").decode("ascii").splitlines() == ["0"] * len(backend)
+
+    def _dormant_tunnel_retired(self, latest_event):
+        try:
+            guacamole = self.parent.service("guacamole")
+            started = datetime.fromisoformat(guacamole["State"]["StartedAt"])
+            if started.tzinfo != timezone.utc or not latest_event < started <= datetime.now(timezone.utc):
+                return False
+            guacd = self.parent.service("guacd")
+            for row in (guacamole, guacd):
+                state = row["State"]
+                if state.get("Paused") or state.get("Restarting") or state.get("OOMKilled") is not False:
+                    return False
+                if state["Running"] is True:
+                    if state["Status"] != "running" or not _proc_no_tcp_connections(state["Pid"]):
+                        return False
+                elif (
+                    row is guacd or state["Running"] is not False or state["Status"] != "exited"
+                    or state["Pid"] != 0 or state["ExitCode"] not in {0, 143}
+                ):
+                    return False
+                if self._stop_state(self.parent.inspect(row["Id"])) != self._stop_state(row):
+                    return False
+        except (OSError, KeyError, TypeError, ValueError, ReleaseError):
+            return False
+        return True
+
+    def _prove_dormant_outbox_pair(self):
+        raw = self._dormant_outbox_rows()
+        proof = _dormant_v1_pair(raw)
+        if proof is None:
+            return False
+        first, second, latest_event = proof
+        return (
+            self._dormant_authorizations_closed(first, second)
+            and self._dormant_tunnel_retired(latest_event)
+            and sorted(self._dormant_outbox_rows().splitlines()) == sorted(raw.splitlines())
+        )
+
+    def assert_no_activity(self):
+        queries = [
+            "SELECT COUNT(*) FROM gateway_event_outbox WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED')",
+            "SELECT COUNT(*) FROM gateway_launches WHERE state IS NULL OR BINARY state NOT IN ('ISSUED','REVOKED','EXPIRED') OR (BINARY state='ISSUED' AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP(6)))",
+            "SELECT COUNT(*) FROM gateway_browser_sessions WHERE active IS NULL OR active NOT IN (0,1) OR (active=1 AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP(6)))",
+            "SELECT COUNT(*) FROM gateway_browser_tickets WHERE state IS NULL OR BINARY state NOT IN ('PENDING','READY','CONSUMING','CONSUMED','REVOKED','EXPIRED') OR (BINARY state IN ('PENDING','READY','CONSUMING','CONSUMED') AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP(6)))",
+            "SELECT COUNT(*) FROM gateway_claims WHERE state IS NULL OR BINARY state NOT IN ('AUTHORIZED','COMMITTED','CONSUMED','CANCELLED') OR (BINARY state IN ('AUTHORIZED','COMMITTED','CONSUMED') AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP(6)))",
+            "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
+        ]
+        if self.schema()["head"] == FE010_GATEWAY_HEAD:
+            queries.extend([
+                "SELECT COUNT(*) FROM gateway_collaborations WHERE BINARY state<>'closed' OR desktop_retired<>1 OR witness_id IS NULL OR witness_delivered<>1",
+                "SELECT COUNT(*) FROM gateway_collaboration_transports WHERE BINARY state NOT IN ('closed','never_opened')",
+            ])
+        counts = self.sql(";".join(queries) + ";").decode().splitlines()
+        if (
+            len(counts) != len(queries) or counts[1:] != ["0"] * (len(queries) - 1)
+            or (counts[0] != "0" and (counts[0] != "2" or not self._prove_dormant_outbox_pair()))
+        ):
+            fail("SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT")

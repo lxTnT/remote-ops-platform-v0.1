@@ -122,7 +122,7 @@ def make_extension_service(
     ), store
 
 
-def _issued_service() -> tuple[GatewayService, object, object, str, str]:
+def _issued_service(*, tracking: bool = False) -> tuple[GatewayService, object, object, str, str]:
     service, store = make_extension_service()
     lease_id = uuid4()
     launch_reference = f"remote-launch:{uuid4()}"
@@ -132,6 +132,7 @@ def _issued_service() -> tuple[GatewayService, object, object, str, str]:
         launch_reference=launch_reference,
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         catalog_digest=CATALOG_DIGEST,
+        collaboration_tracking=tracking,
     )
     return service, store, None, str(lease_id), launch_reference
 
@@ -235,6 +236,38 @@ def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> N
         catalog_digest=CATALOG_DIGEST,
     )
     assert replay == result
+
+
+@pytest.mark.parametrize("tracking", [False, True])
+def test_legacy_redeem_only_discloses_immutable_opt_in(tracking: bool) -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service(tracking=tracking)
+    launch = service.store.get_launch(launch_reference)
+    assert launch is not None and launch.collaboration_tracking is tracking
+    with pytest.raises(GatewayError, match="context conflicts|session conflicts"):
+        service.issue_launch(
+            connection_id=launch.connection_id,
+            lease_id=UUID(lease_id),
+            launch_reference=launch_reference,
+            expires_at=launch.expires_at,
+            catalog_digest=CATALOG_DIGEST,
+            collaboration_tracking=not tracking,
+        )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    client = TestClient(create_app(service.settings, configured_service=service))
+    response = client.post(
+        "/v1/extension/redeem",
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
+        json={
+            "browser_ticket": redirect.ticket,
+            "browser_session": redirect.browser_session,
+            "catalog_digest": CATALOG_DIGEST,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json().get("collaboration_tracking") is (True if tracking else None)
 
 
 def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:

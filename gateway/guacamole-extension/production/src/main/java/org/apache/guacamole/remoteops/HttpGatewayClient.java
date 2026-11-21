@@ -62,6 +62,9 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 "catalog_digest", requireDigest(catalogDigest));
         Map<String, String> response = JsonCodec.parseScalarObject(
                 postRaw("/v1/extension/redeem", body));
+        boolean tracking = response.containsKey("collaboration_tracking")
+                && booleanField(response, "collaboration_tracking");
+        response.remove("collaboration_tracking");
         requireExactKeys(response, "connection_id", "lease_id", "launch_reference",
                 "operation", "expires_at", "file_upload_enabled",
                 "file_download_enabled", "file_transfer_label", "file_transfer_drive_name",
@@ -93,7 +96,8 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 operation,
                 expiresAt,
                 drivePolicy,
-                killSwitch);
+                killSwitch,
+                tracking);
     }
 
     @Override
@@ -285,6 +289,94 @@ public final class HttpGatewayClient implements ExtensionGateway {
         throw last == null ? new IOException("Gateway request failed") : last;
     }
 
+    @Override
+    public CollaborationWire.Command collaborationPoll(UUID originalTunnel, UUID runtime)
+            throws Exception {
+        return CollaborationWire.Command.parse(collaborationRequest("poll", JsonCodec.object(
+                "original_tunnel_id", originalTunnel.toString(),
+                "runtime_id", runtime.toString())));
+    }
+
+    @Override
+    public void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
+        java.util.List<String> body = new java.util.ArrayList<>(Arrays.asList(
+                "collaboration_id", receipt.collaborationId.toString(),
+                "runtime_id", receipt.runtimeId.toString(),
+                "epoch", Long.toString(receipt.epoch),
+                "kind", receipt.kind,
+                "transport_id", receipt.transportId.toString()));
+        if (receipt.commandId != null)
+            body.addAll(Arrays.asList("command_id", receipt.commandId.toString()));
+        if (receipt.stopGeneration != null)
+            body.addAll(Arrays.asList("stop_generation", receipt.stopGeneration.toString()));
+        Map<String, String> result = collaborationRequest("receipt",
+                JsonCodec.object(body.toArray(new String[0])));
+        if (!booleanField(result, "acknowledged"))
+            throw new IOException("Collaboration transport witness was rejected");
+    }
+
+    @Override
+    public CollaborationWire.Grant collaborationRedeem(CookieClaims cookies,
+            String catalogDigest) throws Exception {
+        try {
+            return CollaborationWire.Grant.parse(collaborationRequest("redeem", JsonCodec.object(
+                    "browser_ticket", cookies.getTicket(),
+                    "browser_session", cookies.getBrowserSession(),
+                    "catalog_digest", requireDigest(catalogDigest))));
+        }
+        catch (HttpStatusException exception) {
+            if (exception.status == 404)
+                return null;
+            throw exception;
+        }
+    }
+
+    @Override
+    public CollaborationWire.Authorization collaborationReserve(CollaborationWire.Grant grant,
+            CookieClaims cookies) throws Exception {
+        Map<String, String> result = collaborationRequest("reserve", JsonCodec.object(
+                "collaboration_id", grant.collaborationId.toString(),
+                "runtime_id", grant.runtimeId.toString(),
+                "epoch", Long.toString(grant.epoch),
+                "reservation_id", grant.reservationId.toString(),
+                "browser_ticket", cookies.getTicket(),
+                "browser_session", cookies.getBrowserSession()));
+        if (!booleanField(result, "reserved"))
+            throw new IOException("Collaboration reservation was rejected");
+        return CollaborationWire.Authorization.parse(result);
+    }
+
+    @Override
+    public void collaborationOrdinaryOpen(CookieClaims cookies, UUID runtime, UUID transport)
+            throws Exception {
+        Map<String, String> result = collaborationRequest("ordinary-open", JsonCodec.object(
+                "browser_ticket", cookies.getTicket(),
+                "browser_session", cookies.getBrowserSession(),
+                "runtime_id", runtime.toString(),
+                "transport_id", transport.toString()));
+        if (!booleanField(result, "reserved"))
+            throw new IOException("Original transport reservation was rejected");
+    }
+
+    @Override
+    public void collaborationOrdinaryEnd(CookieClaims cookies, UUID runtime, UUID transport,
+            String kind) throws Exception {
+        Map<String, String> result = collaborationRequest("ordinary-end", JsonCodec.object(
+                "browser_ticket", cookies.getTicket(),
+                "browser_session", cookies.getBrowserSession(),
+                "runtime_id", runtime.toString(),
+                "transport_id", transport.toString(),
+                "kind", kind));
+        if (!booleanField(result, "acknowledged"))
+            throw new IOException("Original transport witness was rejected");
+    }
+
+    private Map<String, String> collaborationRequest(String operation, String body)
+            throws Exception {
+        return JsonCodec.parseScalarObjectWithIntegers(
+                postOnceRaw("/v1/extension/collaboration/" + operation, body));
+    }
+
     private String postOnceRaw(String path, String body) throws Exception {
         URL url = new URL(baseUrl + path);
         HttpURLConnection rawConnection = (HttpURLConnection) url.openConnection();
@@ -423,6 +515,10 @@ public final class HttpGatewayClient implements ExtensionGateway {
 
         boolean isRetryable() {
             return status == 408 || status == 429 || status >= 500;
+        }
+
+        int statusCode() {
+            return status;
         }
     }
 }

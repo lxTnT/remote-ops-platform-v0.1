@@ -1,4 +1,4 @@
-"""Finite reviewed Backend upgrade pairs; legacy constants remain meaningful."""
+"""Finite reviewed database upgrades for the controlled release runner."""
 
 from .core import ReleaseError
 
@@ -6,6 +6,10 @@ BACKEND_0024 = "20261003_0024"
 BACKEND_0025 = "20261016_0025"
 BACKEND_0026 = "20261019_0026"
 BACKEND_0027 = "20261029_0027"
+BACKEND_0028 = "20261121_0028"
+GATEWAY_0003 = "0003_fe01221_event_contract"
+GATEWAY_0004 = "0004_fe010_collaboration"
+FE010_SOURCE_COMMIT = "44b4bcb5bad470eba134d5ca0b964ca6c5c95711"
 SOURCE_0026_COMMIT = "06b35a505c28a49b1d997049203a87f15d7fcce7"
 SOURCE_0025_COMMIT = "717538c9295cf525e7b9d0d679accbbc199860a7"
 SOURCE_0026_COMMITS = frozenset(
@@ -15,7 +19,12 @@ SOURCE_0026_COMMITS = frozenset(
     }
 )
 APPROVED_SCHEMA_PAIRS = frozenset(
-    {(BACKEND_0024, BACKEND_0025), (BACKEND_0025, BACKEND_0026), (BACKEND_0026, BACKEND_0027)}
+    {
+        (BACKEND_0024, BACKEND_0025),
+        (BACKEND_0025, BACKEND_0026),
+        (BACKEND_0026, BACKEND_0027),
+        (BACKEND_0027, BACKEND_0028),
+    }
 )
 
 
@@ -28,7 +37,25 @@ def schema_pair(source_head, target_head):
 
 def spec_schema_pair(spec):
     try:
-        return schema_pair(spec["source"]["head"], spec["target"]["head"])
+        heads = (spec["source"]["head"], spec["target"]["head"])
+        mode = spec.get("mode")
+        retained = mode == "retained_rollback"
+        if mode not in {None, "dual_upgrade", "retained_rollback"}:
+            raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
+        if retained and heads != (BACKEND_0028, BACKEND_0028):
+            raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
+        backend = heads if retained else schema_pair(*heads)
+        if backend[1] == BACKEND_0028:
+            gateway = spec["gateway"]
+            if (
+                spec["version"] != 2
+                or gateway["source"]["head"] != (GATEWAY_0004 if retained else GATEWAY_0003)
+                or gateway["target"]["head"] != GATEWAY_0004
+            ):
+                raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
+        elif spec.get("version", 1) != 1 or "gateway" in spec or mode is not None:
+            raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
+        return backend
     except (KeyError, TypeError):
         raise ReleaseError("SCHEMA_TRANSITION_INVALID") from None
 
@@ -38,6 +65,7 @@ def require_schema_source_commit(source_head, target_head, source_commit):
     allowed = {
         (BACKEND_0025, BACKEND_0026): {SOURCE_0025_COMMIT},
         (BACKEND_0026, BACKEND_0027): SOURCE_0026_COMMITS,
+        (BACKEND_0027, BACKEND_0028): {FE010_SOURCE_COMMIT},
     }.get((source_head, target_head))
     if allowed is not None and source_commit not in allowed:
         raise ReleaseError("SCHEMA_SOURCE_IMAGE_MISMATCH")
