@@ -235,6 +235,7 @@ def get_hospital(
         environments,
         evaluations,
         viewer_user_id=user.id,
+        include_pool_details=user.role == UserRole.OPERATOR,
     )
     base = _hospital_response(hospital, remote_status)
     return HospitalDetailResponse(

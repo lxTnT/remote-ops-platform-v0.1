@@ -1,7 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type PlatformApi } from '@/api/platform'
+import {
+  ApiError,
+  type HospitalDetailsResponse,
+  type PlatformApi,
+  type RemoteEnvironment,
+} from '@/api/platform'
 
 import HospitalDetail from './HospitalDetail.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -44,6 +49,50 @@ const operatorHospital = {
       requestable: true,
     },
   ],
+}
+
+function occupiedPool(overrides: Partial<RemoteEnvironment> = {}): RemoteEnvironment {
+  return {
+    ...operatorHospital.remote_environments[0],
+    hospital_id: operatorHospital.id,
+    workspace_policy: 'POOL',
+    computed_state: 'UNAVAILABLE',
+    requestable: false,
+    availability_error_code: 'WORKSPACE_BUSY',
+    availability_summary: {
+      schema_version: 1,
+      state: 'BUSY_OR_BLOCKED',
+      observation_state: 'MIXED',
+      reason_codes: [],
+      capacity_confirmed_available: 0,
+      capacity_unknown: 0,
+      capacity_unavailable: 2,
+      capacity_total: 2,
+      capacity_state: 'EXACT',
+      last_success_at: null,
+      last_attempt_at: null,
+    },
+    occupancy: {
+      state: 'CAPACITY',
+      display_name: null,
+      is_self: false,
+      phase: '共享池容量摘要',
+      started_at: null,
+      expected_end_at: null,
+      observed_at: '2026-08-11T01:01:00Z',
+      capacity_total: 2,
+      capacity_available: 0,
+      pool_details: {
+        occupants: [{ display_name: '运维甲', is_self: false, status: 'IN_USE' }],
+        unavailable: [{ reason: 'OFFLINE', count: 1 }],
+      },
+    },
+    ...overrides,
+  }
+}
+
+function detailWith(environment: RemoteEnvironment): HospitalDetailsResponse {
+  return { ...operatorHospital, remote_environments: [environment] }
 }
 
 function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
@@ -534,6 +583,166 @@ describe('HospitalDetail', () => {
     expect(occupancy[1]?.text()).toContain('容量状态待确认')
     expect(occupancy[1]?.text()).not.toContain('8')
   })
+
+  it('shows confirmed pool users and separate unavailable reasons even with a disabled apply button', async () => {
+    const environment = occupiedPool()
+    environment.occupancy!.pool_details = {
+      occupants: [
+        { display_name: '运维甲', is_self: false, status: 'IN_USE' },
+        { display_name: null, is_self: false, status: 'LEASED' },
+        { display_name: null, is_self: true, status: 'DISCONNECTED' },
+        { display_name: '运维乙', is_self: false, status: 'RELEASING' },
+      ],
+      unavailable: [
+        { reason: 'OFFLINE', count: 1 },
+        { reason: 'MAINTENANCE', count: 2 },
+        { reason: 'REUSE_PENDING', count: 1 },
+        { reason: 'UNKNOWN', count: 1 },
+      ],
+    }
+    environment.occupancy!.capacity_total = 9
+    environment.availability_summary!.capacity_total = 9
+    environment.availability_summary!.capacity_unavailable = 9
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+
+    const summary = wrapper.get('[data-testid="environment-occupancy-summary"]')
+    expect(summary.text()).toContain('已确认可用 0/9')
+    expect(summary.findAll('[aria-label="共享池当前占用"] li').map((item) => item.text())).toEqual([
+      '运维甲 · 使用中', '其他用户 · 已申请，尚未连接', '你 · 已断开，租约仍保留', '运维乙 · 释放中',
+    ])
+    expect(summary.findAll('[aria-label="共享池其他不可用成员"] li').map((item) => item.text())).toEqual([
+      '离线或未运行 1 台', '维护中 2 台', '待复用确认 1 台', '状态待确认 1 台',
+    ])
+    expect(summary.get('[data-testid="self-occupancy-sessions-link"]').attributes('href')).toBe('/sessions')
+    expect(wrapper.get('button.primary-button').text()).toBe('当前占用')
+    expect(wrapper.get('button.primary-button').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('does not infer an occupant from WORKSPACE_BUSY and clears the old list when a member becomes available', async () => {
+    const occupied = occupiedPool()
+    const unavailable = occupiedPool()
+    unavailable.occupancy!.pool_details!.occupants = []
+    unavailable.occupancy!.pool_details!.unavailable.push({ reason: 'UNKNOWN', count: 1 })
+    const available = occupiedPool({ requestable: true })
+    available.occupancy!.capacity_available = 1
+    available.availability_summary!.capacity_confirmed_available = 1
+    const getHospital = vi.fn()
+      .mockResolvedValueOnce(detailWith(occupied))
+      .mockResolvedValueOnce(detailWith(unavailable))
+      .mockResolvedValueOnce(detailWith(available))
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(getHospital), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('运维甲')
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('运维甲')
+    expect(wrapper.text()).toContain('状态待确认 1 台')
+    expect(wrapper.get('button.primary-button').text()).toBe('暂不可用')
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('运维甲')
+    expect(wrapper.get('button.primary-button').text()).toBe('申请工作空间')
+    expect(wrapper.get('button.primary-button').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('reads the same environment after an explicit busy rejection without resubmitting', async () => {
+    const initiallyAvailable = occupiedPool({ requestable: true, occupancy: null })
+    let finishReadback!: (result: HospitalDetailsResponse) => void
+    const getHospital = vi.fn()
+      .mockResolvedValueOnce(detailWith(initiallyAvailable))
+      .mockReturnValueOnce(new Promise<HospitalDetailsResponse>((resolve) => { finishReadback = resolve }))
+      .mockRejectedValueOnce(new ApiError(503, 'SERVICE_UNAVAILABLE', 'not available'))
+    const api = apiWith(getHospital)
+    vi.mocked(api.acquireLease).mockRejectedValue(new ApiError(409, 'WORKSPACE_BUSY', 'busy'))
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    await wrapper.get('button.primary-button').trigger('click')
+    const modal = wrapper.getComponent(WorkspaceRequestModal)
+    await modal.get('textarea').setValue('处理报修')
+    await modal.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    const readback = () => modal.get('[data-testid="request-occupancy-readback"]')
+    expect(readback().text()).toContain('正在刷新占用情况')
+    expect(getHospital.mock.calls).toEqual([[operatorHospital.id], [operatorHospital.id]])
+    expect(vi.mocked(api.acquireLease).mock.calls[0]?.[0]).toBe(initiallyAvailable.id)
+
+    finishReadback(detailWith(occupiedPool()))
+    await flushPromises()
+    expect(readback().text()).toContain('运维甲 · 使用中')
+    expect(wrapper.get('[data-environment-id] [data-testid="environment-occupancy-summary"]').text()).toContain('运维甲')
+    expect(modal.find('[data-testid="copy-workspace-report"]').exists()).toBe(true)
+    expect(modal.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    await modal.get('form').trigger('submit.prevent')
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(readback().text()).toContain('暂无法确认当前占用')
+    expect(wrapper.text()).not.toContain('运维甲')
+    wrapper.unmount()
+  })
+
+  it.each(['request superseded', 'account changed', 'hidden environment', 'member released'] as const)(
+    'does not show names from busy readback when %s',
+    async (change) => {
+      const initiallyAvailable = occupiedPool({ requestable: true, occupancy: null })
+      const visible = detailWith(initiallyAvailable)
+      let finishReadback!: (result: HospitalDetailsResponse) => void
+      const getHospital = vi.fn()
+        .mockResolvedValueOnce(visible)
+        .mockReturnValueOnce(new Promise<HospitalDetailsResponse>((resolve) => { finishReadback = resolve }))
+        .mockResolvedValue(visible)
+      const api = apiWith(getHospital)
+      vi.mocked(api.acquireLease).mockRejectedValue(new ApiError(409, 'WORKSPACE_BUSY', 'busy'))
+      const wrapper = mount(HospitalDetail, {
+        props: { api, user: operator, id: operatorHospital.id },
+      })
+      await flushPromises()
+      await wrapper.get('button.primary-button').trigger('click')
+      const modal = wrapper.getComponent(WorkspaceRequestModal)
+      await modal.get('textarea').setValue('处理报修')
+      await modal.get('form').trigger('submit.prevent')
+      await flushPromises()
+
+      if (change === 'request superseded') {
+        await modal.get('button.icon-button').trigger('click')
+        await wrapper.get('button.primary-button').trigger('click')
+        finishReadback(detailWith(occupiedPool()))
+      } else if (change === 'account changed') {
+        await wrapper.setProps({ user: { ...operator, id: 'other-operator-redacted' } })
+        finishReadback(detailWith(occupiedPool()))
+      } else if (change === 'member released') {
+        finishReadback(visible)
+      } else {
+        finishReadback(detailWith(occupiedPool({ status: 'DISABLED' })))
+      }
+      await flushPromises()
+
+      expect(wrapper.text()).not.toContain('运维甲')
+      expect(api.acquireLease).toHaveBeenCalledOnce()
+      if (change === 'account changed') {
+        expect(wrapper.findComponent(WorkspaceRequestModal).exists()).toBe(false)
+      } else if (change === 'request superseded') {
+        expect(wrapper.getComponent(WorkspaceRequestModal).find('[data-testid="request-occupancy-readback"]').exists()).toBe(false)
+      } else {
+        const readback = modal.get('[data-testid="request-occupancy-readback"]')
+        expect(readback.text()).toContain(change === 'member released' ? '当前已有可用工作空间' : '暂无法确认当前占用')
+      }
+      wrapper.unmount()
+    },
+  )
 
   it('shows CHECK_FAILED from the summary while keeping the refreshable request action', async () => {
     const getHospital = vi.fn().mockResolvedValue({

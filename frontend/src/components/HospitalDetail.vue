@@ -1,10 +1,8 @@
 <script setup lang="ts">
-/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   type ApiFreshness,
-  type AvailabilitySummary,
   type CurrentUser,
   type EnvironmentType,
   type HospitalDetailsResponse,
@@ -17,8 +15,10 @@ import {
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
+import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 
 import StatePanel from './StatePanel.vue'
+import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
 
 const props = defineProps<{
@@ -36,14 +36,16 @@ const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const refreshing = ref(false)
 const contractAvailable = ref(false)
-const availability = ref<Record<string, WorkspaceAvailability>>({})
+const poolDetailsCurrent = ref(false)
 const requestEnvironment = ref<RemoteEnvironment | null>(null)
+const busyReadbackStatus = ref<WorkspaceOccupancyReadback['status'] | null>(null)
 const requestNotice = ref('')
 const shortcutNotice = ref('')
 const detailSection = ref<HTMLElement | null>(null)
 let pendingShortcutId: string | undefined
 let requestTrigger: HTMLElement | null = null
 let requestSequence = 0
+let requestViewRevision = 0
 let detailMutationRevision = 0
 let mounted = false
 const AVAILABILITY_POLL_INTERVAL_MS = 15_000
@@ -127,17 +129,14 @@ function environmentAvailability(
     ) {
       return 'refreshable'
     }
+    if (poolDetailsCurrent.value && blockedPoolDetails(environment)?.occupants.length) {
+      return 'busy'
+    }
     return environment.computed_state === 'CONFIGURATION_ERROR'
       ? 'unknown'
       : 'offline'
   }
   return 'unknown'
-}
-
-function loadAvailability(items: RemoteEnvironment[]) {
-  availability.value = Object.fromEntries(
-    items.map((item) => [item.id, environmentAvailability(item)]),
-  )
 }
 
 function isEnvironmentList(value: unknown): value is RemoteEnvironment[] {
@@ -167,13 +166,12 @@ function applyHospitalReadback(result: HospitalDetailsResponse): void {
     environments.value = []
   }
   hospital.value = result
+  poolDetailsCurrent.value = contractAvailable.value && result.enabled === true
+  if (busyReadbackStatus.value !== null) {
+    busyReadbackStatus.value = poolDetailsCurrent.value ? 'ready' : 'unknown'
+  }
   applyFreshness(result.freshness)
   availabilityPollBudgetAvailable()
-  if (contractAvailable.value && props.user.role === 'OPERATOR') {
-    loadAvailability(environments.value)
-  } else {
-    availability.value = {}
-  }
 }
 
 function environmentAvailabilityLabel(environment: RemoteEnvironment): string {
@@ -182,16 +180,6 @@ function environmentAvailabilityLabel(environment: RemoteEnvironment): string {
     return availabilitySummaryLabels[summaryState] ?? availabilityLabels.unknown
   }
   return availabilityLabels.unknown
-}
-
-function environmentCapacityLabel(
-  summary: AvailabilitySummary | null | undefined,
-): string {
-  if (!summary) return '容量状态待确认'
-  if (summary.capacity_state === 'EXACT') {
-    return `已确认可用 ${summary.capacity_confirmed_available}/${summary.capacity_total}`
-  }
-  return `已确认 ${summary.capacity_confirmed_available}、待确认 ${summary.capacity_unknown}、不可用 ${summary.capacity_unavailable}`
 }
 
 const availabilitySummaryNeedsPolling = computed(() =>
@@ -233,7 +221,7 @@ function canRequest(environment: RemoteEnvironment): boolean {
   return (
     props.user.role === 'OPERATOR' &&
     environment.status === 'ENABLED' &&
-    ['available', 'refreshable'].includes(availability.value[environment.id] || 'unknown')
+    ['available', 'refreshable'].includes(environmentAvailability(environment))
   )
 }
 
@@ -242,7 +230,9 @@ function openRequest(
   trigger: HTMLElement | null = null,
 ) {
   if (!canRequest(environment)) return
+  requestViewRevision += 1
   requestNotice.value = ''
+  busyReadbackStatus.value = null
   requestTrigger = trigger
   requestEnvironment.value = environment
 }
@@ -255,6 +245,17 @@ function findShortcutEnvironment(environmentId: string): RemoteEnvironment | und
   )
 }
 
+const busyReadback = computed<WorkspaceOccupancyReadback | null>(() => {
+  const status = busyReadbackStatus.value
+  const request = requestEnvironment.value
+  if (!status || !request || props.user.role !== 'OPERATOR') return null
+  if (status !== 'ready') return { status }
+  const environment = findShortcutEnvironment(request.id)
+  return environment?.status === 'ENABLED'
+    ? { status: 'ready', environment }
+    : { status: 'unknown' }
+})
+
 function updateShortcutNotice(environment?: RemoteEnvironment): void {
   if (!contractAvailable.value) {
     shortcutNotice.value = '该环境的申请状态待确认，请刷新后再试。'
@@ -264,7 +265,11 @@ function updateShortcutNotice(environment?: RemoteEnvironment): void {
     shortcutNotice.value = '该环境当前未启用，暂不可申请。'
   } else if (canRequest(environment)) {
     shortcutNotice.value = ''
-  } else if (environment.availability_error_code === 'WORKSPACE_BUSY') {
+  } else if (
+    environment.workspace_policy === 'POOL'
+      ? environmentAvailability(environment) === 'busy'
+      : environment.availability_error_code === 'WORKSPACE_BUSY'
+  ) {
     shortcutNotice.value = '工作空间当前占用，请稍后再试。'
   } else {
     shortcutNotice.value = `当前暂不可申请：${environmentAvailabilityLabel(environment)}。`
@@ -293,6 +298,13 @@ function handleAcquired() {
   // `loading`, unmounting this modal while its handoff promise is still
   // running; the child would then be remounted with the modal still open.
   void refreshAfterAcquired()
+}
+
+function handleBusy(environmentId: string): void {
+  const request = requestEnvironment.value
+  if (props.user.role !== 'OPERATOR' || request?.id !== environmentId) return
+  busyReadbackStatus.value = 'loading'
+  void load(true, requestViewRevision)
 }
 
 async function refreshAfterAcquired() {
@@ -335,14 +347,16 @@ function handleReleased() {
 }
 
 function closeRequest() {
+  requestViewRevision += 1
   requestEnvironment.value = null
+  busyReadbackStatus.value = null
   void nextTick(() => {
     requestTrigger?.focus()
     requestTrigger = null
   })
 }
 
-async function load(preserveView = false) {
+async function load(preserveView = false, requestScope?: number) {
   const requestId = ++requestSequence
   const mutationRevision = detailMutationRevision
   const hospitalId = props.id
@@ -356,11 +370,14 @@ async function load(preserveView = false) {
     props.id === hospitalId &&
     props.user.id === userId &&
     props.user.role === role &&
-    props.initialEnvironmentId === initialEnvironmentId
+    props.initialEnvironmentId === initialEnvironmentId &&
+    (requestScope === undefined || requestViewRevision === requestScope)
   const hasVisibleData = hospital.value?.id === hospitalId
   if (!preserveView || !hasVisibleData) state.value = 'loading'
   refreshing.value = preserveView
   errorMessage.value = ''
+  poolDetailsCurrent.value = false
+  if (busyReadbackStatus.value !== null) busyReadbackStatus.value = 'loading'
   try {
     const result = await props.api.getHospital(hospitalId)
     if (!isCurrent()) return false
@@ -378,6 +395,7 @@ async function load(preserveView = false) {
     return true
   } catch (error) {
     if (!isCurrent()) return false
+    if (busyReadbackStatus.value !== null) busyReadbackStatus.value = 'unknown'
     state.value =
       preserveView && hasVisibleData
         ? 'ready'
@@ -395,11 +413,13 @@ async function load(preserveView = false) {
 }
 
 function resetRequestShortcut(): void {
+  requestViewRevision += 1
   pendingShortcutId =
     props.user.role === 'OPERATOR' ? props.initialEnvironmentId : undefined
   shortcutNotice.value = ''
   requestNotice.value = ''
   requestEnvironment.value = null
+  busyReadbackStatus.value = null
   requestTrigger = null
 }
 
@@ -409,7 +429,7 @@ watch(
     if (id !== previousId || owner !== previousOwner || role !== previousRole) {
       hospital.value = null
       environments.value = []
-      availability.value = {}
+      poolDetailsCurrent.value = false
       applyFreshness(null)
     }
     resetRequestShortcut()
@@ -636,63 +656,11 @@ onBeforeUnmount(() => {
                   状态码：{{ environment.availability_error_code }}
                 </span>
               </p>
-              <p
-                v-if="user.role !== 'ADMIN' && environment.occupancy"
-                class="muted occupancy-summary"
-                data-testid="environment-occupancy-summary"
-              >
-                <template v-if="environment.occupancy.state === 'SELF'">
-                  你正在使用{{
-                    environment.occupancy.phase
-                      ? ` · ${environment.occupancy.phase}`
-                      : ''
-                  }}
-                  <span v-if="environment.occupancy.expected_end_at">
-                    · 预计结束（仅供参考）：{{
-                      formatDate(environment.occupancy.expected_end_at)
-                    }}
-                  </span>
-                  <a
-                    class="occupancy-self-link"
-                    href="/sessions"
-                    data-testid="self-occupancy-sessions-link"
-                    @click.prevent="navigate({ name: 'sessions' })"
-                  >
-                    查看我的会话
-                  </a>
-                </template>
-                <template
-                  v-else-if="environment.occupancy.state === 'OCCUPIED'"
-                >
-                  {{ environment.occupancy.display_name || '其他用户' }}正在使用
-                  <span v-if="environment.occupancy.phase">
-                    · {{ environment.occupancy.phase }}</span
-                  >
-                  <span v-if="environment.occupancy.expected_end_at">
-                    · 预计结束（仅供参考）：{{
-                      formatDate(environment.occupancy.expected_end_at)
-                    }}
-                  </span>
-                </template>
-                <template
-                  v-else-if="environment.occupancy.state === 'RELEASING'"
-                >
-                  释放处理中
-                </template>
-                <template
-                  v-else-if="environment.occupancy.state === 'CAPACITY'"
-                >
-                  {{
-                    environmentCapacityLabel(environment.availability_summary)
-                  }}（仅显示容量摘要）
-                </template>
-                <template
-                  v-else-if="environment.occupancy.state === 'AVAILABLE'"
-                >
-                  当前无人占用
-                </template>
-                <template v-else>占用状态待确认，请稍后刷新。</template>
-              </p>
+              <WorkspaceOccupancySummary
+                v-if="user.role === 'OPERATOR' && environment.occupancy"
+                :environment="environment"
+                :pool-details-current="poolDetailsCurrent"
+              />
               <dl class="compact-details">
                 <div>
                   <dt>VPN 厂商</dt>
@@ -751,11 +719,9 @@ onBeforeUnmount(() => {
                   @click="openRequest(environment, $event.currentTarget as HTMLElement)"
                 >
                   {{
-                    availability[environment.id] === 'available'
+                    environmentAvailability(environment) === 'available'
                       ? '申请工作空间'
-                      : availabilityLabels[
-                          availability[environment.id] || 'unknown'
-                        ]
+                      : availabilityLabels[environmentAvailability(environment)]
                   }}
                 </button>
                 <button
@@ -832,7 +798,9 @@ onBeforeUnmount(() => {
         :api="api"
         :environment="requestEnvironment"
         :user-id="user.id"
+        :busy-readback="busyReadback"
         @acquired="handleAcquired"
+        @busy="handleBusy"
         @opened="handleOpened"
         @released="handleReleased"
         @close="closeRequest"

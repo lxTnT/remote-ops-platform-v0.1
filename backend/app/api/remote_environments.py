@@ -8,6 +8,7 @@ the Feishu sync module.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
@@ -15,9 +16,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import String, cast, exists, func, or_, select
+from sqlalchemy import String, and_, case, cast, exists, func, or_, select
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
@@ -26,12 +29,17 @@ from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    GuacamoleLaunchClaim,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
     Hospital,
+    ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
     User,
     WorkspaceInstance,
+    WorkspaceInstanceStatus,
     WorkspaceLease,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
@@ -40,9 +48,11 @@ from app.db.models import (
 )
 from app.proxmox.service import invalidate_observation_binding
 from app.workspaces.resource_evaluator import (
+    CONFIGURATION_MEMBER_REASONS,
     AvailabilitySummary,
     RemoteEnvironmentEvaluation,
     ResourceComputedState,
+    ResourceMemberEvaluation,
     evaluate_remote_environment,
     evaluate_remote_environments,
 )
@@ -110,6 +120,26 @@ class AvailabilitySummaryResponse(BaseModel):
     last_attempt_at: datetime | None
 
 
+PoolOccupantStatus = Literal["LEASED", "IN_USE", "DISCONNECTED", "RELEASING"]
+PoolUnavailableReason = Literal["OFFLINE", "MAINTENANCE", "REUSE_PENDING", "UNKNOWN", "UNAVAILABLE"]
+
+
+class PoolOccupantResponse(ApiModel):
+    display_name: str | None
+    is_self: bool
+    status: PoolOccupantStatus
+
+
+class PoolUnavailableResponse(ApiModel):
+    reason: PoolUnavailableReason
+    count: int
+
+
+class PoolDetailsResponse(ApiModel):
+    occupants: list[PoolOccupantResponse]
+    unavailable: list[PoolUnavailableResponse]
+
+
 class WorkspaceOccupancyResponse(ApiModel):
     """Minimal, visibility-scoped occupancy facts for a remote environment."""
 
@@ -124,6 +154,7 @@ class WorkspaceOccupancyResponse(ApiModel):
     observed_at: datetime
     capacity_total: int | None = None
     capacity_available: int | None = None
+    pool_details: PoolDetailsResponse | None = None
 
 
 class RemoteEnvironmentResponse(BaseModel):
@@ -372,6 +403,194 @@ OCCUPANCY_PHASES = {
 }
 
 
+def _operator_environment_visibility() -> tuple[ColumnElement[bool], ...]:
+    return (
+        Hospital.enabled.is_(True),
+        RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
+    )
+
+
+def _pool_member_occupant(
+    rows: Sequence[RowMapping], pool_id: UUID, viewer_user_id: UUID
+) -> PoolOccupantResponse | None:
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if (
+        row["lease_status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
+        or row["slot_lease_id"] != row["lease_id"]
+        or row["member_status"] != row["lease_status"]
+        or row["member_pool_id"] != pool_id
+        or row["member_dedicated_id"] is not None
+        or row["lease_pool_id"] != pool_id
+        or row["lease_policy"] != WorkspacePolicy.POOL.value
+        or row["lease_user_id"] is None
+    ):
+        return None
+    is_self = row["lease_user_id"] == viewer_user_id
+    return PoolOccupantResponse(
+        display_name="你" if is_self else row["visible_name"],
+        is_self=is_self,
+        status=row["lease_status"],
+    )
+
+
+def _pool_unavailable_reason(
+    member: ResourceMemberEvaluation, rows: Sequence[RowMapping], pool_id: UUID
+) -> PoolUnavailableReason:
+    if (
+        not rows
+        or rows[0]["member_pool_id"] != pool_id
+        or rows[0]["member_dedicated_id"] is not None
+    ):
+        return "UNKNOWN"
+    if any(row["lease_id"] is not None or row["slot_lease_id"] is not None for row in rows):
+        return "UNKNOWN"
+    reasons = member.reason_codes
+    member_state = rows[0]["member_status"]
+    proxmox_state = rows[0]["member_proxmox_status"]
+    if "INSTANCE_ACTIVE_FACTS" in reasons or member_state in CURRENT_OCCUPANCY_STATUS_VALUES:
+        return "UNKNOWN"
+    if "INSTANCE_REUSE_NOT_READY" in reasons:
+        return "REUSE_PENDING"
+    if member_state == WorkspaceInstanceStatus.MAINTENANCE.value:
+        return "MAINTENANCE"
+    if member_state == WorkspaceInstanceStatus.OFFLINE.value:
+        return "OFFLINE"
+    if member.observation_state in {"PENDING_UPDATE", "CHECK_FAILED"} or proxmox_state not in {
+        ProxmoxStatus.RUNNING.value,
+        ProxmoxStatus.STOPPED.value,
+        ProxmoxStatus.PAUSED.value,
+    }:
+        return "UNKNOWN"
+    if proxmox_state in {ProxmoxStatus.STOPPED.value, ProxmoxStatus.PAUSED.value}:
+        return "OFFLINE"
+    return "UNAVAILABLE"
+
+
+def _blocked_pool_details(
+    session: Session,
+    environments: Sequence[RemoteEnvironment],
+    evaluations: dict[UUID, RemoteEnvironmentEvaluation],
+    *,
+    viewer_user_id: UUID,
+) -> dict[UUID, PoolDetailsResponse]:
+    pools: dict[UUID, tuple[UUID, tuple[ResourceMemberEvaluation, ...]]] = {}
+    for environment in environments:
+        evaluation = evaluations.get(environment.id)
+        if (
+            environment.workspace_policy == WorkspacePolicy.POOL
+            and environment.status == RemoteEnvironmentStatus.ENABLED
+            and environment.workspace_pool_id is not None
+            and evaluation is not None
+            and evaluation.members
+            and not evaluation.safe_instance_ids
+            and evaluation.hard_error_code is None
+        ):
+            pools[environment.id] = environment.workspace_pool_id, evaluation.members
+
+    member_ids = {member.instance_id for _, members in pools.values() for member in members}
+    if not member_ids:
+        return {}
+
+    # Load the bounded member set once. Include conflicting leases and orphan
+    # blocking facts so a plausible looking slot cannot hide another owner.
+    lease_status = cast(WorkspaceLease.status, String)
+    open_session = exists(
+        select(RemoteSession.id).where(
+            RemoteSession.lease_id == WorkspaceLease.id, RemoteSession.disconnected_at.is_(None)
+        )
+    )
+    open_intent = exists(
+        select(GuacamoleLaunchIntent.id).where(
+            GuacamoleLaunchIntent.lease_id == WorkspaceLease.id,
+            GuacamoleLaunchIntent.status.in_(
+                (GuacamoleLaunchIntentStatus.PENDING, GuacamoleLaunchIntentStatus.CONNECTED)
+            ),
+        )
+    )
+    open_claim = exists(
+        select(GuacamoleLaunchClaim.id).where(
+            GuacamoleLaunchClaim.lease_id == WorkspaceLease.id,
+            GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
+        )
+    )
+    visible_name = case(
+        (
+            and_(Hospital.feishu_record_id.is_not(None), *_operator_environment_visibility()),
+            User.name,
+        ),
+        else_=None,
+    )
+    rows = session.execute(
+        select(
+            WorkspaceInstance.id.label("member_id"),
+            WorkspaceInstance.pool_id.label("member_pool_id"),
+            WorkspaceInstance.dedicated_environment_id.label("member_dedicated_id"),
+            cast(WorkspaceInstance.status, String).label("member_status"),
+            cast(WorkspaceInstance.proxmox_status, String).label("member_proxmox_status"),
+            WorkspaceLeaseSlot.lease_id.label("slot_lease_id"),
+            WorkspaceLease.id.label("lease_id"),
+            WorkspaceLease.user_id.label("lease_user_id"),
+            lease_status.label("lease_status"),
+            RemoteEnvironment.workspace_pool_id.label("lease_pool_id"),
+            cast(RemoteEnvironment.workspace_policy, String).label("lease_policy"),
+            visible_name.label("visible_name"),
+        )
+        .select_from(WorkspaceInstance)
+        .outerjoin(
+            WorkspaceLeaseSlot, WorkspaceLeaseSlot.workspace_instance_id == WorkspaceInstance.id
+        )
+        .outerjoin(
+            WorkspaceLease,
+            and_(
+                WorkspaceLease.workspace_instance_id == WorkspaceInstance.id,
+                or_(
+                    lease_status.in_(CURRENT_OCCUPANCY_STATUS_VALUES),
+                    lease_status.is_(None),
+                    ~lease_status.in_(KNOWN_LEASE_STATUS_VALUES),
+                    WorkspaceLease.id == WorkspaceLeaseSlot.lease_id,
+                    open_session,
+                    open_intent,
+                    open_claim,
+                ),
+            ),
+        )
+        .outerjoin(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
+        .outerjoin(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+        .outerjoin(User, User.id == WorkspaceLease.user_id)
+        .where(WorkspaceInstance.id.in_(member_ids))
+    ).mappings()
+    by_member: dict[UUID, list[RowMapping]] = defaultdict(list)
+    for row in rows:
+        by_member[row["member_id"]].append(row)
+
+    result: dict[UUID, PoolDetailsResponse] = {}
+    for environment_id, (pool_id, members) in pools.items():
+        occupants: list[PoolOccupantResponse] = []
+        unavailable: Counter[PoolUnavailableReason] = Counter()
+        for member in members:
+            member_rows = by_member[member.instance_id]
+            if set(member.reason_codes).intersection(
+                CONFIGURATION_MEMBER_REASONS - {"INSTANCE_REUSE_NOT_READY"}
+            ):
+                unavailable["UNAVAILABLE"] += 1
+                continue
+            occupant = _pool_member_occupant(member_rows, pool_id, viewer_user_id)
+            if occupant is not None:
+                occupants.append(occupant)
+            else:
+                unavailable[_pool_unavailable_reason(member, member_rows, pool_id)] += 1
+        result[environment_id] = PoolDetailsResponse(
+            occupants=occupants,
+            unavailable=[
+                PoolUnavailableResponse(reason=reason, count=count)
+                for reason, count in sorted(unavailable.items())
+            ],
+        )
+    return result
+
+
 def build_occupancy_summaries(
     session: Session,
     environments: Sequence[RemoteEnvironment],
@@ -379,12 +598,14 @@ def build_occupancy_summaries(
     *,
     viewer_user_id: UUID,
     observed_at: datetime | None = None,
+    include_pool_details: bool = False,
 ) -> dict[UUID, WorkspaceOccupancyResponse]:
     """Build one bounded occupancy read for all visible environments.
 
-    Dedicated environments expose at most one redacted owner summary. Shared
-    pools expose capacity only. Lease/slot/active-session facts are queried as
-    a set; a conflicting dedicated result fails closed to ``UNKNOWN``.
+    Dedicated environments expose at most one redacted owner summary. A blocked
+    shared pool may include a bounded member summary in operator hospital detail.
+    Lease/slot/active-session facts are queried as a set; a conflicting dedicated
+    result fails closed to ``UNKNOWN``.
     """
 
     if not environments:
@@ -444,6 +665,11 @@ def build_occupancy_summaries(
         )
 
     observed = observed_at or datetime.now(timezone.utc)
+    pool_details = (
+        _blocked_pool_details(session, environments, evaluations, viewer_user_id=viewer_user_id)
+        if include_pool_details
+        else {}
+    )
     result: dict[UUID, WorkspaceOccupancyResponse] = {}
     for environment in environments:
         evaluation = evaluations.get(environment.id)
@@ -468,6 +694,7 @@ def build_occupancy_summaries(
                     observed_at=observed,
                     capacity_total=len(evaluation.members),
                     capacity_available=len(evaluation.safe_instance_ids),
+                    pool_details=pool_details.get(environment.id),
                 )
             continue
 
@@ -772,9 +999,7 @@ def visible_environments(
         )
     )
     if user.role.value != "ADMIN":
-        query = query.where(
-            Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
-        )
+        query = query.where(*_operator_environment_visibility())
     if status is not None:
         query = query.where(RemoteEnvironment.status == status)
     return list(session.scalars(query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)).all())

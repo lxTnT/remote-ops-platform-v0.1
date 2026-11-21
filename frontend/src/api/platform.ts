@@ -297,6 +297,19 @@ export interface WorkspaceOccupancy {
   observed_at: string
   capacity_total: number | null
   capacity_available: number | null
+  pool_details?: WorkspacePoolOccupancyDetails | null
+}
+
+export interface WorkspacePoolOccupancyDetails {
+  occupants: Array<{
+    display_name: string | null
+    is_self: boolean
+    status: 'LEASED' | 'IN_USE' | 'DISCONNECTED' | 'RELEASING'
+  }>
+  unavailable: Array<{
+    reason: 'OFFLINE' | 'MAINTENANCE' | 'REUSE_PENDING' | 'UNKNOWN' | 'UNAVAILABLE'
+    count: number
+  }>
 }
 
 export interface WorkspaceResourceCheck {

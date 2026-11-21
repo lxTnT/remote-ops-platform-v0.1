@@ -24,12 +24,15 @@ import {
 } from '@/workspaceSupportReport'
 import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
+import type { WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import LeaseSupportReference from './LeaseSupportReference.vue'
+import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 
 const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
   userId: string
+  busyReadback?: WorkspaceOccupancyReadback | null
 }>()
 
 const emit = defineEmits<{
@@ -37,6 +40,7 @@ const emit = defineEmits<{
   acquired: [lease: WorkspaceLease]
   opened: [lease: WorkspaceLease]
   released: [lease: WorkspaceLease]
+  busy: [environmentId: string]
 }>()
 
 type RequestState =
@@ -60,6 +64,11 @@ const requestState = ref<RequestState>('EDITING')
 const lease = ref<WorkspaceLease | null>(null)
 const errorMessage = ref('')
 const supportReport = ref<WorkspaceSupportReport | null>(null)
+const busyRejected = computed(() =>
+  supportReport.value?.action === 'acquire' &&
+  supportReport.value.outcome === 'rejected' &&
+  supportReport.value.code === 'WORKSPACE_BUSY',
+)
 const dialog = ref<HTMLElement | null>(null)
 const submitting = computed(
   () =>
@@ -125,7 +134,7 @@ async function connect(): Promise<void> {
 }
 
 async function submit(): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || busyRejected.value) return
   clearFailure()
   // A failed handoff must never acquire a second lease. It reuses the same
   // lease and operation key until the handoff succeeds or the user releases it.
@@ -166,6 +175,7 @@ async function submit(): Promise<void> {
     if (revision !== requestRevision) return
     requestState.value = 'EDITING'
     recordFailure('acquire', error)
+    if (busyRejected.value) emit('busy', props.environment.id)
   }
 }
 
@@ -229,7 +239,7 @@ function handleDialogKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Tab' || !dialog.value) return
   const controls = Array.from(
     dialog.value.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href]',
     ),
   )
   if (!controls.length) return
@@ -245,7 +255,7 @@ function handleDialogKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  [() => props.userId, () => props.environment.id],
+  [() => props.userId, () => props.environment.id, () => props.environment.hospital_id],
   () => {
     requestRevision += 1
     acquireKey = createIdempotencyKey('lease-acquire')
@@ -358,8 +368,23 @@ onMounted(async () => {
           role="alert"
           data-testid="workspace-connection-failure"
         >
-          {{ errorMessage }}
+          {{ busyRejected && busyReadback ? '提交申请时暂无可用工作空间。' : errorMessage }}
         </p>
+        <div v-if="busyRejected && busyReadback" class="full-width" aria-live="polite" data-testid="request-occupancy-readback">
+          <p v-if="busyReadback.status === 'loading'" class="muted">正在刷新占用情况…</p>
+          <template v-else-if="busyReadback.status === 'ready'">
+            <p v-if="busyReadback.environment.requestable === true" class="muted">
+              当前已有可用工作空间。请关闭弹窗后重新申请。
+            </p>
+            <WorkspaceOccupancySummary
+              v-else-if="busyReadback.environment.occupancy"
+              :environment="busyReadback.environment"
+              :pool-details-current="true"
+            />
+            <p v-else class="muted">占用状态待确认，请稍后刷新。</p>
+          </template>
+          <p v-else class="muted">暂无法确认当前占用，请返回环境卡刷新。</p>
+        </div>
         <p v-if="supportReport?.action === 'acquire'" class="full-width muted" role="status">
           {{
             supportReport.outcome === 'rejected'
@@ -401,7 +426,7 @@ onMounted(async () => {
           >
             前往我的会话
           </button>
-          <button class="primary-button" type="submit" :disabled="submitting">
+          <button class="primary-button" type="submit" :disabled="submitting || busyRejected">
             {{
               requestState === 'CONNECT_FAILED'
                 ? '重试连接'

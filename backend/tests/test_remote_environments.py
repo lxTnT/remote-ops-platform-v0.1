@@ -615,6 +615,253 @@ def test_operator_occupancy_summary_is_redacted_and_pool_is_capacity_only(remote
     assert "user_id" not in other_occupancy
 
 
+def _pool_environment(hospital: Hospital, pool: WorkspacePool, name: str) -> RemoteEnvironment:
+    return RemoteEnvironment(
+        id=uuid.uuid4(),
+        hospital_id=hospital.id,
+        name=name,
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.POOL,
+        workspace_pool=pool,
+        status=RemoteEnvironmentStatus.ENABLED,
+        file_upload_enabled=False,
+        file_download_enabled=False,
+    )
+
+
+def _pool_member(
+    pool: WorkspacePool,
+    vm_id: int,
+    *,
+    status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.AVAILABLE,
+    proxmox_status: ProxmoxStatus = ProxmoxStatus.RUNNING,
+    snapshot_fresh: bool = True,
+    reuse_status: WorkspaceReuseStatus = WorkspaceReuseStatus.READY,
+) -> WorkspaceInstance:
+    return WorkspaceInstance(
+        id=uuid.uuid4(),
+        pool=pool,
+        proxmox_node="fixture-node",
+        proxmox_vm_id=vm_id,
+        vm_name=f"合成工作空间-{vm_id}",
+        guacamole_connection_id=f"fixture-connection-{vm_id}",
+        compatibility_key=pool.compatibility_key,
+        status=status,
+        reuse_status=reuse_status,
+        proxmox_status=proxmox_status,
+        proxmox_last_synced_at=utcnow() if snapshot_fresh else None,
+    )
+
+
+def _pool_lease(
+    session: Session,
+    instance: WorkspaceInstance,
+    environment: RemoteEnvironment,
+    user: User,
+    *,
+    status: WorkspaceLeaseStatus = WorkspaceLeaseStatus.LEASED,
+    with_slot: bool = True,
+) -> WorkspaceLease:
+    lease = WorkspaceLease(
+        id=uuid.uuid4(),
+        workspace_instance=instance,
+        remote_environment=environment,
+        user_id=user.id,
+        status=status,
+        reason="合成夹具事由",
+        started_at=utcnow(),
+        expected_end_at=utcnow() + timedelta(hours=1),
+    )
+    instance.status = WorkspaceInstanceStatus(status.value)
+    session.add(lease)
+    if with_slot:
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+    return lease
+
+
+def test_blocked_pool_details_use_shared_members_and_redact_source(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    with factory() as session:
+        other = User(name="跨院运维甲", role=UserRole.OPERATOR)
+        behind = User(name="仅其他池可见", role=UserRole.OPERATOR)
+        source = Hospital(
+            id=uuid.uuid4(),
+            name="合成来源医院",
+            external_hospital_id="fixture-other-hospital",
+            feishu_record_id="fixture-other-record",
+            enabled=True,
+        )
+        pool = WorkspacePool(name="跨院共享池", compatibility_key="fixture", enabled=True)
+        unrelated_pool = WorkspacePool(name="另一共享池", compatibility_key="other", enabled=True)
+        requested = _pool_environment(hospital, pool, "申请环境")
+        holding = _pool_environment(source, pool, "同池占用环境")
+        unrelated = _pool_environment(source, unrelated_pool, "其他池环境")
+        # A second environment in this hospital shares the same batched read.
+        same_hospital = _pool_environment(hospital, pool, "同院同池环境")
+        session.add_all([other, behind, source, requested, holding, unrelated, same_hospital])
+        session.flush()
+        first = _pool_lease(
+            session, _pool_member(pool, 3501), holding, other, status=WorkspaceLeaseStatus.IN_USE
+        )
+        second = _pool_lease(
+            session, _pool_member(pool, 3502), requested, operator,
+            status=WorkspaceLeaseStatus.DISCONNECTED,
+        )
+        foreign = _pool_lease(session, _pool_member(unrelated_pool, 3503), unrelated, behind)
+        session.commit()
+
+    detail_url = f"/api/v1/hospitals/{hospital.id}"
+    statements: list[str] = []
+
+    def observe_pool_queries(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if " AS slot_lease_id" in statement:
+            statements.append(statement)
+
+    engine = factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", observe_pool_queries)
+    try:
+        with _client(factory, user=operator) as client:
+            response = client.get(detail_url)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_pool_queries)
+    assert len(statements) == 1
+    assert response.status_code == 200
+    for environment in response.json()["remote_environments"]:
+        occupancy = environment["occupancy"]
+        assert occupancy["state"] == "CAPACITY"
+        assert occupancy["capacity_available"] == 0
+        details = occupancy["pool_details"]
+        assert details["unavailable"] == []
+        assert sorted(details["occupants"], key=lambda occupant: occupant["status"]) == [
+            {"display_name": "你", "is_self": True, "status": "DISCONNECTED"},
+            {"display_name": "跨院运维甲", "is_self": False, "status": "IN_USE"},
+        ]
+    for hidden in (first.id, second.id, foreign.id, other.id, first.workspace_instance_id):
+        assert str(hidden) not in response.text
+    for hidden_value in (source.name, holding.name, behind.name, "合成夹具事由"):
+        assert hidden_value not in response.text
+
+    with factory() as session:
+        session.get(Hospital, source.id).enabled = False
+        lease = session.get(WorkspaceLease, first.id)
+        lease.status = WorkspaceLeaseStatus.RELEASING
+        lease.workspace_instance.status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+    with _client(factory, user=operator) as client:
+        hidden = client.get(detail_url)
+        listing = client.get(
+            "/api/v1/remote-environments", params={"hospital_id": str(hospital.id)}
+        )
+    assert "跨院运维甲" not in hidden.text
+    assert all(
+        {"display_name": None, "is_self": False, "status": "RELEASING"}
+        in item["occupancy"]["pool_details"]["occupants"]
+        for item in hidden.json()["remote_environments"]
+    )
+    assert all(item["occupancy"].get("pool_details") is None for item in listing.json())
+    with _client(factory, user=admin, admin=admin) as client:
+        admin_detail = client.get(detail_url)
+    assert all(
+        item["occupancy"].get("pool_details") is None
+        for item in admin_detail.json()["remote_environments"]
+    )
+
+    with factory() as session:
+        session.get(Hospital, source.id).enabled = True
+        stored_pool = session.get(WorkspacePool, pool.id)
+        session.add(_pool_member(stored_pool, 3504))
+        session.commit()
+    with _client(factory, user=operator) as client:
+        partly_free = client.get(detail_url)
+    assert "跨院运维甲" not in partly_free.text
+    assert all(
+        item["occupancy"]["capacity_available"] == 1
+        and item["occupancy"].get("pool_details") is None
+        for item in partly_free.json()["remote_environments"]
+    )
+
+
+def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(remote_context) -> None:
+    factory, hospital, operator, _admin = remote_context
+    with factory() as session:
+        occupant = User(name="确认运维", role=UserRole.OPERATOR)
+        conflicting = User(name="隐藏冲突姓名", role=UserRole.OPERATOR)
+        pool = WorkspacePool(name="混合状态池", compatibility_key="fixture", enabled=True)
+        wrong_pool = WorkspacePool(name="归属冲突池", compatibility_key="other", enabled=True)
+        environment = _pool_environment(hospital, pool, "混合状态环境")
+        other_environment = _pool_environment(hospital, wrong_pool, "归属冲突环境")
+        session.add_all([occupant, conflicting, environment, other_environment])
+        session.flush()
+        _pool_lease(session, _pool_member(pool, 3511), environment, occupant)
+        ambiguous = _pool_member(pool, 3512)
+        _pool_lease(session, ambiguous, environment, conflicting)
+        _pool_lease(session, ambiguous, environment, occupant, with_slot=False)
+        _pool_lease(session, _pool_member(pool, 3513), other_environment, conflicting)
+        _pool_lease(session, _pool_member(pool, 3514), environment, conflicting, with_slot=False)
+        session.add_all(
+            [
+                _pool_member(pool, 3515, proxmox_status=ProxmoxStatus.STOPPED),
+                _pool_member(pool, 3516, status=WorkspaceInstanceStatus.MAINTENANCE),
+                _pool_member(pool, 3517, snapshot_fresh=False),
+                _pool_member(pool, 3518, reuse_status=WorkspaceReuseStatus.CLEANUP_REQUIRED),
+                _pool_member(pool, 3519, proxmox_status=ProxmoxStatus.UNKNOWN),
+                _pool_member(pool, 3520, proxmox_status=ProxmoxStatus.ERROR),
+            ]
+        )
+        session.commit()
+    with _client(factory, user=operator) as client:
+        response = client.get(f"/api/v1/hospitals/{hospital.id}")
+    assert response.status_code == 200
+    assert "隐藏冲突姓名" not in response.text
+    result = next(
+        item for item in response.json()["remote_environments"] if item["id"] == str(environment.id)
+    )
+    details = result["occupancy"]["pool_details"]
+    assert details["occupants"] == [
+        {"display_name": "确认运维", "is_self": False, "status": "LEASED"}
+    ]
+    assert {row["reason"]: row["count"] for row in details["unavailable"]} == {
+        "MAINTENANCE": 1,
+        "OFFLINE": 1,
+        "REUSE_PENDING": 1,
+        "UNKNOWN": 6,
+    }
+
+
+def test_pool_details_clear_after_release_and_viewer_can_acquire(remote_context) -> None:
+    factory, hospital, operator, _admin = remote_context
+    occupant = User(id=uuid.uuid4(), name="先申请的运维", role=UserRole.OPERATOR)
+    with factory() as session:
+        pool = WorkspacePool(name="轮转验证池", compatibility_key="fixture", enabled=True)
+        environment = _pool_environment(hospital, pool, "轮转环境")
+        member = _pool_member(pool, 3521)
+        session.add_all([occupant, environment, member])
+        session.commit()
+
+    acquire_url = f"/api/v1/remote-environments/{environment.id}/leases"
+    detail_url = f"/api/v1/hospitals/{hospital.id}"
+    with _client(factory, user=occupant) as first, _client(factory, user=operator) as next_user:
+        first_response = first.post(
+            acquire_url, json={"idempotency_key": "first", "reason": "合成测试"}
+        )
+        assert first_response.status_code == 201, first_response.text
+        busy = next_user.get(detail_url).json()["remote_environments"][0]["occupancy"]
+        assert busy["pool_details"]["occupants"] == [
+            {"display_name": "先申请的运维", "is_self": False, "status": "LEASED"}
+        ]
+        release = first.post(f"/api/v1/leases/{first_response.json()['id']}/release")
+        assert release.status_code == 200, release.text
+        assert release.json()["status"] == "RELEASED"
+        available = next_user.get(detail_url).json()["remote_environments"][0]
+        assert available["requestable"] is True
+        assert available["occupancy"].get("pool_details") is None
+        second_response = next_user.post(
+            acquire_url, json={"idempotency_key": "second", "reason": "合成测试"}
+        )
+        assert second_response.status_code == 201, second_response.text
+        assert second_response.json()["workspace_instance_id"] == str(member.id)
+
+
 def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
     factory, hospital, operator, admin = remote_context
     disabled_hospital = Hospital(
