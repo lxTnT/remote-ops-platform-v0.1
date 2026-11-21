@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,7 +31,7 @@ from .core import (
     read_private_json,
     sha256,
 )
-from .config import parse_env
+from .config import STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, spec_schema_pair
 
 SOURCE_HEAD = "20261003_0024"
@@ -160,33 +162,104 @@ def _utf8_sql_literal(value):
     return "X'" + value.encode("utf-8").hex() + "'"
 
 
-def _tcp_table_idle(raw):
+def _tcp_rows(raw):
     lines = raw.splitlines()
     header = lines[0].split() if lines else []
     if header[:4] not in (["sl", "local_address", "rem_address", "st"],
                           ["sl", "local_address", "remote_address", "st"]):
-        return False
-    for line in lines[1:]:
-        fields = line.split()
-        # LISTEN and TIME_WAIT do not have an application-owned peer.
-        if len(fields) < 4 or fields[3].upper() not in {"0A", "06"}:
-            return False
-    return True
+        return None
+    rows = [line.split() for line in lines[1:]]
+    return rows if all(len(row) >= 4 for row in rows) else None
 
 
-def _proc_no_tcp_connections(pid):
+def _tcp_table_idle(raw):
+    rows = _tcp_rows(raw)
+    # LISTEN and TIME_WAIT do not have an application-owned peer.
+    return rows is not None and all(row[3].upper() in {"0A", "06"} for row in rows)
+
+
+def _proc_tcp_tables(pid):
     """Read only the exact container network namespace."""
     if type(pid) is not int or pid <= 1:
-        return False
+        return None
     root = Path("/proc") / str(pid) / "net"
     ns_file = root.parent / "ns/net"
     before = ns_file.readlink()
     if before == Path("/proc/self/ns/net").readlink():
+        return None
+    tables = tuple((root / family).read_text(encoding="ascii") for family in ("tcp", "tcp6"))
+    return (before, tables) if ns_file.readlink() == before else None
+
+
+def _proc_no_tcp_connections(pid):
+    view = _proc_tcp_tables(pid)
+    return view is not None and all(_tcp_table_idle(table) for table in view[1])
+
+
+def _tcp_address(value):
+    packed, port = value.split(":")
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{32})", packed) or not re.fullmatch(
+        r"[0-9a-fA-F]{4}", port
+    ):
+        raise ValueError("Invalid TCP address")
+    # Linux presents each 32-bit address word in native byte order.
+    address = ipaddress.ip_address(b"".join(
+        int(packed[index:index + 8], 16).to_bytes(4, sys.byteorder)
+        for index in range(0, len(packed), 8)
+    ))
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address, int(port, 16)
+
+
+def _established_tcp_peers(tables, *, only_idle_or_established):
+    peers = set()
+    for table in tables:
+        rows = _tcp_rows(table)
+        if rows is None:
+            return None
+        for row in rows:
+            state = row[3].upper()
+            if state == "01":
+                peers.add((_tcp_address(row[1]), _tcp_address(row[2])))
+            elif only_idle_or_established and state not in {"0A", "06"}:
+                return None
+    return peers
+
+
+def _network_attachments(row):
+    return row.get("NetworkSettings", {}).get("Networks", {})
+
+
+def _guacamole_db_routes(guacamole, guac_db):
+    routes = set()
+    database_networks = _network_attachments(guac_db)
+    for name, client in _network_attachments(guacamole).items():
+        database = database_networks.get(name, {})
+        if not client.get("NetworkID") or client["NetworkID"] != database.get("NetworkID"):
+            continue
+        for field in ("IPAddress", "GlobalIPv6Address"):
+            if client.get(field) and database.get(field):
+                routes.add((ipaddress.ip_address(client[field]), ipaddress.ip_address(database[field])))
+    return routes
+
+
+def _proc_guacamole_idle_except_jdbc(guacamole, guac_db):
+    client_view = _proc_tcp_tables(guacamole["State"]["Pid"])
+    database_view = _proc_tcp_tables(guac_db["State"]["Pid"])
+    if client_view is None or database_view is None or client_view[0] == database_view[0]:
         return False
-    for family in ("tcp", "tcp6"):
-        if not _tcp_table_idle((root / family).read_text(encoding="ascii")):
-            return False
-    return ns_file.readlink() == before
+    peers = _established_tcp_peers(client_view[1], only_idle_or_established=True)
+    mirrored = _established_tcp_peers(database_view[1], only_idle_or_established=False)
+    if peers is None or mirrored is None:
+        return False
+    routes = _guacamole_db_routes(guacamole, guac_db)
+    return all(
+        local[0] != remote[0] and (local[0], remote[0]) in routes
+        and local[1] > 1023 and local[1] != 3306 and remote[1] == 3306
+        and (remote, local) in mirrored
+        for local, remote in peers
+    )
 
 
 class _DockerUnixConnection(http.client.HTTPConnection):
@@ -1769,7 +1842,62 @@ class NativeSchemaTransition:
         if self.paired and self.gateway().data_digest() != baseline.get("gateway_data"):
             fail("SCHEMA_GATEWAY_EXISTING_DATA_CHANGED")
 
-    def assert_objects(self, baseline):
+    def _assert_guacd_replacement(self, baseline, row, replacement, target_required):
+        old = baseline["data_objects"]["guacd"]
+        lifetime = baseline["data_lifetimes"]["guacd"]
+        source, target = replacement["source"], replacement["target"]
+        volume = replacement["transfer_volume"]
+        if (
+            source["object"] != old or source["image_id"] != old["image_id"]
+            or replacement["guac_db"] != baseline["data_objects"]["guac-db"]
+            or source["tag"] == target["tag"] or source["image_id"] == target["image_id"]
+            or STOCK_GUACD_IMAGE not in {source["tag"], target["tag"]}
+        ):
+            fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
+        actual = self.identity(row)
+        state = row["State"]
+        tag = row["Config"].get("Image")
+        if (
+            state.get("Running") is not True or state.get("Status") != "running"
+            or state.get("Paused") is not False or state.get("Restarting") is not False
+            or state.get("OOMKilled") is not False
+            or actual["mounts"] != old["mounts"] or actual["networks"] != old["networks"]
+        ):
+            fail("SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED")
+        actual_lifetime = self._stop_state(row)
+        if tag == source["tag"] and not target_required:
+            if actual_lifetime != lifetime:
+                fail("SCHEMA_GUACD_SOURCE_MISMATCH")
+        elif (
+            tag != target["tag"] or actual["image_id"] != target["image_id"]
+            or actual["id"] == old["id"]
+            or any(actual_lifetime[key] != lifetime[key] for key in (
+                "entrypoint", "cmd", "stop_signal", "stop_timeout",
+            ))
+        ):
+            fail("SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED")
+        expected_mount = {
+            "Type": "volume", "Source": volume["mountpoint"], "Destination": "/transfer",
+            "RW": True, "Name": volume["name"],
+        }
+        volumes = json.loads(self.run(["volume", "inspect", volume["name"]]))
+        if (
+            [mount for mount in actual["mounts"] if mount["Destination"] == "/transfer"]
+            != [expected_mount]
+            or len(volumes) != 1 or volumes[0].get("Name") != volume["name"]
+            or volumes[0].get("Mountpoint") != volume["mountpoint"]
+            or volumes[0].get("CreatedAt") != volume["created_at"]
+            or volumes[0].get("Driver") != volume["driver"] or volume["driver"] != "local"
+        ):
+            fail("SCHEMA_GUACD_TRANSFER_VOLUME_CHANGED")
+        if self._stop_state(self.service("guacd")) != actual_lifetime:
+            fail("SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED")
+
+    def assert_objects(self, baseline, *, guacd_replacement=None, guacd_target_required=True):
+        if guacd_replacement is not None and (
+            not self.retained_rollback or guacd_replacement != self.spec.get("guacd_replacement")
+        ):
+            fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
         if self.paired and (
             set(baseline.get("data_objects", {})) != set(DATA)
             or set(baseline.get("data_lifetimes", {})) != set(DATA)
@@ -1779,6 +1907,11 @@ class NativeSchemaTransition:
             fail("SCHEMA_DATA_IDENTITY_CHANGED")
         for role, identity in baseline["data_objects"].items():
             row = self.service(role)
+            if role == "guacd" and guacd_replacement is not None:
+                self._assert_guacd_replacement(
+                    baseline, row, guacd_replacement, guacd_target_required
+                )
+                continue
             if self.identity(row) != identity or row["State"]["Running"] is not True:
                 fail("SCHEMA_DATA_IDENTITY_CHANGED")
             if role in baseline.get("data_lifetimes", {}) and (
@@ -2012,6 +2145,30 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             return False
         return self.parent.sql(";".join(backend) + ";").decode("ascii").splitlines() == ["0"] * len(backend)
 
+    def _source_guacamole_db_idle(self, guacamole, guacd):
+        replacement = getattr(self.parent, "spec", {}).get("guacd_replacement")
+        if (
+            not getattr(self.parent, "retained_rollback", False) or replacement is None
+            or self.parent.identity(guacd) != replacement["source"]["object"]
+            or guacd["Config"].get("Image") != replacement["source"]["tag"]
+        ):
+            return False
+        guac_db = self.parent.service("guac-db")
+        state = guac_db["State"]
+        if (
+            self.parent.identity(guac_db) != replacement["guac_db"]
+            or state.get("Running") is not True or state.get("Status") != "running"
+            or state.get("Paused") is not False or state.get("Restarting") is not False
+            or state.get("OOMKilled") is not False
+            or not _proc_guacamole_idle_except_jdbc(guacamole, guac_db)
+        ):
+            return False
+        after = self.parent.inspect(guac_db["Id"])
+        return (
+            self._stop_state(after) == self._stop_state(guac_db)
+            and _network_attachments(after) == _network_attachments(guac_db)
+        )
+
     def _dormant_tunnel_retired(self, latest_event):
         try:
             guacamole = self.parent.service("guacamole")
@@ -2024,14 +2181,22 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
                 if state.get("Paused") or state.get("Restarting") or state.get("OOMKilled") is not False:
                     return False
                 if state["Running"] is True:
-                    if state["Status"] != "running" or not _proc_no_tcp_connections(state["Pid"]):
+                    if state["Status"] != "running":
+                        return False
+                    if not _proc_no_tcp_connections(state["Pid"]) and (
+                        row is not guacamole or not self._source_guacamole_db_idle(guacamole, guacd)
+                    ):
                         return False
                 elif (
                     row is guacd or state["Running"] is not False or state["Status"] != "exited"
                     or state["Pid"] != 0 or state["ExitCode"] not in {0, 143}
                 ):
                     return False
-                if self._stop_state(self.parent.inspect(row["Id"])) != self._stop_state(row):
+                after = self.parent.inspect(row["Id"])
+                if (
+                    self._stop_state(after) != self._stop_state(row)
+                    or _network_attachments(after) != _network_attachments(row)
+                ):
                     return False
         except (OSError, KeyError, TypeError, ValueError, ReleaseError):
             return False

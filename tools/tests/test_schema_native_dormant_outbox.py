@@ -16,6 +16,7 @@ from runtime_release.core import ReleaseError, sha256
 from runtime_release.schema_native import (
     FE010_GATEWAY_SOURCE,
     NativeGatewaySchemaTransition,
+    NativeSchemaTransition,
     _dormant_v1_pair,
     _tcp_table_idle,
 )
@@ -181,3 +182,74 @@ def test_both_physical_namespaces_start_epoch_and_runtime_readback_are_required(
     assert gateway._dormant_tunnel_retired(latest)
     objects["guacamole"]["State"]["StartedAt"] = "2025-02-01T00:00:00Z"
     assert not gateway._dormant_tunnel_retired(latest)
+
+
+@pytest.mark.parametrize(("change", "retired"), (
+    ("none", True), ("other-mode", False), ("unplanned-guacd", False),
+    ("other-peer", False), ("not-established", False), ("not-mirrored", False),
+    ("guacd-peer", False), ("db-restarted", False), ("db-network-drift", False),
+))
+def test_historical_idle_proof_accepts_only_mirrored_jdbc_on_bound_source(
+    monkeypatch, change, retired,
+):
+    gateway = object.__new__(NativeGatewaySchemaTransition)
+    objects = {}
+    for i, role in enumerate(("guacamole", "guacd", "guac-db")):
+        objects[role] = {
+            "Id": role, "Image": "fixture-image", "Config": {"Image": f"fixture-{role}"},
+            "State": {
+                "Running": True, "Status": "running", "Pid": 20 + i,
+                "OOMKilled": False, "Paused": False, "Restarting": False,
+                "StartedAt": "2026-02-01T00:00:00Z",
+            },
+            "NetworkSettings": {"Networks": {
+                "fixture-network": {"NetworkID": "f" * 64, "IPAddress": f"172.18.1.{2 + i // 2}"}
+            }},
+        }
+    replacement = {
+        "source": {
+            "object": NativeSchemaTransition.identity(objects["guacd"]),
+            "tag": "fixture-guacd",
+        },
+        "guac_db": NativeSchemaTransition.identity(objects["guac-db"]),
+    }
+    header = "sl local_address rem_address st tx_queue rx_queue\n"
+    guac = header + (
+        "0: 0000000000000000FFFF0000020112AC:A7F8 "
+        "0000000000000000FFFF0000030112AC:0CEA 01\n"
+        "1: 0000000000000000FFFF0000020112AC:A7F9 "
+        "0000000000000000FFFF0000030112AC:0CEA 01\n"
+    )
+    db = header + (
+        "0: 030112AC:0CEA 020112AC:A7F8 01\n"
+        "1: 030112AC:0CEA 020112AC:A7F9 01\n"
+    )
+    if change == "unplanned-guacd":
+        objects["guacd"]["Image"] = "unplanned-image"
+    if change == "other-peer":
+        guac = guac.replace("030112AC:0CEA", "040112AC:0CEA")
+    if change == "not-established":
+        guac = guac.replace("0CEA 01", "0CEA 08")
+    if change == "not-mirrored":
+        db = header
+    if change == "db-network-drift":
+        objects["guac-db"]["NetworkSettings"]["Networks"]["fixture-network"]["NetworkID"] = "e" * 64
+    table_by_pid = {
+        20: ("net:[20]", (header, guac)),
+        21: ("net:[21]", (header, guac if change == "guacd-peer" else header)),
+        22: ("net:[22]", (db, header)),
+    }
+
+    def inspect(cid):
+        captured = deepcopy(objects[cid])
+        if change == "db-restarted" and cid == "guac-db":
+            captured["State"]["Pid"] = 90
+        return captured
+
+    gateway.parent = SimpleNamespace(
+        spec={"guacd_replacement": replacement}, retained_rollback=change != "other-mode",
+        identity=NativeSchemaTransition.identity, service=lambda role: deepcopy(objects[role]),
+        inspect=inspect,
+    )
+    monkeypatch.setattr("runtime_release.schema_native._proc_tcp_tables", table_by_pid.get)
+    assert gateway._dormant_tunnel_retired(datetime(2026, 1, 1, tzinfo=timezone.utc)) is retired

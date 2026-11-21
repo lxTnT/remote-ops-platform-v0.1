@@ -22,7 +22,7 @@ from .core import (
     sha256,
     fsync_directory,
 )
-from .config import parse_env
+from .config import GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
@@ -44,6 +44,7 @@ from .schema_native import (
 
 _EXEC_DENIED_OPERATION = "4a20507c-d9c5-4cfb-b585-84eeaa2dc7b2"
 _EXEC_DENIED_ATTEMPT = "9c64458b-c869-4149-accb-1cd50bb66a05"
+_GUACD_REPLACEMENT_SERVICES = frozenset((*FE010_WRITERS, "frontend", "guacd"))
 
 
 def fail(code):
@@ -203,6 +204,94 @@ def _migration_graph(contract, source_head, target_head):
     return sha256(canonical_bytes(graph))
 
 
+def _guacd_manifest_row(root, material, tag):
+    version = material.version_record
+    if tag != STOCK_GUACD_IMAGE and tag != f"remote-ops/guacd:{version.get('image_tag')}":
+        fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    rows = json.loads(read_ordinary(root / "offline-images" / "MANIFEST.json"))
+    matches = [row for row in rows if row.get("image") == tag]
+    if len(matches) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", matches[0].get("image_id", "")):
+        fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    return matches[0]
+
+
+def _guacd_replacement(plan, native, old, new, source_root, target_root, target_env):
+    source_tag = old.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
+    target_tag = new.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
+    if source_tag == target_tag:
+        return None
+    if STOCK_GUACD_IMAGE not in {source_tag, target_tag}:
+        fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
+    if (
+        native.values.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE) != source_tag
+        or target_env.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE) != target_tag
+        or "guacd" not in plan.services
+    ):
+        fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
+    source_image = _guacd_manifest_row(source_root, old, source_tag)
+    target_image = _guacd_manifest_row(target_root, new, target_tag)
+    stock, patched = (source_image, target_image) if source_tag == STOCK_GUACD_IMAGE else (
+        target_image, source_image
+    )
+    if (
+        patched["image_id"] == stock["image_id"]
+        or patched.get("baseline_image_id") != stock["image_id"]
+    ):
+        fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    for tag, entry in ((source_tag, source_image), (target_tag, target_image)):
+        observed = json.loads(native.run(["image", "inspect", tag]))
+        if (
+            len(observed) != 1
+            or observed[0].get("Id") != entry["image_id"]
+            or observed[0].get("Os") != "linux"
+            or observed[0].get("Architecture") != "amd64"
+            or tag not in (observed[0].get("RepoTags") or [])
+        ):
+            fail("SCHEMA_GUACD_IMAGE_MISMATCH")
+
+    row = native.service("guacd")
+    identity = native.identity(row)
+    if (
+        row["State"]["Running"] is not True or row["Config"]["Image"] != source_tag
+        or identity["image_id"] != source_image["image_id"]
+    ):
+        fail("SCHEMA_GUACD_SOURCE_MISMATCH")
+    transfer_name = native.values.get("GUAC_TRANSFER_VOLUME_NAME")
+    mounts = [mount for mount in identity["mounts"] if mount["Destination"] == "/transfer"]
+    if (
+        not transfer_name or target_env.get("GUAC_TRANSFER_VOLUME_NAME") != transfer_name
+        or len(mounts) != 1 or mounts[0]["Type"] != "volume"
+        or mounts[0]["Name"] != transfer_name or mounts[0]["RW"] is not True
+    ):
+        fail("SCHEMA_GUACD_TRANSFER_VOLUME_CHANGED")
+    volumes = json.loads(native.run(["volume", "inspect", transfer_name]))
+    if (
+        len(volumes) != 1 or volumes[0].get("Name") != transfer_name
+        or volumes[0].get("Driver") != "local"
+        or volumes[0].get("Mountpoint") != mounts[0]["Source"]
+        or not volumes[0].get("CreatedAt")
+    ):
+        fail("SCHEMA_GUACD_TRANSFER_VOLUME_CHANGED")
+    return {
+        "source": {"tag": source_tag, "image_id": source_image["image_id"], "object": identity},
+        "target": {"tag": target_tag, "image_id": target_image["image_id"]},
+        "guac_db": native.identity(native.service("guac-db")),
+        "transfer_volume": {
+            "name": transfer_name,
+            "mountpoint": volumes[0]["Mountpoint"],
+            "created_at": volumes[0]["CreatedAt"],
+            "driver": volumes[0]["Driver"],
+        },
+    }
+
+
+def _target_up_intent(plan, spec):
+    intent = {"target": spec["target"], "services": list(plan.services)}
+    if "guacd_replacement" in spec:
+        intent["guacd_replacement"] = spec["guacd_replacement"]
+    return intent
+
+
 def optional_plan(plan, source_revision, *, docker="docker", default_services=False):
     source_root = Path(source_revision.source.version_root)
     target_root = Path(plan.version_root)
@@ -217,6 +306,13 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         fail("SCHEMA_MATERIAL_CONTRACT_INVALID")
     mode = fe010_schema_mode(source, target, plan.services)
     retained = plan.metadata.get("profile") == "retained-rollback" or mode == "retained_rollback"
+    changing_guacd = old.version_record.get("guacd_image", STOCK_GUACD_IMAGE) != (
+        new.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
+    )
+    if changing_guacd and (
+        mode != "retained_rollback" or default_services or "guacd" not in plan.services
+    ):
+        fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
     if retained:
         plan = replace(plan, metadata={**plan.metadata, "profile": "retained-rollback"})
     if (
@@ -355,8 +451,15 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         set(WRITERS) | {"frontend", "gateway", "gateway-worker", "guacamole"}
     ) <= set(plan.services):
         fail("SCHEMA_WRITER_TARGET_INCOMPLETE")
-    if any(x in plan.services for x in DATA):
+    allowed_data = {"guacd"} if changing_guacd else set()
+    if (set(plan.services) & set(DATA)) - allowed_data:
         fail("SCHEMA_DATA_RECREATE_FORBIDDEN")
+    if changing_guacd:
+        if set(plan.services) != _GUACD_REPLACEMENT_SERVICES:
+            fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
+        spec["guacd_replacement"] = _guacd_replacement(
+            plan, native, old, new, source_root, target_root, target_env
+        )
     return replace(plan, metadata={**plan.metadata, "schema_transition": spec})
 
 
@@ -737,7 +840,7 @@ class SchemaTransition:
         if (
             context.get("schema_phase") not in {"MIGRATION_CONFIRMED", "DATABASES_CONFIRMED"}
             or up.get("state") not in {"ISSUED", "CONFIRMED"}
-            or up.get("intent") != {"target": spec["target"], "services": list(plan.services)}
+            or up.get("intent") != _target_up_intent(plan, spec)
             or not isinstance(backup, dict) or not backup.get("sha256")
             or effects.get("backup", {}).get("state") != "CONFIRMED"
             or effects["backup"].get("receipt") != backup
@@ -816,16 +919,31 @@ class SchemaTransition:
             "gateway_head": spec["gateway"]["target"]["head"],
             "migration_issued": False,
         }
+        replacement = spec.get("guacd_replacement")
+        if replacement is not None:
+            if (data["data_objects"].get("guacd") != replacement["source"]["object"]
+                or data["data_objects"].get("guac-db") != replacement["guac_db"]):
+                fail("SCHEMA_GUACD_SOURCE_MISMATCH")
+            receipt["guacd_replacement_sha256"] = sha256(canonical_bytes(replacement))
         if target_issued:
             up = effects.get("target-up", {})
             if (
                 context.get("schema_phase") != "DATABASES_CONFIRMED"
                 or context.get("schema_retained_receipt") != receipt
                 or up.get("state") not in {"ISSUED", "CONFIRMED"}
-                or up.get("intent") != {"target": spec["target"], "services": list(plan.services)}
+                or up.get("intent") != _target_up_intent(plan, spec)
+                or (replacement is not None and up["state"] == "CONFIRMED"
+                    and up.get("receipt", {}).get("guacd_replacement_sha256")
+                    != receipt["guacd_replacement_sha256"])
             ):
                 fail("SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID")
-            native.assert_objects(data)
+            if replacement is None:
+                native.assert_objects(data)
+            else:
+                native.assert_objects(
+                    data, guacd_replacement=replacement,
+                    guacd_target_required=up["state"] == "CONFIRMED",
+                )
         else:
             native.confirm_stopped(source)
             native.assert_data(data)
@@ -1153,6 +1271,7 @@ class SchemaTransition:
         self.source_head, self.target_head = spec_schema_pair(spec)
         paired = spec.get("version") == 2
         retained = spec.get("mode") == "retained_rollback"
+        replacement = spec.get("guacd_replacement")
         if context.get("status") == "ABORTED_SOURCE_RESTORED":
             return engine._result(context)
         if (
@@ -1168,6 +1287,13 @@ class SchemaTransition:
             or spec["target"]["head"] != self.target_head
         ):
             fail("SCHEMA_TRANSITION_INVALID")
+        allowed_data = {"guacd"} if replacement is not None and retained else set()
+        if (set(plan.services) & set(DATA)) - allowed_data or (
+            replacement is not None and ("guacd" not in plan.services or not retained)
+        ):
+            fail("SCHEMA_DATA_RECREATE_FORBIDDEN")
+        if replacement is not None and set(plan.services) != _GUACD_REPLACEMENT_SERVICES:
+            fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
         require_schema_source_commit(self.source_head, self.target_head, spec["source"]["source_commit"])
         if (
             spec["target"]["root"] != plan.version_root
@@ -1265,6 +1391,17 @@ class SchemaTransition:
                     ) != spec["gateway"]["target"]["graph_sha256"]
                 ):
                     fail("SCHEMA_TARGET_MATERIAL_CHANGED")
+                if replacement is not None:
+                    source_root = Path(spec["source"]["root"])
+                    target_root = Path(spec["target"]["root"])
+                    source_material = verify_release(
+                        source_root, expected_source=spec["source"]["source_commit"]
+                    )
+                    target_env = parse_env(read_ordinary(target_root / ".env", private=True).decode())
+                    if _guacd_replacement(
+                        plan, native, source_material, target, source_root, target_root, target_env
+                    ) != replacement:
+                        fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
                 observed = engine._with_admission(_observe(engine.adapter.observe()))
                 if observed.admission is None or observed.inflight is not False:
                     fail("SCHEMA_SOURCE_CONTROL_UNKNOWN")
@@ -1364,7 +1501,13 @@ class SchemaTransition:
                     if result.status != "PASS":
                         fail("SCHEMA_TARGET_UP_UNCONFIRMED")
                     native.confirm_target_roles(context["admission_before"])
-                    return dict(result.fields)
+                    receipt = dict(result.fields)
+                    if replacement is not None:
+                        native.assert_objects(
+                            context["schema_data_baseline"], guacd_replacement=replacement
+                        )
+                        receipt["guacd_replacement_sha256"] = sha256(canonical_bytes(replacement))
+                    return receipt
 
                 def up():
                     services = engine._services_for_state(
@@ -1385,7 +1528,7 @@ class SchemaTransition:
                     context,
                     high,
                     "target-up",
-                    {"target": spec["target"], "services": list(plan.services)},
+                    _target_up_intent(plan, spec),
                     up,
                     confirmed_up,
                 )
@@ -1455,7 +1598,12 @@ class SchemaTransition:
                 phase = "CONTROL_RESTORED"
             if phase == "CONTROL_RESTORED":
                 engine._bind_target(context)
-                native.assert_objects(context["schema_data_baseline"])
+                if replacement is None:
+                    native.assert_objects(context["schema_data_baseline"])
+                else:
+                    native.assert_objects(
+                        context["schema_data_baseline"], guacd_replacement=replacement
+                    )
                 context["external_effects_confirmed"] = True
                 self.save(context)
                 if not engine._complete_effects(context, plan):

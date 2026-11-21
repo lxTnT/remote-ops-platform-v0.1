@@ -1,6 +1,8 @@
 """Exercise the unified journal with independent MySQL role interfaces."""
 
 from copy import deepcopy
+from dataclasses import dataclass
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -9,8 +11,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
+from runtime_release import schema_transition
+from runtime_release.config import STOCK_GUACD_IMAGE
 from runtime_release.core import ReleaseError
-from runtime_release.schema_transition import SchemaTransition, _migration_graph, fe010_schema_mode
+from runtime_release.schema_native import DATA, WRITERS
+from runtime_release.schema_transition import (
+    SchemaTransition, _migration_graph, _target_up_intent, fe010_schema_mode, optional_plan,
+)
 from runtime_release.schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
@@ -180,3 +187,229 @@ def test_ordinary_same_head_writer_switch_requires_retained_rollback_guard():
     assert fe010_schema_mode(new, new, ("frontend",)) is None
     with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
         fe010_schema_mode(new, old, ("api",))
+
+
+
+@dataclass
+class RetainedPlan:
+    version_root: str
+    source_commit: str
+    metadata: dict
+    services: tuple
+    project: str = "test-project"
+    operation_id: str = "01234567-89ab-cdef-0123-456789abcdef"
+
+
+@pytest.fixture
+def guacd_plan(tmp_path, monkeypatch):
+    def build(*, returning_to_stock=False, active_collaboration=False, extra_service=None,
+              replace_guacd=True):
+        source_root, target_root = tmp_path / "source", tmp_path / "target"
+        source_sha, target_sha = "1" * 40, "2" * 40
+        stock_id, patched_id = "sha256:" + "3" * 64, "sha256:" + "4" * 64
+        patched_tag = "remote-ops/guacd:v0.18.1-rc.1"
+        manifest_by_root = {}
+        record_by_root = {}
+        env_by_root = {}
+        schemas = {
+            "backend": {"service": "backend", "heads": [BACKEND_0028]},
+            "gateway": {"service": "gateway", "heads": [GATEWAY_0004]},
+        }
+        volumes = {"name": "retained-transfer", "mountpoint": "/var/lib/docker/transfer",
+                   "created_at": "2026-11-20T01:02:03Z", "driver": "local"}
+        for root, sha, patched in ((source_root, source_sha, returning_to_stock),
+                                   (target_root, target_sha, not returning_to_stock)):
+            (root / "scripts").mkdir(parents=True)
+            (root / "offline-images").mkdir()
+            (root / "scripts/fe012-21-contract-preflight.sh").write_bytes(b"preflight")
+            (root / "docker-compose.yml").write_bytes(b"compose")
+            guacd = {"image": patched_tag if patched else STOCK_GUACD_IMAGE,
+                     "image_id": patched_id if patched else stock_id}
+            if patched:
+                guacd["baseline_image_id"] = stock_id
+            apps = [{"image": f"remote-ops/{role}:{root.name}", "image_id": "sha256:" + sha[0] * 64}
+                    for role in ("api", "gateway")]
+            manifest_by_root[root] = [guacd, *apps]
+            (root / "offline-images/MANIFEST.json").write_text(json.dumps(manifest_by_root[root]))
+            values = {
+                "COMPOSE_PROJECT_NAME": "test-project", "APP_REGISTRATION_ENABLED": "false",
+                "REMOTE_OPS_COLLABORATION_ENABLED": (
+                    "true" if active_collaboration and root == source_root else "false"
+                ),
+                "GUAC_TRANSFER_VOLUME_NAME": volumes["name"],
+                "APP_MYSQL_DATABASE": "app", "APP_MYSQL_USER": "app",
+                "GATEWAY_MYSQL_DATABASE": "gateway", "GATEWAY_MYSQL_USER": "gateway",
+                "API_IMAGE": apps[0]["image"], "GATEWAY_IMAGE": apps[1]["image"],
+            }
+            if patched:
+                values["REMOTE_OPS_GUACD_IMAGE"] = patched_tag
+            env_by_root[root] = values
+            (root / ".env").write_text("\n".join(f"{key}={value}" for key, value in values.items()))
+            version = {"required_db_schemas": list(schemas.values())}
+            if patched:
+                version.update({"image_tag": "v0.18.1-rc.1", "guacd_image": patched_tag})
+            record_by_root[root] = SimpleNamespace(version_record=version)
+
+        monkeypatch.setattr(schema_transition, "read_ordinary", lambda path, **_: path.read_bytes())
+        monkeypatch.setattr("runtime_release.source_material.verify_bound_source",
+                            lambda root, identity: record_by_root[root])
+        monkeypatch.setattr(schema_transition, "material_schema",
+                            lambda root: (record_by_root[root], schemas))
+
+        source_image = manifest_by_root[source_root][0]
+        target_image = manifest_by_root[target_root][0]
+        mount = {"Type": "volume", "Source": volumes["mountpoint"], "Destination": "/transfer",
+                 "RW": True, "Name": volumes["name"]}
+
+        class Native:
+            values = env_by_root[source_root]
+
+            @staticmethod
+            def identity(row):
+                return row["identity"]
+
+            @staticmethod
+            def service(role):
+                if role == "guacd":
+                    return {
+                        "identity": {"id": "a" * 64, "image_id": source_image["image_id"],
+                                     "mounts": [mount], "networks": {}},
+                        "Config": {"Image": source_image["image"]}, "State": {"Running": True},
+                    }
+                return {
+                    "identity": {"id": role},
+                    "Image": "sha256:" + source_sha[0] * 64,
+                    "Config": {"Labels": {"org.opencontainers.image.revision": source_sha}},
+                }
+
+            @staticmethod
+            def run(args):
+                if args[:2] == ["volume", "inspect"]:
+                    assert args[2] == volumes["name"]
+                    return json.dumps([{"Name": volumes["name"], "Mountpoint": volumes["mountpoint"],
+                                        "CreatedAt": volumes["created_at"], "Driver": volumes["driver"]}])
+                assert args[:2] == ["image", "inspect"]
+                tag = args[2]
+                for root, manifest in manifest_by_root.items():
+                    for image in manifest:
+                        if image["image"] == tag:
+                            revision = source_sha if root == source_root else target_sha
+                            return json.dumps([{"Id": image["image_id"], "Os": "linux",
+                                                "Architecture": "amd64", "RepoTags": [tag],
+                                                "Config": {"Labels": {
+                                                    "org.opencontainers.image.revision": revision}}}])
+                raise AssertionError(tag)
+
+            @staticmethod
+            def schema():
+                return {"head": BACKEND_0028}
+
+            @staticmethod
+            def gateway():
+                return SimpleNamespace(schema=lambda: {"head": GATEWAY_0004})
+
+        monkeypatch.setattr(schema_transition, "NativeSchemaTransition", lambda *_, **__: Native())
+        roles = list(dict.fromkeys((*WRITERS, "frontend", "gateway", "gateway-worker", "guacamole")))
+        if replace_guacd:
+            roles.append("guacd")
+        if extra_service is not None:
+            roles.append(extra_service)
+        plan = RetainedPlan(str(target_root), target_sha, {"profile": "ordinary"}, tuple(roles))
+        source_revision = SimpleNamespace(source=SimpleNamespace(
+            version_root=str(source_root), source_commit=source_sha
+        ))
+        return plan, source_revision, source_image, target_image, volumes
+
+    return build
+
+
+@pytest.mark.parametrize("returning_to_stock", [False, True])
+def test_retained_plan_binds_only_exact_guacd_replacement(guacd_plan, returning_to_stock):
+    plan, revision, old, new, volume = guacd_plan(returning_to_stock=returning_to_stock)
+    planned = optional_plan(plan, revision)
+    assert planned.metadata["profile"] == "retained-rollback"
+    spec = planned.metadata["schema_transition"]
+    assert spec["mode"] == "retained_rollback"
+    assert spec["target"]["head"] == BACKEND_0028 and spec["target"]["graph_sha256"] is None
+    assert spec["gateway"]["target"]["head"] == GATEWAY_0004
+    replacement = spec["guacd_replacement"]
+    assert replacement["source"]["image_id"] == old["image_id"]
+    assert replacement["target"] == {"tag": new["image"], "image_id": new["image_id"]}
+    assert replacement["transfer_volume"] == volume
+    assert replacement["guac_db"] == {"id": "guac-db"}
+    assert set(planned.services) & set(DATA) == {"guacd"}
+    assert _target_up_intent(planned, spec)["guacd_replacement"] == replacement
+
+
+@pytest.mark.parametrize("change, expected_error", [
+    ({"active_collaboration": True}, "SCHEMA_FE010_MUST_BE_DISABLED"),
+    ({"extra_service": "guac-db"}, "SCHEMA_DATA_RECREATE_FORBIDDEN"),
+    ({"extra_service": "guac-db-init"}, "SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED"),
+    ({"replace_guacd": False}, "SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED"),
+])
+def test_retained_guacd_replacement_preserves_other_gates(guacd_plan, change, expected_error):
+    plan, revision, *_ = guacd_plan(**change)
+    with pytest.raises(ReleaseError, match=expected_error):
+        optional_plan(plan, revision)
+
+
+
+def test_retained_guacd_issued_recovery_needs_exact_intent_and_confirmation():
+    run = pair(retained=True)
+    run.plan.services = ("guacd",)
+    objects = {
+        role: {"id": str(index) * 64, "image_id": "sha256:" + str(index + 4) * 64,
+               "mounts": [], "networks": {}}
+        for index, role in enumerate(DATA, 1)
+    }
+    run.spec["database"] = objects["app-mysql"]
+    run.spec["gateway"]["database"] = objects["gateway-db"]
+    replacement = {
+        "source": {"tag": STOCK_GUACD_IMAGE, "image_id": objects["guacd"]["image_id"],
+                   "object": objects["guacd"]},
+        "target": {"tag": "remote-ops/guacd:candidate", "image_id": "sha256:" + "a" * 64},
+        "guac_db": objects["guac-db"],
+        "transfer_volume": {"name": "test", "mountpoint": "/transfer",
+                            "created_at": "2026-11-20T01:02:03Z", "driver": "local"},
+    }
+    run.spec["guacd_replacement"] = replacement
+    data = {
+        "data_objects": objects,
+        "data_lifetimes": {
+            role: {"identity": identity, "running": True, "pid": 100, "restart_count": 0,
+                   "started_at": "2026-11-20T01:02:03Z", "entrypoint": None, "cmd": None,
+                   "stop_signal": None, "stop_timeout": None}
+            for role, identity in objects.items()
+        },
+    }
+    run.context.update(
+        schema_data_baseline=data,
+        schema_source_baseline={"data_objects": objects, "writers": {}},
+        schema_effects={"stop-writers": {"intent": {}, "state": "CONFIRMED",
+                                         "receipt": {"writers_stopped": True}}},
+        schema_phase="DATABASES_CONFIRMED",
+    )
+    checked = []
+    run.native.assert_objects = lambda _, **kwargs: checked.append(kwargs)
+    transition = SchemaTransition(None)
+    receipt = transition.confirm_retained_databases(run.context, run.native, run.plan)
+    run.context["schema_retained_receipt"] = receipt
+    up = run.context["schema_effects"]["target-up"] = {
+        "state": "ISSUED", "intent": deepcopy(_target_up_intent(run.plan, run.spec))
+    }
+
+    assert transition.confirm_retained_databases(
+        run.context, run.native, run.plan, target_issued=True
+    ) == receipt
+    assert checked[-1] == {"guacd_replacement": replacement, "guacd_target_required": False}
+
+    up["state"] = "CONFIRMED"
+    with pytest.raises(ReleaseError, match="SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID"):
+        transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
+    up["receipt"] = {"guacd_replacement_sha256": receipt["guacd_replacement_sha256"]}
+    transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
+    assert checked[-1] == {"guacd_replacement": replacement, "guacd_target_required": True}
+
+    up["intent"]["guacd_replacement"]["target"]["image_id"] = "sha256:" + "b" * 64
+    with pytest.raises(ReleaseError, match="SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID"):
+        transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
