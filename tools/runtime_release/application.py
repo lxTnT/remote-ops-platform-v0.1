@@ -3413,6 +3413,116 @@ class RuntimeApplication:
         else:
             atomic_write(path, raw, mode=0o600, replace=False)
 
+    def _validate_completion_registration(self, plan, revision, root):
+        from .c2_config import validate_proof
+
+        scope = {
+            "environment": self.environment, "version_root": root,
+            "source_commit": plan.source_commit, "pve_host_mapping": revision.pve_host_mapping,
+            "runtime_root": root,
+        }
+        try:
+            validate_proof(revision.values, live=True, **scope)
+            return None
+        except ReleaseError as error:
+            witness = self.registry_root / "journal" / plan.operation_id / (
+                "registration-proof-continuation.json"
+            )
+            if (
+                error.code != "REGISTRATION_SOURCE_CHANGED" or plan.kind != "config"
+                or not self._shared_completion(plan) or "guacamole" not in plan.services
+                or not os.path.lexists(witness)
+            ):
+                raise
+        return self._validate_registration_continuation(plan, revision, witness, scope)
+
+    def _validate_registration_continuation(self, plan, revision, witness, scope):
+        """Resolve a stale role identity only while publishing confirmed effects."""
+        from .c2_config import ENABLED_KEY, JSON_KEY, KEYS, PROOF_KEY, PROOF_SHA_KEY, validate_proof
+        from .c2_producer import DockerSourceReader
+        from .c2_shared import source
+
+        code = "REGISTRATION_PROOF_CONTINUATION_INVALID"
+        journal = self.engine._read_journal(self.engine._journal_path(plan.operation_id))
+        if journal.get("plan") != plan.as_dict() or not self.engine.metadata_resume_candidate(journal):
+            _fail(code)
+        try:
+            witness_raw = read_ordinary(_trusted_file(witness), private=True)
+            request = source.strict_json(witness_raw)
+            if not isinstance(request, dict) or set(request) != {
+                "contract", "operation_id", "plan_sha256", "target_revision", "source_commit",
+                "old_proof_sha256", "new_values_path", "new_values_sha256",
+            } or (
+                request["contract"] != "C2_CONFIG_FINALIZATION_PROOF_V1"
+                or request["operation_id"] != plan.operation_id
+                or request["plan_sha256"] != sha256(canonical_bytes(plan.as_dict()))
+                or request["target_revision"] != plan.target_revision
+                or request["source_commit"] != plan.source_commit
+                or request["old_proof_sha256"] != revision.values[PROOF_SHA_KEY]
+            ):
+                _fail(code)
+            values_path = _trusted_file(Path(request["new_values_path"]), code=code)
+            raw = read_ordinary(values_path, private=True)
+            fresh = source.strict_json(raw)
+            if (
+                sha256(raw) != request["new_values_sha256"] or not isinstance(fresh, dict)
+                or set(fresh) != set(KEYS) or fresh[ENABLED_KEY] != "true"
+                or revision.values[ENABLED_KEY] != "true"
+                or values_path.name != "config-values.json"
+                or Path(fresh[PROOF_KEY]) != values_path.with_name("producer-proof.json")
+            ):
+                _fail(code)
+            old_projection = source.parse_source(revision.values[JSON_KEY]).mapping()
+            new_projection = source.parse_source(fresh[JSON_KEY]).mapping()
+            if (
+                old_projection.pop("source_version_marker") == new_projection.pop("source_version_marker")
+                or old_projection != new_projection or old_projection.get("state") != "ACTIVE"
+            ):
+                _fail(code)
+            old_proof, new_proof = (
+                self._read_registration_continuation_proof(values, code)
+                for values in (revision.values, fresh)
+            )
+            variable = {"api_identity", "guacamole_identity", "projection_sha256"}
+            if (
+                {key: value for key, value in old_proof.items() if key not in variable}
+                != {key: value for key, value in new_proof.items() if key not in variable}
+                or old_proof["project"] != plan.project
+            ):
+                _fail(code)
+            old_guac, new_guac = old_proof["guacamole_identity"], new_proof["guacamole_identity"]
+            if (
+                {key: old_guac[key] for key in ("image_id", "project")}
+                != {key: new_guac[key] for key in ("image_id", "project")}
+                or new_guac["project"] != plan.project or old_guac["id"] == new_guac["id"]
+                or datetime.fromisoformat(old_guac["started_at"])
+                >= datetime.fromisoformat(new_guac["started_at"])
+                or old_proof["api_identity"]["image_id"] != new_proof["api_identity"]["image_id"]
+            ):
+                _fail(code)
+        except (OSError, KeyError, TypeError, ValueError):
+            _fail(code)
+        validate_proof(revision.values, live=False, **scope)
+        validate_proof({**revision.values, **fresh}, live=True, **scope)
+        api = DockerSourceReader(scope["runtime_root"], plan.project).service("api")
+        if new_proof["api_identity"] != {"id": api["Id"], "image_id": api["Image"]}:
+            _fail(code)
+        return {
+            "witness_sha256": sha256(witness_raw),
+            "new_proof_sha256": fresh[PROOF_SHA_KEY],
+        }
+
+    @staticmethod
+    def _read_registration_continuation_proof(values, code):
+        from .c2_config import PROOF_KEY, PROOF_SHA_KEY
+        from .c2_shared import source
+
+        raw = read_ordinary(_trusted_file(Path(values[PROOF_KEY]), code=code), private=True)
+        proof = source.strict_json(raw)
+        if sha256(raw) != values[PROOF_SHA_KEY] or not isinstance(proof, dict):
+            _fail(code)
+        return proof
+
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
         """Publish owned provenance only after the engine confirmed all effects."""
         # The receipt is published before parent.effect_completed. A lost return
@@ -3449,12 +3559,9 @@ class RuntimeApplication:
         if plan.kind == 'deploy' and sha256(compose_raw) != plan.metadata.get('target_compose_sha256'):
             return ActionOutcome('UNKNOWN', 'EFFECT_FILES_READBACK_MISMATCH')
         control_observation = None
-        from .c2_config import validate_proof
-        validate_proof(revision.values,environment=self.environment,version_root=root,
-            source_commit=plan.source_commit,pve_host_mapping=revision.pve_host_mapping,
-            live=True,runtime_root=root)
         from .c2_producer import verify_api_projection
         verify_api_projection(root,plan.project,revision.values,plan.source_commit)
+        registration_continuation = self._validate_completion_registration(plan, revision, root)
         if plan.kind == 'deploy' or 'pve' in plan.need_drain:
             observed = self.engine.effect_adapter(plan).observe()
             if (observed.env_enabled is not (capability == 'true') or observed.inflight is not False
@@ -3564,6 +3671,8 @@ class RuntimeApplication:
             'compose_identity': self._effect_identity(root / 'docker-compose.yml'),
             'control_observation': control_observation,
         }
+        if registration_continuation is not None:
+            receipt['registration_proof_continuation'] = registration_continuation
         if supersession_summary is not None:
             receipt['supersession'] = supersession_summary
         if plan.metadata.get('profile')=='legacy-migrate':
@@ -3605,11 +3714,10 @@ class RuntimeApplication:
                     return progress
                 if not self.engine.service_receipt_evidence(plan.operation_id):
                     return ActionOutcome('UNKNOWN', 'SERVICE_CALLER_UNCONFIRMED')
-                from .c2_config import validate_proof
                 revision = self.store.read_revision(plan.target_revision)
-                validate_proof(revision.values, environment=self.environment, version_root=Path(plan.version_root),
-                    source_commit=plan.source_commit, pve_host_mapping=revision.pve_host_mapping,
-                    live=True, runtime_root=Path(plan.version_root))
+                registration_continuation = self._validate_completion_registration(
+                    plan, revision, Path(plan.version_root)
+                )
             receipt_path = self.registry_root / 'journal' / plan.operation_id / 'effects.json'
             if ordinary:
                 receipt_raw = read_ordinary(_trusted_file(receipt_path), expected_uid=0, private=True)
@@ -3652,6 +3760,8 @@ class RuntimeApplication:
                     'env_sha256': sha256(files['env']), 'compose_sha256': sha256(files['compose']),
                     'status': 'EFFECTS_CONFIRMED', 'env_identity': identities['env'],
                     'compose_identity': identities['compose'], 'control_observation': observation}
+                if registration_continuation is not None:
+                    expected_receipt['registration_proof_continuation'] = registration_continuation
                 if receipt_raw != canonical_bytes(expected_receipt):
                     return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_MISMATCH')
                 capability = parse_env(files['env'].decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY)
