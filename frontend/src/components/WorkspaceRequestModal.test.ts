@@ -131,15 +131,20 @@ describe('WorkspaceRequestModal', () => {
   })
 
   it('keeps a stable error without claiming success when the environment is busy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     const api = apiWith({
       acquireLease: vi
         .fn()
-        .mockRejectedValue(new ApiError(409, 'WORKSPACE_BUSY', 'busy')),
+        .mockRejectedValue(new ApiError(409, 'WORKSPACE_BUSY', 'private-message', {
+          detail: 'private-error-details',
+        })),
     })
     const wrapper = mount(WorkspaceRequestModal, {
       props: { api, environment, userId },
     })
-    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('textarea').setValue('private-reason')
+    await wrapper.get('input').setValue('private-ticket')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
@@ -147,6 +152,17 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.text()).toContain('申请未通过，尚无已确认的租约编号')
     expect(wrapper.text()).toContain('错误码 WORKSPACE_BUSY')
     expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [report] = writeText.mock.calls[0] as [string]
+    expect(report.split('\n')).toEqual([
+      '操作阶段：申请工作空间',
+      expect.stringMatching(/^时间（UTC）：\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      '处理状态：请求已拒绝',
+      '错误码：WORKSPACE_BUSY',
+    ])
+    expect(report).not.toMatch(/private-|租约编号|environment-redacted|operator-redacted/)
+    expect(report).not.toContain(vi.mocked(api.acquireLease).mock.calls[0][1].idempotency_key)
+    expect(api.acquireLease).toHaveBeenCalledOnce()
     expect(api.launchLease).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).not.toHaveBeenCalled()
   })
@@ -305,6 +321,8 @@ describe('WorkspaceRequestModal', () => {
   })
 
   it('reports an uncertain acquisition without a lease number or raw diagnostics', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     const api = apiWith({
       acquireLease: vi.fn().mockRejectedValue(
         new ApiError(503, 'UNTRUSTED_CODE', 'raw-acquisition-details'),
@@ -321,6 +339,10 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.text()).not.toContain('raw-acquisition-details')
     expect(wrapper.text()).not.toContain('UNTRUSTED_CODE')
     expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [report] = writeText.mock.calls[0] as [string]
+    expect(report).toContain('处理状态：操作结果待确认')
+    expect(report).not.toMatch(/UNTRUSTED_CODE|raw-acquisition-details|租约编号/)
     expect(api.launchLease).not.toHaveBeenCalled()
   })
 
@@ -343,6 +365,8 @@ describe('WorkspaceRequestModal', () => {
   })
 
   it('withholds a lease returned for another user', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     const api = apiWith()
     const response = await api.acquireLease(environment.id, {
       duration_minutes: 240,
@@ -359,6 +383,10 @@ describe('WorkspaceRequestModal', () => {
 
     expect(wrapper.text()).toContain('是否取得租约尚未确认')
     expect(wrapper.text()).not.toContain(leaseId)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [report] = writeText.mock.calls[0] as [string]
+    expect(report).toContain('处理状态：操作结果待确认')
+    expect(report).not.toContain(leaseId)
     expect(api.launchLease).not.toHaveBeenCalled()
     expect(wrapper.emitted('acquired')).toBeUndefined()
   })
@@ -367,7 +395,15 @@ describe('WorkspaceRequestModal', () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const api = apiWith({
-      launchLease: vi.fn().mockRejectedValue(new Error('private launch detail')),
+      launchLease: vi.fn()
+        .mockResolvedValueOnce({
+          lease_id: leaseId,
+          workspace_instance_id: 'workspace-redacted-1',
+          launch_reference: 'opaque-launch-reference',
+          status: 'FAILED',
+          expires_at: '2026-08-11T01:05:00Z',
+        })
+        .mockRejectedValue(new Error('private launch detail')),
       releaseLease: vi.fn().mockRejectedValue(new Error('private release detail')),
     })
     const wrapper = mount(WorkspaceRequestModal, {
@@ -381,6 +417,12 @@ describe('WorkspaceRequestModal', () => {
     expect(reference().get('input').element.value).toBe(leaseId)
     await reference().get('button').trigger('click')
     expect(writeText).toHaveBeenLastCalledWith(leaseId)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [connectReport] = writeText.mock.calls[1] as [string]
+    expect(connectReport).toContain('操作阶段：进入远程桌面')
+    expect(connectReport).toContain('错误码：GUACAMOLE_LAUNCH_FAILED')
+    expect(connectReport).toContain(`租约编号：${leaseId}`)
+    expect(connectReport).not.toContain('opaque-launch-reference')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
     expect(api.acquireLease).toHaveBeenCalledOnce()
@@ -392,8 +434,73 @@ describe('WorkspaceRequestModal', () => {
     await flushPromises()
     expect(reference().get('input').element.value).toBe(leaseId)
     await reference().get('button').trigger('click')
-    expect(writeText.mock.calls).toEqual([[leaseId], [leaseId]])
+    expect(writeText).toHaveBeenLastCalledWith(leaseId)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [releaseReport] = writeText.mock.calls[3] as [string]
+    expect(releaseReport).toContain('操作阶段：释放工作空间')
+    expect(releaseReport).toContain(`租约编号：${leaseId}`)
+    expect(releaseReport).not.toContain('private release detail')
     expect(wrapper.text()).not.toContain('private launch detail')
     expect(wrapper.text()).not.toContain('private release detail')
+  })
+
+  it('selects the sanitized report for manual copying when clipboard access fails', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('permission denied'))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const api = apiWith({
+      acquireLease: vi.fn().mockRejectedValue(new Error('raw transport failure')),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+      attachTo: document.body,
+    })
+    await wrapper.get('textarea').setValue('private-reason')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get<HTMLTextAreaElement>('[data-testid="workspace-report-manual"]').element
+    expect(input.readOnly).toBe(true)
+    expect(document.activeElement).toBe(input)
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe(input.value)
+    expect(input.value).toContain('操作结果待确认')
+    expect(input.value).not.toMatch(/private-reason|raw transport failure|租约编号/)
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+
+    await wrapper.setProps({ userId: 'other-operator' })
+    expect(wrapper.find('[data-testid="workspace-report-manual"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps an old acquisition failure out of a new report after switching context', async () => {
+    let rejectOld: ((error: unknown) => void) | undefined
+    const oldRequest = new Promise<WorkspaceLease>((_resolve, reject) => {
+      rejectOld = reject
+    })
+    const api = apiWith({
+      acquireLease: vi.fn()
+        .mockReturnValueOnce(oldRequest)
+        .mockRejectedValueOnce(new ApiError(409, 'WORKSPACE_BUSY', 'busy')),
+    })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment, userId },
+    })
+    await wrapper.get('textarea').setValue('原操作')
+    await wrapper.get('form').trigger('submit.prevent')
+    await wrapper.setProps({ userId: 'other-operator' })
+    expect(wrapper.find('[data-testid="copy-workspace-report"]').exists()).toBe(false)
+    await wrapper.get('textarea').setValue('新操作')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+    rejectOld?.(new ApiError(409, 'VM_OFFLINE', 'old failure'))
+    await flushPromises()
+
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [report] = writeText.mock.calls[0] as [string]
+    expect(report).toContain('错误码：WORKSPACE_BUSY')
+    expect(report).not.toContain('VM_OFFLINE')
   })
 })

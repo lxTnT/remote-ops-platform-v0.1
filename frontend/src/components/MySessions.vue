@@ -26,6 +26,11 @@ import {
   getRememberedLeaseId,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
+import {
+  createWorkspaceSupportReport,
+  type WorkspaceSupportReport,
+  workspaceEntryAction,
+} from '@/workspaceSupportReport'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 
 const props = defineProps<{
@@ -48,13 +53,13 @@ const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
 const actionNotice = ref('')
-type LeaseFailureKind = 'enter' | 'disconnect' | 'release'
-const failedAction = ref<{ leaseId: string; kind: LeaseFailureKind } | null>(null)
+const failedAction = ref<{ leaseId: string; report: WorkspaceSupportReport } | null>(null)
 const sessionSection = ref<HTMLElement | null>(null)
 let pendingShortcutLeaseId: string | undefined
 const connectionFailureLeaseId = computed(() => {
   const failure = failedAction.value
-  return failure?.kind === 'enter' &&
+  return failure &&
+    (failure.report.action === 'connect' || failure.report.action === 'reconnect') &&
     leases.value.some((lease) => lease.id === failure.leaseId && canEnter(lease))
     ? failure.leaseId
     : null
@@ -457,12 +462,12 @@ async function finishLeaseAction(
   action: ReturnType<typeof beginLeaseAction>,
   leaseId: string,
   error: string,
-  kind?: LeaseFailureKind,
+  report?: WorkspaceSupportReport,
 ): Promise<void> {
   if (action.viewStillCurrent()) await readBackAfterMutation()
   if (error && action.resultStillCurrent()) {
     actionError.value = error
-    failedAction.value = kind ? { leaseId, kind } : null
+    failedAction.value = report ? { leaseId, report } : null
   }
   setWorking(leaseId, false)
   polling.reschedule()
@@ -477,6 +482,7 @@ async function enter(lease: WorkspaceLease) {
   const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
+  let report: WorkspaceSupportReport | undefined
   try {
     await enterWorkspace(
       props.api,
@@ -485,9 +491,10 @@ async function enter(lease: WorkspaceLease) {
     )
     if (action.viewStillCurrent()) syncHandoffLeaseIds()
   } catch (error) {
+    report = createWorkspaceSupportReport(workspaceEntryAction(lease.status), error, lease.id)
     operationError = workspaceErrorMessage(error)
   } finally {
-    await finishLeaseAction(action, lease.id, operationError, 'enter')
+    await finishLeaseAction(action, lease.id, operationError, report)
   }
 }
 
@@ -606,6 +613,7 @@ async function confirmRelease(): Promise<void> {
   const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
+  let report: WorkspaceSupportReport | undefined
   try {
     const updated = await props.api.releaseLease(lease.id)
     clearRememberedLease(lease.id)
@@ -619,9 +627,10 @@ async function confirmRelease(): Promise<void> {
     rememberedLeaseId.value = getRememberedLeaseId()
     if (action.resultStillCurrent()) actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
+    report = createWorkspaceSupportReport('release', error, lease.id)
     operationError = workspaceErrorMessage(error)
   } finally {
-    await finishLeaseAction(action, lease.id, operationError, 'release')
+    await finishLeaseAction(action, lease.id, operationError, report)
   }
 }
 
@@ -637,6 +646,7 @@ async function confirmDisconnect(): Promise<void> {
   const action = beginLeaseAction(lease.id)
   actionNotice.value = ''
   let operationError = ''
+  let report: WorkspaceSupportReport | undefined
   try {
     if (!props.api.disconnectLease) {
       throw new Error('disconnect endpoint unavailable')
@@ -658,9 +668,10 @@ async function confirmDisconnect(): Promise<void> {
           : '已请求断开远程桌面，正在等待服务端确认。'
     }
   } catch (error) {
+    report = createWorkspaceSupportReport('disconnect', error, lease.id)
     operationError = workspaceErrorMessage(error)
   } finally {
-    await finishLeaseAction(action, lease.id, operationError, 'disconnect')
+    await finishLeaseAction(action, lease.id, operationError, report)
   }
 }
 
@@ -782,8 +793,7 @@ onBeforeUnmount(() => {
       <span>{{ actionError }}</span>
       <LeaseSupportReference
         v-if="user.role === 'OPERATOR' && failedAction"
-        :key="failedAction.leaseId"
-        :lease-id="failedAction.leaseId"
+        :report="failedAction.report"
         class="action-failure-reference"
       />
       <button

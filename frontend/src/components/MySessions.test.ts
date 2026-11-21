@@ -1,10 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  PlatformApi,
-  WorkspaceLease,
-  WorkspaceLeasePage,
+import {
+  ApiError,
+  type PlatformApi,
+  type WorkspaceLease,
+  type WorkspaceLeasePage,
 } from '@/api/platform'
 
 import MySessions from './MySessions.vue'
@@ -97,18 +98,30 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
-  it.each(['enter', 'disconnect', 'release'] as const)(
+  it.each([
+    ['connect', 'LEASED', '进入工作空间', '进入远程桌面', 'launchLease'],
+    ['reconnect', 'DISCONNECTED', '重连', '重连远程桌面', 'launchLease'],
+    ['disconnect', 'IN_USE', '断开连接', '断开远程桌面', 'disconnectLease'],
+    ['release', 'DISCONNECTED', '释放', '释放工作空间', 'releaseLease'],
+  ] as const)(
     'binds a %s failure and clipboard payload to the exact clicked owned lease',
-    async (action) => {
+    async (action, status, buttonName, reportAction, endpoint) => {
       const first = { ...activeLease, id: '1045cdaf-adc2-4b16-8943-de75330e08a1' }
       const target = {
         ...activeLease,
         id: '652f2767-392b-4b24-8458-9454bc3f1d2d',
-        status: action === 'disconnect' ? ('IN_USE' as const) : activeLease.status,
+        status,
       }
       const writeText = vi.fn().mockResolvedValue(undefined)
       vi.stubGlobal('navigator', { clipboard: { writeText } })
-      const deny = vi.fn().mockRejectedValue(new Error('untrusted detail'))
+      const knownRejection = action !== 'release'
+      const failure = new ApiError(
+        knownRejection ? 403 : 503,
+        knownRejection ? 'LEASE_FORBIDDEN' : 'UNRECOGNIZED_RAW_VALUE',
+        'untrusted detail',
+        { token: 'fake-token' },
+      )
+      const deny = vi.fn().mockRejectedValue(failure)
       const api = apiWith({
         listMyLeases: vi.fn().mockResolvedValue({
           items: [first, target],
@@ -116,19 +129,17 @@ describe('MySessions', () => {
           limit: 20,
           total: 2,
         }),
-        ...(action === 'enter'
-          ? { launchLease: deny }
-          : action === 'disconnect'
-            ? { disconnectLease: deny }
-            : { releaseLease: deny }),
+        [endpoint]: deny,
       })
       const wrapper = mount(MySessions, { props: { api, user: operator } })
       await flushPromises()
 
       const card = wrapper.get(`[data-lease-id="${target.id}"]`)
-      const name = action === 'enter' ? '重连' : action === 'disconnect' ? '断开连接' : '释放'
-      await card.findAll('button').find((button) => button.text() === name)!.trigger('click')
-      if (action !== 'enter') {
+      await card
+        .findAll('button')
+        .find((button) => button.text() === buttonName)!
+        .trigger('click')
+      if (action === 'disconnect' || action === 'release') {
         await wrapper.get(`[data-testid="${action}-dialog"] .danger-button`).trigger('click')
       }
       await flushPromises()
@@ -142,8 +153,24 @@ describe('MySessions', () => {
       await reference.get('button').trigger('click')
       expect(writeText.mock.calls).toEqual([[target.id]])
 
+      const callsBeforeCopy = vi.mocked(api.listMyLeases).mock.calls.length
+      await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+      expect(deny).toHaveBeenCalledOnce()
+      expect(api.listMyLeases).toHaveBeenCalledTimes(callsBeforeCopy)
+      const report = writeText.mock.calls[1]?.[0] as string
+      expect(report.split('\n')).toEqual([
+        `操作阶段：${reportAction}`,
+        expect.stringMatching(
+          /^时间（UTC）：\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+        ),
+        `处理状态：${knownRejection ? '请求已拒绝' : '操作结果待确认'}`,
+        ...(knownRejection ? ['错误码：LEASE_FORBIDDEN'] : []),
+        `租约编号：${target.id}`,
+      ])
+
       await wrapper.findAll('[role="alert"] button').find((button) => button.text() === '关闭')!.trigger('click')
       expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="copy-workspace-report"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )
@@ -199,6 +226,7 @@ describe('MySessions', () => {
       await flushPromises()
 
       expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="copy-workspace-report"]').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('远程工作空间操作失败')
       wrapper.unmount()
     },
@@ -485,6 +513,8 @@ describe('MySessions', () => {
       id: '1045cdaf-adc2-4b16-8943-de75330e08a1',
       status: 'IN_USE' as const,
     }
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     const reconnectBrowserSession = vi
       .fn()
       .mockRejectedValueOnce(new Error('transient network detail'))
@@ -508,6 +538,12 @@ describe('MySessions', () => {
     expect(
       wrapper.get('[data-testid="lease-support-reference"] input').element,
     ).toHaveProperty('value', inUseLease.id)
+    await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
+    const [report] = writeText.mock.calls[0] as [string]
+    expect(report).toContain('操作阶段：重连远程桌面')
+    expect(report).toContain(`租约编号：${inUseLease.id}`)
+    expect(report).not.toContain(reconnectBrowserSession.mock.calls[0][0])
+    expect(reconnectBrowserSession).toHaveBeenCalledOnce()
     await enterButton.trigger('click')
     await flushPromises()
 
@@ -516,6 +552,7 @@ describe('MySessions', () => {
       reconnectBrowserSession.mock.calls[1]?.[0],
     )
     expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="copy-workspace-report"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('transient network detail')
   })
 
