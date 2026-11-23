@@ -249,7 +249,7 @@ def _counts(session: Session, lease_id: UUID) -> tuple[int, int, int]:
     )
 
 
-def test_joined_transfer_audits_guest_and_settles_after_release(
+def test_shared_collaboration_files_are_owner_only_and_preserve_historical_audit(
     session: Session,
     tracked_transfer_fixture: TransferFixture,
     tmp_path: Path,
@@ -286,7 +286,7 @@ def test_joined_transfer_audits_guest_and_settles_after_release(
         guest_auth_session_id=guest_auth.id,
         invitation_expires_at=now + timedelta(minutes=3),
         state="active",
-        # The application has yet to observe Gateway's new writer and epoch.
+        # The app's snapshot can lag the Gateway's transport epoch.
         epoch=1,
     )
     session.add(collaboration)
@@ -295,10 +295,45 @@ def test_joined_transfer_audits_guest_and_settles_after_release(
         id=collaboration.id, actor="guest", epoch=2, transport_id=uuid4()
     )
     payload = _payload(fixture).model_copy(update={"collaboration": context})
-    started = _receive(session, payload, monkeypatch, service)
-    assert started.operator_id == guest.id
-    assert started.status == TransferStatus.STARTED
-    assert _receive(session, payload, monkeypatch, service).id == started.id
+    for direction in (TransferDirection.UPLOAD, TransferDirection.DOWNLOAD):
+        with pytest.raises(AppError) as refused:
+            _receive(
+                session, payload.model_copy(update={"direction": direction}), monkeypatch, service
+            )
+        assert refused.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    assert _counts(session, fixture.lease.id) == (0, 0, 0)
+
+    owner_payload = payload.model_copy(
+        update={
+            "collaboration": context.model_copy(update={"actor": "owner", "transport_id": uuid4()}),
+            "transfer_id": "shared-owner-transfer",
+        }
+    )
+    owned = _receive(session, owner_payload, monkeypatch, service)
+    assert owned.operator_id == fixture.user.id and owned.status == TransferStatus.STARTED
+    assert _receive(session, owner_payload, monkeypatch, service).id == owned.id
+    _receive(
+        session,
+        owner_payload.model_copy(
+            update={
+                "status": "COMPLETED",
+                "reason_code": "TRANSFER_COMPLETED",
+            }
+        ),
+        monkeypatch,
+        service,
+    )
+
+    # Represent a transfer already admitted under the previous exclusive mode.
+    historical = service.start(
+        lease=fixture.lease,
+        operator_id=guest.id,
+        transfer_id=payload.transfer_id,
+        direction=payload.direction,
+        extension=payload.extension,
+        file_name_digest=payload.file_name_digest,
+    )
+    session.commit()
 
     terminal = payload.model_copy(
         update={
@@ -315,7 +350,7 @@ def test_joined_transfer_audits_guest_and_settles_after_release(
         with pytest.raises(AppError, match="does not match") as error:
             _receive(session, terminal.model_copy(update=tampering), monkeypatch, service)
         assert error.value.code == "TRANSFER_EVENT_MISMATCH"
-    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+    assert _counts(session, fixture.lease.id) == (2, 3, 3)
 
     guest_auth.revoked_at = now
     session.commit()
@@ -354,12 +389,12 @@ def test_joined_transfer_audits_guest_and_settles_after_release(
             service,
         )
     assert wrong_actor.value.code == "REMOTE_EVENT_UNAUTHORIZED"
-    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+    assert _counts(session, fixture.lease.id) == (2, 3, 3)
     settled = _receive(session, terminal, monkeypatch, service)
-    assert settled.operator_id == guest.id
+    assert settled.id == historical.id and settled.operator_id == guest.id
     assert settled.status == TransferStatus.CANCELLED
     assert _receive(session, terminal, monkeypatch, service).id == settled.id
-    assert _counts(session, fixture.lease.id) == (1, 2, 2)
+    assert _counts(session, fixture.lease.id) == (2, 4, 4)
     assert session.scalars(
         select(AuditLog.actor_user_id).where(AuditLog.object_id == settled.id)
     ).all() == [guest.id, guest.id]

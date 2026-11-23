@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from datetime import datetime, timedelta
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select
+from sqlalchemy import and_, case, false, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.errors import AppError
 from app.collaboration.gateway import CollaborationGateway, Command, CommandKind, Member, Snapshot
@@ -26,6 +28,7 @@ from app.db.models import (
     GuacamoleRevokeOutbox,
     Hospital,
     LdapIdentityState,
+    LocalCredential,
     RemoteEnvironment,
     RemoteSession,
     User,
@@ -45,6 +48,7 @@ from app.workspaces.reuse import LeaseDirectoryCleaner
 PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 PAIRING_LIFETIME = timedelta(minutes=2)
 INVITATION_LIFETIME = timedelta(minutes=3)
+RECIPIENT_SEARCH_LIMIT = 10
 
 
 def enabled() -> bool:
@@ -144,16 +148,8 @@ def _environment_visible(session: Session, lease: WorkspaceLease) -> bool:
     )
 
 
-def launch_tracking_allowed(
-    session: Session,
-    lease: WorkspaceLease,
-    instance: WorkspaceInstance,
-) -> bool:
-    if (
-        not enabled()
-        or not instance.collaboration_enabled
-        or not _file_policy_supported(lease)
-    ):
+def launch_tracking_allowed(session: Session, lease: WorkspaceLease) -> bool:
+    if not enabled() or not _file_policy_supported(lease):
         return False
     owner = session.get(User, lease.user_id)
     return (
@@ -185,11 +181,7 @@ def _eligible_instance(
     if lock:
         query = query.with_for_update().execution_options(populate_existing=True)
     instance = session.scalar(query)
-    if (
-        instance is None
-        or not instance.collaboration_enabled
-        or not _environment_visible(session, lease)
-    ):
+    if instance is None or not _environment_visible(session, lease):
         return None
     return instance
 
@@ -302,6 +294,71 @@ def _owner_lease(session: Session, lease_id: UUID, user_id: UUID) -> WorkspaceLe
     if lease.user_id != user_id:
         raise reject("NOT_FOUND", "Collaboration is not available", 404)
     return lease
+
+
+def _recipient_eligibility(owner_id: UUID) -> tuple[ColumnElement[bool], ...]:
+    return (
+        User.id != owner_id,
+        User.role == UserRole.OPERATOR,
+        User.status == UserStatus.ACTIVE,
+        ~User.local_credentials.has(LocalCredential.password_must_change.is_(True)),
+    )
+
+
+def search_recipients(
+    session: Session, lease_id: UUID, owner_id: UUID, query: str
+) -> list[dict[str, str]]:
+    require_enabled()
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None or lease.user_id != owner_id:
+        raise reject("NOT_FOUND", "Collaboration is not available", 404)
+    if not collaboration_available(session, lease):
+        raise reject("PARENT_UNAVAILABLE", "An eligible active remote desktop is required")
+    prefix = query.strip()
+    if not 2 <= len(prefix) <= 80 or not prefix.isprintable():
+        raise reject("SEARCH_INVALID", "Enter a name or platform login prefix", 422)
+    pattern = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+    settings = get_settings()
+    directory = (
+        LdapIdentityState.directory_id == settings.ldap_directory_id
+        if settings.ldap_enabled
+        else false()
+    )
+    rows = session.execute(
+        select(User.id, User.name, LocalCredential.username, LdapIdentityState.login_name)
+        .outerjoin(LocalCredential, LocalCredential.user_id == User.id)
+        .outerjoin(LdapIdentityState, and_(LdapIdentityState.user_id == User.id, directory))
+        .where(
+            *_recipient_eligibility(owner_id),
+            or_(
+                User.name.ilike(pattern, escape="!"),
+                LocalCredential.username.ilike(pattern, escape="!"),
+                LdapIdentityState.login_name.ilike(pattern, escape="!"),
+            ),
+        )
+        .order_by(User.name, User.id)
+        .limit(RECIPIENT_SEARCH_LIMIT)
+    )
+    recipients = []
+    for user_id, name, username, directory_login in rows:
+        if username:
+            account_hint = f"本地账号 · {username}"
+        elif directory_login:
+            account_hint = f"域账号 · {directory_login.partition('@')[0]}"
+        else:
+            account_hint = f"平台账号 · {user_id}"
+        recipients.append(
+            {
+                "user_id": str(user_id),
+                "display_name": name,
+                "account_hint": account_hint,
+            }
+        )
+    descriptions = Counter((item["display_name"], item["account_hint"]) for item in recipients)
+    for item in recipients:
+        if descriptions[item["display_name"], item["account_hint"]] > 1:
+            item["account_hint"] += f" · {item['user_id']}"
+    return recipients
 
 
 def lock_for_member(
@@ -467,13 +524,20 @@ def invite(
     token: AuthSession,
     user_id: UUID,
     key: str,
-    confirmation_id: UUID,
+    confirmation_id: UUID | None = None,
+    *,
+    recipient_user_id: UUID | None = None,
 ) -> tuple[WorkspaceCollaboration, CollaborationOperation]:
     require_enabled()
+    if (confirmation_id is None) == (recipient_user_id is None):
+        raise reject("RECIPIENT_INVALID", "Select exactly one recipient", 422)
     lease = _owner_lease(session, lease_id, user_id)
-    digest, fingerprint = _key_values(
-        key, lease_id, "invite", {"confirmation": str(confirmation_id)}
+    selection = (
+        {"recipient_user_id": str(recipient_user_id)}
+        if recipient_user_id is not None
+        else {"confirmation": str(confirmation_id)}
     )
+    digest, fingerprint = _key_values(key, lease_id, "invite", selection)
     existing = _lookup_operation(session, token, digest, fingerprint)
     if existing is not None:
         row = session.get(WorkspaceCollaboration, existing.collaboration_id)
@@ -487,25 +551,36 @@ def invite(
             session.flush()
         else:
             raise reject("MEMBER_EXISTS", "This remote desktop already has a collaboration")
-    confirmation = session.get(CollaborationRecipientConfirmation, confirmation_id)
-    if (
-        confirmation is None
-        or confirmation.lease_id != lease_id
-        or confirmation.owner_auth_session_id != token.id
-        or confirmation.remote_session_id != parent.id
-        or confirmation.expires_at <= utcnow()
-    ):
-        raise reject("RECIPIENT_INVALID", "Recipient confirmation is invalid or expired")
-    pair = session.scalar(
-        select(CollaborationPairingCode)
-        .where(CollaborationPairingCode.id == confirmation.pairing_code_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    guest = _check_recipient(session, pair, user_id)
-    assert pair is not None and parent.launch_reference is not None
+    if recipient_user_id is not None:
+        guest = session.scalar(
+            select(User)
+            .where(User.id == recipient_user_id, *_recipient_eligibility(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if guest is None:
+            raise reject("RECIPIENT_INVALID", "The selected recipient is no longer eligible")
+    else:
+        confirmation = session.get(CollaborationRecipientConfirmation, confirmation_id)
+        if (
+            confirmation is None
+            or confirmation.lease_id != lease_id
+            or confirmation.owner_auth_session_id != token.id
+            or confirmation.remote_session_id != parent.id
+            or confirmation.expires_at <= utcnow()
+        ):
+            raise reject("RECIPIENT_INVALID", "Recipient confirmation is invalid or expired")
+        pair = session.scalar(
+            select(CollaborationPairingCode)
+            .where(CollaborationPairingCode.id == confirmation.pairing_code_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        guest = _check_recipient(session, pair, user_id)
+        assert pair is not None
+        pair.consumed_at = utcnow()
+    assert parent.launch_reference is not None
     now = utcnow()
-    pair.consumed_at = now
     row = WorkspaceCollaboration(
         id=uuid4(),
         lease_id=lease.id,
@@ -590,12 +665,12 @@ def prepare_action(
     expected_epoch: int | None = None,
     release: bool = False,
 ) -> tuple[WorkspaceCollaboration, CollaborationOperation, Command | None]:
-    if kind in {"accept", "grant", "control"}:
+    if kind in {"accept", "grant"}:
         require_enabled()
     required: Member | None = None
     if kind in {"accept", "leave"}:
         required = "guest"
-    if kind in {"control", "end"}:
+    if kind == "end":
         required = "owner"
     lease, row, member = lock_for_member(
         session,
@@ -605,6 +680,8 @@ def prepare_action(
         required=required,
         accepting=kind == "accept",
     )
+    if kind == "control":
+        raise reject("SHARED_INPUT", "This collaboration uses shared desktop input")
     digest, fingerprint = _key_values(
         key,
         collaboration_id,
@@ -624,21 +701,15 @@ def prepare_action(
             raise reject("INVITATION_EXPIRED", "Invitation cannot be accepted")
         if not _auth_remaining_ms(session, row.owner_user_id, row.owner_auth_session_id):
             raise reject("INVITATION_EXPIRED", "Invitation owner is no longer available")
-    elif kind in {"grant", "control"}:
+    elif kind == "grant":
         _check_parent(session, lease, row)
         owner_ms, guest_ms = authorization(session, row, lease)
-        if not owner_ms or ((member == "guest" or target == "guest") and not guest_ms):
+        if not owner_ms or (member == "guest" and not guest_ms):
             raise reject("MEMBER_UNAVAILABLE", "Collaboration member is no longer available")
         if row.state not in {"active", "switching"}:
             raise reject("NOT_ACTIVE", "Collaboration is not active")
-        if kind == "grant" and row.epoch != expected_epoch:
-            raise reject("CONTROL_CONFLICT", "Control has changed. Refresh and try again.")
-        if kind == "control" and (
-            row.epoch != expected_epoch
-            or row.writer == target
-            or (row.state == "switching" and target != "owner")
-        ):
-            raise reject("CONTROL_CONFLICT", "Control has changed. Refresh and try again.")
+        if row.epoch != expected_epoch:
+            raise reject("CONTROL_CONFLICT", "The session has changed. Refresh and try again.")
     elif kind == "leave":
         if row.guest_left_at is not None or row.state not in {
             "preparing",
@@ -684,10 +755,7 @@ def prepare_action(
         command_kind = "prepare"
     else:
         command_kind = cast(CommandKind, kind)
-        if kind == "control":
-            row.state, row.writer = "switching", None
-            row.last_operation_id = operation.id
-        elif kind == "leave":
+        if kind == "leave":
             row.guest_left_at = utcnow()
             row.last_operation_id = operation.id
             if row.writer == "guest":
@@ -977,7 +1045,6 @@ def view(
     state = row.state
     if not confirmed and state not in {"invited", "stopping", "closed"}:
         state = "unknown"
-    writer = row.writer if state == "active" else None
     running = state in {"active", "switching"}
     guest_active = (
         row.guest_left_at is None
@@ -989,16 +1056,20 @@ def view(
         "role": member,
         "state": state,
         "epoch": row.epoch,
-        "writer": writer,
+        "input_mode": "shared",
+        # Retained for existing clients. Neither participant owns desktop input.
+        "writer": None,
+        "invitation_expires_at": (
+            row.invitation_expires_at.replace(tzinfo=timezone.utc)
+            if member == "owner" and state == "invited"
+            else None
+        ),
         "owner_display_name": owner.name if owner else "",
         "guest_display_name": guest.name if guest else "",
         "capabilities": {
             "connect": running and (member == "owner" or guest_active),
-            "transfer": member == "owner"
-            and state == "active"
-            and writer == "owner"
-            and guest_active,
-            "reclaim": member == "owner" and running and writer != "owner",
+            "transfer": False,
+            "reclaim": False,
             "leave": member == "guest"
             and guest_active
             and state in {"preparing", "active", "switching", "unknown"},

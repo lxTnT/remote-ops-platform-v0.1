@@ -389,6 +389,28 @@ class _StopEventRecorder:
         self.stream.close()
 
 
+def guacd_retag_labels(provenance, image_id):
+    from .material import GUACD_UPSTREAM
+
+    if (
+        not isinstance(provenance, dict)
+        or set(provenance) != {
+            "baseline_reference", "baseline_image_id", "baseline_original_revision", "patch_sha256",
+        }
+        or provenance["baseline_reference"] != STOCK_GUACD_IMAGE
+        or provenance["baseline_original_revision"] != GUACD_UPSTREAM
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(provenance["baseline_image_id"]))
+        or provenance["baseline_image_id"] == image_id
+        or not re.fullmatch(r"[0-9a-f]{64}", str(provenance["patch_sha256"]))
+    ):
+        fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    return {
+        "org.opencontainers.image.revision": provenance["baseline_original_revision"],
+        "org.remoteops.guacd.base-image-id": provenance["baseline_image_id"],
+        "org.remoteops.guacd.shared-drive.patch-sha256": provenance["patch_sha256"],
+    }
+
+
 class NativeSchemaTransition:
     database_role = "app-mysql"
     database_name_key = "APP_MYSQL_DATABASE"
@@ -1847,13 +1869,24 @@ class NativeSchemaTransition:
         lifetime = baseline["data_lifetimes"]["guacd"]
         source, target = replacement["source"], replacement["target"]
         volume = replacement["transfer_volume"]
+        tags = {source["tag"], target["tag"]}
+        same_image = source["image_id"] == target["image_id"]
+        retag = replacement.get("retag_provenance")
         if (
             source["object"] != old or source["image_id"] != old["image_id"]
             or replacement["guac_db"] != baseline["data_objects"]["guac-db"]
-            or source["tag"] == target["tag"] or source["image_id"] == target["image_id"]
-            or STOCK_GUACD_IMAGE not in {source["tag"], target["tag"]}
+            or len(tags) != 2
+            or (retag is None and (same_image or STOCK_GUACD_IMAGE not in tags))
+            or (retag is not None and (
+                not same_image or any(not tag.startswith("remote-ops/guacd:") for tag in tags)
+            ))
         ):
             fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
+        if retag is not None:
+            labels = row["Config"].get("Labels") or {}
+            expected = guacd_retag_labels(retag, source["image_id"])
+            if any(labels.get(key) != value for key, value in expected.items()):
+                fail("SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED")
         actual = self.identity(row)
         state = row["State"]
         tag = row["Config"].get("Image")

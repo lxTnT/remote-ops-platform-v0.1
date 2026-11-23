@@ -309,6 +309,9 @@ services:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_COLLABORATION_ENABLED: ${REMOTE_OPS_COLLABORATION_ENABLED:-false}
       APP_COLLABORATION_FILE_TRANSFER_ENABLED: ${REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED:-false}
+      APP_LDAP_ENABLED: ${APP_LDAP_ENABLED:-false}
+      APP_LDAP_DIRECTORY_ID: ${APP_LDAP_DIRECTORY_ID:-}
+      APP_LDAP_RECHECK_SECONDS: ${APP_LDAP_RECHECK_SECONDS:-300}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
@@ -559,6 +562,9 @@ services:
   guacd:
     image: ${REMOTE_OPS_GUACD_IMAGE:-guacamole/guacd:1.6.0}
     restart: unless-stopped
+    healthcheck:
+      start_period: 20s
+      start_interval: 2s
     user: "1000:1000"
     environment: {LOG_LEVEL: info}
     networks: [guac-backend, rdp-egress]

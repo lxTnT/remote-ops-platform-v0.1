@@ -215,6 +215,13 @@ LDAP_DEFAULTS = {
     'APP_LDAP_LOGIN_MAX_ATTEMPTS': '5', 'APP_LDAP_LOGIN_LOCK_SECONDS': '900',
     'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256': '', 'APP_LDAP_CA_SOURCE_SHA256': '',
 }
+LDAP_REVOKE_POLICY_FIELD = "APP_LDAP_RECHECK_SECONDS"
+LDAP_REVOKE_COMPAT_SOURCE = "fa9799421524673b67e7417d0a8308d00725ec64"
+LDAP_REVOKE_COMPAT_VERSION = "v0.18.1-rc.1"
+_LDAP_REVOKE_COMPAT_TEMPLATE = "e78cb6da4217de14610a96ac8fa09e4f0b9dcb7d28c5adb0cd21377db7af0fe3"
+LDAP_WORKER_POLICY_KEYS = frozenset({
+    "APP_LDAP_ENABLED", "APP_LDAP_DIRECTORY_ID", "APP_LDAP_RECHECK_SECONDS",
+})
 LDAP_SECRET_TARGETS = {'ldap_query_password': ('APP_LDAP_QUERY_PASSWORD_FILE', '/run/secrets/ldap_query_password'),
                        'ldap_ca': ('APP_LDAP_CA_FILE', '/run/secrets/ldap_ca')}
 LDAP_SOURCE_HASHES = {'ldap_query_password':'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256', 'ldap_ca':'APP_LDAP_CA_SOURCE_SHA256'}
@@ -889,6 +896,7 @@ SERVICE_PREFLIGHT_ROLES = frozenset(
     {'api', 'gateway', 'gateway-worker', 'proxmox-refresh-worker', 'revoke-worker', 'sync-worker'}
 )
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | (frozenset(LDAP_DEFAULTS)-set(LDAP_SOURCE_HASHES.values()))
+ROLE_ENVIRONMENT_KEYS['revoke-worker'] |= LDAP_WORKER_POLICY_KEYS
 for _service_role in SERVICE_PREFLIGHT_ROLES:
     ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION_SOURCE_JSON', 'APP_REGISTRATION_ENABLED'}
@@ -1602,6 +1610,11 @@ def synthetic_role_snapshots_from_compose(
             }
         else:
             raise _error("ROLE_SNAPSHOT_INVALID")
+        if role == "revoke-worker":
+            ldap_policy = {key: value for key, value in environment.items()
+                           if key.startswith("APP_LDAP_")}
+            if ldap_policy and ldap_policy != _ldap_worker_environment(values):
+                raise _error("CONFIG_LDAP_INVALID")
         secret_refs = tuple(
             SecretReference.from_value(role, item)
             for item in _iter_secret_names_with_specs(service.get("secrets", []))
@@ -2110,6 +2123,66 @@ def browser_mode_template_transition(
     return _BROWSER_TEMPLATES[new_mode]
 
 
+def _ldap_revoke_compat_source(source):
+    return source is not None and source.source_commit == LDAP_REVOKE_COMPAT_SOURCE
+
+
+def _verify_ldap_revoke_compat_material(source, template=None):
+    """Require the exact sealed pre-fix material before adding one worker projection."""
+    root = Path(source.version_root)
+    try:
+        if (
+            not root.is_absolute()
+            or root.name != LDAP_REVOKE_COMPAT_VERSION
+            or root.resolve(strict=True) != root
+            or not source.material_digest
+        ):
+            raise ValueError()
+        for directory in (root, root / "templates"):
+            if (not directory.is_dir() or directory.resolve(strict=True) != directory
+                    or os.name == "posix"
+                    and (directory.stat().st_uid != 0 or directory.stat().st_mode & 0o022)):
+                raise ValueError()
+        static = {name: read_ordinary(root / name) for name in (
+            "VERSION.json", "SOURCE-COMMIT.txt", "templates/docker-compose.yml",
+        )}
+        version = json.loads(static["VERSION.json"])
+        if (
+            version["product_version"] != LDAP_REVOKE_COMPAT_VERSION
+            or version["layout"] != "flat-v2"
+            or version["schema_version"] != 2
+            or version["source_commit"] != source.source_commit
+            or static["SOURCE-COMMIT.txt"].decode("ascii").strip() != source.source_commit
+            or sha256(canonical_bytes(version)) != source.material_digest
+            or sha256(static["templates/docker-compose.yml"]) != _LDAP_REVOKE_COMPAT_TEMPLATE
+            or (template is not None and template.encode("utf-8") != static["templates/docker-compose.yml"])
+        ):
+            raise ValueError()
+        manifest = read_ordinary(root / "MANIFEST-SHA256.txt").decode("ascii").splitlines()
+        for name, content in static.items():
+            entries = [line for line in manifest if line.endswith("  " + name)]
+            if entries != [sha256(content) + "  " + name]:
+                raise ValueError()
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, ReleaseError):
+        raise _error("CONFIG_LDAP_REVOKE_COMPAT_MATERIAL_INVALID") from None
+
+
+def ldap_revoke_policy_transition(base, target, *, source, approved_fields):
+    """Only materialize or omit the existing API default in a worker-only plan."""
+    field = LDAP_REVOKE_POLICY_FIELD
+    if not _ldap_revoke_compat_source(source) or base.get(field) == target.get(field):
+        return False
+    if (
+        set(approved_fields) != {field}
+        or {k: v for k, v in base.items() if k != field}
+        != {k: v for k, v in target.items() if k != field}
+        or {base.get(field), target.get(field)} != {None, LDAP_DEFAULTS[field]}
+    ):
+        raise _error("CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID")
+    _verify_ldap_revoke_compat_material(source)
+    return True
+
+
 def render_role_expectations(
     actual_roles: Mapping[str, RoleSnapshot],
     *,
@@ -2129,6 +2202,9 @@ def render_role_expectations(
         for key in set(base) | set(target)
         if str(base.get(key)) != str(target.get(key))
     }
+    ldap_revoke_policy_transition(
+        base, target, source=source, approved_fields=approved_fields
+    )
     browser_template = browser_mode_template_transition(
         base, target, source=source, approved_fields=approved_fields)
     if browser_template is not None:
@@ -3164,6 +3240,9 @@ def create_plan(
         if str(left.get(key)) != str(right.get(key))
     }
     validate_ldap_configuration(target.values)
+    if ldap_revoke_policy_transition(base.values, target.values, source=base.source,
+                                     approved_fields=fields) and observed.values != base.values:
+        raise _error("CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID")
     browser_template = browser_mode_template_transition(
         base.values, target.values, source=base.source, approved_fields=fields)
     if browser_template is not None:
@@ -3759,14 +3838,68 @@ def bind_ldap_source_fingerprints(values):
     return result
 
 
-def _ldap_roles(roles, values):
+def _ldap_worker_environment(values):
+    # The copied directory identity and interval remain dormant when LDAP is off.
+    policy = {}
+    for key in sorted(LDAP_WORKER_POLICY_KEYS):
+        value = values.get(key)
+        policy[key] = LDAP_DEFAULTS[key] if value is None or value == "" else str(value)
+    policy["APP_LDAP_ENABLED"] = policy["APP_LDAP_ENABLED"].lower()
+    return policy
+
+
+def _ldap_worker_policy_expression(key):
+    return "${" + key + ":-" + LDAP_DEFAULTS[key] + "}"
+
+
+def _inject_historical_ldap_worker_projection(text):
+    role_start = "  revoke-worker:\n"
+    before, marker, worker = text.partition(role_start)
+    environment = "    environment:\n"
+    body, env, rest = worker.partition(environment)
+    if not marker or not env or re.search(r"(?m)^  [a-z0-9-]+:", body):
+        raise _error("CONFIG_LDAP_REVOKE_COMPAT_MATERIAL_INVALID")
+    policy = "".join(
+        "      " + key + ": " + _ldap_worker_policy_expression(key) + "\n"
+        for key in sorted(LDAP_WORKER_POLICY_KEYS)
+    )
+    return before + marker + body + env + policy + rest
+
+
+def _ldap_worker_template_policy(text):
+    """Historical templates may omit the full worker-only admission policy."""
+    role = re.search(r"(?ms)^  revoke-worker:[ \t]*\n(.*?)(?=^\S|^  [a-z0-9-]+:|\Z)", text)
+    if role is None:
+        return False
+    declarations = re.findall(r"(?m)^      (APP_LDAP_[A-Z0-9_]+):[^\S\n]*(.*)$", role.group(1))
+    if not declarations:
+        return False
+    expected = {key: _ldap_worker_policy_expression(key) for key in LDAP_WORKER_POLICY_KEYS}
+    if len(declarations) != len(expected) or dict(declarations) != expected:
+        raise _error("CONFIG_LDAP_INVALID")
+    return True
+
+
+def _ldap_roles(roles, values, *, worker_policy=None):
     result = dict(roles)
     required_secrets = _active_ldap_secrets(values)
     for role, snapshot in roles.items():
         if role != "api":
-            if any(k.startswith("APP_LDAP_") for k in snapshot.environment) or any(
-                r.compose_name in LDAP_SECRET_TARGETS for r in snapshot.secret_refs
+            ldap_keys = {key for key in snapshot.environment if key.startswith("APP_LDAP_")}
+            if set(snapshot.allowed_secrets) & set(LDAP_SECRET_TARGETS) or any(
+                ref.compose_name in LDAP_SECRET_TARGETS for ref in snapshot.secret_refs
             ):
+                raise _error("SECRET_ROLE_VIOLATION")
+            if role == "revoke-worker":
+                if ldap_keys and ldap_keys != LDAP_WORKER_POLICY_KEYS:
+                    raise _error("SECRET_ROLE_VIOLATION")
+                enabled = bool(ldap_keys) if worker_policy is None else worker_policy
+                environment = {key: value for key, value in snapshot.environment.items()
+                               if key not in LDAP_WORKER_POLICY_KEYS}
+                if enabled:
+                    environment.update(_ldap_worker_environment(values))
+                result[role] = replace(snapshot, environment=environment)
+            elif ldap_keys:
                 raise _error("SECRET_ROLE_VIOLATION")
             continue
         environment = {
@@ -3787,7 +3920,9 @@ def _ldap_roles(roles, values):
     return result
 
 
-def _ldap_compose(text, values):
+def _ldap_compose(text, values, *, worker_policy=None):
+    if worker_policy is None:
+        worker_policy = _ldap_worker_template_policy(text)
     required_secrets = _active_ldap_secrets(values)
     result = []
     in_services = False
@@ -3802,6 +3937,9 @@ def _ldap_compose(text, values):
             role = match[1]
         ldap_env = re.match(r"      (APP_LDAP_[A-Z0-9_]+):", line)
         if ldap_env:
+            if role == "revoke-worker" and worker_policy and ldap_env[1] in LDAP_WORKER_POLICY_KEYS:
+                result.append(line)
+                continue
             if role != "api" or ldap_env[1] not in LDAP_DEFAULTS:
                 raise _error("CONFIG_LDAP_INVALID")
             continue
@@ -3839,12 +3977,15 @@ def _ldap_compose(text, values):
     return "".join(result)
 
 
-def _validate_ldap_render(rendered, values):
+def _validate_ldap_render(rendered, values, *, worker_policy=False):
     required_secrets = _active_ldap_secrets(values)
+    services = rendered.get("services", {})
+    if worker_policy and "revoke-worker" not in services:
+        raise _error("CONFIG_LDAP_INVALID")
     definitions = rendered.get("secrets", {})
     if set(definitions) & set(LDAP_SECRET_TARGETS) != set(required_secrets):
         raise _error("CONFIG_LDAP_INVALID")
-    for role, service in rendered.get("services", {}).items():
+    for role, service in services.items():
         actual = {
             k: str(v)
             for k, v in service.get("environment", {}).items()
@@ -3856,8 +3997,13 @@ def _validate_ldap_render(rendered, values):
             if name in LDAP_SECRET_TARGETS
         }
         if role != "api":
-            if actual or refs:
+            expected = (
+                _ldap_worker_environment(values) if role == "revoke-worker" and worker_policy else {}
+            )
+            if refs or set(actual) - set(expected):
                 raise _error("SECRET_ROLE_VIOLATION")
+            if actual != expected:
+                raise _error("CONFIG_LDAP_INVALID")
             continue
         if actual != _ldap_environment(values) or set(refs) != set(required_secrets):
             raise _error("CONFIG_LDAP_INVALID")
@@ -3950,6 +4096,14 @@ def build_compose_render(
 ) -> RenderedConfiguration:
     mapping_values = values.values if isinstance(values,(ConfigRevision,ConfigDraft)) else values
     validate_ldap_configuration(mapping_values, check_files=True)
+    render_source = source
+    if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
+        render_source = values.source
+    if _ldap_revoke_compat_source(render_source) and LDAP_REVOKE_POLICY_FIELD in mapping_values:
+        if mapping_values[LDAP_REVOKE_POLICY_FIELD] != LDAP_DEFAULTS[LDAP_REVOKE_POLICY_FIELD]:
+            raise _error("CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID")
+        _verify_ldap_revoke_compat_material(render_source, compose_text)
+        compose_text = _inject_historical_ldap_worker_projection(compose_text)
     mapping = normalize_pve_host_mapping(getattr(values,"pve_host_mapping",None),mapping_values)
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
@@ -3961,14 +4115,12 @@ def build_compose_render(
     compose_text = project_compose(compose_text, mapping_values)
     compose_text = _onboarding_compose(compose_text, mapping_values)
     compose_text = _certificate_policy_compose(compose_text, mapping_values)
-    compose_text = _ldap_compose(compose_text, mapping_values)
+    ldap_worker_policy = _ldap_worker_template_policy(compose_text)
+    compose_text = _ldap_compose(compose_text, mapping_values, worker_policy=ldap_worker_policy)
     policy_rendered = _COMPANY_CERTIFICATE_POLICY_KEY in mapping_values and re.search(
         r"^  api:\s*$", compose_text, re.MULTILINE
     ) is not None
     compose_text = _service_preflight_compose(compose_text, render_role_values or {})
-    render_source = source
-    if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
-        render_source = values.source
     env_text = render_env(
         values,
         schema=schema,
@@ -3986,14 +4138,14 @@ def build_compose_render(
     validate_pve_host_projection(rendered,mapping)
     validate_render(rendered, mapping_values)
     _validate_onboarding_render(rendered, mapping_values)
-    _validate_ldap_render(rendered, mapping_values)
+    _validate_ldap_render(rendered, mapping_values, worker_policy=ldap_worker_policy)
     if policy_rendered:
         _validate_certificate_policy_render(rendered, mapping_values)
     render_role_values = {role: replace(snapshot,environment=role_environment(role,snapshot.environment,mapping_values))
                          for role,snapshot in (render_role_values or {}).items()}
     if policy_rendered:
         render_role_values = _certificate_policy_roles(render_role_values, mapping_values, force=True)
-    render_role_values = _ldap_roles(render_role_values, mapping_values)
+    render_role_values = _ldap_roles(render_role_values, mapping_values, worker_policy=ldap_worker_policy)
     env_values = parse_env(env_text, schema=schema)
     render_role_values = _collaboration_roles(render_role_values, rendered, compose_text, env_values)
     render_role_values = _collaboration_file_roles(

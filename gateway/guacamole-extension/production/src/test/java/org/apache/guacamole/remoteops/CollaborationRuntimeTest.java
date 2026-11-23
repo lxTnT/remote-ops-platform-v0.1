@@ -13,7 +13,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -421,6 +423,123 @@ public class CollaborationRuntimeTest {
     }
 
     @Test(timeout = 15000)
+    public void bothMembersSendInputToSameDesktopWithoutGivingGuestFileChannels()
+            throws Exception {
+        TestGateway gateway = new TestGateway();
+        CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
+        LeaseTransferProtocol.Recipe recipe = new LeaseTransferProtocol.Recipe(
+                new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        "/transfer/0123456789abcdefghijklmn", false),
+                gateway.lease, "synthetic-owner", 60000);
+        CookieClaims guestCookies = CookieClaims.fromCookies(
+                Arrays.asList(new Cookie("ticket", "guest-ticket"),
+                        new Cookie("session", "guest-session")), "ticket", "session");
+        CollaborationRuntime.Original original = runtime.reserveOriginal(
+                gateway.original, gateway, COOKIES, recipe);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            guacd.supportsSharedDrive = true;
+            ConfiguredGuacamoleSocket owner = original.open(
+                    guacd.configuration(), new GuacamoleClientInformation());
+            Connected ownerPeer = guacd.nextConnection();
+            assertEquals("rdp", ownerPeer.selected);
+            gateway.command = gateway.command("prepare", 0, null, Arrays.asList(), VALID);
+            original.connected();
+            Connected anchor = guacd.nextConnection();
+            assertEquals(EXISTING_DESKTOP, anchor.selected);
+            assertEquals(Arrays.asList("true", "true", "false", "true"), anchor.parameters);
+            gateway.witness("promoted", gateway.anchor, gateway.command.commandId);
+            gateway.command = gateway.command("none", 0, null, Arrays.asList(), VALID);
+
+            guacd.holdJoinedFrames = true;
+            CollaborationWire.Grant grant = gateway.grant(0, false, true);
+            CollaborationRuntime.ParticipantTunnel guest = runtime.openParticipant(
+                    grant, guestCookies, new GuacamoleClientInformation());
+            try {
+                Connected guestPeer = guacd.nextConnection();
+                assertEquals(EXISTING_DESKTOP, guestPeer.selected);
+                assertEquals(Arrays.asList("false", "true", "false", ""), guestPeer.parameters);
+                GuacamoleWriter guestWriter = guest.getSocket().getWriter();
+                guestWriter.writeInstruction(new GuacamoleInstruction("key", "66", "1"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("mouse", "40", "50", "1"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("sync", "100"));
+                assertEquals("sync", guestPeer.nextInput().getOpcode());
+                assertTrue(gateway.fileWriterOrder.isEmpty());
+
+                guestPeer.writer.writeInstruction(new GuacamoleInstruction(
+                        "filesystem", "0", "Shared Drive"));
+                guestPeer.writer.writeInstruction(new GuacamoleInstruction(
+                        "file", "2", "text/plain", "not-visible.txt"));
+                guestPeer.writer.writeInstruction(new GuacamoleInstruction("blob", "2", "aGk="));
+                guestPeer.writer.writeInstruction(new GuacamoleInstruction("end", "2"));
+                GuacdFixture.writeDisplayFrame(guestPeer.writer);
+                assertDisplayOnly(guest);
+                assertEquals("opened", gateway.fileWriterOrder.poll());
+                assertTrue(gateway.fileWriterOrder.isEmpty());
+
+                owner.getWriter().writeInstruction(new GuacamoleInstruction("key", "65", "1"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("file", "2",
+                        "text/plain", "not-uploaded.txt"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("get", "0", "/"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("put", "0", "2",
+                        "text/plain", "not-uploaded.txt"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("blob", "2", "aGk="));
+                guestWriter.writeInstruction(new GuacamoleInstruction("argv", "3",
+                        "text/plain", "read-only"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("clipboard", "4", "text/plain"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("key", "66", "1"));
+                owner.getWriter().writeInstruction(new GuacamoleInstruction("mouse", "20", "30", "1"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("mouse", "40", "50", "1"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("sync", "800"));
+                assertEquals(Arrays.asList("65", "1"), ownerPeer.nextInput().getArgs());
+                assertEquals("mouse", ownerPeer.nextInput().getOpcode());
+                assertEquals(Arrays.asList("66", "1"), guestPeer.nextInput().getArgs());
+                assertEquals("mouse", guestPeer.nextInput().getOpcode());
+                assertEquals("sync", guestPeer.nextInput().getOpcode());
+
+                CollaborationWire.Authorization guestExpired =
+                        new CollaborationWire.Authorization(true, false, 10000, 0);
+                gateway.command = gateway.command("none", 0, null, Arrays.asList(), guestExpired);
+                assertTrue(guestPeer.closed.await(5, TimeUnit.SECONDS));
+                assertTrue(owner.isOpen());
+                assertFalse(anchor.closed.await(50, TimeUnit.MILLISECONDS));
+            }
+            finally {
+                guest.close();
+            }
+        }
+        finally {
+            original.close();
+            gateway.command = gateway.command("finished", 0, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test
+    public void grantAcceptsOptionalInputAuthorityWithoutChangingFileAuthority() {
+        Map<String, String> fields = new HashMap<>();
+        for (String key : Arrays.asList("collaboration_id", "runtime_id", "reservation_id",
+                "original_tunnel_id", "lease_id"))
+            fields.put(key, UUID.randomUUID().toString());
+        fields.put("actor", "guest");
+        fields.put("epoch", "0");
+        fields.put("expires_at", Instant.now().plusSeconds(10).toString());
+        fields.put("writable", "false");
+        assertFalse(CollaborationWire.Grant.parse(fields).inputAllowed);
+        fields.put("input_allowed", "true");
+        CollaborationWire.Grant sharedInput = CollaborationWire.Grant.parse(fields);
+        assertTrue(sharedInput.inputAllowed);
+        assertFalse(sharedInput.writable);
+        fields.remove("input_allowed");
+        fields.put("writable", "true");
+        assertTrue(CollaborationWire.Grant.parse(fields).inputAllowed);
+        fields.put("input_allowed", "false");
+        CollaborationWire.Grant fileOnly = CollaborationWire.Grant.parse(fields);
+        assertFalse(fileOnly.inputAllowed);
+        assertTrue(fileOnly.writable);
+        fields.put("input_allowed", "invalid");
+        assertThrows(IllegalArgumentException.class, () -> CollaborationWire.Grant.parse(fields));
+    }
+
+    @Test(timeout = 15000)
     public void fileWriterChecksCurrentScopeAfterOpenedReceiptBeforeDriveAdvertisement()
             throws Exception {
         TestGateway gateway = new TestGateway();
@@ -642,8 +761,12 @@ public class CollaborationRuntimeTest {
         }
 
         CollaborationWire.Grant grant(long epoch, boolean writable) {
+            return grant(epoch, writable, writable);
+        }
+
+        CollaborationWire.Grant grant(long epoch, boolean writable, boolean inputAllowed) {
             return new CollaborationWire.Grant(collaboration, runtime, epoch, UUID.randomUUID(),
-                    true, writable, original, Instant.now().plusSeconds(30), lease);
+                    true, writable, inputAllowed, original, Instant.now().plusSeconds(30), lease);
         }
 
         CollaborationWire.Receipt witness(String kind, UUID transport, UUID commandId)

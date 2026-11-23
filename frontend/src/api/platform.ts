@@ -744,8 +744,10 @@ export interface CollaborationSession {
   state: string
   epoch: number
   writer: CollaborationRole | null
+  input_mode?: 'shared'
   owner_display_name: string
   guest_display_name: string
+  invitation_expires_at?: string | null
   capabilities: {
     connect: boolean
     transfer: boolean
@@ -768,6 +770,12 @@ export interface CollaborationOperation {
   handoff_path?: '/guacamole/' | null
 }
 
+export interface CollaborationRecipient {
+  user_id: string
+  display_name: string
+  account_hint: string
+}
+
 export interface CollaborationApi {
   status(): Promise<{
     enabled: boolean
@@ -775,15 +783,18 @@ export interface CollaborationApi {
     collaborations: CollaborationSession[]
   }>
   pairingCode(): Promise<{ code: string; expires_at: string }>
+  searchRecipients(leaseId: string, query: string): Promise<{
+    recipients: CollaborationRecipient[]
+  }>
   confirmRecipient(leaseId: string, code: string): Promise<{
     confirmation_id: string
     display_name: string
     expires_at: string
   }>
   invite(leaseId: string, confirmationId: string, key: string): Promise<CollaborationOperation>
+  inviteRecipient(leaseId: string, userId: string, key: string): Promise<CollaborationOperation>
   accept(invitationId: string, key: string): Promise<CollaborationOperation>
   connect(id: string, epoch: number, key: string): Promise<CollaborationOperation>
-  control(id: string, epoch: number, target: CollaborationRole, key: string): Promise<CollaborationOperation>
   leave(id: string, key: string): Promise<CollaborationOperation>
   end(id: string, release: boolean, key: string): Promise<CollaborationOperation>
 }
@@ -1343,18 +1354,22 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   collaboration: {
     status: () => request('/api/v1/me/collaborations'),
     pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
+    searchRecipients: (leaseId, query) =>
+      request(`${collaborationLeasePath(leaseId)}/recipients?${new URLSearchParams({ q: query })}`),
     confirmRecipient: (leaseId, code) =>
       collaborationPost(`${collaborationLeasePath(leaseId)}/recipient-confirmations`, { code }),
     invite: (leaseId, confirmationId, key) =>
       collaborationPost(`${collaborationLeasePath(leaseId)}/invitations`, {
         confirmation_id: confirmationId,
       }, key),
+    inviteRecipient: (leaseId, userId, key) =>
+      collaborationPost(`${collaborationLeasePath(leaseId)}/invitations`, {
+        recipient_user_id: userId,
+      }, key),
     accept: (invitationId, key) =>
       collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/accept`, {}, key),
     connect: (id, epoch, key) =>
       collaborationPost(`${collaborationPath(id)}/connections`, { expected_epoch: epoch }, key),
-    control: (id, epoch, target, key) =>
-      collaborationPost(`${collaborationPath(id)}/control`, { expected_epoch: epoch, target }, key),
     leave: (id, key) => collaborationPost(`${collaborationPath(id)}/leave`, {}, key),
     end: (id, release, key) => collaborationPost(`${collaborationPath(id)}/end`, { release }, key),
   },

@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from runtime_release.config import STOCK_GUACD_IMAGE
 from runtime_release.core import ReleaseError
+from runtime_release.material import GUACD_UPSTREAM
 from runtime_release.schema_native import DATA, NativeSchemaTransition
 
 
@@ -120,6 +121,47 @@ def test_replacement_requires_exact_target_and_original_mounts_and_networks(repl
 def test_recreated_transfer_volume_does_not_count_as_original(replacement_case):
     native, rows, baseline, replacement, target, volume = replacement_case
     rows["guacd"] = target
+    volume["CreatedAt"] = "2026-01-02T00:00:00Z"
+    with pytest.raises(ReleaseError, match="SCHEMA_GUACD_TRANSFER_VOLUME_CHANGED"):
+        native.assert_objects(baseline, guacd_replacement=replacement)
+
+
+
+def test_same_binary_retag_requires_exact_target_tag_and_new_container(replacement_case):
+    native, rows, baseline, replacement, target, volume = replacement_case
+    original = rows["guacd"]
+    replacement["source"]["tag"] = "remote-ops/guacd:previous"
+    replacement["target"]["image_id"] = replacement["source"]["image_id"]
+    replacement["retag_provenance"] = {
+        "baseline_image_id": "sha256:" + "a" * 64,
+        "baseline_reference": STOCK_GUACD_IMAGE,
+        "baseline_original_revision": GUACD_UPSTREAM,
+        "patch_sha256": "b" * 64,
+    }
+    labels = {
+        "org.opencontainers.image.revision": GUACD_UPSTREAM,
+        "org.remoteops.guacd.base-image-id": "sha256:" + "a" * 64,
+        "org.remoteops.guacd.shared-drive.patch-sha256": "b" * 64,
+    }
+    original["Config"].update(Image=replacement["source"]["tag"], Labels=labels)
+    target["Image"] = original["Image"]
+    target["Config"]["Labels"] = dict(labels)
+
+    native.assert_objects(baseline, guacd_replacement=replacement, guacd_target_required=False)
+    with pytest.raises(ReleaseError, match="SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED"):
+        native.assert_objects(baseline, guacd_replacement=replacement)
+    rows["guacd"] = target
+    native.assert_objects(baseline, guacd_replacement=replacement)
+    target["Id"] = original["Id"]
+    with pytest.raises(ReleaseError, match="SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED"):
+        native.assert_objects(baseline, guacd_replacement=replacement)
+
+    target["Id"] = "c" * 64
+    target["Config"]["Labels"]["org.remoteops.guacd.shared-drive.patch-sha256"] = "f" * 64
+    with pytest.raises(ReleaseError, match="SCHEMA_GUACD_REPLACEMENT_UNCONFIRMED"):
+        native.assert_objects(baseline, guacd_replacement=replacement)
+    target["Config"]["Labels"] = dict(labels)
+
     volume["CreatedAt"] = "2026-01-02T00:00:00Z"
     with pytest.raises(ReleaseError, match="SCHEMA_GUACD_TRANSFER_VOLUME_CHANGED"):
         native.assert_objects(baseline, guacd_replacement=replacement)

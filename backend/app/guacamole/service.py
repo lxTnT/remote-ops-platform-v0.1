@@ -862,7 +862,7 @@ def _retry_failed_intent(
         from app.collaboration.service import launch_tracking_allowed
 
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
-        if instance is None or not launch_tracking_allowed(session, lease, instance):
+        if instance is None or not launch_tracking_allowed(session, lease):
             raise AppError(
                 "COLLABORATION_LAUNCH_DISABLED",
                 "Collaboration is unavailable for this launch",
@@ -1081,7 +1081,7 @@ def launch_lease(
             connection_id=instance.guacamole_connection_id,
             catalog_digest=catalog_digest,
             collaboration_tracking=(
-                catalog_digest is None and launch_tracking_allowed(session, lease, instance)
+                catalog_digest is None and launch_tracking_allowed(session, lease)
             ),
             # A unique provisional value avoids cross-lease collisions on the
             # unique launch_reference constraint before the generated intent

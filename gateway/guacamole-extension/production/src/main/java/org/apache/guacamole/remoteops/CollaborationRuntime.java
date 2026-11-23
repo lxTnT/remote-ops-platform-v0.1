@@ -254,7 +254,7 @@ final class CollaborationRuntime {
         };
     }
 
-    static boolean allowedInput(String opcode, boolean writable) {
+    static boolean allowedInput(String opcode, boolean inputAllowed) {
         switch (opcode) {
             case "sync":
             case "ack":
@@ -263,21 +263,21 @@ final class CollaborationRuntime {
                 return true;
             case "key":
             case "mouse":
-                return writable;
+                return inputAllowed;
             default:
                 return false;
         }
     }
 
-    static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean writable) {
-        return joinConfiguration(guacdConnectionId, writable, false);
+    static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean inputAllowed) {
+        return joinConfiguration(guacdConnectionId, inputAllowed, false);
     }
 
-    static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean writable,
+    static GuacamoleConfiguration joinConfiguration(String guacdConnectionId, boolean inputAllowed,
             boolean sharedDrive) {
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setConnectionID(guacdConnectionId);
-        configuration.setParameter("read-only", Boolean.toString(!writable));
+        configuration.setParameter("read-only", Boolean.toString(!inputAllowed));
         configuration.setParameter("disable-copy", "true");
         configuration.setParameter("disable-paste", "true");
         configuration.setParameter("disable-audio", "true");
@@ -722,7 +722,7 @@ final class CollaborationRuntime {
                     if (!canAdmit(grant, System.nanoTime(), true))
                         throw new GuacamoleException("Participant admission expired");
                     expected = original.guacdConnectionId;
-                    configuration = joinConfiguration(expected, grant.writable, sharedDrive);
+                    configuration = joinConfiguration(expected, grant.inputAllowed, sharedDrive);
                     raw = participant.begin();
                 }
                 ConfiguredGuacamoleSocket socket = raw.open(configuration,
@@ -743,6 +743,7 @@ final class CollaborationRuntime {
                             LeaseTransferDiagnostics.generationDigest(participant.id.toString()));
                     CollaborationFileFilter filter = new CollaborationFileFilter(
                             () -> mayForward(participant), () -> participant.fileReady,
+                            grant.inputAllowed,
                             () -> {
                                 confirmParticipant(participant);
                                 protocol.startCollaborationStatusMonitor();
@@ -757,7 +758,7 @@ final class CollaborationRuntime {
                             displayFilter(this, participant),
                             instruction -> mayForward(participant) && allowedInput(
                                     instruction.getOpcode(),
-                                    grant.writable && participant.frameConfirmed)
+                                    grant.inputAllowed && participant.frameConfirmed)
                                     ? instruction : null);
                 }
                 ParticipantTunnel tunnel = new ParticipantTunnel(this, participant, decorated);

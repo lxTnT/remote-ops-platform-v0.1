@@ -87,19 +87,21 @@ final class CollaborationWire {
         final UUID reservationId;
         final boolean guest;
         final boolean writable;
+        final boolean inputAllowed;
         final UUID originalTunnelId;
         final Instant expiresAt;
         final UUID leaseId;
 
         Grant(UUID collaborationId, UUID runtimeId, long epoch, UUID reservationId,
-                boolean guest, boolean writable, UUID originalTunnelId, Instant expiresAt,
-                UUID leaseId) {
+                boolean guest, boolean writable, boolean inputAllowed, UUID originalTunnelId,
+                Instant expiresAt, UUID leaseId) {
             this.collaborationId = collaborationId;
             this.runtimeId = runtimeId;
             this.epoch = epoch;
             this.reservationId = reservationId;
             this.guest = guest;
             this.writable = writable;
+            this.inputAllowed = inputAllowed;
             this.originalTunnelId = originalTunnelId;
             this.expiresAt = expiresAt;
             this.leaseId = leaseId;
@@ -109,10 +111,13 @@ final class CollaborationWire {
             String actor = fields.get("actor");
             if (!("owner".equals(actor) || "guest".equals(actor)))
                 throw new IllegalArgumentException("Unknown collaboration participant");
+            boolean writable = flag(fields, "writable");
+            boolean inputAllowed = fields.containsKey("input_allowed")
+                    ? flag(fields, "input_allowed") : writable;
             return new Grant(requiredUuid(fields, "collaboration_id"),
                     requiredUuid(fields, "runtime_id"), Long.parseLong(fields.get("epoch")),
                     requiredUuid(fields, "reservation_id"), "guest".equals(actor),
-                    flag(fields, "writable"), requiredUuid(fields, "original_tunnel_id"),
+                    writable, inputAllowed, requiredUuid(fields, "original_tunnel_id"),
                     Instant.parse(fields.get("expires_at")), requiredUuid(fields, "lease_id"));
         }
     }

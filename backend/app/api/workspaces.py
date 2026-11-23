@@ -181,7 +181,7 @@ class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
     model_config = ConfigDict(extra="forbid")
 
     workspace_instance_id: UUID
-    collaboration_enabled: bool
+    collaboration_enabled: bool = Field(json_schema_extra={"deprecated": True})
     proxmox_node: str
     proxmox_vm_id: int
     vm_ip: str | None
@@ -373,7 +373,10 @@ class WorkspaceInstancePatch(ApiModel):
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
-    collaboration_enabled: bool | None = None
+    # Old clients can still send the former flag. It has no effect.
+    collaboration_enabled: bool | None = Field(
+        default=None, json_schema_extra={"deprecated": True}
+    )
 
     @field_validator("compatibility_key", "vm_ip", "guacamole_connection_id", mode="before")
     @classmethod
@@ -1742,7 +1745,8 @@ def update_workspace_instance(
     updates = {
         key: value
         for key, value in submitted_updates.items()
-        if not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
+        if key != "collaboration_enabled"
+        and not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
     }
     identity_fields = {
         "proxmox_node",

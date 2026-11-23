@@ -15,14 +15,18 @@ from app.api.collaboration import _gateway
 from app.api.dependencies import get_db
 from app.collaboration import service
 from app.collaboration.gateway import Handoff, Snapshot
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.models import (
     AuthSession,
+    CollaborationOperation,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     GuacamoleRevokeOutbox,
+    LdapIdentityState,
     RemoteSession,
     User,
+    UserIdentity,
+    UserIdentityProvider,
     WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceLease,
@@ -33,6 +37,7 @@ from app.db.models import (
 from app.guacamole.provider import FakeGuacamoleProvider
 from app.guacamole.service import launch_lease
 from app.main import create_app
+from app.tasks.guacamole_revoke import _finalize_releasing_leases
 from app.workspaces.service import (
     acquire_lease,
     complete_release,
@@ -62,8 +67,6 @@ class GatewayFixture:
                 writer="owner",
                 grant_reference=self.grant,
             )
-        if command.kind == "control":
-            return Snapshot(state="switching", epoch=1, revision=4)
         return Snapshot(state="active", epoch=1, revision=2, writer="owner")
 
     def browser_handoff(self, grant_reference, browser_session):
@@ -75,25 +78,77 @@ class GatewayFixture:
         )
 
 
+def _seed_collaboration_parent(session, owner, environment, instance, launch_reference):
+    lease = acquire_lease(
+        session,
+        environment_id=environment.id,
+        user_id=owner.id,
+        reason="Collaboration fixture",
+        idempotency_key="collaboration-lease",
+    )
+    session.get(WorkspaceInstance, instance.id).collaboration_enabled = True
+    mark_in_use(session, lease.id, actor_user_id=owner.id)
+    parent = RemoteSession(
+        lease_id=lease.id,
+        guacamole_session_id=str(uuid4()),
+        connection_id=instance.guacamole_connection_id,
+        launch_reference=launch_reference,
+        connect_event_id=uuid4(),
+        ticket_digest="a" * 64,
+        browser_session_digest="b" * 64,
+    )
+    session.add_all(
+        [
+            parent,
+            GuacamoleLaunchIntent(
+                lease_id=lease.id,
+                connection_id=parent.connection_id,
+                launch_reference=launch_reference,
+                expires_at=utcnow() + timedelta(seconds=45),
+                idempotency_key_hash="c" * 64,
+                request_fingerprint="d" * 64,
+                status=GuacamoleLaunchIntentStatus.CONNECTED,
+                collaboration_tracking=True,
+            ),
+        ]
+    )
+    session.commit()
+    return lease, parent
+
+
+def _collaboration_client(workspace_db, gateway):
+    application = create_app()
+
+    def override_db():
+        with workspace_db() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[_gateway] = lambda: gateway
+    return TestClient(application, base_url="https://testserver")
+
+
+@pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize(
-    ("enabled", "mode", "instance_opt_in", "file_policy", "file_collaboration", "expect_tracking"),
+    ("enabled", "mode", "file_policy", "file_collaboration", "catalog_digest", "expect_tracking"),
     [
-        (True, "https", True, False, False, True),
-        (False, "https", True, False, False, False),
-        (True, "http", True, False, False, False),
-        (True, "https", False, False, False, False),
-        (True, "https", True, True, False, False),
-        (True, "https", True, True, True, True),
+        (True, "https", False, False, None, True),
+        (False, "https", False, False, None, False),
+        (True, "http", False, False, None, False),
+        (True, "https", True, False, None, False),
+        (True, "https", True, True, None, True),
+        (True, "https", False, False, "a" * 64, False),
     ],
 )
-def test_launch_tracking_requires_an_eligible_instance_and_lease(
+def test_launch_tracking_defaults_on_for_an_eligible_managed_lease(
     workspace_db,
     monkeypatch,
     enabled,
     mode,
-    instance_opt_in,
+    pooled,
     file_policy,
     file_collaboration,
+    catalog_digest,
     expect_tracking,
 ):
     class LaunchProvider(FakeGuacamoleProvider):
@@ -105,11 +160,10 @@ def test_launch_tracking_requires_an_eligible_instance_and_lease(
     monkeypatch.setattr(settings, "collaboration_enabled", enabled)
     monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", file_collaboration)
     monkeypatch.setattr(settings, "browser_transport_mode", mode)
-    owner, _admin, environment, instance, _ = _seed(workspace_db)
+    owner, _admin, environment, instance, _ = _seed(workspace_db, pooled=pooled)
     with workspace_db() as session:
         instance_row = session.get(WorkspaceInstance, instance.id)
-        assert instance_row is not None
-        instance_row.collaboration_enabled = instance_opt_in
+        assert instance_row is not None and instance_row.collaboration_enabled is False
         lease = acquire_lease(
             session,
             environment_id=environment.id,
@@ -127,8 +181,174 @@ def test_launch_tracking_requires_an_eligible_instance_and_lease(
             user_id=owner.id,
             idempotency_key="test-tracking-launch",
             provider=LaunchProvider(),
+            catalog_digest=catalog_digest,
         )
         assert result.intent.collaboration_tracking is expect_tracking
+
+
+def test_active_desktop_still_requires_positive_tracking(workspace_db, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "collaboration_enabled", True)
+    monkeypatch.setattr(settings, "browser_transport_mode", "https")
+    owner, _admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        lease, parent = _seed_collaboration_parent(
+            session, owner, environment, instance, "tracking-boundary"
+        )
+        instance_row = session.get(WorkspaceInstance, instance.id)
+        assert instance_row is not None
+        instance_row.collaboration_enabled = False
+        session.commit()
+        assert service.collaboration_available(session, lease)
+
+        intent = session.scalar(
+            select(GuacamoleLaunchIntent).where(
+                GuacamoleLaunchIntent.launch_reference == parent.launch_reference
+            )
+        )
+        assert intent is not None
+        intent.collaboration_tracking = False
+        session.commit()
+        assert not service.collaboration_available(session, lease)
+
+
+@pytest.mark.parametrize(
+    "worker_auth", ["fresh", "expired", "disabled_policy", "wrong_directory", "revoked_auth"]
+)
+def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access(
+    workspace_db,
+    monkeypatch,
+    worker_auth,
+):
+    directory_id = str(uuid4())
+    recheck_seconds = 120
+    expected_open = worker_auth == "fresh"
+    settings = get_settings()
+    monkeypatch.setattr(settings, "collaboration_enabled", True)
+    monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", True)
+    monkeypatch.setattr(settings, "browser_transport_mode", "https")
+    monkeypatch.setattr(settings, "ldap_enabled", True)
+    monkeypatch.setattr(settings, "ldap_directory_id", directory_id)
+    monkeypatch.setattr(settings, "ldap_recheck_seconds", recheck_seconds)
+    monkeypatch.setattr(
+        "app.auth.domain_sessions.directory_for",
+        lambda *_args: pytest.fail("The test must not contact a directory server"),
+    )
+    owner, _admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        guest = User(name="Local guest fixture")
+        session.add(guest)
+        session.flush()
+        guid = uuid4()
+        identity = f"{directory_id}:{guid}"
+        owner_auth = AuthSession(
+            user_id=owner.id,
+            provider=UserIdentityProvider.LDAP,
+            token_hash=_hash_secret("ldap-owner-fixture"),
+            expires_at=utcnow() + timedelta(minutes=10),
+            ldap_verified_at=utcnow(),
+            ldap_identity_key=identity,
+        )
+        session.add_all(
+            [
+                owner_auth,
+                LdapIdentityState(
+                    user_id=owner.id,
+                    directory_id=directory_id,
+                    object_guid=guid,
+                    login_name="directory-owner-fixture",
+                ),
+                UserIdentity(
+                    user_id=owner.id,
+                    provider=UserIdentityProvider.LDAP,
+                    external_id=identity,
+                ),
+                AuthSession(
+                    user_id=guest.id,
+                    provider=UserIdentityProvider.LOCAL,
+                    token_hash=_hash_secret("local-guest-fixture"),
+                    expires_at=utcnow() + timedelta(minutes=10),
+                ),
+            ]
+        )
+        lease, _ = _seed_collaboration_parent(
+            session, owner, environment, instance, "fixture-ldap-launch"
+        )
+        lease.file_upload_enabled = True
+        lease.file_download_enabled = True
+        lease.transfer_directory_name = uuid4().hex
+        session.commit()
+        lease_id, owner_auth_id = lease.id, owner_auth.id
+
+    gateway = GatewayFixture()
+    with _collaboration_client(workspace_db, gateway) as client:
+        owner_cookie = {"Cookie": "platform_session=ldap-owner-fixture"}
+        guest_cookie = {"Cookie": "platform_session=local-guest-fixture"}
+        pairing = client.post("/api/v1/collaboration/pairing-codes", headers=guest_cookie)
+        assert pairing.status_code == 200
+        prefix = f"/api/v1/leases/{lease_id}/collaboration"
+        confirmed = client.post(
+            f"{prefix}/recipient-confirmations",
+            headers=owner_cookie,
+            json={"code": pairing.json()["code"]},
+        )
+        assert confirmed.status_code == 200
+        invited = client.post(
+            f"{prefix}/invitations",
+            headers={**owner_cookie, "Idempotency-Key": "ldap-owner-invite"},
+            json={"confirmation_id": confirmed.json()["confirmation_id"]},
+        )
+        assert invited.status_code == 200
+        invitation = invited.json()["collaboration"]
+        assert invitation["state"] == "invited"
+
+        # A separate revoke-worker settings instance contains only directory
+        # policy, with no endpoint, query account, password or CA.
+        worker_settings = Settings(
+            _env_file=None,
+            database_url=SecretStr("sqlite://"),
+            environment="development",
+            collaboration_enabled=True,
+            collaboration_file_transfer_enabled=True,
+            browser_transport_mode="https",
+            auth_cookie_secure=True,
+            ldap_enabled=worker_auth != "disabled_policy",
+            ldap_directory_id=str(uuid4()) if worker_auth == "wrong_directory" else directory_id,
+            ldap_recheck_seconds=recheck_seconds,
+            ldap_host="",
+            ldap_base_dn="",
+            ldap_query_username="",
+            ldap_query_password_file="",
+            ldap_ca_file="",
+        )
+        with workspace_db() as session, monkeypatch.context() as worker:
+            owner_token = session.get(AuthSession, owner_auth_id)
+            assert owner_token is not None
+            if worker_auth == "expired":
+                owner_token.ldap_verified_at = utcnow() - timedelta(seconds=recheck_seconds + 1)
+            elif worker_auth == "revoked_auth":
+                owner_token.revoked_at = utcnow()
+            session.commit()
+            worker.setattr(service, "get_settings", lambda: worker_settings)
+            _finalize_releasing_leases(session, now=utcnow(), settings=worker_settings)
+            row = session.scalars(
+                select(WorkspaceCollaboration).where(WorkspaceCollaboration.lease_id == lease_id)
+            ).one()
+            assert row.state == ("invited" if expected_open else "closed")
+            assert (row.active_parent_id is not None) is expected_open
+
+        overview = client.get("/api/v1/me/collaborations", headers=guest_cookie)
+        assert overview.status_code == 200
+        assert [item["id"] for item in overview.json()["invitations"]] == (
+            [invitation["id"]] if expected_open else []
+        )
+        if expected_open:
+            accepted = client.post(
+                f"/api/v1/collaboration/invitations/{invitation['id']}/accept",
+                headers={**guest_cookie, "Idempotency-Key": "ldap-owner-accept"},
+            )
+            assert accepted.status_code == 200
+            assert accepted.json()["collaboration"]["state"] == "active"
 
 
 @pytest.mark.parametrize(
@@ -145,7 +365,6 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
     monkeypatch.setattr(settings, "guacamole_control_key", SecretStr("test-key"))
     owner, admin, environment, instance, _ = _seed(workspace_db)
     launch_reference = "synthetic-collaboration-launch"
-    original_tunnel = uuid4()
     with workspace_db() as session:
         guest = User(name="研发验证账号")
         stranger = User(name="未受邀账号")
@@ -159,50 +378,14 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     expires_at=utcnow() + timedelta(minutes=10),
                 )
             )
-        lease = acquire_lease(
-            session,
-            environment_id=environment.id,
-            user_id=owner.id,
-            reason="Collaboration fixture",
-            idempotency_key="collaboration-lease",
+        lease, parent = _seed_collaboration_parent(
+            session, owner, environment, instance, launch_reference
         )
-        session.get(WorkspaceInstance, instance.id).collaboration_enabled = True
-        mark_in_use(session, lease.id, actor_user_id=owner.id)
-        parent = RemoteSession(
-            lease_id=lease.id,
-            guacamole_session_id=str(original_tunnel),
-            connection_id=instance.guacamole_connection_id,
-            launch_reference=launch_reference,
-            connect_event_id=uuid4(),
-            ticket_digest="a" * 64,
-            browser_session_digest="b" * 64,
-        )
-        session.add(parent)
-        session.add(
-            GuacamoleLaunchIntent(
-                lease_id=lease.id,
-                connection_id=parent.connection_id,
-                launch_reference=launch_reference,
-                expires_at=utcnow() + timedelta(seconds=45),
-                idempotency_key_hash="c" * 64,
-                request_fingerprint="d" * 64,
-                status=GuacamoleLaunchIntentStatus.CONNECTED,
-                collaboration_tracking=True,
-            )
-        )
-        session.commit()
         lease_id, parent_id = lease.id, parent.id
+        original_tunnel = parent.guacamole_session_id
 
     gateway = GatewayFixture()
-    application = create_app()
-
-    def override_db():
-        with workspace_db() as session:
-            yield session
-
-    application.dependency_overrides[get_db] = override_db
-    application.dependency_overrides[_gateway] = lambda: gateway
-    with TestClient(application, base_url="https://testserver") as client:
+    with _collaboration_client(workspace_db, gateway) as client:
 
         def write(path, label, *, payload=None, key=None):
             headers = {"Cookie": f"platform_session={label}-test-token"}
@@ -236,10 +419,9 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         assert read_owner.json()["collaborations"][0]["state"] == "invited"
         accept = f"collaboration/invitations/{collaboration_id}/accept"
         assert write(accept, "stranger", key="unexpected-accept").status_code == 404
-        assert (
-            write(accept, "guest", key="original-accept").json()["collaboration"]["writer"]
-            == "owner"
-        )
+        accepted = write(accept, "guest", key="original-accept").json()["collaboration"]
+        assert accepted["input_mode"] == "shared" and accepted["writer"] is None
+        assert not accepted["capabilities"]["transfer"] and not accepted["capabilities"]["reclaim"]
         assert gateway.operations[0].original_tunnel_id == str(original_tunnel)
 
         collaboration = f"collaborations/{collaboration_id}"
@@ -265,20 +447,29 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         assert not replay.headers.get_list("set-cookie")
 
         control = {"target": "guest", "expected_epoch": 1}
+        calls = list(gateway.operations)
         assert (
             write(
                 f"{collaboration}/control",
-                "guest",
+                "stranger",
                 payload=control,
                 key="forbidden-control",
             ).status_code
             == 404
         )
-        transfer = write(
-            f"{collaboration}/control", "owner", payload=control, key="original-control"
-        )
-        assert transfer.json()["collaboration"]["writer"] is None
-        assert transfer.json()["collaboration"]["state"] == "switching"
+        for member in ("owner", "guest"):
+            retired = write(
+                f"{collaboration}/control", member, payload=control, key="retired-control"
+            )
+            assert retired.status_code == 409
+            assert retired.json()["error"]["code"] == "COLLABORATION_SHARED_INPUT"
+        assert gateway.operations == calls
+        with workspace_db() as session:
+            assert "control" not in session.scalars(select(CollaborationOperation.kind)).all()
+            collaboration_row = session.scalar(
+                select(WorkspaceCollaboration).where(WorkspaceCollaboration.lease_id == lease_id)
+            )
+            assert collaboration_row.state == "active" and collaboration_row.epoch == 1
         authorization_path = "/api/v1/guacamole/collaboration/authorization"
         session_binding = {
             "collaboration_id": collaboration_id,

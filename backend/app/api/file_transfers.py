@@ -281,6 +281,8 @@ def _collaboration_operator(
     *,
     start_lease: WorkspaceLease | None = None,
 ) -> UUID:
+    if start_lease is not None and context.actor != "owner":
+        raise _unauthorized_remote_event()
     query = select(WorkspaceCollaboration).where(
         WorkspaceCollaboration.id == context.id,
         WorkspaceCollaboration.lease_id == payload.lease_id,
@@ -293,13 +295,13 @@ def _collaboration_operator(
     if collaboration is None:
         raise _unauthorized_remote_event()
     if start_lease is not None:
-        # Gateway checks the authoritative writer, epoch and physical transport.
+        # Gateway checks the owner file channel, epoch and physical transport.
         # App snapshots can lag that observation. Recheck the business identity
         # and the original session while holding the lease admission fence.
-        owner_ms, guest_ms = collaboration_service.authorization(
+        owner_ms, _guest_ms = collaboration_service.authorization(
             session, collaboration, start_lease
         )
-        if not owner_ms or (context.actor == "guest" and not guest_ms):
+        if not owner_ms:
             raise _unauthorized_remote_event()
     return collaboration.owner_user_id if context.actor == "owner" else collaboration.guest_user_id
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 from runtime_release import schema_transition
 from runtime_release.config import STOCK_GUACD_IMAGE
 from runtime_release.core import ReleaseError
+from runtime_release.material import GUACD_UPSTREAM
 from runtime_release.schema_native import DATA, WRITERS
 from runtime_release.schema_transition import (
     SchemaTransition, _migration_graph, _target_up_intent, fe010_schema_mode, optional_plan,
@@ -203,11 +204,10 @@ class RetainedPlan:
 @pytest.fixture
 def guacd_plan(tmp_path, monkeypatch):
     def build(*, returning_to_stock=False, active_collaboration=False, extra_service=None,
-              replace_guacd=True):
+              replace_guacd=True, retag=False, retag_drift=None):
         source_root, target_root = tmp_path / "source", tmp_path / "target"
         source_sha, target_sha = "1" * 40, "2" * 40
         stock_id, patched_id = "sha256:" + "3" * 64, "sha256:" + "4" * 64
-        patched_tag = "remote-ops/guacd:v0.18.1-rc.1"
         manifest_by_root = {}
         record_by_root = {}
         env_by_root = {}
@@ -217,8 +217,10 @@ def guacd_plan(tmp_path, monkeypatch):
         }
         volumes = {"name": "retained-transfer", "mountpoint": "/var/lib/docker/transfer",
                    "created_at": "2026-11-20T01:02:03Z", "driver": "local"}
-        for root, sha, patched in ((source_root, source_sha, returning_to_stock),
-                                   (target_root, target_sha, not returning_to_stock)):
+        for root, sha, patched in ((source_root, source_sha, retag or returning_to_stock),
+                                   (target_root, target_sha, retag or not returning_to_stock)):
+            image_tag = "v0.18.2-rc.1" if retag and root == target_root else "v0.18.1-rc.1"
+            patched_tag = f"remote-ops/guacd:{image_tag}"
             (root / "scripts").mkdir(parents=True)
             (root / "offline-images").mkdir()
             (root / "scripts/fe012-21-contract-preflight.sh").write_bytes(b"preflight")
@@ -226,7 +228,14 @@ def guacd_plan(tmp_path, monkeypatch):
             guacd = {"image": patched_tag if patched else STOCK_GUACD_IMAGE,
                      "image_id": patched_id if patched else stock_id}
             if patched:
-                guacd["baseline_image_id"] = stock_id
+                guacd.update(
+                    build_mode="guacd-patched", baseline_image_id=stock_id,
+                    baseline_reference=STOCK_GUACD_IMAGE, baseline_original_revision=GUACD_UPSTREAM,
+                    patch_sha256="a" * 64,
+                )
+                if retag_drift is not None and root == target_root:
+                    key, value = retag_drift
+                    guacd[key] = value
             apps = [{"image": f"remote-ops/{role}:{root.name}", "image_id": "sha256:" + sha[0] * 64}
                     for role in ("api", "gateway")]
             manifest_by_root[root] = [guacd, *apps]
@@ -247,7 +256,7 @@ def guacd_plan(tmp_path, monkeypatch):
             (root / ".env").write_text("\n".join(f"{key}={value}" for key, value in values.items()))
             version = {"required_db_schemas": list(schemas.values())}
             if patched:
-                version.update({"image_tag": "v0.18.1-rc.1", "guacd_image": patched_tag})
+                version.update({"image_tag": image_tag, "guacd_image": patched_tag})
             record_by_root[root] = SimpleNamespace(version_record=version)
 
         monkeypatch.setattr(schema_transition, "read_ordinary", lambda path, **_: path.read_bytes())
@@ -294,10 +303,16 @@ def guacd_plan(tmp_path, monkeypatch):
                     for image in manifest:
                         if image["image"] == tag:
                             revision = source_sha if root == source_root else target_sha
+                            labels = {"org.opencontainers.image.revision": revision}
+                            if image.get("build_mode") == "guacd-patched":
+                                labels = {
+                                    "org.opencontainers.image.revision": image["baseline_original_revision"],
+                                    "org.remoteops.guacd.base-image-id": image["baseline_image_id"],
+                                    "org.remoteops.guacd.shared-drive.patch-sha256": image["patch_sha256"],
+                                }
                             return json.dumps([{"Id": image["image_id"], "Os": "linux",
                                                 "Architecture": "amd64", "RepoTags": [tag],
-                                                "Config": {"Labels": {
-                                                    "org.opencontainers.image.revision": revision}}}])
+                                                "Config": {"Labels": labels}}])
                 raise AssertionError(tag)
 
             @staticmethod
@@ -413,3 +428,33 @@ def test_retained_guacd_issued_recovery_needs_exact_intent_and_confirmation():
     up["intent"]["guacd_replacement"]["target"]["image_id"] = "sha256:" + "b" * 64
     with pytest.raises(ReleaseError, match="SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID"):
         transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
+
+
+
+def test_patched_retag_plan_binds_same_binary_and_provenance(guacd_plan):
+    plan, revision, old, new, volume = guacd_plan(retag=True)
+    planned = optional_plan(plan, revision)
+    spec = planned.metadata["schema_transition"]
+    retag = spec["guacd_replacement"]
+    assert retag["source"]["tag"] != retag["target"]["tag"]
+    assert retag["source"]["image_id"] == retag["target"]["image_id"]
+    assert retag["transfer_volume"] == volume
+    assert retag["retag_provenance"] == {
+        "baseline_reference": STOCK_GUACD_IMAGE,
+        "baseline_original_revision": GUACD_UPSTREAM,
+        "baseline_image_id": old["baseline_image_id"],
+        "patch_sha256": new["patch_sha256"],
+    }
+    assert _target_up_intent(planned, spec)["guacd_replacement"] == retag
+
+
+@pytest.mark.parametrize("field, value", [
+    ("image_id", "sha256:" + "9" * 64),
+    ("patch_sha256", "b" * 64),
+    ("baseline_image_id", "sha256:" + "6" * 64),
+    ("baseline_original_revision", "0" * 40),
+])
+def test_patched_retag_refuses_changed_binary_or_provenance(guacd_plan, field, value):
+    plan, revision, *_ = guacd_plan(retag=True, retag_drift=(field, value))
+    with pytest.raises(ReleaseError, match="SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED"):
+        optional_plan(plan, revision)

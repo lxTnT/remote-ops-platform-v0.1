@@ -107,26 +107,134 @@ describe('MySessions', () => {
     role: 'owner',
     state: 'active',
     epoch: 3,
-    writer: 'owner',
+    writer: null,
+    input_mode: 'shared',
     owner_display_name: operator.name,
     guest_display_name: '研发甲',
-    capabilities: { connect: true, transfer: true, reclaim: false, leave: false, end: true },
+    capabilities: { connect: true, transfer: false, reclaim: false, leave: false, end: true },
   }
 
   function collaborationApi(overrides: Partial<CollaborationApi> = {}): CollaborationApi {
     return {
       status: vi.fn().mockResolvedValue({ enabled: true, invitations: [], collaborations: [] }),
       pairingCode: vi.fn(),
+      searchRecipients: vi.fn(),
       confirmRecipient: vi.fn(),
       invite: vi.fn(),
+      inviteRecipient: vi.fn(),
       accept: vi.fn(),
       connect: vi.fn(),
-      control: vi.fn(),
       leave: vi.fn(),
       end: vi.fn(),
       ...overrides,
     }
   }
+
+  it('sends a named invitation to the selected account and shows its expiry', async () => {
+    const pending = {
+      ...ownerSession,
+      state: 'invited',
+      invitation_expires_at: '2026-08-11T02:03:00Z',
+    }
+    const searchRecipients = vi.fn().mockResolvedValue({
+      recipients: [
+        { user_id: 'op-one', display_name: '研发甲', account_hint: 'rd.a' },
+        { user_id: 'op-two', display_name: '研发甲', account_hint: 'rd.b' },
+      ],
+    })
+    let collaborations: CollaborationSession[] = []
+    const inviteRecipient = vi.fn().mockImplementation(async () => {
+      collaborations = [pending]
+      return { operation_id: 'invite-op', collaboration: pending }
+    })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [{ ...activeLease, status: 'IN_USE', collaboration_available: true }],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      collaboration: collaborationApi({
+        status: vi.fn(async () => ({ enabled: true, invitations: [], collaborations })),
+        searchRecipients,
+        inviteRecipient,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '发起协作')!.trigger('click')
+    const query = wrapper.get('input[type="search"]')
+    await query.setValue('研')
+    await wrapper.get('form').trigger('submit')
+    expect(searchRecipients).not.toHaveBeenCalled()
+    await query.setValue('研发')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(searchRecipients).toHaveBeenCalledWith(activeLease.id, '研发')
+    expect(wrapper.text()).toContain('rd.a')
+    expect(inviteRecipient).not.toHaveBeenCalled()
+    await wrapper.get('button[aria-label="邀请 研发甲（rd.b）"]').trigger('click')
+    await flushPromises()
+    expect(inviteRecipient).toHaveBeenCalledWith(activeLease.id, 'op-two', expect.any(String))
+    expect(wrapper.text()).toContain('等待对方接受邀请')
+    expect(wrapper.text()).toContain('有效至')
+    wrapper.unmount()
+  })
+
+  it('reuses the key for an unresolved send and uses a fresh key for a new invitation', async () => {
+    const pending = { ...ownerSession, state: 'invited' }
+    let collaborations: CollaborationSession[] = []
+    const lostReply = new ApiError(503, 'UNAVAILABLE', 'Result unavailable')
+    const inviteRecipient = vi.fn()
+      .mockRejectedValueOnce(lostReply)
+      .mockImplementationOnce(async () => {
+        collaborations = [pending]
+        throw lostReply
+      })
+      .mockResolvedValue({ operation_id: 'new-op', collaboration: pending })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [{ ...activeLease, status: 'IN_USE', collaboration_available: true }],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      collaboration: collaborationApi({
+        status: vi.fn(async () => ({ enabled: true, invitations: [], collaborations })),
+        searchRecipients: vi.fn().mockResolvedValue({
+          recipients: [{ user_id: 'op-one', display_name: '研发甲', account_hint: 'rd.a' }],
+        }),
+        inviteRecipient,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
+    async function search() {
+      await button('发起协作').trigger('click')
+      await wrapper.get('input[type="search"]').setValue('研发')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+    }
+
+    await search()
+    await button('邀请').trigger('click')
+    await flushPromises()
+    await button('邀请').trigger('click')
+    await flushPromises()
+    const initialKey = inviteRecipient.mock.calls[0][2]
+    expect(inviteRecipient.mock.calls[1][2]).toBe(initialKey)
+    expect(wrapper.text()).toContain('等待对方接受邀请')
+
+    collaborations = []
+    await button('刷新协作状态').trigger('click')
+    await flushPromises()
+    await search()
+    await button('邀请').trigger('click')
+    await flushPromises()
+    expect(inviteRecipient.mock.calls[2][2]).not.toBe(initialKey)
+    wrapper.unmount()
+  })
 
   it('requires the owner to confirm the displayed recipient before sending an invitation', async () => {
     const invite = vi.fn().mockResolvedValue({
@@ -152,6 +260,7 @@ describe('MySessions', () => {
 
     const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
     await button('发起协作').trigger('click')
+    await button('使用配对码').trigger('click')
     const input = wrapper.get('input[autocomplete="off"]')
     await input.setValue('abcd-efgh')
     await wrapper.get('form').trigger('submit')
@@ -186,6 +295,9 @@ describe('MySessions', () => {
     const open = vi.spyOn(window, 'open').mockImplementation(() => null)
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
+    expect(wrapper.text()).toContain('可共同操作')
+    expect(wrapper.text()).not.toContain('移交控制')
+    expect(wrapper.text()).not.toContain('收回控制')
     await wrapper.findAll('button').find((button) => button.text() === '打开协作桌面')!.trigger('click')
     expect(connect).toHaveBeenCalledWith(ownerSession.id, ownerSession.epoch, expect.any(String))
     await wrapper.setProps({ user: { ...operator, id: 'different-user' } })

@@ -18,14 +18,17 @@ final class CollaborationFileFilter {
     private final CollaborationDisplayFilter display = new CollaborationDisplayFilter();
     private final BooleanSupplier live;
     private final BooleanSupplier confirmed;
+    private final boolean inputAllowed;
     private final Confirm confirm;
     private final Set<String> requestedPaths = new HashSet<>();
     private GuacamoleInstruction pendingDrive;
     private String object;
 
-    CollaborationFileFilter(BooleanSupplier live, BooleanSupplier confirmed, Confirm confirm) {
+    CollaborationFileFilter(BooleanSupplier live, BooleanSupplier confirmed, boolean inputAllowed,
+            Confirm confirm) {
         this.live = live;
         this.confirmed = confirmed;
+        this.inputAllowed = inputAllowed;
         this.confirm = confirm;
     }
 
@@ -70,7 +73,7 @@ final class CollaborationFileFilter {
         String opcode = frame.getOpcode();
         List<String> args = frame.getArgs();
         boolean ready = confirmed.getAsBoolean();
-        if (!"ack".equals(opcode) && CollaborationRuntime.allowedInput(opcode, ready))
+        if (!"ack".equals(opcode) && CollaborationRuntime.allowedInput(opcode, ready && inputAllowed))
             return frame;
         if (!ready)
             return null;

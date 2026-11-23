@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -42,7 +42,16 @@ class RecipientRequest(Body):
 
 
 class InviteRequest(Body):
-    confirmation_id: UUID
+    confirmation_id: UUID | None = None
+    recipient_user_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def one_recipient(self) -> InviteRequest:
+        if len(self.model_fields_set) != 1 or (
+            (self.confirmation_id is None) == (self.recipient_user_id is None)
+        ):
+            raise ValueError("select exactly one recipient")
+        return self
 
 
 class ConnectionRequest(Body):
@@ -84,6 +93,8 @@ class CollaborationResponse(Body):
     lease_id: UUID
     role: Member
     state: Literal["invited", "preparing", "active", "switching", "stopping", "closed", "unknown"]
+    invitation_expires_at: datetime | None = None
+    input_mode: Literal["shared"] = "shared"
     epoch: int
     writer: Member | None
     owner_display_name: str
@@ -106,6 +117,16 @@ class RecipientResponse(Body):
     confirmation_id: UUID
     display_name: str
     expires_at: datetime
+
+
+class RecipientChoice(Body):
+    user_id: UUID
+    display_name: str
+    account_hint: str
+
+
+class RecipientSearchResponse(Body):
+    recipients: list[RecipientChoice]
 
 
 class InvitationResponse(Body):
@@ -199,8 +220,34 @@ def invitation(
 ) -> OperationResponse:
     _private(response)
     token, user = actor
-    row, op = service.invite(session, lease_id, token, user.id, key, payload.confirmation_id)
+    row, op = service.invite(
+        session,
+        lease_id,
+        token,
+        user.id,
+        key,
+        payload.confirmation_id,
+        recipient_user_id=payload.recipient_user_id,
+    )
     return _operation_response(session, row, op, user.id)
+
+
+@router.get("/leases/{lease_id}/collaboration/recipients")
+def recipient_search(
+    lease_id: UUID,
+    q: Annotated[str, Query(min_length=2, max_length=80)],
+    response: Response,
+    session: DBSession,
+    actor: Operator,
+) -> RecipientSearchResponse:
+    _private(response)
+    _token, user = actor
+    return RecipientSearchResponse(
+        recipients=[
+            RecipientChoice.model_validate(choice)
+            for choice in service.search_recipients(session, lease_id, user.id, q)
+        ],
+    )
 
 
 def _observe(

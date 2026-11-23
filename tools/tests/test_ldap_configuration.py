@@ -1,8 +1,10 @@
-"""Optional directory configuration, API-only role derivation and denial cases."""
+"""Directory configuration, role-local admission policy and denial cases."""
 # ruff: noqa: E402 -- standalone tool tests resolve the repository package first.
 
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from dataclasses import replace
 from uuid import uuid4
 
@@ -12,6 +14,7 @@ sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
 from runtime_release import config
 from runtime_release.core import ReleaseError
 from test_runtime_release_config import (
+    FakeComposeAdapter,
     actual_draft,
     actual_values,
     revision,
@@ -258,3 +261,253 @@ def test_plain_readback_rejects_extra_ca_definition_or_non_api_secret(tmp_path):
     model["services"]["sync-worker"]["secrets"] = ["ldap_query_password"]
     with pytest.raises(ReleaseError, match="SECRET_ROLE_VIOLATION"):
         config._validate_ldap_render(model, values)
+
+
+
+def test_worker_policy_is_full_and_explicit_in_the_versioned_template():
+    template = (
+        Path(__file__).parents[2] / "deploy/p2-003/docker-compose.yml"
+    ).read_text(encoding="utf-8")
+    assert config._ldap_worker_template_policy(template)
+    assert config._ldap_compose(template, {}) == template
+
+    # Remove exactly the three explicit opt-in fields to model an old release.
+    worker_declarations = [
+        line for line in template.splitlines(keepends=True)
+        if line.startswith("      APP_LDAP_")
+    ]
+    historical = template
+    for declaration in worker_declarations:
+        historical = historical.replace(declaration, "", 1)
+    assert not config._ldap_worker_template_policy(historical)
+    assert config._ldap_compose(historical, {}) == historical
+
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_INVALID"):
+        config._ldap_compose(template.replace(worker_declarations[0], "", 1), {})
+    wrong_source = template.replace(
+        "      APP_LDAP_ENABLED: ${APP_LDAP_ENABLED:-false}\n",
+        "      APP_LDAP_ENABLED: true\n",
+        1,
+    )
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_INVALID"):
+        config._ldap_compose(wrong_source, {})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_revocation_worker_receives_only_shared_admission_policy(tmp_path, enabled):
+    values = {**actual_values(), **selected(tmp_path, "plain")}
+    values["APP_LDAP_ENABLED"] = "true" if enabled else "false"
+    values["APP_LDAP_RECHECK_SECONDS"] = "120"
+    expected = {
+        "APP_LDAP_ENABLED": values["APP_LDAP_ENABLED"],
+        "APP_LDAP_DIRECTORY_ID": values["APP_LDAP_DIRECTORY_ID"],
+        "APP_LDAP_RECHECK_SECONDS": "120",
+    }
+
+    roles = role_snapshots()
+    latest = config._ldap_roles(roles, values, worker_policy=True)
+    worker = latest["revoke-worker"]
+    assert worker.environment == {**roles["revoke-worker"].environment, **expected}
+    assert config._ldap_worker_environment({**values, "APP_LDAP_ENABLED": enabled}) == expected
+    assert worker.secret_refs == roles["revoke-worker"].secret_refs
+    assert worker.allowed_secrets == roles["revoke-worker"].allowed_secrets
+    assert config._ldap_roles(latest, values, worker_policy=False)["revoke-worker"] == (
+        roles["revoke-worker"]
+    )
+
+    other_directory = str(uuid4())
+    updated = config.render_role_expectations(
+        latest, base_values=values,
+        target_values={**values, "APP_LDAP_DIRECTORY_ID": other_directory},
+        approved_fields=("APP_LDAP_DIRECTORY_ID",),
+    )["revoke-worker"]
+    assert updated.environment["APP_LDAP_DIRECTORY_ID"] == other_directory
+
+    model = {
+        "services": {
+            "api": {"environment": config._ldap_environment(values)},
+            "revoke-worker": {"environment": expected},
+        },
+        "secrets": {},
+    }
+    if enabled:
+        model["secrets"]["ldap_query_password"] = {"file": values["APP_LDAP_QUERY_PASSWORD_FILE"]}
+        model["services"]["api"]["secrets"] = ["ldap_query_password"]
+    config._validate_ldap_render(model, values, worker_policy=True)
+
+    model["services"]["revoke-worker"]["environment"] = dict(
+        expected, APP_LDAP_RECHECK_SECONDS="900"
+    )
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_INVALID"):
+        config._validate_ldap_render(model, values, worker_policy=True)
+
+    model["services"]["revoke-worker"]["environment"] = dict(
+        expected, APP_LDAP_HOST="directory.synthetic.invalid"
+    )
+    with pytest.raises(ReleaseError, match="SECRET_ROLE_VIOLATION"):
+        config._validate_ldap_render(model, values, worker_policy=True)
+
+    model["services"]["revoke-worker"]["environment"] = expected
+    model["services"]["revoke-worker"]["secrets"] = ["ldap_query_password"]
+    with pytest.raises(ReleaseError, match="SECRET_ROLE_VIOLATION"):
+        config._validate_ldap_render(model, values, worker_policy=True)
+
+
+
+def test_release_render_binds_worker_readback_to_the_selected_template():
+    template = "services:\n  revoke-worker:\n    environment:\n"
+    fields = "".join(
+        "      " + key + ": ${" + key + ":-" + config.LDAP_DEFAULTS[key] + "}\n"
+        for key in sorted(config.LDAP_WORKER_POLICY_KEYS)
+    )
+    values = actual_values()
+    values.pop(config.CONTROLLED_CAPABILITY_KEY, None)
+    worker_env = config._ldap_worker_environment(values)
+    model = {"services": {"revoke-worker": {"environment": worker_env}}}
+    result = config.build_compose_render(
+        template + fields, values, renderer=FakeComposeAdapter(model), schema=None
+    )
+    assert result.compose_json == model
+    with pytest.raises(ReleaseError, match="SECRET_ROLE_VIOLATION"):
+        config.build_compose_render(
+            template, values, renderer=FakeComposeAdapter(model), schema=None
+        )
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_INVALID"):
+        config.build_compose_render(
+            template + fields, values,
+            renderer=FakeComposeAdapter({"services": {"revoke-worker": {}}}), schema=None,
+        )
+
+
+
+@pytest.fixture
+def historical_ldap_material(tmp_path, monkeypatch):
+    root = tmp_path / config.LDAP_REVOKE_COMPAT_VERSION
+    (root / "templates").mkdir(parents=True)
+    template = "services:\n  revoke-worker:\n    environment:\n      WORKER: fixed\n"
+    version = {
+        "product_version": root.name, "layout": "flat-v2", "schema_version": 2,
+        "source_commit": config.LDAP_REVOKE_COMPAT_SOURCE,
+    }
+    files = {
+        "VERSION.json": json.dumps(version).encode("ascii"),
+        "SOURCE-COMMIT.txt": (config.LDAP_REVOKE_COMPAT_SOURCE + "\n").encode("ascii"),
+        "templates/docker-compose.yml": template.encode("ascii"),
+    }
+    for name, raw in files.items():
+        (root / name).write_bytes(raw)
+    (root / "MANIFEST-SHA256.txt").write_text(
+        "".join(f"{config.sha256(raw)}  {name}\n" for name, raw in files.items()),
+        encoding="ascii",
+    )
+    monkeypatch.setattr(
+        config, "_LDAP_REVOKE_COMPAT_TEMPLATE", config.sha256(files["templates/docker-compose.yml"])
+    )
+    source = config.SourceIdentity(
+        str(root), config.LDAP_REVOKE_COMPAT_SOURCE, config.sha256(config.canonical_bytes(version))
+    )
+    return source, template
+
+
+def test_historical_ldap_policy_plan_is_only_default_materialization_or_omission(historical_ldap_material):
+    source, _template = historical_ldap_material
+    base = replace(revision("base"), source=source)
+    field = config.LDAP_REVOKE_POLICY_FIELD
+    opt_in = replace(base, revision="opted-in", values={**base.values, field: "300"})
+    assert config.create_plan(base, opt_in, allowed_fields=(field,)).target_revision == "opted-in"
+    assert config.create_plan(opt_in, base, allowed_fields=(field,)).target_revision == "base"
+
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID"):
+        config.create_plan(
+            base,
+            replace(opt_in, values={**opt_in.values, "APP_LOG_LEVEL": "DEBUG"}),
+            allowed_fields=(field, "APP_LOG_LEVEL"),
+        )
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID"):
+        config.create_plan(
+            base, replace(opt_in, values={**opt_in.values, field: "301"}), allowed_fields=(field,)
+        )
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID"):
+        config.create_plan(base, opt_in, allowed_fields=(field,), current_values=opt_in.values)
+
+
+def test_historical_ldap_policy_render_does_not_use_unsealed_template(historical_ldap_material):
+    source, template = historical_ldap_material
+    field = config.LDAP_REVOKE_POLICY_FIELD
+    # A disabled historical installation still renders a dormant worker policy.
+    values = {**actual_values(), field: "300"}
+    values.pop(config.CONTROLLED_CAPABILITY_KEY, None)
+    expected = config._ldap_worker_environment(values)
+    renderer = FakeComposeAdapter({"services": {"revoke-worker": {"environment": expected}}})
+    rendered = config.build_compose_render(template, values, renderer=renderer, schema=None, source=source)
+    assert rendered.compose_json["services"]["revoke-worker"]["environment"] == expected
+    assert "      APP_LDAP_ENABLED: ${APP_LDAP_ENABLED:-false}" in rendered.compose_text
+    assert template == (Path(source.version_root) / "templates/docker-compose.yml").read_text()
+
+    off = dict(values)
+    off.pop(field)
+    rolled_back = config.build_compose_render(
+        template, off, renderer=FakeComposeAdapter({"services": {"revoke-worker": {}}}),
+        schema=None, source=source,
+    )
+    assert rolled_back.compose_text == template
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_MATERIAL_INVALID"):
+        config.build_compose_render(template + "# drift\n", values, renderer=renderer,
+                                    schema=None, source=source)
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_MATERIAL_INVALID"):
+        config.build_compose_render(template, values, renderer=renderer, schema=None,
+                                    source=replace(source, material_digest="0" * 64))
+
+    artifact = Path(source.version_root) / "templates/docker-compose.yml"
+    artifact.write_bytes(template.encode("ascii") + b"# drift\n")
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_MATERIAL_INVALID"):
+        config.build_compose_render(template, values, renderer=renderer, schema=None, source=source)
+
+
+
+def test_historical_ldap_policy_completion_seals_effective_role(
+    historical_ldap_material, tmp_path, monkeypatch
+):
+    from runtime_release.application import RuntimeApplication
+    from runtime_release.c2_producer import DockerSourceReader
+
+    source, _template = historical_ldap_material
+    values = {**actual_values(), **selected(tmp_path, "plain")}
+    field = config.LDAP_REVOKE_POLICY_FIELD
+    values.pop(field, None)
+    base = SimpleNamespace(values=values, source=source)
+    target = SimpleNamespace(values={**values, field: "300"})
+    plan = SimpleNamespace(
+        kind="config", metadata={"config_plan": {"allowed_fields": [field]}},
+        services=("revoke-worker",), need_drain=(), project="synthetic", base_revision="base",
+        source_commit=source.source_commit,
+    )
+    app = RuntimeApplication.__new__(RuntimeApplication)
+    app.store = SimpleNamespace(read_revision=lambda revision: base)
+    env = config._ldap_worker_environment(target.values)
+    labels = {
+        "com.docker.compose.project.working_dir": source.version_root,
+        "org.opencontainers.image.revision": source.source_commit,
+    }
+    rows = {
+        role: {"Id": role, "Image": "same-image", "State": {"StartedAt": "synthetic"},
+               "Config": {"Labels": labels, "Env": [f"{key}={value}" for key, value in env.items()]}}
+        for role in ("api", "revoke-worker")
+    }
+    monkeypatch.setattr(DockerSourceReader, "service", lambda self, role: rows[role])
+    receipt = app._completion_ldap_revoke_policy(plan, target, Path(source.version_root))
+    assert receipt == {
+        "worker_id": "revoke-worker", "image_id": "same-image", "started_at": "synthetic",
+        "policy_sha256": config.sha256(config.canonical_bytes(env)),
+    }
+    rows["revoke-worker"]["Config"]["Env"].append("APP_LDAP_QUERY_PASSWORD_FILE=/run/forbidden")
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_REVOKE_COMPAT_LIVE_MISMATCH"):
+        app._completion_ldap_revoke_policy(plan, target, Path(source.version_root))
+    rows["revoke-worker"]["Config"]["Env"].pop()
+
+    app.store = SimpleNamespace(read_revision=lambda revision: SimpleNamespace(
+        values=target.values, source=source
+    ))
+    rows["revoke-worker"]["Config"]["Env"] = []
+    receipt = app._completion_ldap_revoke_policy(plan, base, Path(source.version_root))
+    assert receipt["policy_sha256"] == config.sha256(config.canonical_bytes({}))

@@ -35,6 +35,7 @@ from .schema_versions import (
 from .material import verify_release
 from .schema_native import (
     NativeSchemaTransition,
+    guacd_retag_labels,
     FE010_WRITERS,
     SOURCE_HEAD,
     TARGET_HEAD,
@@ -220,8 +221,6 @@ def _guacd_replacement(plan, native, old, new, source_root, target_root, target_
     target_tag = new.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
     if source_tag == target_tag:
         return None
-    if STOCK_GUACD_IMAGE not in {source_tag, target_tag}:
-        fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
     if (
         native.values.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE) != source_tag
         or target_env.get(GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE) != target_tag
@@ -230,14 +229,27 @@ def _guacd_replacement(plan, native, old, new, source_root, target_root, target_
         fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
     source_image = _guacd_manifest_row(source_root, old, source_tag)
     target_image = _guacd_manifest_row(target_root, new, target_tag)
-    stock, patched = (source_image, target_image) if source_tag == STOCK_GUACD_IMAGE else (
-        target_image, source_image
-    )
-    if (
-        patched["image_id"] == stock["image_id"]
-        or patched.get("baseline_image_id") != stock["image_id"]
-    ):
-        fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    retag_provenance = None
+    retag_labels = {}
+    if STOCK_GUACD_IMAGE in {source_tag, target_tag}:
+        stock, patched = (source_image, target_image) if source_tag == STOCK_GUACD_IMAGE else (
+            target_image, source_image
+        )
+        if (
+            patched["image_id"] == stock["image_id"]
+            or patched.get("baseline_image_id") != stock["image_id"]
+        ):
+            fail("SCHEMA_GUACD_MATERIAL_MISMATCH")
+    else:
+        fields = ("baseline_reference", "baseline_image_id", "baseline_original_revision", "patch_sha256")
+        if (
+            source_image["image_id"] != target_image["image_id"]
+            or any(source_image.get(key) != target_image.get(key) for key in fields)
+            or any(entry.get("build_mode") != "guacd-patched" for entry in (source_image, target_image))
+        ):
+            fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
+        retag_provenance = {key: source_image.get(key) for key in fields}
+        retag_labels = guacd_retag_labels(retag_provenance, source_image["image_id"])
     for tag, entry in ((source_tag, source_image), (target_tag, target_image)):
         observed = json.loads(native.run(["image", "inspect", tag]))
         if (
@@ -247,6 +259,9 @@ def _guacd_replacement(plan, native, old, new, source_root, target_root, target_
             or observed[0].get("Architecture") != "amd64"
             or tag not in (observed[0].get("RepoTags") or [])
         ):
+            fail("SCHEMA_GUACD_IMAGE_MISMATCH")
+        labels = observed[0].get("Config", {}).get("Labels") or {}
+        if any(labels.get(key) != value for key, value in retag_labels.items()):
             fail("SCHEMA_GUACD_IMAGE_MISMATCH")
 
     row = native.service("guacd")
@@ -276,6 +291,7 @@ def _guacd_replacement(plan, native, old, new, source_root, target_root, target_
         "source": {"tag": source_tag, "image_id": source_image["image_id"], "object": identity},
         "target": {"tag": target_tag, "image_id": target_image["image_id"]},
         "guac_db": native.identity(native.service("guac-db")),
+        **({"retag_provenance": retag_provenance} if retag_provenance is not None else {}),
         "transfer_volume": {
             "name": transfer_name,
             "mountpoint": volumes[0]["Mountpoint"],

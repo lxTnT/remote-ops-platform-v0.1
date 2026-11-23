@@ -1912,10 +1912,15 @@ describe('WorkspaceResources', () => {
     ])
   })
 
-  it('omits an unchanged runtime status from the instance PATCH body', async () => {
-    const runtimeInstance = { ...instance, status: 'LEASED' as const }
+  it('omits runtime status and the retired collaboration toggle from instance editing', async () => {
+    const runtimeInstance = {
+      ...instance,
+      status: 'LEASED' as const,
+      collaboration_enabled: false,
+    }
     const api = apiWith({
       listAdminWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(runtimeInstance),
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
@@ -1924,6 +1929,8 @@ describe('WorkspaceResources', () => {
       .findAll('button')
       .find((button) => button.text() === '编辑')
       ?.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#instance-collaboration').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
@@ -1932,6 +1939,7 @@ describe('WorkspaceResources', () => {
     const call = vi.mocked(updateInstance!).mock.calls[0]
     expect(call?.[0]).toBe(runtimeInstance.id)
     expect(call?.[1]).not.toHaveProperty('status')
+    expect(call?.[1]).not.toHaveProperty('collaboration_enabled')
   })
 
   it('renders 50 mixed environments through server pagination and scoped counts', async () => {

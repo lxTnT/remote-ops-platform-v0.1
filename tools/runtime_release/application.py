@@ -38,6 +38,9 @@ from .config import (
     reconcile_config,
     render_role_expectations,
     browser_mode_template_transition,
+    ldap_revoke_policy_transition,
+    LDAP_REVOKE_POLICY_FIELD,
+    _ldap_worker_environment,
     COLLABORATION_FILES_KEY,
     GUACD_IMAGE_KEY,
     STOCK_GUACD_IMAGE,
@@ -3023,6 +3026,10 @@ class RuntimeApplication:
             )
             else ()
         )
+        if ldap_revoke_policy_transition(
+            base.values, target.values, source=base.source, approved_fields=config_plan.allowed_fields
+        ) and (services != ("revoke-worker",) or need_drain or secret_recreate_services):
+            _fail("CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID")
         return self.engine.plan_config(
             config_plan=config_plan,
             _preflight_permit=_preflight_permit,
@@ -3523,6 +3530,59 @@ class RuntimeApplication:
             _fail(code)
         return proof
 
+    def _completion_ldap_revoke_policy(self, plan, revision, root):
+        """Seal the actual worker readiness for the one-role compatibility change."""
+        if plan.kind != "config":
+            return None
+        fields = plan.metadata.get("config_plan", {}).get("allowed_fields", ())
+        if LDAP_REVOKE_POLICY_FIELD not in fields:
+            return None
+        base = self.store.read_revision(plan.base_revision)
+        if not ldap_revoke_policy_transition(
+            base.values, revision.values, source=base.source, approved_fields=fields
+        ):
+            return None
+        if plan.services != ("revoke-worker",) or plan.need_drain:
+            _fail("CONFIG_LDAP_REVOKE_COMPAT_SCOPE_INVALID")
+        from .c2_producer import DockerSourceReader
+
+        reader = DockerSourceReader(root, plan.project)
+        policy = _ldap_worker_environment(revision.values)
+        expected = policy if LDAP_REVOKE_POLICY_FIELD in revision.values else {}
+        api = reader.service("api")
+        worker = reader.service("revoke-worker")
+
+        def environment(row):
+            pairs = [item.split("=", 1) for item in row["Config"]["Env"]
+                     if item.startswith("APP_LDAP_") and "=" in item]
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                _fail("CONFIG_LDAP_REVOKE_COMPAT_LIVE_MISMATCH")
+            return result
+
+        api_policy = _ldap_worker_environment(environment(api))
+        if (
+            api_policy["APP_LDAP_ENABLED"] != policy["APP_LDAP_ENABLED"]
+            or api_policy[LDAP_REVOKE_POLICY_FIELD] != policy[LDAP_REVOKE_POLICY_FIELD]
+            or (policy["APP_LDAP_ENABLED"] == "true" and api_policy != policy)
+            or environment(worker) != expected
+            or worker["Image"] != api["Image"]
+            or any(mount.get("Destination") in {
+                "/run/secrets/ldap_query_password", "/run/secrets/ldap_ca",
+            } for mount in worker.get("Mounts", []))
+        ):
+            _fail("CONFIG_LDAP_REVOKE_COMPAT_LIVE_MISMATCH")
+        for row in (api, worker):
+            labels = row["Config"]["Labels"]
+            if (labels.get("com.docker.compose.project.working_dir") != str(root)
+                    or labels.get("org.opencontainers.image.revision") != plan.source_commit):
+                _fail("CONFIG_LDAP_REVOKE_COMPAT_LIVE_MISMATCH")
+        return {
+            "worker_id": worker["Id"], "image_id": worker["Image"],
+            "started_at": worker["State"]["StartedAt"],
+            "policy_sha256": sha256(canonical_bytes(expected)),
+        }
+
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
         """Publish owned provenance only after the engine confirmed all effects."""
         # The receipt is published before parent.effect_completed. A lost return
@@ -3562,6 +3622,7 @@ class RuntimeApplication:
         from .c2_producer import verify_api_projection
         verify_api_projection(root,plan.project,revision.values,plan.source_commit)
         registration_continuation = self._validate_completion_registration(plan, revision, root)
+        ldap_revoke_policy = self._completion_ldap_revoke_policy(plan, revision, root)
         if plan.kind == 'deploy' or 'pve' in plan.need_drain:
             observed = self.engine.effect_adapter(plan).observe()
             if (observed.env_enabled is not (capability == 'true') or observed.inflight is not False
@@ -3673,6 +3734,8 @@ class RuntimeApplication:
         }
         if registration_continuation is not None:
             receipt['registration_proof_continuation'] = registration_continuation
+        if ldap_revoke_policy is not None:
+            receipt['ldap_revoke_policy'] = ldap_revoke_policy
         if supersession_summary is not None:
             receipt['supersession'] = supersession_summary
         if plan.metadata.get('profile')=='legacy-migrate':
@@ -3716,6 +3779,9 @@ class RuntimeApplication:
                     return ActionOutcome('UNKNOWN', 'SERVICE_CALLER_UNCONFIRMED')
                 revision = self.store.read_revision(plan.target_revision)
                 registration_continuation = self._validate_completion_registration(
+                    plan, revision, Path(plan.version_root)
+                )
+                ldap_revoke_policy = self._completion_ldap_revoke_policy(
                     plan, revision, Path(plan.version_root)
                 )
             receipt_path = self.registry_root / 'journal' / plan.operation_id / 'effects.json'
@@ -3762,6 +3828,8 @@ class RuntimeApplication:
                     'compose_identity': identities['compose'], 'control_observation': observation}
                 if registration_continuation is not None:
                     expected_receipt['registration_proof_continuation'] = registration_continuation
+                if ldap_revoke_policy is not None:
+                    expected_receipt['ldap_revoke_policy'] = ldap_revoke_policy
                 if receipt_raw != canonical_bytes(expected_receipt):
                     return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_MISMATCH')
                 capability = parse_env(files['env'].decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY)

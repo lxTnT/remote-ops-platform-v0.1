@@ -22,10 +22,17 @@ from app.collaboration_schemas import (
     OrdinaryOpen,
     ReceiptKind,
 )
-from app.collaboration_transfer import START_PRESENT
+from app.collaboration_transfer import START_PRESENT, append_transfer_event, transfer_body
 from app.config import Settings
 from app.errors import GatewayError
-from app.models import BrowserSessionRow, BrowserTicketRow, EventRow, LaunchRow
+from app.models import (
+    BrowserSessionRow,
+    BrowserTicketRow,
+    CollaborationRow,
+    CollaborationTransportRow,
+    EventRow,
+    LaunchRow,
+)
 from app.schemas import ExtensionTransferEventRequest, ExtensionTransferStatusRequest
 from app.security import digest
 from app.service import EventWorker
@@ -266,52 +273,31 @@ def scope(tmp_path) -> Scope:
     return Scope(store)
 
 
-def test_original_observer_writer_reclaim_and_stop_use_positive_exact_evidence(
-    scope: Scope,
-) -> None:
+def test_shared_input_preserves_owner_file_role_and_positive_close(scope: Scope) -> None:
     anchor = scope.promote()
     guest, guest_cookies = scope.admit("guest", 1)
-    assert not guest.writable
+    assert guest.input_allowed and not guest.writable
+    assert guest.original_tunnel_id == scope.original
     scope.receipt(guest.reservation_id, "opened")
     assert scope.read().writer == "owner"
     with pytest.raises(GatewayError, match="context conflicts"):
         scope.coordinator.guard_legacy_browser(guest_cookies.browser_session)
 
-    transfer = scope.command("control", target="guest", epoch=1)
-    switching = scope.coordinator.operation(transfer)
-    assert switching.epoch == 1 and switching.state == "switching" and switching.writer is None
-    poll = scope.poll()
-    assert poll.kind == "control"
-    assert set(poll.close_transport_ids.split(",")) == {
-        str(scope.original),
-        str(guest.reservation_id),
-    }
-    with pytest.raises(GatewayError, match="context conflicts"):
-        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
-    scope.receipt(guest.reservation_id, "closed", command=transfer.operation_id)
-    assert scope.read().state == "switching"
-    with pytest.raises(GatewayError, match="context conflicts"):
-        scope.receipt(scope.original, "closed", command=uuid4())
-    scope.receipt(scope.original, "closed", command=transfer.operation_id)
-    assert scope.read().epoch == 2 and scope.read().writer is None
-    with pytest.raises(GatewayError, match="context conflicts"):
-        scope.coordinator.operation(transfer.model_copy(update={"target": "owner"}))
+    control = scope.command("control", target="guest", epoch=1)
+    before = scope.read()
+    with pytest.raises(GatewayError) as retired:
+        scope.coordinator.operation(control)
+    assert retired.value.code == "COLLABORATION_CONTROL_RETIRED"
+    assert scope.read() == before
+    assert not scope.coordinator.operation(
+        control.model_copy(update={"kind": "inspect"})
+    ).operation_observed
 
-    writer, _ = scope.admit("guest", 2, guest_cookies.browser_session)
-    owner, owner_cookies = scope.admit("owner", 2, scope.ordinary.browser_session)
-    assert writer.writable and not owner.writable
-    assert scope.read().writer is None
-    scope.receipt(writer.reservation_id, "opened", epoch=2)
-    scope.receipt(owner.reservation_id, "opened", epoch=2)
-    assert scope.read().writer == "guest"
-
-    reclaim = scope.command("control", target="owner", epoch=2)
-    scope.coordinator.operation(reclaim)
-    scope.receipt(owner.reservation_id, "closed", epoch=2, command=reclaim.operation_id)
-    scope.receipt(writer.reservation_id, "closed", epoch=2, command=reclaim.operation_id)
-    owner, _ = scope.admit("owner", 3, owner_cookies.browser_session)
-    assert owner.writable
-    scope.receipt(owner.reservation_id, "opened", epoch=3)
+    scope.receipt(scope.original, "closed", epoch=0)
+    owner, _ = scope.admit("owner", 1, scope.ordinary.browser_session)
+    assert owner.input_allowed and owner.writable
+    assert owner.original_tunnel_id == guest.original_tunnel_id
+    scope.receipt(owner.reservation_id, "opened")
     assert scope.read().writer == "owner"
 
     with pytest.raises(GatewayError) as revoke:
@@ -330,25 +316,19 @@ def test_original_observer_writer_reclaim_and_stop_use_positive_exact_evidence(
     )
     poll = scope.poll()
     assert poll.kind == "stop"
-    assert set(poll.close_transport_ids.split(",")) == {str(anchor), str(owner.reservation_id)}
-    scope.receipt(
-        owner.reservation_id,
-        "closed",
-        command=stop.operation_id,
-        epoch=3,
-        stop=stop.stop_generation,
-    )
+    assert set(poll.close_transport_ids.split(",")) == {
+        str(anchor), str(guest.reservation_id), str(owner.reservation_id)
+    }
+    receipt = {"command": stop.operation_id, "stop": stop.stop_generation}
+    scope.receipt(owner.reservation_id, "closed", **receipt)
+    with pytest.raises(GatewayError):
+        scope.receipt(guest.reservation_id, "closed", command=uuid4(), stop=stop.stop_generation)
+    scope.receipt(guest.reservation_id, "closed", **receipt)
     assert scope.read().state == "stopping" and not scope.control.deliveries
     scope.control.delivery_failed = True
-    scope.receipt(anchor, "closed", command=stop.operation_id, epoch=3, stop=stop.stop_generation)
+    scope.receipt(anchor, "closed", **receipt)
     assert scope.read().state == "stopping"
-    scope.receipt(
-        scope.original,
-        "desktop_retired",
-        command=stop.operation_id,
-        epoch=3,
-        stop=stop.stop_generation,
-    )
+    scope.receipt(scope.original, "desktop_retired", **receipt)
     closed = scope.read()
     assert (
         closed.state == "closed"
@@ -358,7 +338,7 @@ def test_original_observer_writer_reclaim_and_stop_use_positive_exact_evidence(
     assert not scope.control.deliveries
 
     scope.control.delivery_failed = False
-    scope.receipt(anchor, "closed", command=stop.operation_id, epoch=3, stop=stop.stop_generation)
+    scope.receipt(anchor, "closed", **receipt)
     assert scope.read().witness_id == closed.witness_id
     assert scope.poll().kind == "finished"
     assert [item.witness_id for item in scope.control.deliveries] == [closed.witness_id]
@@ -416,23 +396,21 @@ def test_guest_connection_cannot_replace_owner_browser_scope(scope: Scope) -> No
     assert revoked.value.code == "COLLABORATION_AUTHORIZATION_EXPIRED"
 
 
-def test_departure_revokes_guest_during_a_pending_transfer(scope: Scope) -> None:
+def test_departure_revokes_reserved_guest_input_and_preserves_owner(scope: Scope) -> None:
     scope.promote()
     guest, _ = scope.admit("guest", 1)
-    scope.receipt(guest.reservation_id, "opened")
-    transfer = scope.command("control", target="guest", epoch=1)
-    scope.coordinator.operation(transfer)
-    scope.coordinator.operation(scope.command("leave", actor="guest"))
+    assert guest.input_allowed and not guest.writable
+    leave = scope.command("leave", actor="guest")
+    assert scope.coordinator.operation(leave).state == "switching"
     poll = scope.poll()
-    assert poll.command_id == transfer.operation_id and not poll.guest_valid
-    scope.receipt(guest.reservation_id, "closed", command=transfer.operation_id)
-    scope.receipt(scope.original, "closed", command=transfer.operation_id)
-    assert scope.read().epoch == 2 and scope.read().writer is None
-    with pytest.raises(GatewayError, match="context conflicts"):
-        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=2))
-    scope.coordinator.operation(scope.command("control", target="owner", epoch=2))
-    owner, _ = scope.admit("owner", 3, scope.ordinary.browser_session)
-    assert owner.writable
+    assert poll.command_id == leave.operation_id and poll.owner_valid and not poll.guest_valid
+    assert poll.close_transport_ids == str(guest.reservation_id)
+    with pytest.raises(GatewayError):
+        scope.receipt(guest.reservation_id, "opened")
+    scope.receipt(guest.reservation_id, "never_opened", command=leave.operation_id)
+    assert scope.read().epoch == 1 and scope.read().writer == "owner"
+    with pytest.raises(GatewayError):
+        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
 
 
 def test_reserved_unknown_connection_stays_in_stop_fence_when_disabled(scope: Scope) -> None:
@@ -511,7 +489,7 @@ def transfer_start(
 
 
 @pytest.mark.parametrize("direction", ["UPLOAD", "DOWNLOAD"])
-def test_control_interrupts_old_writer_and_waits_for_audit_before_grant(
+def test_stop_interrupts_owner_and_requires_audit_and_desktop_retirement(
     scope: Scope, direction: str
 ) -> None:
     event = transfer_start(
@@ -524,21 +502,18 @@ def test_control_interrupts_old_writer_and_waits_for_audit_before_grant(
     assert delivered.event_id == original.event_id and delivered.status is EventState.DELIVERED
     assert "collaboration" not in delivered.body
 
-    scope.promote()
-    observer, observer_cookies = scope.admit("guest", 1)
-    scope.receipt(observer.reservation_id, "opened")
-    observer_transfer = transfer_start(
-        scope,
-        observer.reservation_id,
-        observer_cookies.browser_ticket,
-        observer_cookies.browser_session,
+    anchor = scope.promote()
+    guest, cookies = scope.admit("guest", 1)
+    assert guest.input_allowed and not guest.writable
+    scope.receipt(guest.reservation_id, "opened")
+    guest_transfer = transfer_start(
+        scope, guest.reservation_id, cookies.browser_ticket, cookies.browser_session
     )
     with pytest.raises(GatewayError) as denied:
-        scope.coordinator.transfer_event(observer_transfer)
+        scope.coordinator.transfer_event(guest_transfer)
     assert denied.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
 
-    switch = scope.command("control", target="guest", epoch=1)
-    assert scope.coordinator.operation(switch).state == "switching"
+    stop, receipt = stop_window(scope)
     assert str(scope.original) in scope.poll().close_transport_ids.split(",")
     late_start = event.model_copy(update={"transfer_id": str(uuid4())})
     with pytest.raises(GatewayError) as frozen:
@@ -548,11 +523,13 @@ def test_control_interrupts_old_writer_and_waits_for_audit_before_grant(
         scope.coordinator.transfer_event(event)
     assert stale_replay.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
 
-    scope.receipt(observer.reservation_id, "closed", command=switch.operation_id)
+    scope.receipt(guest.reservation_id, "closed", **receipt)
+    scope.receipt(anchor, "closed", **receipt)
     with pytest.raises(GatewayError) as pending:
-        scope.receipt(scope.original, "closed", command=switch.operation_id)
+        scope.receipt(scope.original, "closed", **receipt)
     assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
-    assert scope.read().epoch == 1
+    scope.receipt(scope.original, "desktop_retired", **receipt)
+    assert scope.read().state == "stopping" and not scope.control.deliveries
     with pytest.raises(GatewayError):
         scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
 
@@ -562,69 +539,142 @@ def test_control_interrupts_old_writer_and_waits_for_audit_before_grant(
     assert cancellation.body["status"] == "CANCELLED"
     assert cancellation.body["direction"] == direction
     assert cancellation.body["reason_code"] == "COLLABORATION_TRANSPORT_CLOSED"
-    assert scope.read().epoch == 2
-    scope.receipt(scope.original, "closed", command=switch.operation_id)
+    assert scope.read().state == "closed"
+    scope.receipt(scope.original, "closed", **receipt)
+    assert [payload["status"] for payload in scope.control.transfer_deliveries] == [
+        "STARTED", "CANCELLED",
+    ]
+    assert [witness.operation_id for witness in scope.control.deliveries] == [stop.operation_id]
 
-    writer, cookies = scope.admit("guest", 2, observer_cookies.browser_session)
-    scope.receipt(writer.reservation_id, "opened", epoch=2)
-    member_event = transfer_start(
-        scope, writer.reservation_id, cookies.browser_ticket, cookies.browser_session
-    ).model_copy(update={"direction": direction})
+
+def stop_window(scope: Scope):
+    stop = scope.command("stop", stop=uuid4())
+    assert scope.coordinator.operation(stop).state == "stopping"
+    return stop, {"command": stop.operation_id, "stop": stop.stop_generation}
+
+
+def test_owner_file_events_use_exact_current_transport_and_settle_after_revocation(
+    scope: Scope,
+) -> None:
+    scope.promote()
+    scope.receipt(scope.original, "closed", epoch=0)
+    owner, cookies = scope.admit("owner", 1, scope.ordinary.browser_session)
+    scope.receipt(owner.reservation_id, "opened")
+    event = transfer_start(
+        scope, owner.reservation_id, cookies.browser_ticket, cookies.browser_session
+    )
     with pytest.raises(GatewayError) as wrong_runtime:
-        scope.coordinator.transfer_event(
-            member_event.model_copy(update={"collaboration_runtime_id": uuid4()})
-        )
+        scope.coordinator.transfer_event(event.model_copy(
+            update={"collaboration_runtime_id": uuid4()}
+        ))
     assert wrong_runtime.value.code == "COLLABORATION_TRANSFER_CONTEXT_INVALID"
     with pytest.raises(GatewayError) as wrong_ticket:
-        scope.coordinator.transfer_event(
-            member_event.model_copy(update={"browser_ticket": scope.ordinary.browser_ticket})
-        )
+        scope.coordinator.transfer_event(event.model_copy(
+            update={"browser_ticket": scope.ordinary.browser_ticket}
+        ))
     assert wrong_ticket.value.code == "COLLABORATION_TRANSFER_CONTEXT_INVALID"
 
     status = ExtensionTransferStatusRequest(
         browser_ticket=cookies.browser_ticket,
         browser_session=cookies.browser_session,
         collaboration_runtime_id=scope.runtime,
-        guacamole_session_id=writer.reservation_id,
+        guacamole_session_id=owner.reservation_id,
     )
     assert scope.coordinator.transfer_status_scope(status) == (scope.lease, scope.launch)
-    guest_start = scope.coordinator.transfer_event(member_event)
-    assert guest_start.body["guacamole_session_id"] == str(scope.original)
-    assert guest_start.body["collaboration"] == {
-        "id": str(scope.id),
-        "actor": "guest",
-        "epoch": 2,
-        "transport_id": str(writer.reservation_id),
+    start = scope.coordinator.transfer_event(event)
+    assert start.body["guacamole_session_id"] == str(scope.original)
+    assert start.body["collaboration"] == {
+        "id": str(scope.id), "actor": "owner", "epoch": 1,
+        "transport_id": str(owner.reservation_id),
     }
-    assert worker.run_once().event_id == guest_start.event_id
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+    assert worker.run_once().event_id == start.event_id
 
-    stop = scope.command("stop", stop=uuid4())
-    scope.coordinator.operation(stop)
+    stop_window(scope)
     scope.store.revoke_launch(
         launch_reference=scope.launch, lease_id=scope.lease, expires_at=utcnow()
     )
     with pytest.raises(GatewayError):
         scope.coordinator.transfer_status_scope(status)
-    finished = member_event.model_copy(
-        update={"status": "CANCELLED", "reason_code": "TUNNEL_CLOSED"}
-    )
+    finished = event.model_copy(update={"status": "CANCELLED", "reason_code": "TUNNEL_CLOSED"})
     terminal = scope.coordinator.transfer_event(finished)
     assert scope.coordinator.transfer_event(finished).event_id == terminal.event_id
-    assert terminal.predecessor_key == guest_start.event_key
+    assert terminal.predecessor_key == start.event_key
     with pytest.raises(GatewayError) as conflict:
         scope.coordinator.transfer_event(finished.model_copy(update={"status": "COMPLETED"}))
     assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
     assert worker.run_once().event_id == terminal.event_id
-    assert [payload["status"] for payload in scope.control.transfer_deliveries] == [
-        "STARTED",
-        "CANCELLED",
-        "STARTED",
-        "CANCELLED",
-    ]
+
+
+def test_legacy_guest_writer_grant_cannot_open_or_start_but_settles_audit(scope: Scope) -> None:
+    scope.promote()
+    guest, cookies = scope.admit("guest", 1)
+    assert guest.input_allowed and not guest.writable
+    with scope.store.sessions.begin() as session:
+        row = session.get(CollaborationRow, scope.id)
+        transport = session.get(CollaborationTransportRow, guest.reservation_id)
+        row.writer = row.selected_writer = "guest"
+        transport.writable = 1
+        transport.state = "handed_off"
+
+    with pytest.raises(GatewayError) as redeem:
+        scope.coordinator.redeem(CollaborationRedeem(
+            browser_ticket=cookies.browser_ticket, browser_session=cookies.browser_session,
+            catalog_digest=scope.catalog_digest,
+        ))
+    assert redeem.value.code == "COLLABORATION_STALE_RESERVATION"
+    with scope.store.sessions.begin() as session:
+        session.get(CollaborationTransportRow, guest.reservation_id).state = "redeemed"
+    with pytest.raises(GatewayError) as reserve:
+        scope.coordinator.reserve(CollaborationReserve(
+            collaboration_id=scope.id, runtime_id=scope.runtime, epoch=1,
+            reservation_id=guest.reservation_id,
+            browser_ticket=cookies.browser_ticket, browser_session=cookies.browser_session,
+        ))
+    assert reserve.value.code == "COLLABORATION_STALE_RESERVATION"
+    with scope.store.sessions.begin() as session:
+        session.get(CollaborationTransportRow, guest.reservation_id).state = "reserved"
+    with pytest.raises(GatewayError):
+        scope.receipt(guest.reservation_id, "opened")
+    with pytest.raises(GatewayError):
+        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
+
+    # Observe an already-open legacy guest and a positively delivered legacy
+    # START as retained historical data, without creating new guest authority.
+    event = transfer_start(
+        scope, guest.reservation_id, cookies.browser_ticket, cookies.browser_session
+    )
+    with scope.store.sessions.begin() as session:
+        row = session.get(CollaborationRow, scope.id)
+        launch = session.get(LaunchRow, scope.launch)
+        transport = session.get(CollaborationTransportRow, guest.reservation_id)
+        transport.state = "open"
+        start = append_transfer_event(
+            session, launch, transport, event, transfer_body(launch, row, transport, event)
+        )
+        start.status = EventState.DELIVERED.value
+        start_key = start.event_key
+
+    with pytest.raises(GatewayError) as denied:
+        scope.coordinator.transfer_event(event)
+    assert denied.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
+    with pytest.raises(GatewayError) as status:
+        scope.coordinator.transfer_status_scope(ExtensionTransferStatusRequest(
+            browser_ticket=cookies.browser_ticket, browser_session=cookies.browser_session,
+            collaboration_runtime_id=scope.runtime, guacamole_session_id=guest.reservation_id,
+        ))
+    assert status.value.code == "COLLABORATION_TRANSFER_NOT_WRITER"
+
+    stop_window(scope)
+    legacy_terminal = scope.coordinator.transfer_event(event.model_copy(
+        update={"status": "CANCELLED", "reason_code": "TUNNEL_CLOSED"}
+    ))
+    assert legacy_terminal.predecessor_key == start_key
+    assert legacy_terminal.body["collaboration"]["actor"] == "guest"
 
 
 @pytest.mark.parametrize("prior_unknown", [False, True])
-def test_control_distinguishes_rejected_and_uncertain_file_start(
+def test_stop_distinguishes_rejected_and_uncertain_file_start(
     scope: Scope, prior_unknown: bool
 ) -> None:
     scope.promote()
@@ -642,18 +692,21 @@ def test_control_distinguishes_rejected_and_uncertain_file_start(
     assert worker.run_once(now=now).event_id == ready.event_id
     replay = scope.coordinator.transfer_event(start)
 
-    switch = scope.command("control", target="guest", epoch=1)
-    assert scope.coordinator.operation(switch).state == "switching"
+    _, receipt = stop_window(scope)
     if prior_unknown:
         assert replay.status is EventState.MANUAL_HOLD
         with pytest.raises(GatewayError) as pending:
-            scope.receipt(scope.original, "closed", command=switch.operation_id)
+            scope.receipt(scope.original, "closed", **receipt)
         assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
-        assert scope.read().state == "switching"
+        assert scope.read().state == "stopping"
     else:
         assert replay.status is EventState.DEAD_LETTER
-        scope.receipt(scope.original, "closed", command=switch.operation_id)
-        assert scope.read().epoch == 2
+        scope.receipt(scope.original, "closed", **receipt)
+        anchor = scope.poll().anchor_id
+        assert anchor is not None
+        scope.receipt(anchor, "closed", **receipt)
+        scope.receipt(scope.original, "desktop_retired", **receipt)
+        assert scope.read().state == "closed"
 
 
 def test_recovered_start_audit_settles_close_without_readmission(scope: Scope) -> None:
@@ -679,17 +732,20 @@ def test_recovered_start_audit_settles_close_without_readmission(scope: Scope) -
         scope.coordinator.transfer_event(start)
     assert denied.value.code == START_PRESENT
 
-    switch = scope.command("control", target="guest", epoch=1)
-    assert scope.coordinator.operation(switch).state == "switching"
+    _, receipt = stop_window(scope)
     with pytest.raises(GatewayError) as pending:
-        scope.receipt(scope.original, "closed", command=switch.operation_id)
+        scope.receipt(scope.original, "closed", **receipt)
     assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
 
     scope.control.transfer_error = None
     terminal = worker.run_once(now=now + timedelta(seconds=1))
     assert terminal.predecessor_key == ready.event_key
     assert terminal.body["status"] == "CANCELLED"
-    assert scope.read().epoch == 2
+    anchor = scope.poll().anchor_id
+    assert anchor is not None
+    scope.receipt(anchor, "closed", **receipt)
+    scope.receipt(scope.original, "desktop_retired", **receipt)
+    assert scope.read().state == "closed"
 
 
 
@@ -708,10 +764,13 @@ def test_definitely_unadmitted_start_leaves_no_ready_terminal(
     worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
 
     if close_first:
-        switch = scope.command("control", target="guest", epoch=1)
-        assert scope.coordinator.operation(switch).state == "switching"
-        scope.receipt(scope.original, "closed", command=switch.operation_id)
-        assert scope.read().epoch == 2
+        _, receipt = stop_window(scope)
+        scope.receipt(scope.original, "closed", **receipt)
+        anchor = scope.poll().anchor_id
+        assert anchor is not None
+        scope.receipt(anchor, "closed", **receipt)
+        scope.receipt(scope.original, "desktop_retired", **receipt)
+        assert scope.read().state == "closed"
         assert scope.store.find_event(original.event_key).status is EventState.CANCELLED
         with pytest.raises(GatewayError) as denied:
             scope.coordinator.transfer_event(failed)

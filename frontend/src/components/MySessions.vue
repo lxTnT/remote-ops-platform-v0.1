@@ -90,18 +90,23 @@ const {
   working: collaborationWorking,
   pairing,
   inviteLease,
+  pairingMode,
+  recipientQuery,
+  recipientOptions,
   pairingInput,
   recipient,
   endSession,
   start: startCollaboration,
   refresh: refreshCollaboration,
   setInviteLease,
+  setPairingMode,
   generateCode,
+  searchRecipients,
+  inviteRecipient,
   confirmRecipient,
   invite,
   accept,
   connect: connectCollaboration,
-  control,
   leave,
   end: endCollaboration,
 } = useSessionCollaboration(
@@ -117,6 +122,7 @@ const guestCollaborations = computed(() => collaborationStatus.value.collaborati
   .filter((session) => session.role === 'guest' && !['invited', 'closed'].includes(session.state)))
 
 watch(pairingInput, () => { recipient.value = null }, { flush: 'sync' })
+watch(recipientQuery, () => { recipientOptions.value = null }, { flush: 'sync' })
 
 function refreshSessions() {
   void refreshCollaboration()
@@ -831,7 +837,7 @@ onBeforeUnmount(() => {
         配对码 <strong>{{ pairing.code }}</strong>，有效至 {{ formatDate(pairing.expires_at) }}。请发给当前桌面的持有人。
       </p>
       <div v-for="invitation in collaborationStatus.invitations" :key="invitation.id" class="collaboration-row">
-        <p>{{ invitation.owner_display_name }} 邀请你旁观远程桌面</p>
+        <p>{{ invitation.owner_display_name }} 邀请你共同操作远程桌面</p>
         <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="accept(invitation)">
           接受邀请
         </button>
@@ -848,7 +854,7 @@ onBeforeUnmount(() => {
       <h2 id="active-collaboration-title">协作中</h2>
       <div v-for="session in guestCollaborations" :key="session.id" class="collaboration-row">
         <p role="status">
-          {{ session.owner_display_name }} 的桌面 · {{ collaborationStale ? '控制待确认' : collaborationStateLabel(session) }}
+          {{ session.owner_display_name }} 的桌面 · {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
         </p>
         <div class="session-actions">
           <button
@@ -1184,7 +1190,12 @@ onBeforeUnmount(() => {
           <div v-if="ownedCollaborations.has(lease.id)" class="collaboration-panel">
             <template v-for="session in [ownedCollaborations.get(lease.id)!]" :key="session.id">
               <h3>桌面协作 · {{ session.guest_display_name }}</h3>
-              <p role="status">{{ collaborationStale ? '控制待确认' : collaborationStateLabel(session) }}</p>
+              <p role="status">
+                {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
+                <span v-if="session.state === 'invited' && session.invitation_expires_at">
+                  · 有效至 {{ formatDate(session.invitation_expires_at) }}
+                </span>
+              </p>
               <div class="session-actions">
                 <button
                   v-if="session.capabilities.connect"
@@ -1194,24 +1205,6 @@ onBeforeUnmount(() => {
                   @click="connectCollaboration(session)"
                 >
                   打开协作桌面
-                </button>
-                <button
-                  v-if="session.capabilities.transfer"
-                  class="secondary-button"
-                  type="button"
-                  :disabled="collaborationWorking || collaborationStale"
-                  @click="control(session, 'guest')"
-                >
-                  移交控制
-                </button>
-                <button
-                  v-if="session.capabilities.reclaim"
-                  class="secondary-button"
-                  type="button"
-                  :disabled="collaborationWorking || collaborationStale"
-                  @click="control(session, 'owner')"
-                >
-                  收回控制
                 </button>
                 <button
                   v-if="session.capabilities.end && endSession !== session.id"
@@ -1259,6 +1252,64 @@ onBeforeUnmount(() => {
             >
               发起协作
             </button>
+            <template v-else-if="!pairingMode">
+              <form class="session-actions" @submit.prevent="searchRecipients(lease.id)">
+                <label>
+                  姓名或账号
+                  <input
+                    v-model="recipientQuery"
+                    type="search"
+                    maxlength="80"
+                    placeholder="至少输入 2 个字符"
+                    autocomplete="off"
+                    :disabled="collaborationWorking"
+                  />
+                </label>
+                <button
+                  class="secondary-button"
+                  type="submit"
+                  :disabled="collaborationWorking || recipientQuery.trim().length < 2"
+                >
+                  搜索
+                </button>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking"
+                  @click="setPairingMode(true)"
+                >
+                  使用配对码
+                </button>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking"
+                  @click="setInviteLease(null)"
+                >
+                  取消
+                </button>
+              </form>
+              <p v-if="recipientOptions?.length === 0" role="status">没有匹配的运维账号。</p>
+              <div
+                v-for="option in recipientOptions"
+                :key="option.user_id"
+                class="collaboration-row"
+              >
+                <p>
+                  <strong>{{ option.display_name }}</strong>
+                  <span class="muted"> · {{ option.account_hint }}</span>
+                </p>
+                <button
+                  class="primary-button"
+                  type="button"
+                  :aria-label="`邀请 ${option.display_name}（${option.account_hint}）`"
+                  :disabled="collaborationWorking"
+                  @click="inviteRecipient(lease.id, option.user_id)"
+                >
+                  邀请
+                </button>
+              </div>
+            </template>
             <template v-else>
               <form class="session-actions" @submit.prevent="confirmRecipient(lease.id)">
                 <label>
@@ -1268,12 +1319,15 @@ onBeforeUnmount(() => {
                 <button class="secondary-button" type="submit" :disabled="collaborationWorking || !pairingInput.trim()">
                   核对受邀人
                 </button>
+                <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="setPairingMode(false)">
+                  搜索账号
+                </button>
                 <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="setInviteLease(null)">
                   取消
                 </button>
               </form>
               <div v-if="recipient" class="collaboration-row">
-                <p>邀请 <strong>{{ recipient.display_name }}</strong> 旁观当前桌面？</p>
+                <p>邀请 <strong>{{ recipient.display_name }}</strong> 共同操作当前桌面？</p>
                 <button class="primary-button" type="button" :disabled="collaborationWorking" @click="invite(lease.id)">
                   确认邀请
                 </button>

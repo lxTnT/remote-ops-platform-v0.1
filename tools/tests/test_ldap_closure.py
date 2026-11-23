@@ -15,6 +15,7 @@ from native_build.ldap_dependencies import validate_ldap_inputs
 from runtime_release.config import (
     LDAP_DEFAULTS,
     LDAP_SOURCE_HASHES,
+    LDAP_WORKER_POLICY_KEYS,
     SubprocessComposeRenderer,
     parse_env,
 )
@@ -193,12 +194,23 @@ def test_public_import_prepare_plan_stage_readback_old_and_enabled(mode):
                 str(plan_path),
             )
             plan = json.loads(plan_path.read_bytes())
-            assert plan["operation_plan"]["services"] == ["api"]
+            assert plan["operation_plan"]["services"] == ["api", "revoke-worker"]
         for role, value in rendered["services"].items():
-            if role != "api":
-                assert not any(
-                    k.startswith("APP_LDAP_") for k in value.get("environment", {})
+            ldap_environment = {
+                key: item for key, item in value.get("environment", {}).items()
+                if key.startswith("APP_LDAP_")
+            }
+            if role == "revoke-worker":
+                assert ldap_environment == {
+                    key: env.get(key) or LDAP_DEFAULTS[key] for key in LDAP_WORKER_POLICY_KEYS
+                }
+                assert {secret["source"] for secret in value.get("secrets", [])
+                        if isinstance(secret, dict)}.isdisjoint({"ldap_ca", "ldap_query_password"})
+                assert {"ldap_ca", "ldap_query_password"}.isdisjoint(
+                    secret for secret in value.get("secrets", []) if isinstance(secret, str)
                 )
+            elif role != "api":
+                assert not ldap_environment
         assert fixture.app.store.read_revision("r1") == original
     finally:
         fixture.doCleanups()

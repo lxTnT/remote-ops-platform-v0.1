@@ -5,6 +5,7 @@ import {
   type CollaborationApi,
   type CollaborationInvitation,
   type CollaborationOperation,
+  type CollaborationRecipient,
   type CollaborationSession,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
@@ -17,10 +18,8 @@ export function collaborationStateLabel(session: CollaborationSession): string {
   if (session.state === 'preparing') return '正在接入当前桌面'
   if (session.state === 'stopping') return '结束中，工作空间仍占用'
   if (session.state === 'closed') return '协作已结束'
-  if (session.state !== 'active' || !session.writer) return '控制待确认'
-  return session.writer === session.role
-    ? '你正在控制桌面'
-    : `${session.writer === 'owner' ? session.owner_display_name : session.guest_display_name} 正在控制桌面`
+  if (session.state !== 'active') return '协作状态待确认'
+  return session.input_mode === 'shared' ? '可共同操作' : '协作已就绪'
 }
 
 function collaborationError(error: unknown): string {
@@ -53,10 +52,14 @@ export function useSessionCollaboration(
   const working = ref(false)
   const pairing = ref<{ code: string; expires_at: string } | null>(null)
   const inviteLease = ref<string | null>(null)
+  const pairingMode = ref(false)
+  const recipientQuery = ref('')
+  const recipientOptions = ref<CollaborationRecipient[] | null>(null)
   const pairingInput = ref('')
   const recipient = ref<Recipient | null>(null)
   const endSession = ref<string | null>(null)
   const keys = new Map<string, string>()
+  const namedInviteKeys = new Map<string, string>()
   let revision = 0
   let timer: number | undefined
   let active = false
@@ -84,6 +87,13 @@ export function useSessionCollaboration(
       if (snapshot === revision && active) {
         status.value = next
         stale.value = false
+        if (inviteLease.value && next.collaborations.some((session) =>
+          session.lease_id === inviteLease.value &&
+          session.role === 'owner' &&
+          session.state !== 'closed',
+        )) {
+          setInviteLease(null)
+        }
       }
     } catch {
       if (snapshot === revision && status.value.enabled) stale.value = true
@@ -120,7 +130,15 @@ export function useSessionCollaboration(
   }
 
   function setInviteLease(leaseId: string | null) {
+    namedInviteKeys.clear()
     inviteLease.value = leaseId
+    setPairingMode(false)
+  }
+
+  function setPairingMode(enabled: boolean) {
+    pairingMode.value = enabled
+    recipientQuery.value = ''
+    recipientOptions.value = null
     pairingInput.value = ''
     recipient.value = null
   }
@@ -154,15 +172,16 @@ export function useSessionCollaboration(
       key: string,
     ) => Promise<CollaborationOperation>,
     apply?: (value: CollaborationOperation) => void,
+    keyStore = keys,
   ) {
     return action(
       async (api) => {
-        const key = keys.get(identity) ?? createUuid()
-        keys.set(identity, key)
+        const key = keyStore.get(identity) ?? createUuid()
+        keyStore.set(identity, key)
         return send(api, key)
       },
       (result) => {
-        keys.delete(identity)
+        keyStore.delete(identity)
         const next = result.collaboration
         status.value = {
           ...status.value,
@@ -185,6 +204,38 @@ export function useSessionCollaboration(
       (value) => {
         pairing.value = value
       },
+    )
+  }
+
+  function searchRecipients(leaseId: string) {
+    const query = recipientQuery.value.trim()
+    if (query.length < 2 || pairingMode.value || inviteLease.value !== leaseId) return
+    return action(
+      (api) => api.searchRecipients(leaseId, query),
+      ({ recipients }) => {
+        if (inviteLease.value === leaseId && !pairingMode.value && recipientQuery.value.trim() === query) {
+          recipientOptions.value = recipients
+        }
+      },
+    )
+  }
+
+  function inviteRecipient(leaseId: string, userId: string) {
+    if (
+      pairingMode.value ||
+      inviteLease.value !== leaseId ||
+      !recipientOptions.value?.some((option) => option.user_id === userId)
+    ) return
+    return operation(
+      userId,
+      (api, key) => api.inviteRecipient(leaseId, userId, key),
+      (result) => {
+        setInviteLease(null)
+        if (result.collaboration.state === 'closed') {
+          error.value = '上一次邀请已结束，请重新发起协作。'
+        }
+      },
+      namedInviteKeys,
     )
   }
 
@@ -247,13 +298,6 @@ export function useSessionCollaboration(
     )
   }
 
-  function control(session: CollaborationSession, target: 'owner' | 'guest') {
-    return operation(
-      `control:${session.id}:${session.epoch}:${target}`,
-      (api, key) => api.control(session.id, session.epoch, target, key),
-    )
-  }
-
   function leave(session: CollaborationSession) {
     return operation(`leave:${session.id}`, (api, key) =>
       api.leave(session.id, key),
@@ -278,6 +322,9 @@ export function useSessionCollaboration(
     working,
     pairing,
     inviteLease,
+    pairingMode,
+    recipientQuery,
+    recipientOptions,
     pairingInput,
     recipient,
     endSession,
@@ -285,12 +332,14 @@ export function useSessionCollaboration(
     stop,
     refresh,
     setInviteLease,
+    setPairingMode,
     generateCode,
+    searchRecipients,
+    inviteRecipient,
     confirmRecipient,
     invite,
     accept,
     connect,
-    control,
     leave,
     end,
   }

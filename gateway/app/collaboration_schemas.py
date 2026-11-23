@@ -111,6 +111,7 @@ class CollaborationAdmission(StrictModel):
     reservation_id: UUID
     actor: Actor
     writable: bool
+    input_allowed: bool
     original_tunnel_id: UUID
     expires_at: datetime
     lease_id: UUID

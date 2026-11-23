@@ -1604,6 +1604,31 @@ def test_admin_workspace_instance_list_has_stable_pages_and_filters(workspace_db
     assert [item["id"] for item in dedicated_filter.json()] == [str(dedicated.id)]
 
 
+@pytest.mark.parametrize("historic_flag", [False, True])
+def test_admin_patch_retired_collaboration_flag_is_a_noop(workspace_db, historic_flag) -> None:
+    operator, admin, _environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        row = session.get(WorkspaceInstance, instance.id)
+        assert row is not None
+        row.collaboration_enabled = historic_flag
+        session.commit()
+
+    endpoint = f"/api/v1/workspace-instances/{instance.id}"
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        response = client.patch(endpoint, json={"collaboration_enabled": not historic_flag})
+        assert response.status_code == 200
+        assert response.json()["collaboration_enabled"] is historic_flag
+        assert client.patch(endpoint, json={"collaboration_enabled": None}).status_code == 422
+
+    with workspace_db() as session:
+        assert session.scalar(
+            select(AuditLog).where(
+                AuditLog.object_id == instance.id,
+                AuditLog.action == "WORKSPACE_INSTANCE_UPDATED",
+            )
+        ) is None
+
+
 def test_admin_instance_patch_null_and_blank_optional_fields_preserve_values(workspace_db) -> None:
     operator, admin, _environment, instance, _ = _seed(workspace_db, pooled=True)
     assert instance.compatibility_key == "synthetic-compatible"

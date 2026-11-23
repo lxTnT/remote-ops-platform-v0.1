@@ -243,6 +243,7 @@ class CollaborationCoordinator:
     ) -> None:
         if (
             launch.state != LaunchState.ISSUED.value
+            or transport.actor != "owner"
             or not transport.writable
             or transport.state not in _POSSIBLE
         ):
@@ -359,9 +360,11 @@ class CollaborationCoordinator:
             return launch.lease_id, launch.launch_reference
 
     def operation(self, request: CollaborationOperation) -> CollaborationSnapshot:
+        if request.kind == "control":
+            raise _conflict("COLLABORATION_CONTROL_RETIRED")
         if request.kind not in {"stop", "inspect", "leave"}:
             self._require_enabled()
-        if request.kind in {"prepare", "control", "stop"} and request.actor != "owner":
+        if request.kind in {"prepare", "stop"} and request.actor != "owner":
             raise _conflict()
         if request.kind == "leave" and request.actor != "guest":
             raise _conflict()
@@ -517,23 +520,6 @@ class CollaborationCoordinator:
         transports = _transports(session, row.launch_reference)
         if request.kind == "grant":
             return self._grant(session, row, request.actor, transports)
-        if request.kind == "control":
-            target = request.target
-            if target is None or request.expected_epoch != row.epoch:
-                raise _conflict("COLLABORATION_STALE_EPOCH")
-            if target == "guest" and row.guest_departed:
-                raise _conflict()
-            if row.writer == target and row.selected_writer == target:
-                raise _conflict()
-            row.writer = row.selected_writer = None
-            row.state = "switching"
-            # Close the old writer and the incoming writer's previous
-            # observer transport. The other observer and anchor remain.
-            self._freeze(
-                row, request, [item for item in transports if item.writable or item.actor == target]
-            )
-            self._advance_closed(session, row)
-            return None
         raise _conflict()
 
     def _leave(
@@ -567,7 +553,11 @@ class CollaborationCoordinator:
         actor: Actor,
         transports: list[CollaborationTransportRow],
     ) -> UUID:
-        if row.runtime_id is None or (actor == "guest" and row.guest_departed):
+        if (
+            row.runtime_id is None
+            or row.selected_writer != "owner"
+            or (actor == "guest" and row.guest_departed)
+        ):
             raise _conflict()
         now = _now()
         for item in transports:
@@ -590,7 +580,7 @@ class CollaborationCoordinator:
                 runtime_id=row.runtime_id,
                 epoch=row.epoch,
                 actor=actor,
-                writable=int(row.selected_writer == actor),
+                writable=int(actor == "owner"),
                 state="ready",
                 source="member",
                 expires_at=now + _GRANT_TTL,
@@ -820,6 +810,7 @@ class CollaborationCoordinator:
     ) -> None:
         if (
             transport.source != "member"
+            or (transport.actor == "guest" and transport.writable)
             or request.epoch != transport.epoch
             or request.command_id is not None
             or request.stop_generation is not None
@@ -1087,8 +1078,9 @@ class CollaborationCoordinator:
             or reservation.expires_at is None
             or reservation.expires_at <= _now()
             or launch.state != LaunchState.ISSUED.value
+            or row.selected_writer != "owner"
             or (reservation.actor == "guest" and row.guest_departed)
-            or bool(reservation.writable) != (row.selected_writer == reservation.actor)
+            or bool(reservation.writable) != (reservation.actor == "owner")
         ):
             raise _conflict("COLLABORATION_STALE_RESERVATION")
         return reservation, row, launch
@@ -1201,6 +1193,7 @@ class CollaborationCoordinator:
                 reservation_id=transport.id,
                 actor=cast(Actor, transport.actor),
                 writable=bool(transport.writable),
+                input_allowed=True,
                 original_tunnel_id=row.original_tunnel_id,
                 expires_at=transport.expires_at.replace(tzinfo=timezone.utc),
                 lease_id=row.lease_id,

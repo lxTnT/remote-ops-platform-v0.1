@@ -895,7 +895,7 @@ public final class LeaseTransferStreamEpochTest {
         LeaseTransferRegistry.setTransfersEnabled(true);
         LeaseTransferRegistry.initializeLease(leaseId, true);
         LeaseTransferSocket socket = protocol.decorate(guacd,
-                new CollaborationFileFilter(live::get, confirmed::get,
+                new CollaborationFileFilter(live::get, confirmed::get, true,
                         () -> {
                             protocol.startCollaborationStatusMonitor();
                             confirmed.set(true);
