@@ -1061,6 +1061,7 @@ export interface RemoteEnvironmentInput {
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
   workspace_pool_id?: string | null
+  asset_ids?: string[]
   status: RemoteEnvironmentStatus
   instructions: string | null
   file_upload_enabled?: boolean
@@ -1262,6 +1263,8 @@ export interface PlatformApi {
     offset?: number
     limit?: number
   }): Promise<ApiCollection<WorkspacePool>>
+  listWindowsAssets?(): Promise<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>
+  prepareWindowsAssetInventory?(): Promise<WorkspacePool>
   createWorkspacePool?(input: WorkspacePoolCreateInput): Promise<WorkspacePool>
   updateWorkspacePool?(
     id: string,
@@ -1555,6 +1558,14 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         include_freshness: true,
       }),
     ).then(normalizeApiCollection),
+
+  listWindowsAssets: () =>
+    request<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>(
+      '/api/v1/admin/windows-assets',
+    ),
+
+  prepareWindowsAssetInventory: () =>
+    request<WorkspacePool>('/api/v1/admin/windows-assets/inventory', { method: 'POST' }),
 
   createWorkspacePool: (input) =>
     request<WorkspacePool>('/api/v1/workspace-pools', {

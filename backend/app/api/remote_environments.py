@@ -47,6 +47,12 @@ from app.db.models import (
     WorkspacePool,
 )
 from app.proxmox.service import invalidate_observation_binding
+from app.workspaces.assets import (
+    WINDOWS_ASSET_INVENTORY_POOL_ID,
+    assign_windows_assets,
+    enable_generated_pool_if_ready,
+)
+from app.workspaces.onboarding import assert_new_activity_allowed, lock_maintenance_fence
 from app.workspaces.resource_evaluator import (
     CONFIGURATION_MEMBER_REASONS,
     AvailabilitySummary,
@@ -245,6 +251,7 @@ class RemoteEnvironmentCreate(BaseModel):
     bastion_url: str | None = Field(default=None, max_length=2048)
     workspace_policy: WorkspacePolicy
     workspace_pool_id: UUID | None = None
+    asset_ids: list[UUID] | None = Field(default=None, max_length=100)
     status: RemoteEnvironmentStatus
     instructions: str | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool = True
@@ -270,6 +277,7 @@ class RemoteEnvironmentPatch(BaseModel):
     bastion_url: str | None = Field(default=None, max_length=2048)
     workspace_policy: WorkspacePolicy | None = None
     workspace_pool_id: UUID | None = None
+    asset_ids: list[UUID] | None = Field(default=None, max_length=100)
     status: RemoteEnvironmentStatus | None = None
     instructions: str | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool | None = None
@@ -896,6 +904,7 @@ def _validate_workspace_assignment(
     *,
     policy: WorkspacePolicy,
     pool_id: UUID | None,
+    allow_existing_disabled_pool: bool = False,
 ) -> WorkspacePool | None:
     if policy == WorkspacePolicy.DEDICATED:
         if pool_id is not None:
@@ -906,14 +915,19 @@ def _validate_workspace_assignment(
             )
         return None
 
-    if pool_id is None:
+    if pool_id is None or pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
         raise AppError(
             "WORKSPACE_POOL_INVALID",
             "Pool environments must reference a workspace pool",
             status_code=422,
         )
-    pool = session.get(WorkspacePool, pool_id)
-    if pool is None or not pool.enabled:
+    pool = session.scalar(
+        select(WorkspacePool)
+        .where(WorkspacePool.id == pool_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    if pool is None or (not pool.enabled and not allow_existing_disabled_pool):
         raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", status_code=422)
     return pool
 
@@ -1222,18 +1236,38 @@ def create_remote_environment(
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    if payload.asset_ids is not None:
+        assert_new_activity_allowed(session)
+    elif payload.workspace_policy == WorkspacePolicy.POOL:
+        lock_maintenance_fence(session)
     hospital = session.get(Hospital, payload.hospital_id)
     if hospital is None or hospital.feishu_record_id is None:
         raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
-    _validate_workspace_assignment(
-        session, policy=payload.workspace_policy, pool_id=payload.workspace_pool_id
-    )
+    values = payload.model_dump(exclude={"asset_ids"})
+    if payload.asset_ids is None:
+        _validate_workspace_assignment(
+            session, policy=payload.workspace_policy, pool_id=payload.workspace_pool_id
+        )
+    else:
+        values["workspace_policy"] = WorkspacePolicy.DEDICATED
+        values["workspace_pool_id"] = None
     _check_name_conflict(session, hospital_id=payload.hospital_id, name=payload.name)
-    environment = RemoteEnvironment(**payload.model_dump())
+    environment = RemoteEnvironment(**values)
     session.add(environment)
     try:
         session.flush()
-        if payload.status == RemoteEnvironmentStatus.ENABLED:
+        if payload.asset_ids is not None:
+            assign_windows_assets(
+                session, environment, payload.asset_ids, existing_pool_id=payload.workspace_pool_id
+            )
+            if (
+                not payload.asset_ids
+                and payload.workspace_pool_id is None
+                and environment.status == RemoteEnvironmentStatus.ENABLED
+            ):
+                environment.status = RemoteEnvironmentStatus.CONFIGURING
+            session.flush()
+        if environment.status == RemoteEnvironmentStatus.ENABLED:
             evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
             if not evaluation.requestable:
                 session.rollback()
@@ -1273,8 +1307,15 @@ def update_remote_environment(
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    if payload.asset_ids is not None:
+        assert_new_activity_allowed(session)
+    elif payload.model_fields_set & {"workspace_policy", "workspace_pool_id"}:
+        lock_maintenance_fence(session)
     environment = session.scalar(
-        select(RemoteEnvironment).where(RemoteEnvironment.id == environment_id).with_for_update()
+        select(RemoteEnvironment)
+        .where(RemoteEnvironment.id == environment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if environment is None:
         raise AppError(
@@ -1286,15 +1327,21 @@ def update_remote_environment(
         )
 
     previous_status = environment.status
-    updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    updates: dict[str, Any] = payload.model_dump(exclude_unset=True, exclude={"asset_ids"})
     policy = updates.get("workspace_policy", environment.workspace_policy)
     pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
-    _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)
     assignment_changed = (
         policy != environment.workspace_policy or pool_id != environment.workspace_pool_id
     )
     assignment_instances: list[WorkspaceInstance] = []
-    if assignment_changed:
+    if payload.asset_ids is None:
+        _validate_workspace_assignment(
+            session,
+            policy=policy,
+            pool_id=pool_id,
+            allow_existing_disabled_pool=not assignment_changed,
+        )
+    if payload.asset_ids is None and assignment_changed:
         assignment_instances = _lock_assignment_instances(
             session,
             environment_id=environment.id,
@@ -1310,6 +1357,11 @@ def update_remote_environment(
                 "Remote environment has active workspace facts and cannot change assignment",
                 status_code=409,
             )
+    if payload.asset_ids is not None:
+        # Explicit asset selection defines the final assignment rather than
+        # temporarily writing these fields before the membership transaction.
+        updates.pop("workspace_policy", None)
+        updates.pop("workspace_pool_id", None)
     if "name" in updates:
         _check_name_conflict(
             session,
@@ -1321,11 +1373,28 @@ def update_remote_environment(
     for key, value in updates.items():
         setattr(environment, key, value)
     try:
+        if payload.asset_ids is not None:
+            assignment_changed = assign_windows_assets(
+                session, environment, payload.asset_ids, existing_pool_id=payload.workspace_pool_id
+            )
+            fields.append("asset_ids")
+            if (
+                not payload.asset_ids
+                and payload.workspace_pool_id is None
+                and environment.status == RemoteEnvironmentStatus.ENABLED
+            ):
+                environment.status = RemoteEnvironmentStatus.CONFIGURING
         session.flush()
-        requires_enable_gate = previous_status != RemoteEnvironmentStatus.ENABLED or any(
-            field in updates for field in ("workspace_policy", "workspace_pool_id")
+        requires_enable_gate = (
+            previous_status != RemoteEnvironmentStatus.ENABLED
+            or assignment_changed
+            or any(field in updates for field in ("workspace_policy", "workspace_pool_id"))
+            or (payload.asset_ids is not None and "environment_type" in updates)
         )
         if environment.status == RemoteEnvironmentStatus.ENABLED and requires_enable_gate:
+            if not assignment_changed:
+                enable_generated_pool_if_ready(session, environment)
+                session.flush()
             evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
             if not evaluation.requestable:
                 session.rollback()

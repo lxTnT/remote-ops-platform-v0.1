@@ -34,6 +34,8 @@ const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
   instances: WorkspaceInstanceAdmin[]
+  inventoryPoolId?: string
+  hideCreateEntry?: boolean
 }>()
 
 type RegistrationContext = {
@@ -131,10 +133,13 @@ const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
 const registrationVms = ref<RegistrationVm[]>([])
 const availablePools = ref<WorkspacePool[]>([])
 const availableEnvironments = ref<RemoteEnvironmentOption[]>([])
+const inventoryRegistration = ref(false)
+const inventoryPool = ref<WorkspacePool | null>(null)
 const completedOperations = ref<ResourceOnboardingOperation[]>([])
 const selectedInstanceId = ref('')
 const dialog = ref<HTMLElement | null>(null)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let formOptionsRevision = 0
 
 const form = reactive({
   vmMarker: '',
@@ -176,7 +181,9 @@ const selectedVm = computed(() =>
   registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
 )
 const selectedPool = computed(() =>
-  availablePools.value.find((pool) => pool.id === form.poolId),
+  inventoryRegistration.value
+    ? inventoryPool.value
+    : availablePools.value.find((pool) => pool.id === form.poolId),
 )
 watch(
   [
@@ -220,6 +227,13 @@ const eligibleInstances = computed(() => {
   })
 })
 const selectedAssignmentLabel = computed(() => {
+  if (
+    inventoryRegistration.value ||
+    (props.inventoryPoolId &&
+      selectedInstance.value?.pool_id === props.inventoryPoolId)
+  ) {
+    return '未分配'
+  }
   if (wizardMode.value === 'CREDENTIAL_UPDATE' && selectedInstance.value) {
     return selectedInstance.value.pool_id
       ? '原共享池归属（保持不变）'
@@ -269,6 +283,7 @@ function clearPoll(): void {
 }
 
 function closeWizard(): void {
+  formOptionsRevision += 1
   clearPoll()
   clearCredentialFields()
   wizardOpen.value = false
@@ -281,10 +296,13 @@ function closeWizard(): void {
   registrationVms.value = []
   availablePools.value = []
   availableEnvironments.value = []
+  inventoryRegistration.value = false
+  inventoryPool.value = null
   clearFormErrors()
 }
 
 function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
+  formOptionsRevision += 1
   clearFormErrors()
   clearPoll()
   wizardMode.value = mode
@@ -294,6 +312,8 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   unknownSubmitAvailable.value = false
   selectedInstance.value = instance ?? null
   selectedInstanceId.value = instance?.id ?? ''
+  inventoryRegistration.value = false
+  inventoryPool.value = null
   form.vmMarker = ''
   form.assignmentType =
     mode === 'CREATE' ? 'POOL' : instance?.pool_id ? 'POOL' : 'DEDICATED'
@@ -351,6 +371,10 @@ function validateForm(): boolean {
   clearFormErrors()
   let valid = true
   if (wizardMode.value === 'CREATE') {
+    if (inventoryRegistration.value && !inventoryPool.value) {
+      formError.value = '资产库尚未确认，请刷新来源后再登记。'
+      return false
+    }
     if (!selectedVm.value) {
       setFieldError('vmMarker', '请选择受控来源中的虚拟机。')
       valid = false
@@ -360,6 +384,7 @@ function validateForm(): boolean {
       valid = false
     }
     if (
+      !inventoryRegistration.value &&
       form.assignmentType === 'POOL' &&
       selectedPool.value?.pool_config_version &&
       !form.poolReadyConfirmed
@@ -510,6 +535,7 @@ function currentPayload(): ResourceOnboardingOperationInput {
 function openCreateWizard(): void {
   if (!supportsCreate.value || !isAdmin.value) return
   resetForm('CREATE')
+  inventoryRegistration.value = Boolean(props.api.prepareWindowsAssetInventory)
   wizardOpen.value = true
   void loadFormOptions()
   focusDialog()
@@ -530,14 +556,7 @@ async function openCreateWithContext(
   }
   wizardOpen.value = true
   await loadFormOptions()
-  if (context.poolId) {
-    form.assignmentType = 'POOL'
-    form.poolId = context.poolId
-  } else if (context.dedicatedEnvironmentId) {
-    form.assignmentType = 'DEDICATED'
-    form.poolId = ''
-    form.dedicatedEnvironmentId = context.dedicatedEnvironmentId
-  }
+  if (!wizardOpen.value || wizardMode.value !== 'CREATE') return false
   focusDialog()
   return true
 }
@@ -609,33 +628,68 @@ async function loadCapabilities(): Promise<void> {
 
 async function loadFormOptions(): Promise<void> {
   if (wizardMode.value !== 'CREATE') return
+  const revision = ++formOptionsRevision
+  const inventory = inventoryRegistration.value
+  const userId = props.user.id
+  const isCurrent = () =>
+    revision === formOptionsRevision &&
+    wizardOpen.value &&
+    isAdmin.value &&
+    props.user.id === userId
   loadingFormOptions.value = true
   formOptionsError.value = ''
   const listVms = props.api.listRegistrationVms
   const listPools = props.api.listWorkspacePools
   const listEnvironments = props.api.listRemoteEnvironmentOptions
   try {
+    if (!listVms) throw new Error('vm source unavailable')
+    if (inventory) {
+      inventoryPool.value = null
+      const [vmPage, preparedPool] = await Promise.all([
+        listVms(0),
+        props.api.prepareWindowsAssetInventory?.(),
+      ])
+      if (!isCurrent()) return
+      if (
+        vmPage.availability !== 'AVAILABLE' ||
+        !preparedPool?.id ||
+        preparedPool.enabled !== false ||
+        !preparedPool.pool_config_version ||
+        (props.inventoryPoolId && preparedPool.id !== props.inventoryPoolId)
+      ) {
+        throw new Error('asset inventory unavailable')
+      }
+      registrationVms.value = vmPage.items
+      inventoryPool.value = preparedPool
+      form.poolId = preparedPool.id
+      return
+    }
     const [vmPage, poolItems, environmentPage] = await Promise.all([
-      listVms ? listVms(0) : Promise.reject(new Error('vm source unavailable')),
-      listPools ? listPools({ limit: 100 }) : Promise.resolve([]),
-      listEnvironments
-        ? listEnvironments({ limit: 50 })
-        : Promise.resolve({ items: [], total: 0, offset: 0, limit: 50 }),
+      listVms(0),
+      listPools?.({ limit: 100 }) ?? [],
+      listEnvironments?.({ limit: 50 }),
     ])
+    if (!isCurrent()) return
     if (vmPage.availability !== 'AVAILABLE') {
       throw new Error('vm source unavailable')
     }
     registrationVms.value = vmPage.items
     availablePools.value = poolItems.filter(
-      (pool) => pool.compatibility_configured,
+      (pool) =>
+        pool.id !== props.inventoryPoolId && pool.compatibility_configured,
     )
-    availableEnvironments.value = environmentPage.items
-    if (!form.poolId) form.poolId = availablePools.value[0]?.id ?? ''
+    availableEnvironments.value = environmentPage?.items ?? []
+    if (form.assignmentType === 'POOL' && !form.poolId) {
+      form.poolId = availablePools.value[0]?.id ?? ''
+    }
   } catch {
-    formOptionsError.value =
-      '无法读取受控虚拟机或归属选项，请重试；未观察到不代表资源已删除。'
+    if (isCurrent()) {
+      formOptionsError.value = inventory
+        ? '无法确认资产库或虚拟机来源，请刷新后重试。'
+        : '无法读取受控虚拟机或归属选项，请重试；未观察到不代表资源已删除。'
+    }
   } finally {
-    loadingFormOptions.value = false
+    if (isCurrent()) loadingFormOptions.value = false
   }
 }
 
@@ -703,10 +757,6 @@ async function refreshOperation(): Promise<void> {
     const next = await getOperation(current.id)
     operation.value = next
     operationError.value = ''
-    if (next.status === 'COMPLETED') {
-      rememberCompletedOperation(next)
-      emit('completed', next)
-    }
     schedulePoll(next)
   } catch (error) {
     polling.value = false
@@ -735,7 +785,6 @@ async function submitOperation(): Promise<void> {
     unknownSubmitAvailable.value = false
     wizardStep.value = 'RESULT'
     if (result.credentials_received) clearCredentialFields()
-    rememberCompletedOperation(result)
     schedulePoll(result)
   } catch (error) {
     operationError.value = fixedErrorMessage(error)
@@ -759,10 +808,6 @@ async function confirmOperation(): Promise<void> {
   try {
     const next = await confirm(current.id)
     operation.value = next
-    if (next.status === 'COMPLETED') {
-      rememberCompletedOperation(next)
-      emit('completed', next)
-    }
     schedulePoll(next)
   } catch (error) {
     operationError.value = fixedErrorMessage(error, '原操作暂时无法确认')
@@ -777,6 +822,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  formOptionsRevision += 1
   clearPoll()
   clearCredentialFields()
 })
@@ -789,13 +835,16 @@ onBeforeUnmount(() => {
     data-testid="resource-onboarding-entry"
   >
     <button
+      v-if="!hideCreateEntry"
       class="primary-button"
       type="button"
       data-testid="open-resource-onboarding"
       :disabled="!capabilityReady || !supportsCreate"
       @click="openCreateWizard"
     >
-      新增 RDP 连接
+      {{
+        api.prepareWindowsAssetInventory ? '新增 Windows 资产' : '新增 RDP 连接'
+      }}
     </button>
     <button
       v-if="supportsUpdate && eligibleInstances.length"
@@ -863,7 +912,11 @@ onBeforeUnmount(() => {
           <p class="eyebrow">管理员资源接入</p>
           <h2 id="resource-onboarding-title">
             {{
-              wizardMode === 'CREATE' ? '准备新 RDP 连接并登记' : '更正接入凭据'
+              wizardMode === 'CREATE'
+                ? inventoryRegistration
+                  ? '新增 Windows 资产'
+                  : '准备新 RDP 连接并登记'
+                : '更正接入凭据'
             }}
           </h2>
         </div>
@@ -924,7 +977,7 @@ onBeforeUnmount(() => {
             {{ formOptionsError }}
           </p>
 
-          <label for="onboarding-assignment"
+          <label v-if="!inventoryRegistration" for="onboarding-assignment"
             >归属类型
             <select
               id="onboarding-assignment"
@@ -935,7 +988,9 @@ onBeforeUnmount(() => {
               <option value="DEDICATED">专属环境</option>
             </select>
           </label>
-          <label v-if="form.assignmentType === 'POOL'" for="onboarding-pool"
+          <label
+            v-if="!inventoryRegistration && form.assignmentType === 'POOL'"
+            for="onboarding-pool"
             >共享池
             <select
               id="onboarding-pool"
@@ -959,7 +1014,7 @@ onBeforeUnmount(() => {
               fieldErrors.poolId
             }}</span>
           </label>
-          <label v-else for="onboarding-environment"
+          <label v-else-if="!inventoryRegistration" for="onboarding-environment"
             >专属环境
             <select
               id="onboarding-environment"
@@ -986,6 +1041,7 @@ onBeforeUnmount(() => {
           </label>
           <label
             v-if="
+              !inventoryRegistration &&
               form.assignmentType === 'POOL' &&
               selectedPool?.pool_config_version
             "
@@ -1181,6 +1237,9 @@ onBeforeUnmount(() => {
             class="primary-button"
             type="submit"
             data-testid="review-onboarding"
+            :disabled="
+              loadingFormOptions || (inventoryRegistration && !inventoryPool)
+            "
           >
             审阅并继续
           </button>
@@ -1321,6 +1380,12 @@ onBeforeUnmount(() => {
           </dl>
           <p v-if="operation.status === 'WAITING_FOR_IDLE'" class="notice">
             当前有活动会话，后台会等待空闲后继续；不会强制断开。
+          </p>
+          <p
+            v-else-if="inventoryRegistration && operation.status === 'COMPLETED'"
+            class="notice"
+          >
+            资产已登记，尚未分配。可在医院远程配置中选择这台资产。
           </p>
           <p
             v-else-if="

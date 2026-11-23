@@ -6,6 +6,7 @@ import {
   type HospitalDetailsResponse,
   type PlatformApi,
   type RemoteEnvironment,
+  type WorkspaceInstanceAdmin,
 } from '@/api/platform'
 
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
@@ -66,6 +67,43 @@ const pool = {
   ready_member_count: 1,
 }
 
+const inventoryPoolId = 'inventory'
+
+function windowsAsset(id: string, poolId = inventoryPoolId): WorkspaceInstanceAdmin {
+  return {
+    id,
+    workspace_instance_id: id,
+    assignment_type: 'POOL',
+    pool_id: poolId,
+    dedicated_environment_id: null,
+    vm_name: `Windows ${id}`,
+    proxmox_node: 'test-node',
+    proxmox_vm_id: 101,
+    vm_ip: null,
+    guacamole_connection_id: null,
+    compatibility_key: null,
+    compatibility_marker: 'UNCONFIGURED',
+    status: 'MAINTENANCE',
+    reuse_status: 'CLEANUP_REQUIRED',
+    reuse_verified_at: null,
+    last_heartbeat_at: null,
+    compatibility_configured: false,
+    proxmox_configured: true,
+    vm_ip_configured: false,
+    guacamole_configured: true,
+    proxmox_status: null,
+    proxmox_status_reason: null,
+    proxmox_last_synced_at: null,
+    proxmox_last_error_at: null,
+    proxmox_last_error_code: null,
+  }
+}
+
+const inventory = {
+  inventory_pool_id: inventoryPoolId,
+  items: [windowsAsset('one'), windowsAsset('two'), windowsAsset('other', pool.id)],
+}
+
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
@@ -105,6 +143,219 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('HospitalRemoteAccessAdmin', () => {
+  it.each([
+    { ids: ['one'], policy: 'DEDICATED', poolId: null },
+    { ids: ['one', 'two'], policy: 'POOL', poolId: 'auto-pool' },
+  ] as const)('saves $policy from a direct selection in one request', async ({ ids, policy, poolId }) => {
+    const saved: RemoteEnvironment = {
+      ...dedicated,
+      workspace_policy: policy,
+      workspace_pool_id: poolId,
+      evaluation: {
+        ...dedicated.evaluation!,
+        member_count: ids.length,
+        members: ids.map((id) => ({ instance_id: id, safe: false, reason_codes: [] })),
+      },
+    }
+    const createRemoteEnvironment = vi.fn().mockResolvedValue(saved)
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          createRemoteEnvironment,
+          getHospital: vi.fn().mockResolvedValueOnce(hospital('one')).mockResolvedValue({
+            ...hospital('one'),
+            remote_environments: [saved],
+          }),
+          listWindowsAssets: vi.fn().mockResolvedValue(inventory),
+        }),
+        pools: [],
+        initialHospitalId: 'one',
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '新建远程环境')!.trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).not.toContain('Windows other')
+    await dialog.get('#hospital-environment-name').setValue(saved.name)
+    await dialog.get('#hospital-environment-status').setValue('ENABLED')
+    for (const id of ids) await dialog.get(`input[value="${id}"]`).setValue(true)
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createRemoteEnvironment).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      asset_ids: [...ids],
+      workspace_policy: policy,
+      workspace_pool_id: null,
+      status: 'CONFIGURING',
+    }))
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已分配')
+    expect(wrapper.text()).toContain('尚未开放申请')
+  })
+
+  it('reuses an enabled asset group without sending a direct assignment', async () => {
+    const save = vi.fn().mockResolvedValue({
+      ...dedicated,
+      workspace_policy: 'POOL',
+      workspace_pool_id: pool.id,
+    })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          createRemoteEnvironment: save,
+          listWindowsAssets: vi.fn().mockResolvedValue(inventory),
+        }),
+        initialHospitalId: 'one',
+        pools: [pool],
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '新建远程环境')!.trigger('click')
+
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.get('#hospital-environment-name').setValue('共享环境')
+    await dialog.get('#hospital-asset-assignment').setValue('group')
+    await dialog.get('#hospital-workspace-pool').setValue(pool.id)
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      workspace_policy: 'POOL',
+      workspace_pool_id: pool.id,
+    }))
+    expect(save.mock.calls[0]![0]).not.toHaveProperty('asset_ids')
+  })
+
+  it('holds a direct save when the returned environment names a different asset', async () => {
+    const mismatched: RemoteEnvironment = {
+      ...dedicated,
+      evaluation: {
+        ...dedicated.evaluation!,
+        member_count: 1,
+        members: [{ instance_id: 'two', safe: false, reason_codes: [] }],
+      },
+    }
+    const createRemoteEnvironment = vi.fn().mockResolvedValue(mismatched)
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          createRemoteEnvironment,
+          listWindowsAssets: vi.fn().mockResolvedValue(inventory),
+        }),
+        pools: [],
+        initialHospitalId: 'one',
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '新建远程环境')!.trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.get('#hospital-environment-name').setValue(dedicated.name)
+    await dialog.get('input[value="one"]').setValue(true)
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(dialog.text()).toContain('保存结果待确认')
+    expect(dialog.get('button[type="submit"]').attributes()).toHaveProperty('disabled')
+    expect(createRemoteEnvironment).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('changed')).toBeUndefined()
+  })
+
+  it('switches a dedicated environment to an existing group with an explicit reallocation', async () => {
+    const updated: RemoteEnvironment = {
+      ...dedicated,
+      workspace_policy: 'POOL',
+      workspace_pool_id: pool.id,
+    }
+    const updateRemoteEnvironment = vi.fn().mockResolvedValue(updated)
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          updateRemoteEnvironment,
+          listWindowsAssets: vi.fn().mockResolvedValue(inventory),
+          getHospital: vi.fn().mockResolvedValueOnce({
+            ...hospital('one'),
+            remote_environments: [dedicated],
+          }).mockResolvedValue({
+            ...hospital('one'),
+            remote_environments: [updated],
+          }),
+        }),
+        pools: [pool],
+        initialHospitalId: 'one',
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '编辑配置')!.trigger('click')
+
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.get('#hospital-asset-assignment').setValue('group')
+    await dialog.get('#hospital-workspace-pool').setValue(pool.id)
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateRemoteEnvironment).toHaveBeenCalledExactlyOnceWith(
+      dedicated.id,
+      expect.objectContaining({
+        asset_ids: [],
+        workspace_policy: 'POOL',
+        workspace_pool_id: pool.id,
+      }),
+    )
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('keeps an existing pool assignment through configuration and activation', async () => {
+    let current: RemoteEnvironment = {
+      ...dedicated,
+      workspace_policy: 'POOL',
+      workspace_pool_id: pool.id,
+    }
+    const update = vi.fn().mockImplementation((_id, body) => {
+      current = { ...current, ...body }
+      return Promise.resolve(current)
+    })
+    const listWindowsAssets = vi.fn().mockResolvedValue(inventory)
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          updateRemoteEnvironment: update,
+          listWindowsAssets,
+          getHospital: vi.fn().mockImplementation(() => Promise.resolve({
+            ...hospital('one'),
+            remote_environments: [current],
+          })),
+        }),
+        initialHospitalId: 'one',
+        pools: [{ ...pool, enabled: false }],
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '编辑配置')!.trigger('click')
+    await wrapper.get('#hospital-vpn-vendor').setValue('VPN')
+    await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await flushPromises()
+
+    await wrapper.setProps({ pools: [pool] })
+    await wrapper.findAll('button').find((button) => button.text() === '编辑配置')!.trigger('click')
+    await wrapper.get('#hospital-environment-status').setValue('ENABLED')
+    await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(update).toHaveBeenCalledTimes(2)
+    for (const [id, body] of update.mock.calls) {
+      expect(id).toBe(dedicated.id)
+      expect(body).toMatchObject({ workspace_policy: 'POOL', workspace_pool_id: pool.id })
+      expect(body).not.toHaveProperty('asset_ids')
+    }
+    expect(update.mock.calls[1]![1]).toMatchObject({ status: 'ENABLED' })
+    expect(listWindowsAssets).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('医院远程访问已启用')
+  })
+
   it('saves a dedicated environment and emits an add-VM continuation', async () => {
     const createRemoteEnvironment = vi.fn().mockResolvedValue(dedicated)
     const api = apiWith({

@@ -38,7 +38,7 @@ export const routeMetadata = {
   },
   'admin-resources': {
     name: 'admin-resources',
-    label: '工作空间资源',
+    label: 'Windows 资产',
     activeName: 'admin-resources',
     icon: 'sliders',
   },

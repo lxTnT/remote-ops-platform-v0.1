@@ -64,6 +64,8 @@ type RegistrationReadback = {
 const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
 const poolsLoaded = ref(false)
+const inventoryPoolId = ref<string>()
+const advancedResourcesOpen = ref(false)
 const hospitalAccessOpen = ref(Boolean(props.initialHospitalId))
 const hospitalAccessMounted = ref(hospitalAccessOpen.value)
 const hospitalResourceAction = ref<HospitalResourceAction | null>(null)
@@ -520,6 +522,13 @@ async function selectRegistrationVm(): Promise<void> {
 }
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
+const assetInventoryEnabled = computed(() => Boolean(props.api.listWindowsAssets))
+const showAdvancedResources = computed(
+  () =>
+    !assetInventoryEnabled.value ||
+    advancedResourcesOpen.value ||
+    Boolean(hospitalResourceAction.value),
+)
 watch(
   () => props.user.role,
   (role) => {
@@ -652,7 +661,9 @@ const instanceSubmitLocked = computed(
     !instanceDetailReady.value,
 )
 const poolLabel = (id: string | null): string =>
-  pools.value.find((item) => item.id === id)?.name ?? '未命名共享池'
+  id === inventoryPoolId.value
+    ? '未分配'
+    : pools.value.find((item) => item.id === id)?.name ?? '未命名共享池'
 const environmentLabel = (id: string | null): string => {
   if (!id) return '专属环境'
   return environmentOptionCache.value[id]?.name ?? '环境名称无法读取'
@@ -1513,9 +1524,15 @@ async function load(
     ) {
       throw new Error('资源管理接口尚未加载')
     }
-    const [poolItems, instanceItems, requestedItems] = await Promise.all([
+    const readInventory = !action ? props.api.listWindowsAssets : undefined
+    const [poolItems, assetReadback, requestedItems] = await Promise.all([
       props.api.listWorkspacePools(),
-      readAdminInstances(action),
+      readInventory
+        ? readInventory()
+        : readAdminInstances(action).then((items) => ({
+            items,
+            inventory_pool_id: undefined,
+          })),
       props.api.listRemoteEnvironments({
         ...baseEnvironmentQuery,
         ...(requestsSummary
@@ -1527,6 +1544,8 @@ async function load(
       }),
     ])
     if (!isCurrentRequest()) return false
+    const instanceItems: ApiCollection<WorkspaceInstanceAdmin> =
+      assetReadback.items
     let environmentItems = requestedItems
     let nextOffset = baseEnvironmentQuery.offset
     let nextSummaryQuery: AppliedSummaryQuery | null = null
@@ -1564,16 +1583,19 @@ async function load(
       environmentOffset.value = nextLastOffset
       return load(true, source, false, false)
     }
-    pools.value = poolItems
+    if (assetReadback.inventory_pool_id !== undefined) {
+      inventoryPoolId.value = assetReadback.inventory_pool_id
+    }
+    pools.value = poolItems.filter((pool) => pool.id !== inventoryPoolId.value)
     poolsLoaded.value =
       poolItems.length < (poolItems.limit ?? 100) ||
       (typeof poolItems.total === 'number' &&
         poolItems.total <= poolItems.length)
     instances.value = instanceItems
-    reconcileWriteReadbacks(poolItems, instanceItems)
+    reconcileWriteReadbacks(pools.value, instanceItems)
     resourceActionConfirmed.value =
       (action?.kind === 'pool' &&
-        poolItems.some((pool) => pool.id === action.poolId)) ||
+        pools.value.some((pool) => pool.id === action.poolId)) ||
       (action?.kind === 'instance' && instanceItems.length === 1)
     environments.value = environmentItems
     cacheVisibleEnvironmentOptions(environmentItems)
@@ -2572,8 +2594,11 @@ onBeforeUnmount(() => {
         <p class="eyebrow">管理员资源管理</p>
         <h1 id="workspace-resources-title">工作空间资源</h1>
         <p class="muted">
-          管理共享池、专属实例、复用复核和 Proxmox
-          状态；不展示连接凭据或原始密钥。
+          {{
+            assetInventoryEnabled
+              ? '登记 Windows 资产，或为医院选择已登记的资产。'
+              : '管理共享池、专属实例、复用复核和 Proxmox 状态。'
+          }}
         </p>
       </div>
       <div class="page-actions">
@@ -2583,6 +2608,10 @@ onBeforeUnmount(() => {
           :api="props.api"
           :user="props.user"
           :instances="instances"
+          :inventory-pool-id="inventoryPoolId"
+          :hide-create-entry="
+            assetInventoryEnabled && Boolean(hospitalResourceAction)
+          "
           @completed="load(true)"
         />
         <button
@@ -2614,7 +2643,17 @@ onBeforeUnmount(() => {
           查看当前占用
         </button>
         <button
-          v-if="!hospitalResourceAction"
+          v-if="isAdmin && assetInventoryEnabled && !hospitalResourceAction"
+          class="secondary-button"
+          type="button"
+          :aria-expanded="advancedResourcesOpen"
+          data-testid="toggle-advanced-resource-management"
+          @click="advancedResourcesOpen = !advancedResourcesOpen"
+        >
+          {{ advancedResourcesOpen ? '收起高级管理' : '高级管理' }}
+        </button>
+        <button
+          v-if="!hospitalResourceAction && showAdvancedResources"
           class="primary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
@@ -2623,7 +2662,7 @@ onBeforeUnmount(() => {
           新建共享池
         </button>
         <button
-          v-if="!hospitalResourceAction"
+          v-if="!hospitalResourceAction && showAdvancedResources"
           class="secondary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
@@ -2784,7 +2823,7 @@ onBeforeUnmount(() => {
     />
     <template v-else>
       <section
-        v-if="!hospitalResourceAction"
+        v-if="!hospitalResourceAction && showAdvancedResources"
         class="panel"
         aria-labelledby="resource-checklist-title"
         data-testid="resource-checklist-panel"
@@ -3124,6 +3163,7 @@ onBeforeUnmount(() => {
 
       <section
         v-if="
+          showAdvancedResources &&
           (!hospitalResourceAction ||
             hospitalResourceAction.kind === 'pool' ||
             focusedPoolCreationPending) &&
@@ -3270,7 +3310,13 @@ onBeforeUnmount(() => {
       >
         <div class="panel-heading">
           <div>
-            <h2 id="instance-list-title">工作空间实例</h2>
+            <h2 id="instance-list-title">
+              {{
+                assetInventoryEnabled && !hospitalResourceAction
+                  ? 'Windows 资产'
+                  : '工作空间实例'
+              }}
+            </h2>
             <p class="muted">
               池内实例必须完成复用复核后才会再次进入分配候选。
             </p>
@@ -3280,12 +3326,18 @@ onBeforeUnmount(() => {
         <StatePanel
           v-if="!displayedInstances.length"
           :title="
-            poolMembersNeedReadback ? '池内实例待确认' : '暂无工作空间实例'
+            poolMembersNeedReadback
+              ? '池内实例待确认'
+              : assetInventoryEnabled && !hospitalResourceAction
+                ? '暂无 Windows 资产'
+                : '暂无工作空间实例'
           "
           :message="
             poolMembersNeedReadback
               ? '共享池已有成员记录。请刷新列表后核对实例。'
-              : '请先创建或绑定一个工作空间资源。'
+              : assetInventoryEnabled && !hospitalResourceAction
+                ? '登记资产后，可在医院远程配置中选择。'
+                : '请先创建或绑定一个工作空间资源。'
           "
         />
         <div v-else class="table-wrap">
@@ -3351,7 +3403,11 @@ onBeforeUnmount(() => {
                           ? 'audit-failure'
                           : 'status-configuring',
                     ]"
-                    >{{ reuseLabels[instance.reuse_status] }}</span
+                    >{{
+                      instance.pool_id === inventoryPoolId
+                        ? '分配后复核'
+                        : reuseLabels[instance.reuse_status]
+                    }}</span
                   >
                 </td>
                 <td>
@@ -3365,7 +3421,10 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-cell">
                   <button
-                    v-if="!hospitalResourceAction"
+                    v-if="
+                      !hospitalResourceAction &&
+                      instance.pool_id !== inventoryPoolId
+                    "
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight"
@@ -3374,7 +3433,11 @@ onBeforeUnmount(() => {
                     编辑
                   </button>
                   <button
-                    v-if="!hospitalResourceAction"
+                    v-if="
+                      !hospitalResourceAction &&
+                      showAdvancedResources &&
+                      instance.pool_id !== inventoryPoolId
+                    "
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight || instanceSubmitting"
@@ -3383,7 +3446,7 @@ onBeforeUnmount(() => {
                     更换已准备目标
                   </button>
                   <button
-                    v-if="!hospitalResourceAction"
+                    v-if="!hospitalResourceAction && showAdvancedResources"
                     class="secondary-button compact-button"
                     type="button"
                     @click="bindingDialog = { instance, tab: 'history' }"
@@ -3406,7 +3469,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      instance.assignment_type === 'POOL' &&
+                      (instance.assignment_type !== 'POOL' || instance.pool_id !== inventoryPoolId) &&
                       instance.reuse_status !== 'READY'
                     "
                     class="primary-button compact-button"

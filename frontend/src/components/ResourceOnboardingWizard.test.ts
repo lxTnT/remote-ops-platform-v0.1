@@ -143,11 +143,16 @@ async function openCreate(wrapper: ReturnType<typeof mount>) {
   await flushPromises()
 }
 
-async function fillCreateForm(wrapper: ReturnType<typeof mount>) {
+async function fillCreateForm(
+  wrapper: ReturnType<typeof mount>,
+  selectPool = true,
+) {
   await wrapper
     .get('[data-testid="onboarding-vm"]')
     .setValue(vm.selection_marker)
-  await wrapper.get('[data-testid="onboarding-pool"]').setValue(pool.id)
+  if (selectPool) {
+    await wrapper.get('[data-testid="onboarding-pool"]').setValue(pool.id)
+  }
   await wrapper
     .get('[data-testid="onboarding-hostname"]')
     .setValue('192.0.2.10')
@@ -163,6 +168,80 @@ afterEach(() => {
 })
 
 describe('ResourceOnboardingWizard', () => {
+  it('registers an unassigned Windows asset against a confirmed inventory version', async () => {
+    const inventory = {
+      ...pool,
+      id: 'inventory-redacted',
+      enabled: false,
+      pool_config_version: 'inventory-version-redacted',
+    }
+    const prepareWindowsAssetInventory = vi.fn().mockResolvedValue(inventory)
+    const create = vi.fn().mockResolvedValue(
+      operation({
+        pool_id: inventory.id,
+        status: 'COMPLETED',
+        stage: 'COMPLETED',
+        result_instance_id: 'asset-redacted',
+      }),
+    )
+    const api = apiWith({
+      prepareWindowsAssetInventory,
+      createResourceOnboardingOperation: create,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api, user: admin, instances: [], inventoryPoolId: inventory.id },
+    })
+    await flushPromises()
+    expect(prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="open-resource-onboarding"]').text()).toBe(
+      '新增 Windows 资产',
+    )
+
+    await openCreate(wrapper)
+    expect(prepareWindowsAssetInventory).toHaveBeenCalledOnce()
+    expect(api.listWorkspacePools).not.toHaveBeenCalled()
+    expect(api.listRemoteEnvironmentOptions).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="onboarding-assignment"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="onboarding-pool-ready"]').exists()).toBe(false)
+    await fillCreateForm(wrapper, false)
+    await wrapper.get('form').trigger('submit')
+
+    expect(wrapper.get('[data-testid="onboarding-review"]').text()).toContain('未分配')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(create).toHaveBeenCalledOnce()
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pool_id: inventory.id,
+        pool_config_version: inventory.pool_config_version,
+        dedicated_environment_id: null,
+      }),
+    )
+    expect(wrapper.text()).toContain('资产已登记，尚未分配')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('secret-not-rendered')
+    wrapper.unmount()
+  })
+
+  it('keeps inventory registration blocked if the prepared pool does not match', async () => {
+    const api = apiWith({
+      prepareWindowsAssetInventory: vi.fn().mockResolvedValue({
+        ...pool,
+        id: 'unexpected',
+        enabled: false,
+        pool_config_version: 'inventory-version-redacted',
+      }),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api, user: admin, instances: [], inventoryPoolId: 'inventory-redacted' },
+    })
+    await openCreate(wrapper)
+    expect(wrapper.text()).toContain('无法确认资产库')
+    expect(wrapper.get('[data-testid="review-onboarding"]').attributes('disabled')).toBeDefined()
+    expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('keeps the existing approved-connection surface separate and submits one reviewed create operation', async () => {
     const create = vi.fn().mockResolvedValue(
       operation({
@@ -591,6 +670,7 @@ describe('ResourceOnboardingWizard', () => {
     await flushPromises()
     expect(create).toHaveBeenCalledTimes(1)
     expect(confirm).toHaveBeenCalledWith('operation-redacted')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
     expect(wrapper.text()).toContain('已登记为维护')
     expect(wrapper.text()).not.toContain('secret-not-rendered')
   })

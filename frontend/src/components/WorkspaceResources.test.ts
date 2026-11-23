@@ -287,6 +287,51 @@ describe('WorkspaceResources', () => {
     window.history.replaceState({}, '', '/')
   })
 
+  it('shows inventory assets as unassigned and keeps the stock pool out of maintenance', async () => {
+    const inventory = { ...pool, id: 'inventory-redacted', name: '库存内部池' }
+    const stockAsset = {
+      ...secondInstance,
+      pool_id: inventory.id,
+      vm_name: '未分配测试资产',
+    }
+    const dedicatedAsset = {
+      ...secondInstance,
+      id: 'dedicated-test-asset',
+      vm_name: '待复核专属测试资产',
+      pool_id: null,
+      dedicated_environment_id: 'environment-test',
+      assignment_type: 'DEDICATED' as const,
+      reuse_status: 'CLEANUP_REQUIRED' as const,
+    }
+    const api = apiWith({
+      listWorkspacePools: vi.fn().mockResolvedValue([pool, inventory]),
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [instance, stockAsset, dedicatedAsset],
+        inventory_pool_id: inventory.id,
+      }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(wrapper.get('#instance-list-title').text()).toBe('Windows 资产')
+    expect(api.listWindowsAssets).toHaveBeenCalledOnce()
+    expect(api.listAdminWorkspaceInstances).not.toHaveBeenCalled()
+    expect(wrapper.find('#pool-list-title').exists()).toBe(false)
+    const stockRow = wrapper.findAll('tr').find((row) => row.text().includes(stockAsset.vm_name))!
+    expect(stockRow.findAll('td')[1].text()).toBe('未分配')
+    expect(stockRow.findAll('button').map((button) => button.text())).toEqual([
+      '更新运行状态',
+    ])
+    const dedicatedRow = wrapper.findAll('tr').find((row) => row.text().includes(dedicatedAsset.vm_name))!
+    expect(dedicatedRow.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
+    await wrapper.get('[data-testid="toggle-advanced-resource-management"]').trigger('click')
+    expect(wrapper.get('#pool-list-title').text()).toBe('共享池')
+    expect(wrapper.text()).toContain(pool.name)
+    expect(wrapper.text()).not.toContain(inventory.name)
+    expect(wrapper.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
+    wrapper.unmount()
+  })
+
   it('renders the effective site-wide certificate exception through the onboarding entry', async () => {
     const api = apiWith({
       getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({

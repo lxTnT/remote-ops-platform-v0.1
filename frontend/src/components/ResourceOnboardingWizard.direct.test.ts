@@ -104,7 +104,7 @@ afterEach(() => vi.unstubAllGlobals())
 
 describe('ResourceOnboardingWizard real API contract', () => {
   it.each([false, true])(
-    'loads legal options then reviews and submits once (retry=%s)',
+    'loads legal options for an existing hospital context then submits once (retry=%s)',
     async (retry) => {
       const fetchMock = transport(retry)
       const wrapper = mount(ResourceOnboardingWizard, {
@@ -120,9 +120,9 @@ describe('ResourceOnboardingWizard real API contract', () => {
         },
       })
       await flushPromises()
-      await wrapper
-        .get('[data-testid="open-resource-onboarding"]')
-        .trigger('click')
+      await wrapper.vm.openCreateWithContext({
+        dedicatedEnvironmentId: environment.id,
+      })
       await flushPromises()
       if (retry) {
         expect(wrapper.text()).toContain('无法读取受控虚拟机或归属选项')

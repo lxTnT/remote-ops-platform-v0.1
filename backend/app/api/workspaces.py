@@ -59,6 +59,13 @@ from app.guacamole.service import (
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import invalidate_observation_binding, refresh_workspace_instance
 from app.workspaces import bindings
+from app.workspaces.assets import (
+    GENERATED_ASSET_GROUP_SUFFIX,
+    WINDOWS_ASSET_INVENTORY_KEY,
+    WINDOWS_ASSET_INVENTORY_NAME,
+    WINDOWS_ASSET_INVENTORY_POOL_ID,
+    ensure_windows_asset_inventory,
+)
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
@@ -234,6 +241,11 @@ class WorkspacePoolListResponse(ApiModel):
 class WorkspaceInstanceListResponse(ApiModel):
     items: list[WorkspaceInstanceResponse]
     freshness: ApiFreshness
+
+
+class WindowsAssetInventoryResponse(ApiModel):
+    items: list[WorkspaceInstanceAdminResponse]
+    inventory_pool_id: UUID
 
 
 class WorkspaceInstanceAdminListResponse(ApiModel):
@@ -1341,7 +1353,11 @@ def list_workspace_pools(
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
 ) -> list[WorkspacePoolResponse] | WorkspacePoolListResponse:
-    query = select(WorkspacePool).order_by(WorkspacePool.name, WorkspacePool.id)
+    query = (
+        select(WorkspacePool)
+        .where(WorkspacePool.id != WINDOWS_ASSET_INVENTORY_POOL_ID)
+        .order_by(WorkspacePool.name, WorkspacePool.id)
+    )
     if enabled is not None:
         query = query.where(WorkspacePool.enabled == enabled)
     pools = session.scalars(query.offset(offset).limit(limit)).all()
@@ -1359,7 +1375,7 @@ def get_workspace_pool(
     pool_id: Annotated[UUID, Path()], session: DBSession, _admin: AdminUser
 ) -> WorkspacePoolResponse:
     pool = session.get(WorkspacePool, pool_id)
-    if pool is None:
+    if pool is None or pool.id == WINDOWS_ASSET_INVENTORY_POOL_ID:
         raise AppError("WORKSPACE_POOL_NOT_FOUND", "Workspace pool not found", status_code=404)
     return _pool_response(session, pool)
 
@@ -1368,6 +1384,12 @@ def get_workspace_pool(
 def create_workspace_pool(
     payload: WorkspacePoolCreate, request: Request, session: DBSession, admin: AdminUser
 ) -> WorkspacePoolResponse:
+    if (
+        payload.name == WINDOWS_ASSET_INVENTORY_NAME
+        or GENERATED_ASSET_GROUP_SUFFIX in payload.name
+        or payload.compatibility_key == WINDOWS_ASSET_INVENTORY_KEY
+    ):
+        raise AppError("WORKSPACE_POOL_CONFLICT", "Pool configuration is reserved", 409)
     if payload.enabled:
         raise AppError(
             "WORKSPACE_POOL_NOT_READY",
@@ -1408,6 +1430,14 @@ def update_workspace_pool(
     session: DBSession,
     admin: AdminUser,
 ) -> WorkspacePoolResponse:
+    if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+        raise AppError("WORKSPACE_POOL_NOT_FOUND", "Workspace pool not found", status_code=404)
+    if (
+        payload.name == WINDOWS_ASSET_INVENTORY_NAME
+        or (payload.name is not None and GENERATED_ASSET_GROUP_SUFFIX in payload.name)
+        or payload.compatibility_key == WINDOWS_ASSET_INVENTORY_KEY
+    ):
+        raise AppError("WORKSPACE_POOL_CONFLICT", "Pool configuration is reserved", 409)
     pool = session.scalar(
         select(WorkspacePool)
         .where(WorkspacePool.id == pool_id)
@@ -1595,7 +1625,12 @@ def list_workspace_instances(
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
 ) -> list[WorkspaceInstanceResponse] | WorkspaceInstanceListResponse:
-    query = select(WorkspaceInstance)
+    query = select(WorkspaceInstance).where(
+        or_(
+            WorkspaceInstance.pool_id.is_(None),
+            WorkspaceInstance.pool_id != WINDOWS_ASSET_INVENTORY_POOL_ID,
+        )
+    )
     if status is not None:
         query = query.where(WorkspaceInstance.status == status)
     if pool_id is not None:
@@ -1612,6 +1647,41 @@ def list_workspace_instances(
             freshness=api_freshness(*(instance.updated_at for instance in instances)),
         )
     return items
+
+
+@router.get("/admin/windows-assets", response_model=WindowsAssetInventoryResponse)
+def list_windows_assets(
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+) -> WindowsAssetInventoryResponse:
+    _no_store(response)
+    items = session.scalars(
+        select(WorkspaceInstance)
+        .options(selectinload(WorkspaceInstance.pool))
+        .order_by(WorkspaceInstance.vm_name, WorkspaceInstance.id)
+    )
+    return WindowsAssetInventoryResponse(
+        items=[serialize_workspace_instance_admin(session, item) for item in items],
+        inventory_pool_id=WINDOWS_ASSET_INVENTORY_POOL_ID,
+    )
+
+
+@router.post("/admin/windows-assets/inventory", response_model=WorkspacePoolResponse)
+def prepare_windows_asset_inventory(
+    session: DBSession, _admin: AdminUser, response: Response
+) -> WorkspacePoolResponse:
+    _no_store(response)
+    assert_new_activity_allowed(session)
+    try:
+        pool = ensure_windows_asset_inventory(session)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError(
+            "WINDOWS_ASSET_INVENTORY_INVALID", "Windows asset inventory is unavailable", 409
+        ) from exc
+    return _pool_response(session, pool)
 
 
 @router.get(
@@ -1664,7 +1734,7 @@ def get_workspace_instance(
     instance_id: Annotated[UUID, Path()], session: DBSession, _user: CurrentUser
 ) -> WorkspaceInstanceResponse:
     instance = session.get(WorkspaceInstance, instance_id)
-    if instance is None:
+    if instance is None or instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     return _instance_response(instance)
 
@@ -1791,6 +1861,8 @@ def update_workspace_instance(
     if updates.get("status") == WorkspaceInstanceStatus.AVAILABLE:
         from app.workspaces.registration import require_admission
 
+        if instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+            raise AppError("WINDOWS_ASSET_NOT_ASSIGNED", "Assign the Windows asset first", 409)
         require_admission(instance)
         if instance.registration_source_marker is not None:
             from app.core.config import get_settings
@@ -1974,6 +2046,14 @@ def verify_reuse(
     session: DBSession,
     admin: AdminUser,
 ) -> WorkspaceInstanceAdminResponse:
+    assert_new_activity_allowed(session, target_instance_id=instance_id)
+    pool_id = session.scalar(
+        select(WorkspaceInstance.pool_id)
+        .where(WorkspaceInstance.id == instance_id)
+        .with_for_update()
+    )
+    if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+        raise AppError("WINDOWS_ASSET_NOT_ASSIGNED", "Assign the Windows asset first", 409)
     instance = verify_workspace_reuse(
         session,
         instance_id=instance_id,

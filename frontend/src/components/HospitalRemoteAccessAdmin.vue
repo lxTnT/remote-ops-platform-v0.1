@@ -20,6 +20,7 @@ import {
   type RemoteEnvironmentInput,
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
+  type WorkspaceInstanceAdmin,
   type WorkspacePool,
 } from '@/api/platform'
 import StatePanel from './StatePanel.vue'
@@ -63,6 +64,14 @@ const editing = ref<RemoteEnvironment | null>(null)
 const formOpen = ref(false)
 const pendingPoolId = ref<string>()
 const resumeSharedForm = ref(false)
+const assetAssignment = ref<'keep' | 'select' | 'group'>('select')
+const selectedAssetIds = ref<string[]>([])
+const assetInventory = ref<
+  Awaited<ReturnType<NonNullable<PlatformApi['listWindowsAssets']>>>
+>()
+const assetsLoading = ref(false)
+const assetsError = ref('')
+let assetLoadGeneration = 0
 const acknowledgedSave = ref<RemoteEnvironment>()
 interface PendingSave {
   environmentId?: string
@@ -122,6 +131,19 @@ const reviewedCandidate = computed(() => {
     : undefined
 })
 const enabledPools = computed(() => props.pools.filter((pool) => pool.enabled))
+const assetsEnabled = computed(() => Boolean(props.api.listWindowsAssets))
+const currentAssetIds = computed(() =>
+  assetInventory.value?.items.filter(belongsToEditingEnvironment)
+    .map((asset) => asset.id) ?? [],
+)
+const selectableAssets = computed(() => {
+  const inventory = assetInventory.value
+  return (
+    inventory?.items.filter(
+      (asset) => asset.pool_id === inventory.inventory_pool_id || belongsToEditingEnvironment(asset),
+    ) ?? []
+  )
+})
 const isEditing = computed(() => editing.value !== null)
 const selectedPool = computed(() =>
   props.pools.find((pool) => pool.id === form.workspace_pool_id),
@@ -178,6 +200,15 @@ function errorText(error: unknown, fallback: string): string {
     }
     if (error.code === 'WORKSPACE_POOL_NOT_READY') {
       return '共享池还没有可复用成员，完成复用复核后再启用。'
+    }
+    if (error.code === 'WORKSPACE_IN_USE') {
+      return '相关资产仍有活动会话。请在会话结束后再调整分配。'
+    }
+    if (error.code === 'WINDOWS_ASSET_ASSIGNMENT_CONFLICT') {
+      return '资产已经分配。共用资产时请选择完整的已有资产组。'
+    }
+    if (error.code === 'WORKSPACE_COMPATIBILITY_INVALID') {
+      return '所选资产的兼容性配置不一致，请检查资产或调整选择。'
     }
   }
   return safeErrorMessage(error, fallback)
@@ -280,6 +311,53 @@ function resetForm(environment?: RemoteEnvironment): void {
         }
       : emptyForm(),
   )
+  assetAssignment.value = environment ? 'keep' : 'select'
+  selectedAssetIds.value = []
+  assetInventory.value = undefined
+  assetsError.value = ''
+}
+
+function belongsToEditingEnvironment(asset: WorkspaceInstanceAdmin): boolean {
+  const environment = editing.value
+  if (!environment) return false
+  return environment.workspace_policy === 'DEDICATED'
+    ? asset.dedicated_environment_id === environment.id
+    : Boolean(
+        environment.workspace_pool_id && asset.pool_id === environment.workspace_pool_id,
+      )
+}
+
+async function loadWindowsAssets(): Promise<void> {
+  const api = props.api
+  if (!api.listWindowsAssets) return
+  const generation = ++assetLoadGeneration
+  assetInventory.value = undefined
+  assetsLoading.value = true
+  assetsError.value = ''
+  try {
+    const inventory = await api.listWindowsAssets()
+    if (generation !== assetLoadGeneration) return
+    if (
+      typeof inventory?.inventory_pool_id !== 'string' ||
+      !inventory.inventory_pool_id ||
+      !Array.isArray(inventory.items) ||
+      inventory.items.some((asset) =>
+        typeof asset?.id !== 'string' || !asset.id ||
+        typeof asset.vm_name !== 'string' ||
+        (asset.pool_id !== null && typeof asset.pool_id !== 'string') ||
+        (asset.dedicated_environment_id !== null && typeof asset.dedicated_environment_id !== 'string'),
+      ) ||
+      new Set(inventory.items.map((asset) => asset.id)).size !== inventory.items.length
+    ) throw new Error('资产清单不完整')
+    assetInventory.value = inventory
+    selectedAssetIds.value = [...currentAssetIds.value]
+  } catch (error) {
+    if (generation === assetLoadGeneration) {
+      assetsError.value = errorText(error, 'Windows 资产清单读取失败。')
+    }
+  } finally {
+    if (generation === assetLoadGeneration) assetsLoading.value = false
+  }
 }
 
 function openCreate(event?: MouseEvent): void {
@@ -322,10 +400,28 @@ function matchesConfiguration(
   saved: RemoteEnvironment,
   submitted: EnvironmentForm,
 ): boolean {
-  const keys = Object.keys(submitted) as (keyof EnvironmentForm)[]
-  return keys.every(
-    (key) => saved[key] !== undefined && saved[key] === submitted[key],
+  const { asset_ids: assetIds, ...fields } = submitted
+  const keys = Object.keys(fields) as (keyof typeof fields)[]
+  if (
+    !keys.every((key) =>
+      key === 'workspace_pool_id' && assetIds && assetIds.length > 1
+        ? typeof saved.workspace_pool_id === 'string' && Boolean(saved.workspace_pool_id)
+        : saved[key] !== undefined && saved[key] === fields[key],
+    )
+  ) return false
+  if (assetIds === undefined || fields.workspace_pool_id) return true
+  const evaluation = saved.evaluation
+  return Boolean(
+    Array.isArray(evaluation?.members) &&
+    evaluation.member_count === evaluation.members.length &&
+    sameAssetIds(assetIds, evaluation.members.map((item) => item?.instance_id)),
   )
+}
+
+function sameAssetIds(expected: string[], received: string[]): boolean {
+  const unique = new Set(received)
+  return unique.size === received.length && expected.length === received.length &&
+    new Set(expected).size === expected.length && expected.every((id) => unique.has(id))
 }
 
 function matchingNewEnvironmentId(
@@ -405,12 +501,36 @@ async function saveEnvironment(): Promise<void> {
     saveError.value = '请填写远程环境名称。'
     return
   }
-  if (form.workspace_policy === 'POOL' && !form.workspace_pool_id) {
+  let assetIds: string[] | undefined
+  if (assetsEnabled.value && assetAssignment.value === 'select') {
+    const inventory = assetInventory.value
+    if (!inventory) {
+      saveError.value = '请先读取 Windows 资产清单。'
+      return
+    }
+    const selected = [...selectedAssetIds.value].sort()
+    const availableIds = new Set(selectableAssets.value.map((asset) => asset.id))
+    if (selected.some((id) => !availableIds.has(id))) {
+      saveError.value = '部分资产已不可选，请重新读取后选择。'
+      return
+    }
+    if (!editing.value || !sameAssetIds(selected, currentAssetIds.value)) assetIds = selected
+  }
+  const selectingGroup = assetsEnabled.value && assetAssignment.value === 'group'
+  const policy = assetIds !== undefined
+    ? assetIds.length > 1 ? 'POOL' : 'DEDICATED'
+    : selectingGroup ? 'POOL' : form.workspace_policy
+  const pool = assetIds === undefined && policy === 'POOL' ? form.workspace_pool_id : null
+  const samePool = Boolean(
+    pool && editing.value?.workspace_policy === 'POOL' && editing.value.workspace_pool_id === pool,
+  )
+  const preservingPool = assetsEnabled.value && !selectingGroup && samePool
+  if (assetIds === undefined && policy === 'POOL' && !pool) {
     saveError.value = '请选择一个共享池。'
     return
   }
   if (
-    form.workspace_policy === 'POOL' &&
+    assetIds === undefined && policy === 'POOL' && !preservingPool &&
     (!props.poolsLoaded || !selectedPool.value?.enabled)
   ) {
     saveError.value = '尚未确认此共享池已启用，请先核对池内资源配置。'
@@ -420,15 +540,18 @@ async function saveEnvironment(): Promise<void> {
   const targetHospitalId = selectedHospital.value.id
   const requestGeneration = ++saveGeneration
   const environmentId = editing.value?.id
+  const submittingAssets = assetIds ?? (selectingGroup && environmentId && !samePool ? [] : undefined)
   const knownIds =
     !environmentId && environmentsKnown.value
       ? environments.value.map((item) => item.id)
       : undefined
-  const body = {
+  const body: EnvironmentForm = {
     ...form,
     name: form.name.trim(),
-    workspace_pool_id:
-      form.workspace_policy === 'POOL' ? form.workspace_pool_id : null,
+    workspace_policy: policy,
+    workspace_pool_id: pool,
+    status: assetIds !== undefined && form.status === 'ENABLED' ? 'CONFIGURING' : form.status,
+    ...(submittingAssets === undefined ? {} : { asset_ids: submittingAssets }),
   }
   saveError.value = ''
   try {
@@ -447,7 +570,8 @@ async function saveEnvironment(): Promise<void> {
       typeof saved.name !== 'string' ||
       saved.hospital_id !== targetHospitalId ||
       !Object.hasOwn(statuses, saved.status) ||
-      (environmentId && saved.id !== environmentId)
+      (environmentId && saved.id !== environmentId) ||
+      (submittingAssets !== undefined && !matchesConfiguration(saved, body))
     ) {
       throw new Error('保存结果未能读回')
     }
@@ -472,10 +596,13 @@ async function saveEnvironment(): Promise<void> {
     acknowledgedSave.value = saved
     formOpen.value = false
     editing.value = null
-    notice.value =
-      saved.status === 'ENABLED'
-        ? '医院远程访问已启用。'
-        : '医院远程访问已保存，当前仍处于配置阶段。'
+    if (saved.status === 'ENABLED') {
+      notice.value = '医院远程访问已启用。'
+    } else if (assetIds?.length && saved.status === 'CONFIGURING') {
+      notice.value = '已分配 Windows 资产。请在环境卡片查看资源状态，完成所需复核后再启用环境。'
+    } else {
+      notice.value = '医院远程访问已保存，当前仍处于配置阶段。'
+    }
     void focusContext(saved.id)
     await loadHospital(targetHospitalId)
   } catch (error) {
@@ -512,9 +639,14 @@ function openResourceAction(
   })
 }
 
-function openEnvironmentAction(environment: RemoteEnvironment): void {
+function openEnvironmentAction(environment: RemoteEnvironment, event: MouseEvent): void {
   const action = resourceBlockers.value.get(environment.id)?.action
   if (!action) return
+  if (assetsEnabled.value && action.kind === 'register') {
+    openEdit(environment, event)
+    assetAssignment.value = 'select'
+    return
+  }
   openResourceAction(
     action.kind,
     environment.id,
@@ -551,6 +683,7 @@ function continueWithPool(): void {
   }
   form.workspace_policy = 'POOL'
   form.workspace_pool_id = pendingPoolId.value
+  assetAssignment.value = 'group'
   pendingPoolId.value = undefined
   resumeSharedForm.value = false
   formOpen.value = true
@@ -650,6 +783,18 @@ watch(formOpen, (open) => {
 })
 
 watch(
+  () => [formOpen.value, assetAssignment.value, props.api] as const,
+  ([open, assignment]) => {
+    if (open && assignment === 'select' && assetsEnabled.value) {
+      if (!assetInventory.value) void loadWindowsAssets()
+    } else {
+      assetLoadGeneration += 1
+      assetsLoading.value = false
+    }
+  },
+)
+
+watch(
   () => props.resourceReturn,
   (context) => {
     if (context) void returnToHospital(context)
@@ -664,6 +809,7 @@ onBeforeUnmount(() => {
   saveGeneration += 1
   loadGeneration += 1
   hospitalSearchGeneration += 1
+  assetLoadGeneration += 1
   returnFocus = null
 })
 </script>
@@ -678,7 +824,9 @@ onBeforeUnmount(() => {
         <p class="eyebrow">管理员集中配置</p>
         <h1 id="hospital-remote-access-title">配置医院远程访问</h1>
         <p class="muted">
-          先选择一家已同步医院，再在同一页面配置专属环境或共享池。
+          {{ assetsEnabled
+            ? '选择已同步的医院，在各远程环境中分配已登记的 Windows 资产。'
+            : '先选择一家已同步医院，再在同一页面配置专属环境或共享池。' }}
         </p>
       </div>
       <button
@@ -813,7 +961,9 @@ onBeforeUnmount(() => {
         <StatePanel
           v-if="environmentsKnown && !environments.length"
           title="暂无远程环境"
-          message="从新建远程环境开始，保存后再接入工作空间。"
+          :message="assetsEnabled
+            ? '新建远程环境时可直接选择已登记的 Windows 资产。'
+            : '从新建远程环境开始，保存后再接入工作空间。'"
         />
         <p v-else-if="hospitalCurrent && !environmentsKnown" class="muted">
           远程环境清单待确认。
@@ -901,9 +1051,11 @@ onBeforeUnmount(() => {
                 class="primary-button compact-button"
                 type="button"
                 :disabled="!mayWrite"
-                @click="openEnvironmentAction(environment)"
+                @click="openEnvironmentAction(environment, $event)"
               >
-                {{ resourceBlockers.get(environment.id)?.actionLabel }}
+                {{ assetsEnabled && resourceBlockers.get(environment.id)?.action?.kind === 'register'
+                  ? '选择 Windows 资产'
+                  : resourceBlockers.get(environment.id)?.actionLabel }}
               </button>
             </div>
           </article>
@@ -946,7 +1098,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </section>
-      <section class="panel" aria-labelledby="pool-help-title">
+      <section v-if="!assetsEnabled" class="panel" aria-labelledby="pool-help-title">
         <div class="panel-heading">
           <div>
             <h2 id="pool-help-title">共享池</h2>
@@ -1032,7 +1184,52 @@ onBeforeUnmount(() => {
             maxlength="128"
             :disabled="saving || Boolean(pendingSave)"
           ></label>
-          <label for="hospital-workspace-policy">工作空间策略<select
+          <label v-if="assetsEnabled" class="full-width" for="hospital-asset-assignment">
+            资产分配
+            <select
+              id="hospital-asset-assignment"
+              v-model="assetAssignment"
+              :disabled="saving || Boolean(pendingSave)"
+            >
+              <option v-if="isEditing" value="keep">保留当前分配</option>
+              <option value="select">选择 Windows 资产</option>
+              <option value="group">复用已有资产组</option>
+            </select>
+          </label>
+          <fieldset
+            v-if="assetsEnabled && assetAssignment === 'select'"
+            class="full-width transfer-policy-fieldset"
+            aria-describedby="hospital-asset-hint"
+            :disabled="saving || Boolean(pendingSave)"
+          >
+            <legend>Windows 资产</legend>
+            <p id="hospital-asset-hint" class="muted">
+              选一台专属使用，选多台自动分配。资产就绪后可启用此环境。
+            </p>
+            <p v-if="assetsLoading" class="muted" role="status">正在读取资产清单。</p>
+            <div v-else-if="assetsError" class="form-actions">
+              <p class="form-error" role="alert">{{ assetsError }}</p>
+              <button type="button" class="secondary-button" @click="loadWindowsAssets">
+                重新读取资产
+              </button>
+            </div>
+            <p v-else-if="!selectableAssets.length" class="muted">
+              暂无可选资产。可先保存环境，再返回资源页登记 Windows 资产。
+            </p>
+            <label
+              v-for="asset in selectableAssets"
+              :key="asset.id"
+              class="windows-asset-option"
+            >
+              <input v-model="selectedAssetIds" type="checkbox" :value="asset.id">
+              <span>{{ asset.vm_name }}</span>
+              <span class="muted">{{ belongsToEditingEnvironment(asset) ? '当前资产' : '待分配' }}</span>
+            </label>
+            <p v-if="currentAssetIds.length && !selectedAssetIds.length" class="muted">
+              保存空选择会解除当前资产分配。
+            </p>
+          </fieldset>
+          <label v-if="!assetsEnabled" for="hospital-workspace-policy">工作空间策略<select
             id="hospital-workspace-policy"
             v-model="form.workspace_policy"
             :disabled="saving || Boolean(pendingSave)"
@@ -1042,15 +1239,15 @@ onBeforeUnmount(() => {
             <option value="POOL">共享池</option>
           </select></label>
           <label
-            v-if="form.workspace_policy === 'POOL'"
+            v-if="assetsEnabled ? assetAssignment === 'group' : form.workspace_policy === 'POOL'"
             for="hospital-workspace-pool"
-          >共享池<select
+          >{{ assetsEnabled ? '已启用资产组' : '共享池' }}<select
             id="hospital-workspace-pool"
             v-model="form.workspace_pool_id"
             required
             :disabled="saving || Boolean(pendingSave) || !poolsLoaded"
           >
-            <option value="" disabled>请选择已启用共享池</option>
+            <option value="" disabled>{{ assetsEnabled ? '请选择已启用资产组' : '请选择已启用共享池' }}</option>
             <option
               v-for="pool in enabledPools"
               :key="pool.id"
@@ -1059,7 +1256,7 @@ onBeforeUnmount(() => {
               {{ pool.name }}
             </option></select><span v-if="!poolsLoaded" class="muted">共享池清单待确认。</span><span v-else-if="!enabledPools.length" class="muted">当前没有已启用的共享池。</span></label>
           <div
-            v-if="form.workspace_policy === 'POOL'"
+            v-if="!assetsEnabled && form.workspace_policy === 'POOL'"
             class="form-actions full-width"
           >
             <button
@@ -1128,7 +1325,11 @@ onBeforeUnmount(() => {
           <div class="form-actions">
             <button class="secondary-button" type="button" @click="closeForm">
               取消
-            </button><button class="primary-button" type="submit" :disabled="!mayWrite">
+            </button><button
+              class="primary-button"
+              type="submit"
+              :disabled="!mayWrite || (assetsEnabled && assetAssignment === 'select' && !assetInventory)"
+            >
               {{ saving ? '保存中…' : '保存配置' }}
             </button>
           </div>
@@ -1137,3 +1338,18 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.environment-form .windows-asset-option {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.windows-asset-option input {
+  width: auto;
+  margin: 0;
+}
+</style>

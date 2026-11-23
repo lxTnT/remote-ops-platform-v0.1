@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -38,6 +39,11 @@ from app.db.models import (
     utcnow,
 )
 from app.main import create_app
+from app.workspaces.assets import (
+    WINDOWS_ASSET_INVENTORY_KEY,
+    WINDOWS_ASSET_INVENTORY_POOL_ID,
+    ensure_windows_asset_inventory,
+)
 from app.workspaces.service import acquire_lease
 
 
@@ -1515,6 +1521,251 @@ def test_pool_assignment_requires_enabled_existing_pool(remote_context) -> None:
         )
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "WORKSPACE_POOL_INVALID"
+
+
+def _seed_inventory_asset(factory, number: int) -> uuid.UUID:
+    with factory() as session:
+        ensure_windows_asset_inventory(session)
+        instance = WorkspaceInstance(
+            pool_id=WINDOWS_ASSET_INVENTORY_POOL_ID,
+            proxmox_node="test-inventory-node",
+            proxmox_vm_id=number,
+            vm_name=f"测试 Windows {number}",
+            guacamole_connection_id=f"test-connection-{number}",
+            compatibility_key=WINDOWS_ASSET_INVENTORY_KEY,
+            reuse_status=WorkspaceReuseStatus.CLEANUP_REQUIRED,
+            status=WorkspaceInstanceStatus.MAINTENANCE,
+        )
+        session.add(instance)
+        session.commit()
+        return instance.id
+
+
+def _approve_inventory_assets(monkeypatch, policy_by_number: dict[int, str]) -> None:
+    approved = {
+        ("test-inventory-node", number, f"test-connection-{number}") for number in policy_by_number
+    }
+    source = SimpleNamespace(
+        marker=str(uuid.uuid4()),
+        permits=lambda *values: values in approved,
+        declared=[
+            {"connection_id": f"test-connection-{number}", "certificate_policy": policy}
+            for number, policy in policy_by_number.items()
+        ],
+    )
+    monkeypatch.setattr("app.workspaces.assets.current_source", lambda: source)
+    monkeypatch.setattr("app.workspaces.registration.current_source", lambda: source)
+
+
+def test_windows_asset_inventory_is_protected(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    asset_id = _seed_inventory_asset(factory, 901)
+    with _client(factory, user=admin, admin=admin) as client:
+        first = client.post("/api/v1/admin/windows-assets/inventory")
+        second = client.post("/api/v1/admin/windows-assets/inventory")
+        assert first.status_code == second.status_code == 200
+        assert first.json() == second.json()
+        assert first.json()["enabled"] is False
+        assert first.json()["pool_config_version"]
+        assets = client.get("/api/v1/admin/windows-assets")
+        assert assets.json()["inventory_pool_id"] == str(WINDOWS_ASSET_INVENTORY_POOL_ID)
+        assert [item["id"] for item in assets.json()["items"]] == [str(asset_id)]
+        assert not {"username", "password", "catalog"} & assets.json()["items"][0].keys()
+        assert client.get("/api/v1/workspace-pools").json() == []
+        assert (
+            client.patch(
+                f"/api/v1/workspace-pools/{WINDOWS_ASSET_INVENTORY_POOL_ID}",
+                json={"enabled": True},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.patch(
+                f"/api/v1/workspace-instances/{asset_id}", json={"status": "AVAILABLE"}
+            ).json()["error"]["code"]
+            == "WINDOWS_ASSET_NOT_ASSIGNED"
+        )
+        assert (
+            client.post(
+                f"/api/v1/workspace-instances/{asset_id}/reuse-verifications",
+                json={"confirmed": True, "idempotency_key": "not-yet-assigned"},
+            ).json()["error"]["code"]
+            == "WINDOWS_ASSET_NOT_ASSIGNED"
+        )
+        assert (
+            client.post(
+                "/api/v1/remote-environments",
+                json=_payload(
+                    hospital.id,
+                    workspace_policy="POOL",
+                    workspace_pool_id=str(WINDOWS_ASSET_INVENTORY_POOL_ID),
+                ),
+            ).status_code
+            == 422
+        )
+    with _client(factory, user=operator) as client:
+        assert client.get("/api/v1/admin/windows-assets").status_code == 403
+        assert client.get("/api/v1/workspace-instances").json() == []
+
+
+def test_windows_asset_assignment_rolls_back_invalid_source(remote_context, monkeypatch) -> None:
+    factory, hospital, _operator, admin = remote_context
+    approved_id = _seed_inventory_asset(factory, 901)
+    unavailable_id = _seed_inventory_asset(factory, 902)
+    _approve_inventory_assets(monkeypatch, {901: "STRICT"})
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(
+                hospital.id,
+                workspace_policy="POOL",
+                asset_ids=[str(approved_id), str(unavailable_id)],
+            ),
+        )
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+    with factory() as session:
+        assert session.scalars(select(RemoteEnvironment.id)).all() == []
+        assert session.scalars(select(WorkspacePool.id)).all() == [WINDOWS_ASSET_INVENTORY_POOL_ID]
+        assert all(
+            item.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID
+            for item in session.scalars(select(WorkspaceInstance)).all()
+        )
+
+
+def test_windows_asset_group_enables_only_after_verified_member(
+    remote_context, monkeypatch
+) -> None:
+    factory, hospital, _operator, admin = remote_context
+    first = _seed_inventory_asset(factory, 901)
+    second = _seed_inventory_asset(factory, 902)
+    ids = [str(first), str(second)]
+    _approve_inventory_assets(monkeypatch, {901: "STRICT", 902: "STRICT"})
+    with _client(factory, user=admin, admin=admin) as client:
+        created = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, workspace_policy="POOL", status="ENABLED", asset_ids=ids),
+        )
+        assert created.status_code == 201
+        data = created.json()
+        assert data["status"] == "CONFIGURING"
+        assert {item["instance_id"] for item in data["evaluation"]["members"]} == set(ids)
+        path = f"/api/v1/remote-environments/{data['id']}"
+        assert client.patch(path, json={"status": "ENABLED"}).status_code == 409
+        with factory() as session:
+            instance = session.get(WorkspaceInstance, first)
+            assert instance is not None
+            assert instance.reuse_status == WorkspaceReuseStatus.CLEANUP_REQUIRED
+            instance.proxmox_status = ProxmoxStatus.RUNNING
+            instance.proxmox_last_synced_at = utcnow()
+            instance.proxmox_status_reason = None
+            session.commit()
+        verified = client.post(
+            f"/api/v1/workspace-instances/{first}/reuse-verifications",
+            json={"confirmed": True, "idempotency_key": "verified-instance"},
+        )
+        assert verified.status_code == 200
+        saved = client.patch(path, json={"asset_ids": ids[::-1], "status": "ENABLED"})
+        assert saved.status_code == 200
+        assert saved.json()["status"] == "ENABLED"
+        assert saved.json()["workspace_pool_id"] == data["workspace_pool_id"]
+        assert saved.json()["requestable"] is True
+        group = client.get(f"/api/v1/workspace-pools/{data['workspace_pool_id']}").json()
+        assert group["enabled"] is True and group["ready_member_count"] == 1
+        reused = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(
+                hospital.id,
+                name="测试远程环境二",
+                workspace_policy="POOL",
+                workspace_pool_id=data["workspace_pool_id"],
+                asset_ids=[],
+            ),
+        )
+        assert reused.status_code == 201
+        assert client.patch(path, json={"asset_ids": [str(first)]}).json()["error"]["code"] == (
+            "WINDOWS_ASSET_ASSIGNMENT_CONFLICT"
+        )
+        assert client.get(f"/api/v1/workspace-pools/{data['workspace_pool_id']}").json() == group
+
+
+def test_windows_asset_dedicated_binding_respects_test_certificate_policy(
+    remote_context, monkeypatch
+) -> None:
+    factory, hospital, _operator, admin = remote_context
+    asset = _seed_inventory_asset(factory, 901)
+    _approve_inventory_assets(monkeypatch, {901: "TEST_DEDICATED_EXCEPTION"})
+    with _client(factory, user=admin, admin=admin) as client:
+        rejected = client.post(
+            "/api/v1/remote-environments", json=_payload(hospital.id, asset_ids=[str(asset)])
+        )
+        assert rejected.status_code == 409
+        accepted = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, environment_type="TEST", asset_ids=[str(asset)]),
+        )
+        assert accepted.status_code == 201
+        assert accepted.json()["workspace_policy"] == "DEDICATED"
+        assert accepted.json()["evaluation"]["members"][0]["instance_id"] == str(asset)
+
+
+def test_windows_asset_release_preserves_lease_history(remote_context, monkeypatch) -> None:
+    factory, hospital, operator, admin = remote_context
+    asset = _seed_inventory_asset(factory, 901)
+    _approve_inventory_assets(monkeypatch, {901: "STRICT"})
+    with _client(factory, user=admin, admin=admin) as client:
+        duplicates = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, asset_ids=[str(asset), str(asset)]),
+        )
+        assert duplicates.status_code == 422
+        created = client.post(
+            "/api/v1/remote-environments", json=_payload(hospital.id, asset_ids=[str(asset)])
+        )
+        assert created.status_code == 201
+        environment_id = uuid.UUID(created.json()["id"])
+
+        with factory() as session:
+            pool = WorkspacePool(name="现有共享组", enabled=True, compatibility_key="test-profile")
+            session.add(pool)
+            now = utcnow()
+            lease = WorkspaceLease(
+                workspace_instance_id=asset,
+                remote_environment_id=environment_id,
+                user_id=operator.id,
+                status=WorkspaceLeaseStatus.ACTIVE,
+                started_at=now,
+                expected_end_at=now + timedelta(hours=1),
+            )
+            session.add(lease)
+            session.commit()
+            lease_id, pool_id = lease.id, pool.id
+
+        path = f"/api/v1/remote-environments/{environment_id}"
+        new_assignment = {"asset_ids": [], "workspace_pool_id": str(pool_id)}
+        blocked = client.patch(path, json=new_assignment)
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "WORKSPACE_IN_USE"
+        with factory() as session:
+            lease = session.get(WorkspaceLease, lease_id)
+            assert lease is not None
+            lease.status = WorkspaceLeaseStatus.RELEASED
+            lease.released_at = utcnow()
+            session.commit()
+
+        moved = client.patch(path, json=new_assignment)
+        assert moved.status_code == 200
+        assert moved.json()["workspace_pool_id"] == str(pool_id)
+        with factory() as session:
+            instance = session.get(WorkspaceInstance, asset)
+            assert instance is not None
+            assert instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID
+            assert instance.dedicated_environment_id is None
+            lease = session.get(WorkspaceLease, lease_id)
+            assert lease is not None
+            assert lease.workspace_instance_id == asset
+            assert lease.remote_environment_id == environment_id
+            assert lease.status == WorkspaceLeaseStatus.RELEASED
 
 
 def test_cors_allows_patch_for_frontend_configuration(remote_context) -> None:

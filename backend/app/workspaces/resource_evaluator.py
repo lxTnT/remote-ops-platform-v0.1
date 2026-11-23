@@ -15,7 +15,7 @@ from enum import Enum
 from typing import Final
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
@@ -33,6 +33,7 @@ from app.db.models import (
     WorkspaceInstanceStatus,
     WorkspaceLease,
     WorkspaceLeaseSlot,
+    WorkspaceLeaseStatus,
     WorkspacePolicy,
     WorkspacePool,
     WorkspaceReuseStatus,
@@ -424,31 +425,47 @@ def _availability_summary(
     )
 
 
-def _active_instance_ids(session: Session, instance_ids: Collection[UUID]) -> set[UUID]:
+def _active_instance_ids(
+    session: Session,
+    instance_ids: Collection[UUID],
+    *,
+    for_update: bool = False,
+    environment_id: UUID | None = None,
+) -> set[UUID]:
     """Read all active binding facts in four set-based queries at most."""
 
     ids = tuple(instance_ids)
     if not ids:
         return set()
-    active_ids = set(
-        session.scalars(
-            select(WorkspaceLeaseSlot.workspace_instance_id).where(
-                WorkspaceLeaseSlot.workspace_instance_id.in_(ids)
-            )
-        ).all()
+
+    def read(query: Select[tuple[UUID]]) -> set[UUID]:
+        if environment_id is not None:
+            query = query.where(WorkspaceLease.remote_environment_id == environment_id)
+        if for_update:
+            # Configuration changes take the common maintenance fence before
+            # assignment locks. A current read here avoids an older snapshot
+            # created by the request's initial authentication queries.
+            query = query.with_for_update(read=True)
+        return set(session.scalars(query).all())
+
+    slots = select(WorkspaceLeaseSlot.workspace_instance_id).where(
+        WorkspaceLeaseSlot.workspace_instance_id.in_(ids)
     )
+    if environment_id is not None:
+        slots = slots.join(WorkspaceLease, WorkspaceLease.id == WorkspaceLeaseSlot.lease_id)
+    active_ids = read(slots)
     active_ids.update(
-        session.scalars(
+        read(
             select(WorkspaceLease.workspace_instance_id)
             .join(RemoteSession, RemoteSession.lease_id == WorkspaceLease.id)
             .where(
                 WorkspaceLease.workspace_instance_id.in_(ids),
                 RemoteSession.disconnected_at.is_(None),
             )
-        ).all()
+        )
     )
     active_ids.update(
-        session.scalars(
+        read(
             select(WorkspaceLease.workspace_instance_id)
             .join(GuacamoleLaunchIntent, GuacamoleLaunchIntent.lease_id == WorkspaceLease.id)
             .where(
@@ -457,25 +474,48 @@ def _active_instance_ids(session: Session, instance_ids: Collection[UUID]) -> se
                     (GuacamoleLaunchIntentStatus.PENDING, GuacamoleLaunchIntentStatus.CONNECTED)
                 ),
             )
-        ).all()
+        )
     )
     active_ids.update(
-        session.scalars(
+        read(
             select(WorkspaceLease.workspace_instance_id)
             .join(GuacamoleLaunchClaim, GuacamoleLaunchClaim.lease_id == WorkspaceLease.id)
             .where(
                 WorkspaceLease.workspace_instance_id.in_(ids),
                 GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
             )
-        ).all()
+        )
     )
+    if for_update:
+        active_ids.update(
+            read(
+                select(WorkspaceLease.workspace_instance_id).where(
+                    WorkspaceLease.workspace_instance_id.in_(ids),
+                    WorkspaceLease.status.not_in(
+                        (
+                            WorkspaceLeaseStatus.RELEASED,
+                            WorkspaceLeaseStatus.EXPIRED,
+                            WorkspaceLeaseStatus.FORCE_RELEASED,
+                        )
+                    ),
+                )
+            )
+        )
     return active_ids
 
 
-def instance_has_active_facts(session: Session, instance_id: UUID) -> bool:
+def instance_has_active_facts(
+    session: Session,
+    instance_id: UUID,
+    *,
+    for_update: bool = False,
+    environment_id: UUID | None = None,
+) -> bool:
     """Return whether a member has a lease/session/launch fact that blocks rebinding."""
 
-    return instance_id in _active_instance_ids(session, (instance_id,))
+    return instance_id in _active_instance_ids(
+        session, (instance_id,), for_update=for_update, environment_id=environment_id
+    )
 
 
 def _member_evaluation(
