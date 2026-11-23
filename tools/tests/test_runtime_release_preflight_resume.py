@@ -202,7 +202,14 @@ class PreflightTests(unittest.TestCase):
             top=Path(directory);operation=prepare(top)
             with facade(top) as app:
                 original=app.engine._journal_path(operation).read_bytes()
-                result=Preflight(app,operation,top/'approval.json').run()
+                read_live = c2_producer.verify_live_proof
+
+                def require_selected_runtime(proof, values, *, runtime_root, **kwargs):
+                    self.assertEqual(runtime_root, app.version_root)
+                    return read_live(proof, values, runtime_root=runtime_root, **kwargs)
+
+                with patch.object(c2_producer, 'verify_live_proof', require_selected_runtime):
+                    result=Preflight(app,operation,top/'approval.json').run()
                 self.assertEqual(result.status,'COMMITTED',result)
                 journal=app.engine._read_journal(app.engine._journal_path(operation))
                 self.assertTrue(journal['effect_completed']);self.assertTrue(journal['external_effects_confirmed'])

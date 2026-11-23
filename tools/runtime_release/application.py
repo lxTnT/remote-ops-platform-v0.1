@@ -3110,7 +3110,8 @@ class RuntimeApplication:
         if phase == "stage":
             from .c2_config import validate_proof
             validate_proof(revision.values,environment=self.environment,version_root=self.version_root,
-                           source_commit=revision.source.source_commit,live=True,pve_host_mapping=revision.pve_host_mapping)
+                           source_commit=revision.source.source_commit,live=True,
+                           pve_host_mapping=revision.pve_host_mapping,runtime_root=self.version_root)
             self._ensure_renderer()
             compose_text = read_ordinary(
                 self.version_root / "templates" / "docker-compose.yml",
@@ -4333,7 +4334,8 @@ class _ConfigPreflightResume(_RuntimePreflightBaseline):
             self.app._validate_target_layout(target,self.app.version_root)
             from .c2_config import validate_proof
             validate_proof(target.values,environment=self.app.environment,version_root=self.app.version_root,
-                           source_commit=target.source.source_commit,live=True,pve_host_mapping=target.pve_host_mapping)
+                           source_commit=target.source.source_commit,live=True,
+                           pve_host_mapping=target.pve_host_mapping,runtime_root=self.app.version_root)
             validate_browser_target(target.values)
             permit = _ConfigPreflightPermit(self.engine,self.operation_id,sha256(original_raw),
                 approval['environment'],approval['project'],approval['source'],base.revision,target.revision,

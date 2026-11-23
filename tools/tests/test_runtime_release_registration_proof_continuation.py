@@ -133,6 +133,41 @@ def test_only_metadata_tail_reads_the_new_verified_receipt(continuation, tmp_pat
         app._validate_completion_registration(replace(plan, kind="deploy"), revision, tmp_path)
 
 
+def test_config_stage_reads_staged_proof_from_selected_runtime(continuation, tmp_path, monkeypatch):
+    app, plan, revision, _, _, _, _ = continuation
+    app.version_root = tmp_path
+    revision.source = SimpleNamespace(source_commit=plan.source_commit)
+    app.store = SimpleNamespace(read_revision=lambda revision_id: revision)
+    plan = replace(plan, metadata={"config_plan": {"target_revision": plan.target_revision}})
+    projection = source.strict_json(revision.values[c2_config.JSON_KEY])
+    projection["state"] = "STAGED"
+    raw = source.canonical(projection)
+    proof_path = Path(revision.values[c2_config.PROOF_KEY])
+    proof = source.strict_json(proof_path.read_bytes())
+    proof.update(state="STAGED", projection_sha256=sha256(raw),
+                 runtime_root=str(tmp_path / "retained-source"),
+                 loaded_catalog_verified=False, guacamole_identity=None)
+    revision.values.update({
+        c2_config.JSON_KEY: raw.decode(), c2_config.ENABLED_KEY: "false",
+        c2_config.PROOF_SHA_KEY: _write_private(proof_path, proof),
+    })
+
+    def read_live(observed, values, *, runtime_root, **kwargs):
+        assert observed["runtime_root"] != str(runtime_root)
+        assert runtime_root == tmp_path
+
+    class ReachedRenderer(Exception):
+        pass
+
+    def ready():
+        raise ReachedRenderer
+
+    monkeypatch.setattr(c2_producer, "verify_live_proof", read_live)
+    monkeypatch.setattr(app, "_ensure_renderer", ready)
+    with pytest.raises(ReachedRenderer):
+        app._publish_config_files(plan, "stage")
+
+
 def test_existing_effect_receipt_requires_exact_continuation_bytes(continuation, tmp_path, monkeypatch):
     app, plan, revision, _, _, _, prepare = continuation
     prepare()
