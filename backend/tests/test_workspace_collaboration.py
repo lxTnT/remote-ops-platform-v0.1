@@ -42,6 +42,7 @@ from app.workspaces.service import (
     acquire_lease,
     complete_release,
     expire_due_leases,
+    mark_disconnected,
     mark_in_use,
     release_lease,
 )
@@ -352,7 +353,17 @@ def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access
 
 
 @pytest.mark.parametrize(
-    "stop_reason", ["owner-release", "disconnect", "force", "expire", "owner-logout"]
+    "stop_reason",
+    [
+        "owner-release",
+        "owner-keep",
+        "owner-keep-disconnect-first",
+        "disconnect",
+        "force",
+        "expire",
+        "owner-logout",
+        "guest-leave",
+    ],
 )
 def test_collaboration_uses_bound_identities_and_both_closure_receipts(
     workspace_db,
@@ -370,7 +381,13 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         stranger = User(name="未受邀账号")
         session.add_all([guest, stranger])
         session.flush()
-        for user, label in ((owner, "owner"), (guest, "guest"), (stranger, "stranger")):
+        actors = (
+            (owner, "owner"),
+            (guest, "guest"),
+            (guest, "guest-other"),
+            (stranger, "stranger"),
+        )
+        for user, label in actors:
             session.add(
                 AuthSession(
                     user_id=user.id,
@@ -393,6 +410,14 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                 headers["Idempotency-Key"] = key
             return client.post("/api/v1/" + path, json=payload, headers=headers)
 
+        def desktop(label, *, invite=None, target=lease_id):
+            headers = {"Cookie": f"platform_session={label}-test-token"} if label else {}
+            return client.get(
+                f"/api/v1/leases/{target}/desktop-exit",
+                params={"collaboration_id": invite} if invite else {},
+                headers=headers,
+            )
+
         pair = write("collaboration/pairing-codes", "guest").json()["code"]
         prefix = f"leases/{lease_id}/collaboration"
         confirmation = write(f"{prefix}/recipient-confirmations", "owner", payload={"code": pair})
@@ -412,6 +437,7 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             == 409
         )
         collaboration_id = invite.json()["collaboration"]["id"]
+        assert desktop("guest", invite=collaboration_id).status_code == 404
         overview_path = "/api/v1/me/collaborations"
         read_owner = client.get(
             overview_path, headers={"Cookie": "platform_session=owner-test-token"}
@@ -437,6 +463,14 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             for value in connected.headers.get_list("set-cookie")
         )
         assert "test-rdp-" not in connected.text
+        for view in (desktop("owner"), desktop("guest", invite=collaboration_id)):
+            assert view.json() == {"state": "active"}
+            assert view.headers["Cache-Control"] == "no-store"
+        assert desktop(None).status_code == 401
+        for label in ("owner", "guest-other", "stranger"):
+            assert desktop(label, invite=collaboration_id).status_code == 404
+        assert desktop("guest").status_code == 404
+        assert desktop("guest", invite=collaboration_id, target=uuid4()).status_code == 404
         replay = write(
             f"{collaboration}/connections",
             "guest",
@@ -481,8 +515,9 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         assert approved["owner_valid"] is True and approved["guest_valid"] is True
         assert approved["owner_max_age_ms"] == approved["guest_max_age_ms"] == 10000
         with workspace_db() as session:
+            guest_digest = _hash_secret("guest-test-token")
             guest_session = session.scalar(
-                select(AuthSession).where(AuthSession.user_id == guest.id)
+                select(AuthSession).where(AuthSession.token_hash == guest_digest)
             )
             assert guest_session is not None
             guest_session.expires_at = utcnow() + timedelta(seconds=3)
@@ -497,12 +532,33 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             guest_session.expires_at = utcnow() + timedelta(minutes=10)
             session.commit()
 
-        if stop_reason == "owner-release":
+        if stop_reason == "guest-leave":
+            left = write(f"{collaboration}/leave", "guest", key="guest-leave")
+            assert left.status_code == 200
+            assert desktop("guest", invite=collaboration_id).json() == {
+                "state": "collaboration_ended"
+            }
+            assert desktop("owner").json() == {"state": "active"}
+            return
+        if stop_reason in {"owner-release", "owner-keep", "owner-keep-disconnect-first"}:
+            release = stop_reason == "owner-release"
             closed = write(
-                f"{collaboration}/end", "owner", payload={"release": True}, key="original-stop"
+                f"{collaboration}/end", "owner", payload={"release": release}, key="original-stop"
             )
             assert closed.json()["collaboration"]["state"] == "stopping"
-            pending, terminal = WorkspaceLeaseStatus.IN_USE, WorkspaceLeaseStatus.RELEASED
+            pending = WorkspaceLeaseStatus.IN_USE
+            terminal = (
+                WorkspaceLeaseStatus.RELEASED if release else WorkspaceLeaseStatus.DISCONNECTED
+            )
+            if stop_reason == "owner-keep-disconnect-first":
+                # Model an ordinary close receipt persisted before the
+                # collaboration's stop witness and revoke have joined.
+                with workspace_db() as session:
+                    transport = session.get(RemoteSession, parent_id)
+                    transport.disconnected_at = utcnow()
+                    transport.disconnect_reason = "unknown"
+                    mark_disconnected(session, lease_id, actor_user_id=owner.id)
+                pending = WorkspaceLeaseStatus.DISCONNECTED
         elif stop_reason in {"disconnect", "owner-logout"}:
             if stop_reason == "disconnect":
                 closed = write(
@@ -540,8 +596,18 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     )
                     terminal = WorkspaceLeaseStatus.FORCE_RELEASED
                 else:
-                    expire_due_leases(session, now=utcnow() + timedelta(days=1))
+                    due_lease = session.get(WorkspaceLease, lease_id)
+                    due_lease.started_at = utcnow() - timedelta(minutes=1)
+                    due_lease.expected_end_at = utcnow() - timedelta(seconds=1)
+                    session.commit()
+                    # A scheduled deadline is not the durable release result.
+                    assert desktop("owner").json() == {"state": "active"}
+                    assert desktop("guest", invite=collaboration_id).json() == {"state": "active"}
+                    expire_due_leases(session, now=utcnow())
                     terminal = WorkspaceLeaseStatus.EXPIRED
+        assert desktop("guest", invite=collaboration_id).json() == {"state": "ending"}
+        if stop_reason != "owner-logout":
+            assert desktop("owner").json() == {"state": "ending"}
         with workspace_db() as session:
             row = session.get(WorkspaceCollaboration, collaboration_id)
             assert row is not None and row.state == "stopping"
@@ -567,7 +633,12 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
 
     with workspace_db() as session:
         service.reconcile_workspaces(session, limit=10)
-        assert session.get(RemoteSession, parent_id).disconnected_at is None
+        transport = session.get(RemoteSession, parent_id)
+        if stop_reason == "owner-keep-disconnect-first":
+            assert transport.disconnected_at is not None
+            assert transport.disconnect_reason == "unknown"
+        else:
+            assert transport.disconnected_at is None
         assert session.get(WorkspaceLease, lease_id).status == pending
         assert session.get(WorkspaceLeaseSlot, instance.id) is not None
         revoke = session.scalar(
@@ -578,10 +649,32 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         assert revoke is not None
         revoke.status = "SUCCEEDED"
         session.commit()
+        if stop_reason == "owner-release":
+            lease = session.get(WorkspaceLease, lease_id)
+            row = session.get(WorkspaceCollaboration, collaboration_id)
+            assert service.finish_closure(session, lease, row)
+            with _collaboration_client(workspace_db, gateway) as client:
+                assert desktop("owner").json() == {"state": "ending"}
+                assert desktop("guest", invite=collaboration_id).json() == {"state": "ending"}
         service.reconcile_workspaces(session, limit=10)
-        assert session.get(RemoteSession, parent_id).disconnected_at is not None
+        transport = session.get(RemoteSession, parent_id)
+        assert transport.disconnected_at is not None
+        if stop_reason == "owner-keep-disconnect-first":
+            assert transport.disconnect_reason == "unknown"
         if pending == WorkspaceLeaseStatus.RELEASING:
             complete_release(session, lease_id)
         assert session.get(WorkspaceLease, lease_id).status == terminal
         slot = session.get(WorkspaceLeaseSlot, instance.id)
         assert (slot is not None) == (terminal == WorkspaceLeaseStatus.DISCONNECTED)
+
+    with _collaboration_client(workspace_db, gateway) as client:
+        if terminal == WorkspaceLeaseStatus.DISCONNECTED:
+            assert desktop("guest", invite=collaboration_id).json() == {
+                "state": "collaboration_ended"
+            }
+            if stop_reason != "owner-logout":
+                assert desktop("owner").json() == {"state": "collaboration_ended_reconnectable"}
+        else:
+            expected = {"state": terminal.value.lower()}
+            assert desktop("guest", invite=collaboration_id).json() == expected
+            assert desktop("owner").json() == expected

@@ -345,26 +345,41 @@ describe('administrator workspace instance API', () => {
 })
 
 describe('browser handoff', () => {
+  const leaseId = 'c8a5cef4-d4f3-4fbf-95d3-de2744ce5100'
+  function desktopTab() {
+    return {
+      closed: false,
+      opener: window,
+      sessionStorage: { setItem: vi.fn() },
+      location: { replace: vi.fn() },
+    }
+  }
+
   it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
     window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')
-    const handoff = { closed: false } as Window
+    const handoff = desktopTab()
     vi.stubGlobal('open', vi.fn().mockReturnValue(handoff))
 
-    expect(platformApi.openBrowserHandoff()).toBe(handoff)
+    expect(platformApi.openBrowserHandoff(leaseId)).toBe(handoff)
     expect(window.localStorage.getItem('GUAC_AUTH_TOKEN')).toBeNull()
+    expect(handoff.sessionStorage.setItem).toHaveBeenCalledWith(
+      'remote-ops-desktop-context',
+      JSON.stringify({ leaseId, openedByPlatform: true }),
+    )
+    expect(handoff.location.replace).toHaveBeenCalledWith('/v1/browser/handoff')
   })
 
   it('opens each same-origin handoff in a fresh named tab context', () => {
-    const handoff = { closed: false } as Window
-    const secondHandoff = { closed: false } as Window
+    const handoff = desktopTab()
+    const secondHandoff = desktopTab()
     const open = vi
       .fn()
       .mockReturnValueOnce(handoff)
       .mockReturnValueOnce(secondHandoff)
     vi.stubGlobal('open', open)
 
-    expect(platformApi.openBrowserHandoff()).toBe(handoff)
-    expect(platformApi.openBrowserHandoff()).toBe(secondHandoff)
+    expect(platformApi.openBrowserHandoff(leaseId)).toBe(handoff)
+    expect(platformApi.openBrowserHandoff(leaseId)).toBe(secondHandoff)
     expect(open).toHaveBeenCalledTimes(2)
     const firstName = String(open.mock.calls[0]?.[1])
     const secondName = String(open.mock.calls[1]?.[1])
@@ -383,8 +398,12 @@ describe('browser handoff', () => {
       value: { assign },
     })
 
-    expect(platformApi.openBrowserHandoff()).toBeNull()
+    expect(platformApi.openBrowserHandoff(leaseId)).toBeNull()
     expect(assign).toHaveBeenCalledWith('/v1/browser/handoff')
+    expect(window.sessionStorage.getItem('remote-ops-desktop-context')).toBe(
+      JSON.stringify({ leaseId, openedByPlatform: false }),
+    )
+    window.sessionStorage.removeItem('remote-ops-desktop-context')
   })
 })
 

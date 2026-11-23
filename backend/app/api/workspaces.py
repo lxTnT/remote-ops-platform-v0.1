@@ -14,20 +14,24 @@ from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.auth import get_current_user, require_admin
+from app.api.auth import get_current_auth, get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.api.sync import hospital_detail_visibility
+from app.collaboration.service import open_collaboration
 from app.db.models import (
     AuditLog,
+    AuthSession,
     FileTransferSetting,
     GuacamoleLaunchIntentStatus,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteSession,
     User,
     UserRole,
+    WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -75,6 +79,7 @@ from app.workspaces.service import (
 router = APIRouter(prefix="/api/v1", tags=["workspaces"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentAuth = Annotated[tuple[AuthSession, User], Depends(get_current_auth)]
 AdminUser = Annotated[User, Depends(require_admin)]
 
 
@@ -130,6 +135,26 @@ HISTORY_LEASE_STATUSES = tuple(
 KNOWN_LEASE_STATUSES = tuple(WorkspaceLeaseStatus)
 KNOWN_LEASE_STATUS_VALUES = frozenset(status.value for status in WorkspaceLeaseStatus)
 MYSQL_DATETIME_MIN_DATE = date(1000, 1, 1)
+
+DesktopExitState = Literal[
+    "active",
+    "ending",
+    "expired",
+    "released",
+    "force_released",
+    "collaboration_ended",
+    "collaboration_ended_reconnectable",
+    "reconnectable",
+]
+DESKTOP_TERMINAL_LEASE_STATES: dict[WorkspaceLeaseStatus, DesktopExitState] = {
+    WorkspaceLeaseStatus.EXPIRED: "expired",
+    WorkspaceLeaseStatus.RELEASED: "released",
+    WorkspaceLeaseStatus.FORCE_RELEASED: "force_released",
+}
+
+
+class DesktopExitResponse(ApiModel):
+    state: DesktopExitState
 
 
 def _utc_day_start(day: date) -> datetime:
@@ -2160,6 +2185,95 @@ def list_my_leases(
         total=int(total or 0),
         freshness=api_freshness(*(lease.updated_at for lease in leases)),
     )
+
+
+def _disconnected_desktop_exit_state(session: Session, lease_id: UUID) -> DesktopExitState:
+    latest = session.scalar(
+        select(RemoteSession)
+        .where(RemoteSession.lease_id == lease_id)
+        .order_by(RemoteSession.connected_at.desc(), RemoteSession.id.desc())
+        .limit(1)
+    )
+    if latest is None or latest.disconnected_at is None:
+        return "reconnectable"
+    collaboration = session.scalar(
+        select(WorkspaceCollaboration)
+        .where(
+            WorkspaceCollaboration.lease_id == lease_id,
+            WorkspaceCollaboration.remote_session_id == latest.id,
+            or_(
+                WorkspaceCollaboration.state == "stopping",
+                (WorkspaceCollaboration.state == "closed")
+                & or_(
+                    WorkspaceCollaboration.release_after_close.is_(True),
+                    WorkspaceCollaboration.close_witness_id.is_not(None),
+                ),
+            ),
+        )
+        .order_by(WorkspaceCollaboration.created_at.desc(), WorkspaceCollaboration.id.desc())
+        .limit(1)
+    )
+    if collaboration is not None:
+        if collaboration.state == "stopping" or collaboration.release_after_close:
+            return "ending"
+        # finish_closure keeps a prior ordinary disconnect reason when that
+        # receipt won the race. Its own close witness still proves the end.
+        return "collaboration_ended_reconnectable"
+    if latest.disconnect_reason == "COLLABORATION_CLOSED":
+        return "collaboration_ended_reconnectable"
+    return "reconnectable"
+
+
+@router.get("/leases/{lease_id}/desktop-exit", response_model=DesktopExitResponse)
+def desktop_exit_status(
+    lease_id: Annotated[UUID, Path()],
+    response: Response,
+    session: DBSession,
+    actor: CurrentAuth,
+    collaboration_id: Annotated[UUID | None, Query()] = None,
+) -> DesktopExitResponse:
+    """Return only confirmed lifecycle facts for the desktop's own participant."""
+
+    auth, user = actor
+    lease = session.get(WorkspaceLease, lease_id)
+    guest_collaboration = None
+    if collaboration_id is not None:
+        guest_collaboration = session.scalar(
+            select(WorkspaceCollaboration).where(
+                WorkspaceCollaboration.id == collaboration_id,
+                WorkspaceCollaboration.lease_id == lease_id,
+                WorkspaceCollaboration.guest_user_id == user.id,
+                WorkspaceCollaboration.guest_auth_session_id == auth.id,
+            )
+        )
+        authorized = guest_collaboration is not None
+    else:
+        authorized = lease is not None and lease.user_id == user.id
+
+    if lease is None or not authorized:
+        raise AppError("DESKTOP_NOT_FOUND", "Desktop not found", status_code=404)
+
+    _no_store(response)
+    terminal = DESKTOP_TERMINAL_LEASE_STATES.get(lease.status)
+    if terminal is not None:
+        return DesktopExitResponse(state=terminal)
+    if guest_collaboration is not None and guest_collaboration.guest_left_at is not None:
+        return DesktopExitResponse(state="collaboration_ended")
+    if lease.status == WorkspaceLeaseStatus.RELEASING or lease.disconnect_requested_at is not None:
+        return DesktopExitResponse(state="ending")
+    if guest_collaboration is not None:
+        if guest_collaboration.state == "closed":
+            return DesktopExitResponse(
+                state="ending" if guest_collaboration.release_after_close else "collaboration_ended"
+            )
+        return DesktopExitResponse(
+            state="ending" if guest_collaboration.state == "stopping" else "active"
+        )
+    if lease.status == WorkspaceLeaseStatus.DISCONNECTED:
+        return DesktopExitResponse(state=_disconnected_desktop_exit_state(session, lease_id))
+    collaboration = open_collaboration(session, lease.id)
+    stopping = collaboration is not None and collaboration.state == "stopping"
+    return DesktopExitResponse(state="ending" if stopping else "active")
 
 
 @router.post("/leases/{lease_id}/renew", response_model=WorkspaceLeaseResponse)

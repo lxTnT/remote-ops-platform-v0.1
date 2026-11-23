@@ -444,10 +444,10 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
     return auth_session, user
 
 
-def get_current_user(request: Request, session: DBSession) -> User:
-    """Dependency for protected routes outside the authentication router."""
+def get_current_auth(request: Request, session: DBSession) -> tuple[AuthSession, User]:
+    """Authenticate a protected route that also needs the exact session binding."""
 
-    _session, user = _current_user(session, request)
+    auth_session, user = _current_user(session, request)
     if (
         user.local_credentials is not None
         and user.local_credentials.password_must_change
@@ -463,7 +463,13 @@ def get_current_user(request: Request, session: DBSession) -> User:
             "Password change is required",
             status_code=403,
         )
-    return user
+    return auth_session, user
+
+
+def get_current_user(request: Request, session: DBSession) -> User:
+    """Dependency for protected routes outside the authentication router."""
+
+    return get_current_auth(request, session)[1]
 
 
 def require_admin(request: Request, session: DBSession) -> User:

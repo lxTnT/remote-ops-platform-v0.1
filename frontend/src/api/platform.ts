@@ -6,6 +6,7 @@ import type {
   AdminWorkspaceSummary,
 } from './admin'
 import { createUuid } from '@/uuid'
+import { openDesktopTab } from '@/desktopTab'
 
 export type UserRole = 'ADMIN' | 'OPERATOR'
 export type UserStatus = 'ACTIVE' | 'DISABLED'
@@ -1347,7 +1348,7 @@ export interface PlatformApi {
     redeemAttemptId?: string,
   ): Promise<void>
   reconnectBrowserSession(attemptId?: string): Promise<void>
-  openBrowserHandoff(): Window | null
+  openBrowserHandoff(leaseId: string): Window | null
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
@@ -1824,37 +1825,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
-  openBrowserHandoff: () => {
-    if (typeof window === 'undefined') return null
-    // Guacamole's SPA stores its bearer token in origin-scoped localStorage.
-    // A new lease must not inherit a token bound to a revoked ticket.  This is
-    // intentionally limited to the known Guacamole key; HttpOnly cookies are
-    // still managed exclusively by the Gateway and are never exposed here.
-    try {
-      window.localStorage.removeItem('GUAC_AUTH_TOKEN')
-    } catch {
-      // Storage may be unavailable in hardened/private browser contexts.  The
-      // Gateway handoff remains authoritative and will fail closed if needed.
-    }
-    // Keep the WindowProxy so the workspace can offer a deterministic
-    // "return" action. Detach the opener immediately after opening so the
-    // handoff page cannot retain a reverse-tabnabbing reference.
-    const handoff = window.open(
-      '/v1/browser/handoff',
-      `remote-ops-guacamole-${createUuid()}`,
-    )
-    if (handoff) {
-      try {
-        handoff.opener = null
-      } catch {
-        return handoff
-      }
-      return handoff
-    }
-    // Popup blockers must not leave the user without a usable connection.
-    window.location.assign('/v1/browser/handoff')
-    return null
-  },
+  openBrowserHandoff: (leaseId) => openDesktopTab('/v1/browser/handoff', { leaseId }),
 }
 
 export function isAuthenticationError(error: unknown): boolean {

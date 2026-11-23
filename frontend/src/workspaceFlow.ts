@@ -119,7 +119,7 @@ export async function enterWorkspace(
     await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
     clearEnterOperationKey(lease.id)
   }
-  const handoff = await api.openBrowserHandoff()
+  const handoff = await api.openBrowserHandoff(lease.id)
   rememberHandoffWindow(lease.id, handoff)
   return handoff
 }

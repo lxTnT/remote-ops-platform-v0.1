@@ -9,6 +9,7 @@ import {
   type CollaborationSession,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
+import { openDesktopTab } from '@/desktopTab'
 
 type CollaborationStatus = Awaited<ReturnType<CollaborationApi['status']>>
 type Recipient = Awaited<ReturnType<CollaborationApi['confirmRecipient']>>
@@ -275,25 +276,16 @@ export function useSessionCollaboration(
           !canOpenDesktop() ||
           result.handoff_path !== '/guacamole/' ||
           result.collaboration.id !== session.id ||
+          result.collaboration.lease_id !== session.lease_id ||
           result.collaboration.role !== session.role ||
           result.collaboration.epoch !== session.epoch ||
           result.collaboration.state !== 'active'
         )
           return
-        try {
-          // The server already checked the same-origin desktop context before
-          // replacing its HttpOnly browser cookies.
-          window.localStorage.removeItem('GUAC_AUTH_TOKEN')
-        } catch {
-          // Browser storage can be unavailable in a private profile.
-        }
-        const opened = window.open('about:blank', '_blank')
-        if (!opened) {
-          window.location.assign('/guacamole/')
-          return
-        }
-        opened.opener = null
-        opened.location.replace('/guacamole/')
+        openDesktopTab('/guacamole/', {
+          leaseId: session.lease_id,
+          ...(session.role === 'guest' ? { collaborationId: session.id } : {}),
+        })
       },
     )
   }
