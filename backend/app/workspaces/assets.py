@@ -1,25 +1,29 @@
 """Administrator asset inventory and transactional environment binding."""
 
-from uuid import UUID, uuid4
+from datetime import datetime, timezone
+from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
+from app.core.config import get_settings
 from app.db.models import (
+    AuditLog,
     RemoteEnvironment,
-    RemoteEnvironmentStatus,
+    RemoteEnvironmentAsset,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
+    WorkspaceLease,
     WorkspacePolicy,
     WorkspacePool,
     WorkspaceReuseStatus,
 )
-from app.proxmox.service import invalidate_observation_binding
+from app.proxmox.service import binding_hash
 from app.workspaces.onboarding import assert_new_activity_allowed
-from app.workspaces.registration import admission_reason, current_source, require_admission
-from app.workspaces.resource_evaluator import instance_has_active_facts
+from app.workspaces.registration import admission_reason, current_source
+from app.workspaces.resource_evaluator import instance_has_active_facts, proxmox_snapshot_is_safe
 
 WINDOWS_ASSET_INVENTORY_POOL_ID = UUID("a0617cc4-34fd-4d83-82a6-e17b49c59c41")
 WINDOWS_ASSET_INVENTORY_KEY = "remoteops-windows-inventory"
@@ -114,65 +118,38 @@ def _assert_asset_idle(session: Session, instance: WorkspaceInstance) -> None:
         raise AppError("WORKSPACE_IN_USE", "Windows asset has active workspace facts", 409)
 
 
-def _materialize_pool(
-    session: Session,
-    environment: RemoteEnvironment,
-    selected_instances: list[WorkspaceInstance],
-    generated_pool: WorkspacePool | None,
-) -> WorkspacePool:
-    keys = {
-        item.compatibility_key
-        for item in selected_instances
-        if item.compatibility_key and item.compatibility_key != WINDOWS_ASSET_INVENTORY_KEY
-    }
-    if len(keys) > 1:
-        raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Selected assets are incompatible", 422)
-    compatibility_key = next(iter(keys), f"remoteops-env:{environment.id}")
-    if generated_pool is None:
-        pool_id = uuid4()
-        generated_pool = WorkspacePool(
-            id=pool_id,
-            name=(
-                f"{environment.name[:160]}{GENERATED_ASSET_GROUP_SUFFIX}"
-                f"{environment.id}:{pool_id.hex[:12]}"
-            ),
-            pool_type="SHARED",
-            compatibility_key=compatibility_key,
-            enabled=False,
+def assert_asset_list_idle(session: Session, environment_id: UUID) -> None:
+    assets = session.scalars(
+        select(WorkspaceInstance)
+        .join(
+            RemoteEnvironmentAsset,
+            RemoteEnvironmentAsset.workspace_instance_id == WorkspaceInstance.id,
         )
-        session.add(generated_pool)
-        session.flush()
-    else:
-        generated_pool.compatibility_key = compatibility_key
-        generated_pool.enabled = False
-    return generated_pool
+        .where(RemoteEnvironmentAsset.remote_environment_id == environment_id)
+        .order_by(WorkspaceInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for item in assets:
+        _assert_asset_idle(session, item)
 
 
-def _move_asset(
-    session: Session,
-    instance: WorkspaceInstance,
-    *,
-    pool: WorkspacePool | None,
-    dedicated_environment_id: UUID | None,
-) -> None:
-    instance.pool_id = pool.id if pool is not None else None
-    instance.dedicated_environment_id = dedicated_environment_id
-    if pool is not None and pool.id != WINDOWS_ASSET_INVENTORY_POOL_ID:
-        instance.compatibility_key = pool.compatibility_key
-    elif pool is None and instance.compatibility_key == WINDOWS_ASSET_INVENTORY_KEY:
-        instance.compatibility_key = None
-    instance.status = WorkspaceInstanceStatus.MAINTENANCE
-    if pool is not None:
-        instance.reuse_status = WorkspaceReuseStatus.CLEANUP_REQUIRED
-    instance.reuse_verified_at = None
-    instance.reuse_verified_by = None
-    instance.reuse_verification_key_hash = None
-    invalidate_observation_binding(instance)
-    if pool is not None and pool.id == WINDOWS_ASSET_INVENTORY_POOL_ID:
-        return
+def asset_list_ids(
+    session: Session, environment_id: UUID, *, for_update: bool = False
+) -> list[UUID]:
+    query = (
+        select(RemoteEnvironmentAsset.workspace_instance_id)
+        .where(RemoteEnvironmentAsset.remote_environment_id == environment_id)
+        .order_by(RemoteEnvironmentAsset.workspace_instance_id)
+    )
+    if for_update:
+        query = query.with_for_update()
+    return list(session.scalars(query))
+
+
+def _qualify_asset(instance: WorkspaceInstance, environment: RemoteEnvironment) -> None:
     if instance.registration_source_marker is None:
-        # Legacy rows have no explicit source marker. Before turning them
-        # into a new binding, qualify the existing VM-to-catalog pair.
+        # A new link must be authorized even for a historical inventory row.
         source = current_source()
         if not source.permits(
             instance.proxmox_node, instance.proxmox_vm_id, instance.guacamole_connection_id or ""
@@ -181,7 +158,8 @@ def _move_asset(
                 "CATALOG_OPTION_SOURCE_UNAVAILABLE", "Approved resource source is unavailable", 409
             )
         instance.registration_source_marker = source.marker
-    require_admission(instance)
+    if reason := admission_reason(instance, environment=environment):
+        raise AppError(reason, "Approved resource source is unavailable", 409)
 
 
 def assign_windows_assets(
@@ -189,126 +167,168 @@ def assign_windows_assets(
     environment: RemoteEnvironment,
     asset_ids: list[UUID],
     *,
-    existing_pool_id: UUID | None = None,
+    retire_legacy_gate: bool = False,
+    revalidate: bool = False,
 ) -> bool:
-    """Update one environment under the caller's fence and environment lock."""
+    """Change the environment's links without reassigning physical ownership."""
 
-    if len(asset_ids) != len(set(asset_ids)):
+    selected_ids = set(asset_ids)
+    if len(asset_ids) != len(selected_ids):
         raise AppError(
             "WINDOWS_ASSET_SELECTION_INVALID", "Windows asset selection contains duplicates", 422
         )
-    selected_ids = set(asset_ids)
-    old_pool_id = environment.workspace_pool_id
-    pool_ids = {WINDOWS_ASSET_INVENTORY_POOL_ID}
-    if old_pool_id is not None:
-        pool_ids.add(old_pool_id)
-    if existing_pool_id is not None:
-        if asset_ids or existing_pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
-            raise AppError(
-                "WINDOWS_ASSET_SELECTION_INVALID", "Select assets or a reusable group", 422
-            )
-        pool_ids.add(existing_pool_id)
-    pools = {pool_id: _lock_pool(session, pool_id) for pool_id in sorted(pool_ids, key=str)}
-    existing_pool = pools[existing_pool_id] if existing_pool_id is not None else None
-    if existing_pool_id is not None:
-        if existing_pool is None or not existing_pool.enabled:
-            raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", 422)
-        if old_pool_id == existing_pool_id:
-            return False
-    current_filter = (
-        WorkspaceInstance.dedicated_environment_id == environment.id
-        if old_pool_id is None
-        else WorkspaceInstance.pool_id == old_pool_id
-    )
-    instances = list(
-        session.scalars(
+    legacy = not environment.asset_list_enabled
+    if legacy:
+        current_filter = (
+            WorkspaceInstance.dedicated_environment_id == environment.id
+            if environment.workspace_pool_id is None
+            else WorkspaceInstance.pool_id == environment.workspace_pool_id
+        )
+        current_ids = set(
+            session.scalars(select(WorkspaceInstance.id).where(current_filter).with_for_update())
+        )
+    else:
+        current_ids = set(asset_list_ids(session, environment.id, for_update=True))
+    affected = selected_ids ^ current_ids
+    normalize = legacy or bool(affected) or retire_legacy_gate
+    if not normalize and not revalidate:
+        return False
+    retires_pool_binding = normalize and environment.workspace_pool_id is not None
+
+    instances = {
+        item.id: item
+        for item in session.scalars(
             select(WorkspaceInstance)
-            .where(or_(current_filter, WorkspaceInstance.id.in_(selected_ids)))
+            .where(WorkspaceInstance.id.in_(selected_ids | current_ids))
             .order_by(WorkspaceInstance.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-    )
-    current_ids = {
-        item.id
-        for item in instances
-        if item.dedicated_environment_id == environment.id
-        or (old_pool_id is not None and item.pool_id == old_pool_id)
     }
-    pooled = existing_pool is not None or len(selected_ids) > 1
-    if (
-        existing_pool is None
-        and selected_ids == current_ids
-        and pooled == (old_pool_id is not None)
-    ):
-        return False
-
-    selected = [item for item in instances if item.id in selected_ids]
-    if len(selected) != len(selected_ids):
+    if not selected_ids.issubset(instances):
         raise AppError("WORKSPACE_NOT_FOUND", "Windows asset not found", 404)
-    if any(
-        item.id not in current_ids and item.pool_id != WINDOWS_ASSET_INVENTORY_POOL_ID
-        for item in selected
-    ):
-        raise AppError(
-            "WINDOWS_ASSET_ASSIGNMENT_CONFLICT", "The selected asset already has an assignment", 409
+    # An effective assignment change can temporarily put the environment in
+    # CONFIGURING and can retire a migrated pool binding. Protect retained
+    # assets as well as removed or added members from either transition.
+    for item in instances.values():
+        _assert_asset_idle(session, item)
+
+    environment.asset_list_enabled = True
+    if normalize:
+        environment.workspace_policy = WorkspacePolicy.DEDICATED
+        environment.workspace_pool_id = None
+    qualify = selected_ids if legacy or retires_pool_binding else selected_ids - current_ids
+    for asset_id in sorted(qualify):
+        _qualify_asset(instances[asset_id], environment)
+    if revalidate:
+        for asset_id in selected_ids & current_ids:
+            reason = admission_reason(instances[asset_id], environment=environment)
+            if reason:
+                raise AppError(reason, "Approved resource source is unavailable", 409)
+
+    if not legacy and affected:
+        for asset_id in current_ids - selected_ids:
+            link = session.get(RemoteEnvironmentAsset, (environment.id, asset_id))
+            if link is not None:
+                session.delete(link)
+    additions = selected_ids if legacy else selected_ids - current_ids
+    for asset_id in additions:
+        session.add(
+            RemoteEnvironmentAsset(
+                remote_environment_id=environment.id, workspace_instance_id=asset_id
+            )
         )
-    preserve_old_group = old_pool_id is not None and (
-        existing_pool is not None or _has_other_consumers(session, old_pool_id, environment.id)
+    return normalize or revalidate
+
+
+def _lease_count(session: Session, asset_id: UUID) -> int:
+    return (
+        session.scalar(
+            select(func.count(WorkspaceLease.id)).where(
+                WorkspaceLease.workspace_instance_id == asset_id
+            )
+        )
+        or 0
     )
-    if preserve_old_group and selected_ids & current_ids:
-        raise AppError(
-            "WINDOWS_ASSET_ASSIGNMENT_CONFLICT", "Reuse the complete shared asset group", 409
+
+
+def pending_asset_confirmations(
+    session: Session, selected: list[UUID]
+) -> dict[UUID, tuple[str, int]]:
+    """Bind an administrator confirmation to the actual asset and its use history."""
+
+    query = (
+        select(WorkspaceInstance)
+        .where(
+            WorkspaceInstance.id.in_(selected),
+            WorkspaceInstance.reuse_status == WorkspaceReuseStatus.CLEANUP_REQUIRED,
+            WorkspaceInstance.status == WorkspaceInstanceStatus.MAINTENANCE,
         )
+        .order_by(WorkspaceInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return {
+        item.id: (binding_hash(item), _lease_count(session, item.id))
+        for item in session.scalars(query)
+        if not instance_has_active_facts(session, item.id, for_update=True)
+    }
 
-    for item in instances:
-        if preserve_old_group and item.id in current_ids:
-            if instance_has_active_facts(
-                session, item.id, for_update=True, environment_id=environment.id
-            ):
-                raise AppError(
-                    "WORKSPACE_IN_USE", "Remote environment has active workspace facts", 409
-                )
-        else:
-            _assert_asset_idle(session, item)
 
-    old_pool = pools[old_pool_id] if old_pool_id is not None else None
-    destination = existing_pool
-    if destination is None and pooled:
-        editable_pool = (
-            old_pool
-            if old_pool is not None
-            and not preserve_old_group
-            and _is_generated_pool(old_pool, environment.id)
-            else None
-        )
-        destination = _materialize_pool(session, environment, selected, editable_pool)
-    if old_pool is not None and not preserve_old_group:
-        old_pool.enabled = False
+def confirm_prepared_assets(
+    session: Session,
+    environment: RemoteEnvironment,
+    confirmations: dict[UUID, tuple[str, int]],
+    *,
+    admin_id: UUID,
+    source_ip: str | None,
+) -> None:
+    """Apply explicit confirmation only to the matching idle generation."""
 
-    environment.workspace_policy = WorkspacePolicy.POOL if pooled else WorkspacePolicy.DEDICATED
-    environment.workspace_pool_id = destination.id if destination is not None else None
-    if existing_pool is None and environment.status == RemoteEnvironmentStatus.ENABLED:
-        environment.status = RemoteEnvironmentStatus.CONFIGURING
-    # Flush the destination so policy rechecks of legacy certificate
-    # exceptions read the prospective environment assignment.
-    session.flush()
-    spare = [item for item in instances if item.id not in selected_ids and not preserve_old_group]
-    if spare:
-        inventory = ensure_windows_asset_inventory(session)
-        for item in spare:
-            _move_asset(session, item, pool=inventory, dedicated_environment_id=None)
-    for item in selected:
-        target_pool_id = destination.id if destination is not None else None
-        target_environment_id = None if destination is not None else environment.id
+    if not confirmations:
+        return
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    snapshot_max_age = get_settings().proxmox_snapshot_max_age_seconds
+    assets = session.scalars(
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id.in_(confirmations))
+        .order_by(WorkspaceInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for item in assets:
         if (
-            item.pool_id == target_pool_id
-            and item.dedicated_environment_id == target_environment_id
+            item.reuse_status != WorkspaceReuseStatus.CLEANUP_REQUIRED
+            or item.status != WorkspaceInstanceStatus.MAINTENANCE
+            or not proxmox_snapshot_is_safe(item, now=now, max_age_seconds=snapshot_max_age)
+            or admission_reason(item, environment=environment) is not None
+            or instance_has_active_facts(session, item.id, for_update=True)
+            or (binding_hash(item), _lease_count(session, item.id)) != confirmations[item.id]
         ):
-            require_admission(item)
             continue
-        _move_asset(session, item, pool=destination, dedicated_environment_id=target_environment_id)
-    return True
+        assert_new_activity_allowed(
+            session,
+            target_instance_id=item.id,
+            proxmox_node=item.proxmox_node,
+            proxmox_vm_id=item.proxmox_vm_id,
+            connection_id=item.guacamole_connection_id,
+        )
+        item.reuse_status = WorkspaceReuseStatus.READY
+        item.status = WorkspaceInstanceStatus.AVAILABLE
+        item.reuse_verified_at = now
+        item.reuse_verified_by = admin_id
+        item.reuse_verification_key_hash = None
+        session.add(
+            AuditLog(
+                actor_user_id=admin_id,
+                action="WORKSPACE_REUSE_VERIFIED",
+                object_type="WORKSPACE_INSTANCE",
+                object_id=item.id,
+                result="SUCCESS",
+                source_ip=source_ip,
+                change_summary={"reuse_status": "READY", "source": "HOSPITAL_ASSET_CONFIRMATION"},
+            )
+        )
 
 
 def enable_generated_pool_if_ready(session: Session, environment: RemoteEnvironment) -> None:

@@ -55,7 +55,7 @@ const showSessions = computed(
 
 <template>
   <div
-    v-if="occupancy"
+    v-if="occupancy && (occupancy.state !== 'CAPACITY' || !environment.asset_list_enabled || poolDetails)"
     class="muted occupancy-summary"
     data-testid="environment-occupancy-summary"
   >
@@ -76,11 +76,13 @@ const showSessions = computed(
     </template>
     <template v-else-if="occupancy.state === 'RELEASING'">释放处理中</template>
     <template v-else-if="occupancy.state === 'CAPACITY'">
-      {{ capacity }}<template v-if="!poolDetails">（仅显示容量摘要）</template>
+      <template v-if="!environment.asset_list_enabled">
+        {{ capacity }}<template v-if="!poolDetails">（仅显示容量摘要）</template>
+      </template>
       <template v-if="poolDetails">
         <ul
           v-if="poolDetails.occupants.length"
-          aria-label="共享池当前占用"
+          :aria-label="environment.asset_list_enabled ? '资产当前占用' : '共享池当前占用'"
           class="pool-occupants"
         >
           <li v-for="(occupant, index) in poolDetails.occupants" :key="index">
@@ -92,7 +94,7 @@ const showSessions = computed(
         </ul>
         <ul
           v-if="poolDetails.unavailable.length"
-          aria-label="共享池其他不可用成员"
+          :aria-label="environment.asset_list_enabled ? '其他不可用资产' : '共享池其他不可用成员'"
           class="pool-occupants"
         >
           <li v-for="entry in poolDetails.unavailable" :key="entry.reason">

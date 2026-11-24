@@ -14,18 +14,18 @@ from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    RemoteEnvironment,
     ResourceOnboardingOperation,
     ResourceOnboardingStage,
     ResourceOnboardingStatus,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
-    WorkspacePool,
     WorkspacePolicy,
-    RemoteEnvironment,
+    WorkspacePool,
     WorkspaceReuseStatus,
 )
-from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
 from app.onboarding_contract import CERTIFICATE_EXCEPTION_APPROVAL, CERTIFICATE_POLICIES
+from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
 from app.registration_source import RegistrationSource, SourceError, active_source, selection_marker
 
 
@@ -122,7 +122,12 @@ def bound_connection_ids(session: Session) -> set[str]:
     }
 
 
-def admission_reason(instance: WorkspaceInstance, settings: Settings | None = None) -> str | None:
+def admission_reason(
+    instance: WorkspaceInstance,
+    settings: Settings | None = None,
+    *,
+    environment: RemoteEnvironment | None = None,
+) -> str | None:
     if instance.registration_source_marker is None:
         return None
     try:
@@ -139,6 +144,22 @@ def admission_reason(instance: WorkspaceInstance, settings: Settings | None = No
     session = object_session(instance)
     if item["certificate_policy"] == "STRICT":
         return None
+    if (
+        environment is not None
+        and environment.asset_list_enabled
+        and item["certificate_policy"] == "TEST_DEDICATED_EXCEPTION"
+    ):
+        # Pre-list approval is specific to the original dedicated TEST
+        # environment. The new association never widens that authority.
+        if (
+            instance.pool_id is None
+            and instance.dedicated_environment_id == environment.id
+            and environment.environment_type == EnvironmentType.TEST
+            and environment.workspace_policy == WorkspacePolicy.DEDICATED
+            and environment.workspace_pool_id is None
+        ):
+            return None
+        return "CATALOG_OPTION_SOURCE_UNAVAILABLE"
     if item["certificate_policy"] == "TEST_DEDICATED_EXCEPTION" and session is None:
         environment = instance.dedicated_environment
         if (
@@ -159,8 +180,13 @@ def admission_reason(instance: WorkspaceInstance, settings: Settings | None = No
     return None
 
 
-def require_admission(instance: WorkspaceInstance, settings: Settings | None = None) -> None:
-    if code := admission_reason(instance, settings):
+def require_admission(
+    instance: WorkspaceInstance,
+    settings: Settings | None = None,
+    *,
+    environment: RemoteEnvironment | None = None,
+) -> None:
+    if code := admission_reason(instance, settings, environment=environment):
         raise AppError(code, "Approved resource source is unavailable", 409)
 
 

@@ -28,6 +28,7 @@ from app.db.models import (
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteSession,
     User,
     UserRole,
@@ -220,6 +221,8 @@ class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
     guacamole_connection_id: str | None
     compatibility_key: str | None
     compatibility_marker: Literal["MATCHED", "MISMATCHED", "UNCONFIGURED"]
+    asset_is_unassigned: bool = False
+    linked_environment_ids: list[UUID] = Field(default_factory=list)
 
 
 class WorkspacePoolResponse(ApiModel):
@@ -311,9 +314,7 @@ class WorkspacePoolPatch(ApiModel):
                     "compatibility_key is required when fill_missing_compatibility is true"
                 )
             if self.model_fields_set - {"compatibility_key", "fill_missing_compatibility"}:
-                raise ValueError(
-                    "fill_missing_compatibility only accepts compatibility_key"
-                )
+                raise ValueError("fill_missing_compatibility only accepts compatibility_key")
         return self
 
 
@@ -411,9 +412,7 @@ class WorkspaceInstancePatch(ApiModel):
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
     # Old clients can still send the former flag. It has no effect.
-    collaboration_enabled: bool | None = Field(
-        default=None, json_schema_extra={"deprecated": True}
-    )
+    collaboration_enabled: bool | None = Field(default=None, json_schema_extra={"deprecated": True})
 
     @field_validator("compatibility_key", "vm_ip", "guacamole_connection_id", mode="before")
     @classmethod
@@ -926,9 +925,52 @@ def _compatibility_marker(
     return "MATCHED" if instance.compatibility_key == pool.compatibility_key else "MISMATCHED"
 
 
+def _linked_environments(session: Session, instance_ids: list[UUID]) -> dict[UUID, list[UUID]]:
+    if not instance_ids:
+        return {}
+    modern = select(
+        RemoteEnvironmentAsset.workspace_instance_id, RemoteEnvironmentAsset.remote_environment_id
+    ).where(RemoteEnvironmentAsset.workspace_instance_id.in_(instance_ids))
+    legacy = (
+        select(WorkspaceInstance.id, RemoteEnvironment.id)
+        .join(
+            RemoteEnvironment,
+            or_(
+                WorkspaceInstance.dedicated_environment_id == RemoteEnvironment.id,
+                WorkspaceInstance.pool_id == RemoteEnvironment.workspace_pool_id,
+            ),
+        )
+        .where(
+            WorkspaceInstance.id.in_(instance_ids), RemoteEnvironment.asset_list_enabled.is_(False)
+        )
+    )
+    result: dict[UUID, list[UUID]] = {}
+    for asset_id, environment_id in session.execute(modern.union(legacy)):
+        result.setdefault(asset_id, []).append(environment_id)
+    return {asset_id: sorted(envs) for asset_id, envs in result.items()}
+
+
+def _modern_environment_ids(session: Session, asset_id: UUID) -> list[UUID]:
+    # Assignment updates take the global fence before changing the relation.
+    return list(
+        session.scalars(
+            select(RemoteEnvironmentAsset.remote_environment_id)
+            .where(RemoteEnvironmentAsset.workspace_instance_id == asset_id)
+            .order_by(RemoteEnvironmentAsset.remote_environment_id)
+            .with_for_update(read=True)
+        )
+    )
+
+
 def serialize_workspace_instance_admin(
-    session: Session, instance: WorkspaceInstance
+    session: Session,
+    instance: WorkspaceInstance,
+    *,
+    linked_environment_ids: list[UUID] | None = None,
 ) -> WorkspaceInstanceAdminResponse:
+    linked_ids = linked_environment_ids
+    if linked_ids is None:
+        linked_ids = _linked_environments(session, [instance.id]).get(instance.id, [])
     return WorkspaceInstanceAdminResponse(
         **_instance_response(instance).model_dump(),
         workspace_instance_id=instance.id,
@@ -939,6 +981,8 @@ def serialize_workspace_instance_admin(
         guacamole_connection_id=instance.guacamole_connection_id,
         compatibility_key=instance.compatibility_key,
         compatibility_marker=_compatibility_marker(session, instance),
+        asset_is_unassigned=not linked_ids,
+        linked_environment_ids=linked_ids,
     )
 
 
@@ -1656,13 +1700,21 @@ def list_windows_assets(
     response: Response,
 ) -> WindowsAssetInventoryResponse:
     _no_store(response)
-    items = session.scalars(
-        select(WorkspaceInstance)
-        .options(selectinload(WorkspaceInstance.pool))
-        .order_by(WorkspaceInstance.vm_name, WorkspaceInstance.id)
+    items = list(
+        session.scalars(
+            select(WorkspaceInstance)
+            .options(selectinload(WorkspaceInstance.pool))
+            .order_by(WorkspaceInstance.vm_name, WorkspaceInstance.id)
+        )
     )
+    linked = _linked_environments(session, [item.id for item in items])
     return WindowsAssetInventoryResponse(
-        items=[serialize_workspace_instance_admin(session, item) for item in items],
+        items=[
+            serialize_workspace_instance_admin(
+                session, item, linked_environment_ids=linked.get(item.id, [])
+            )
+            for item in items
+        ],
         inventory_pool_id=WINDOWS_ASSET_INVENTORY_POOL_ID,
     )
 
@@ -1708,7 +1760,13 @@ def list_admin_workspace_instances(
     instances = session.scalars(
         query.order_by(WorkspaceInstance.id).offset(offset).limit(limit)
     ).all()
-    items = [serialize_workspace_instance_admin(session, item) for item in instances]
+    linked = _linked_environments(session, [item.id for item in instances])
+    items = [
+        serialize_workspace_instance_admin(
+            session, item, linked_environment_ids=linked.get(item.id, [])
+        )
+        for item in instances
+    ]
     if include_freshness:
         return WorkspaceInstanceAdminListResponse(
             items=items,
@@ -1858,12 +1916,24 @@ def update_workspace_instance(
             "Resource identity changes require an explicit rebind workflow",
             409,
         )
+    modern_environments = _modern_environment_ids(session, instance.id)
     if updates.get("status") == WorkspaceInstanceStatus.AVAILABLE:
-        from app.workspaces.registration import require_admission
+        from app.workspaces.registration import admission_reason, require_admission
 
-        if instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+        if instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID and not modern_environments:
             raise AppError("WINDOWS_ASSET_NOT_ASSIGNED", "Assign the Windows asset first", 409)
-        require_admission(instance)
+        if modern_environments:
+            environments = session.scalars(
+                select(RemoteEnvironment).where(RemoteEnvironment.id.in_(modern_environments))
+            )
+            if not any(admission_reason(instance, environment=env) is None for env in environments):
+                raise AppError(
+                    "CATALOG_OPTION_SOURCE_UNAVAILABLE",
+                    "Approved resource source is unavailable",
+                    409,
+                )
+        else:
+            require_admission(instance)
         if instance.registration_source_marker is not None:
             from app.core.config import get_settings
             from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
@@ -1890,13 +1960,14 @@ def update_workspace_instance(
     pool_id = updates.get("pool_id", instance.pool_id)
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
     compatibility_key = updates.get("compatibility_key", instance.compatibility_key)
-    _validate_assignment(
-        session,
-        pool_id=pool_id,
-        environment_id=environment_id,
-        compatibility_key=compatibility_key,
-        allow_disabled_pool=True,
-    )
+    if not modern_environments or "compatibility_key" in updates:
+        _validate_assignment(
+            session,
+            pool_id=pool_id,
+            environment_id=environment_id,
+            compatibility_key=compatibility_key,
+            allow_disabled_pool=True,
+        )
     assignment_changed = (
         pool_id != instance.pool_id or environment_id != instance.dedicated_environment_id
     )
@@ -2052,7 +2123,9 @@ def verify_reuse(
         .where(WorkspaceInstance.id == instance_id)
         .with_for_update()
     )
-    if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+    if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID and not _modern_environment_ids(
+        session, instance_id
+    ):
         raise AppError("WINDOWS_ASSET_NOT_ASSIGNED", "Assign the Windows asset first", 409)
     instance = verify_workspace_reuse(
         session,
@@ -2254,7 +2327,8 @@ def list_my_leases(
                 navigation_hospital_ids=navigation_hospital_ids,
                 can_collaborate=(
                     isinstance(lease, WorkspaceLease)
-                    and user.role == UserRole.OPERATOR and lease.user_id == user.id
+                    and user.role == UserRole.OPERATOR
+                    and lease.user_id == user.id
                     and collaboration_available(session, lease)
                 ),
             )

@@ -27,6 +27,7 @@ from app.db.models import (
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     RemoteSession,
     WorkspaceInstance,
@@ -367,7 +368,9 @@ def _availability_summary(
     environment_gate_failed = environment.status in {
         RemoteEnvironmentStatus.DISABLED,
         RemoteEnvironmentStatus.MAINTENANCE,
-    } or bool(set(reason_tuple).intersection(SUMMARY_ENVIRONMENT_GATE_REASONS))
+    } or bool(set(reason_tuple).intersection(SUMMARY_ENVIRONMENT_GATE_REASONS)) or (
+        environment.asset_list_enabled and environment.status != RemoteEnvironmentStatus.ENABLED
+    )
     boxes = (
         ["unavailable"] * len(members)
         if environment_gate_failed
@@ -529,7 +532,9 @@ def _member_evaluation(
 ) -> ResourceMemberEvaluation:
     reasons: list[str] = []
 
-    assignment_valid = (
+    # The caller builds this member list from the authoritative association
+    # for modern environments. Physical ownership remains a legacy fact.
+    assignment_valid = environment.asset_list_enabled or (
         environment.workspace_policy == WorkspacePolicy.DEDICATED
         and instance.dedicated_environment_id == environment.id
         and instance.pool_id is None
@@ -547,7 +552,7 @@ def _member_evaluation(
         _append_reason(reasons, "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE")
     from app.workspaces.registration import admission_reason
 
-    if source_reason := admission_reason(instance):
+    if source_reason := admission_reason(instance, environment=environment):
         _append_reason(reasons, source_reason)
     if environment.workspace_policy == WorkspacePolicy.POOL and (
         pool is None
@@ -730,7 +735,7 @@ def evaluate_remote_environments(
         return {}
     statement = select(RemoteEnvironment).where(RemoteEnvironment.id.in_(ids))
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     environments = list(session.scalars(statement).all())
     environments_by_id = {environment.id: environment for environment in environments}
     if len(environments_by_id) != len(ids):
@@ -758,16 +763,44 @@ def evaluate_remote_environments(
         if pool_ids
         else {}
     )
-    member_filters = [WorkspaceInstance.dedicated_environment_id.in_(ids)]
+    modern_ids = tuple(item.id for item in environments if item.asset_list_enabled)
+    legacy_ids = tuple(item.id for item in environments if not item.asset_list_enabled)
+    membership_rows = []
+    if modern_ids:
+        membership_query = (
+            select(
+                RemoteEnvironmentAsset.remote_environment_id,
+                RemoteEnvironmentAsset.workspace_instance_id,
+            )
+            .where(RemoteEnvironmentAsset.remote_environment_id.in_(modern_ids))
+            .order_by(
+                RemoteEnvironmentAsset.remote_environment_id,
+                RemoteEnvironmentAsset.workspace_instance_id,
+            )
+        )
+        if for_update:
+            membership_query = membership_query.with_for_update(read=True)
+        membership_rows = list(session.execute(membership_query))
+
+    member_filters = [WorkspaceInstance.dedicated_environment_id.in_(legacy_ids)]
     if pool_ids:
         member_filters.append(WorkspaceInstance.pool_id.in_(pool_ids))
+    if membership_rows:
+        member_filters.append(
+            WorkspaceInstance.id.in_(tuple({instance_id for _, instance_id in membership_rows}))
+        )
     instance_query = (
         select(WorkspaceInstance).where(or_(*member_filters)).order_by(WorkspaceInstance.id)
     )
     if for_update:
-        instance_query = instance_query.with_for_update()
+        instance_query = instance_query.with_for_update().execution_options(populate_existing=True)
     instances = list(session.scalars(instance_query).all())
+    instances_by_id = {instance.id: instance for instance in instances}
     active_instance_ids = _active_instance_ids(session, [instance.id for instance in instances])
+    modern_members: dict[UUID, list[WorkspaceInstance]] = {}
+    for environment_id, instance_id in membership_rows:
+        if instance := instances_by_id.get(instance_id):
+            modern_members.setdefault(environment_id, []).append(instance)
     instances_by_dedicated: dict[UUID, list[WorkspaceInstance]] = {}
     instances_by_pool: dict[UUID, list[WorkspaceInstance]] = {}
     for instance in instances:
@@ -786,6 +819,8 @@ def evaluate_remote_environments(
     )
 
     def environment_members(environment: RemoteEnvironment) -> list[WorkspaceInstance]:
+        if environment.asset_list_enabled:
+            return modern_members.get(environment.id, [])
         if environment.workspace_policy == WorkspacePolicy.DEDICATED:
             return instances_by_dedicated.get(environment.id, [])
         if environment.workspace_pool_id is None:

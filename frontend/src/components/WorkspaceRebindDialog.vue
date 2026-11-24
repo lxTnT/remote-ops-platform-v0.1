@@ -270,9 +270,11 @@ onBeforeUnmount(() => {
             {{ current.proxmox_node }} / VM {{ current.proxmox_vm_id }} /
             {{ current.guacamole_connection_id || '未登记连接' }}
           </dd>
-          <dt>保持归属</dt>
+          <dt>{{ current.linked_environment_ids ? '保持关联环境' : '保持归属' }}</dt>
           <dd>
-            {{ current.assignment_type === 'POOL' ? '原共享池' : '原专属环境' }}
+            {{ current.linked_environment_ids
+              ? `${current.linked_environment_ids.length} 个环境`
+              : current.assignment_type === 'POOL' ? '原共享池' : '原专属环境' }}
           </dd>
         </dl>
         <button

@@ -486,6 +486,9 @@ class RemoteEnvironment(TimestampMixin, Base):
             "workspace_pools.id", name="fk_remote_environments_workspace_pool", ondelete="RESTRICT"
         ),
     )
+    asset_list_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     status: Mapped[RemoteEnvironmentStatus] = mapped_column(
         SAEnum(
             RemoteEnvironmentStatus,
@@ -515,6 +518,30 @@ class RemoteEnvironment(TimestampMixin, Base):
         back_populates="dedicated_environment"
     )
     leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="remote_environment")
+
+
+class RemoteEnvironmentAsset(Base):
+    __tablename__ = "remote_environment_assets"
+    __table_args__ = table_args(
+        Index("ix_remote_environment_assets_instance", "workspace_instance_id"),
+    )
+
+    remote_environment_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "remote_environments.id", name="fk_remote_environment_assets_env", ondelete="RESTRICT"
+        ),
+        primary_key=True,
+    )
+    workspace_instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_remote_environment_assets_instance",
+            ondelete="RESTRICT",
+        ),
+        primary_key=True,
+    )
 
 
 class WorkspaceInstance(TimestampMixin, Base):

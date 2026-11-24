@@ -32,7 +32,7 @@ from .core import (
     sha256,
 )
 from .config import STOCK_GUACD_IMAGE, parse_env
-from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, spec_schema_pair
+from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029, spec_schema_pair
 
 SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
@@ -448,6 +448,10 @@ class NativeSchemaTransition:
         return getattr(self, "spec", {}).get("mode") == "retained_rollback"
 
     @property
+    def retains_gateway_schema(self):
+        return getattr(self, "spec", {}).get("mode") in {"retained_rollback", "app_upgrade"}
+
+    @property
     def quiescence_directory(self):
         return self.directory
 
@@ -566,20 +570,41 @@ class NativeSchemaTransition:
             fail("SCHEMA_HEAD_UNAVAILABLE")
         if rows[0] == BACKEND_0024 and len(rows) == 1:
             return {"head": BACKEND_0024, "marker": None}
-        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema()
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029}:
                 self._validate_ldap_schema()
-            if rows[0] == FE010_BACKEND_HEAD:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
+            if rows[0] == BACKEND_0029:
+                self._validate_asset_lists_layout()
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
+
+    def _validate_asset_lists_layout(self):
+        view = self.sql(
+            "SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='remote_environments' "
+            "AND COLUMN_NAME='asset_list_enabled';"
+            "SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_KEY FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='remote_environment_assets' "
+            "ORDER BY ORDINAL_POSITION;"
+            "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
+            "ON k.CONSTRAINT_SCHEMA=r.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME=r.CONSTRAINT_NAME "
+            "AND k.TABLE_NAME=r.TABLE_NAME WHERE k.TABLE_SCHEMA=DATABASE() AND k.TABLE_NAME='remote_environment_assets' "
+            "AND k.REFERENCED_TABLE_SCHEMA=DATABASE() AND k.REFERENCED_COLUMN_NAME='id' AND r.DELETE_RULE IN ('RESTRICT','NO ACTION') "
+            "AND ((k.COLUMN_NAME='remote_environment_id' AND k.REFERENCED_TABLE_NAME='remote_environments') "
+            "OR (k.COLUMN_NAME='workspace_instance_id' AND k.REFERENCED_TABLE_NAME='workspace_instances'));"
+        ).decode().splitlines()
+        if view != ["tinyint(1)\tNO\t0", "remote_environment_id\tbinary(16)\tNO\tPRI",
+                    "workspace_instance_id\tbinary(16)\tNO\tPRI", "2"]:
+            fail("SCHEMA_ASSET_LIST_LAYOUT_INVALID")
 
     def _validate_fe010_layout(self, tables, flags):
         """Require the new durable storage before a retained head is accepted."""
@@ -812,7 +837,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD}:
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029}:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
             # a terminal owning lease and the independent global session,
@@ -826,7 +851,7 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
-        if self.retained_rollback:
+        if self.retains_gateway_schema:
             queries.append(
                 "SELECT COUNT(*) FROM workspace_collaborations "
                 "WHERE active_parent_id IS NOT NULL OR BINARY state<>'closed' OR release_after_close<>0 "
@@ -857,6 +882,11 @@ class NativeSchemaTransition:
                 "'collaboration_recipient_confirmations','collaboration_operations')"
                 " AND NOT (TABLE_NAME='workspace_instances' AND COLUMN_NAME='collaboration_enabled')"
                 " AND NOT (TABLE_NAME='guacamole_launch_intents' AND COLUMN_NAME='collaboration_tracking')"
+            )
+        if source_head == FE010_BACKEND_HEAD and self.target_head == BACKEND_0029:
+            return (
+                " AND TABLE_NAME<>'remote_environment_assets'"
+                " AND NOT (TABLE_NAME='remote_environments' AND COLUMN_NAME='asset_list_enabled')"
             )
         return ""
 
@@ -1825,6 +1855,21 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM auth_admin_guard WHERE id=1;"
                 "SELECT COUNT(*) FROM auth_sessions WHERE ldap_verified_at IS NOT NULL OR ldap_identity_key IS NOT NULL;").decode().splitlines()
             if initial != ['0','0','1','0']:fail('SCHEMA_LDAP_INITIAL_STATE_INVALID')
+        if self.target_head == BACKEND_0029:
+            joins = (
+                " FROM remote_environments e JOIN workspace_instances w ON "
+                "(e.workspace_policy='DEDICATED' AND w.dedicated_environment_id=e.id) OR "
+                "(e.workspace_policy='POOL' AND w.pool_id=e.workspace_pool_id)"
+            )
+            projected = self.sql(
+                "SELECT COUNT(*) FROM remote_environments WHERE asset_list_enabled<>1;"
+                "SELECT COUNT(*) FROM remote_environment_assets;"
+                "SELECT COUNT(*)" + joins + ";"
+                "SELECT COUNT(*)" + joins + " WHERE NOT EXISTS (SELECT 1 FROM remote_environment_assets a "
+                "WHERE a.remote_environment_id=e.id AND a.workspace_instance_id=w.id);"
+            ).decode().splitlines()
+            if len(projected) != 4 or projected[0] != "0" or projected[1] != projected[2] or projected[3] != "0":
+                fail("SCHEMA_ASSET_LIST_BACKFILL_INVALID")
         receipt = {
             "container_id": row["Id"],
             "image_id": row["Image"],
@@ -1928,7 +1973,7 @@ class NativeSchemaTransition:
 
     def assert_objects(self, baseline, *, guacd_replacement=None, guacd_target_required=True):
         if guacd_replacement is not None and (
-            not self.retained_rollback or guacd_replacement != self.spec.get("guacd_replacement")
+            not self.retains_gateway_schema or guacd_replacement != self.spec.get("guacd_replacement")
         ):
             fail("SCHEMA_GUACD_REPLACEMENT_UNBOUND")
         if self.paired and (
@@ -2067,7 +2112,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         self.spec = parent.spec["gateway"]
         self.source_head = self.spec["source"]["head"]
         self.target_head = self.spec["target"]["head"]
-        expected_source = FE010_GATEWAY_HEAD if parent.retained_rollback else FE010_GATEWAY_SOURCE
+        expected_source = FE010_GATEWAY_HEAD if parent.retains_gateway_schema else FE010_GATEWAY_SOURCE
         if (self.source_head, self.target_head) != (expected_source, FE010_GATEWAY_HEAD):
             fail("SCHEMA_GATEWAY_TRANSITION_NOT_BOUND")
         self.directory = parent.directory / "gateway"
@@ -2083,7 +2128,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
 
     @property
     def retained_rollback(self):
-        return self.parent.retained_rollback
+        return self.parent.retains_gateway_schema
 
     @property
     def quiescence_directory(self):
@@ -2169,7 +2214,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head == [FE010_BACKEND_HEAD]:
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session
@@ -2181,7 +2226,8 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
     def _source_guacamole_db_idle(self, guacamole, guacd):
         replacement = getattr(self.parent, "spec", {}).get("guacd_replacement")
         if (
-            not getattr(self.parent, "retained_rollback", False) or replacement is None
+            not (getattr(self.parent, "retains_gateway_schema", False)
+                 or getattr(self.parent, "retained_rollback", False)) or replacement is None
             or self.parent.identity(guacd) != replacement["source"]["object"]
             or guacd["Config"].get("Image") != replacement["source"]["tag"]
         ):

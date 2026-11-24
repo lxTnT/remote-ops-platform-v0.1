@@ -1379,7 +1379,7 @@ class RuntimeApplication:
         runtime_root=Path(active.source.version_root)
         material=self.material_verifier(self.version_root)
         schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
-        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028']):
+        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028'], ['20261124_0029']):
             _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
         if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
             _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')

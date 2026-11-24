@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, bindparam, case, func, or_, select, text
+from sqlalchemy import DateTime, and_, bindparam, case, exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -37,6 +37,7 @@ from app.db.models import (
     GuacamoleRevokeOutbox,
     Hospital,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     RemoteSession,
     TransferStatus,
@@ -57,6 +58,7 @@ from app.proxmox.runtime_status import (
     observe_transactions,
     write_report,
 )
+from app.workspaces.asset_membership import modern_environment_ids
 
 if TYPE_CHECKING:
     from app.db.models import ProxmoxRefreshControl
@@ -125,23 +127,24 @@ def lock_resource(session: Session, instance_id: UUID) -> WorkspaceInstance | No
     if hint is None:
         return None
     assignment = (hint.pool_id, hint.dedicated_environment_id)
+    linked_ids = modern_environment_ids(session, instance_id)
+    environment_filters = [RemoteEnvironment.id.in_(linked_ids)]
     if hint.pool_id is not None:
-        list(
-            session.scalars(
-                select(RemoteEnvironment)
-                .where(RemoteEnvironment.workspace_pool_id == hint.pool_id)
-                .order_by(RemoteEnvironment.id)
-                .with_for_update()
-            )
+        environment_filters.append(RemoteEnvironment.workspace_pool_id == hint.pool_id)
+    elif hint.dedicated_environment_id is not None:
+        environment_filters.append(RemoteEnvironment.id == hint.dedicated_environment_id)
+    list(
+        session.scalars(
+            select(RemoteEnvironment)
+            .where(or_(*environment_filters))
+            .order_by(RemoteEnvironment.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+    )
+    if hint.pool_id is not None:
         session.scalar(
             select(WorkspacePool).where(WorkspacePool.id == hint.pool_id).with_for_update()
-        )
-    elif hint.dedicated_environment_id is not None:
-        session.scalar(
-            select(RemoteEnvironment)
-            .where(RemoteEnvironment.id == hint.dedicated_environment_id)
-            .with_for_update()
         )
     instance = session.scalar(
         select(WorkspaceInstance)
@@ -149,7 +152,11 @@ def lock_resource(session: Session, instance_id: UUID) -> WorkspaceInstance | No
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if instance is None or assignment != (instance.pool_id, instance.dedicated_environment_id):
+    if (
+        instance is None
+        or assignment != (instance.pool_id, instance.dedicated_environment_id)
+        or linked_ids != modern_environment_ids(session, instance_id, for_update=True)
+    ):
         return None
     return instance
 
@@ -213,18 +220,30 @@ def _activity_integrity_reason(
     lease_environment = RemoteEnvironment
     lease_user = User
     if instance.pool_id is None:
-        invalid_environment = or_(
-            lease_environment.id.is_(None),
+        invalid_legacy_assignment = or_(
             lease_environment.id != instance.dedicated_environment_id,
             lease_environment.workspace_pool_id.is_not(None),
             lease_environment.workspace_policy != WorkspacePolicy.DEDICATED,
         )
     else:
-        invalid_environment = or_(
-            lease_environment.id.is_(None),
+        invalid_legacy_assignment = or_(
             lease_environment.workspace_pool_id != instance.pool_id,
             lease_environment.workspace_policy != WorkspacePolicy.POOL,
         )
+    current_membership = exists().where(
+        RemoteEnvironmentAsset.remote_environment_id == lease_environment.id,
+        RemoteEnvironmentAsset.workspace_instance_id == instance.id,
+    )
+    invalid_environment = or_(
+        lease_environment.id.is_(None),
+        and_(lease_environment.asset_list_enabled.is_(False), invalid_legacy_assignment),
+        # Retired leases retain their origin even after an asset-list edit.
+        and_(
+            lease_environment.asset_list_enabled.is_(True),
+            WorkspaceLease.status.not_in(("RELEASED", "EXPIRED", "FORCE_RELEASED")),
+            ~current_membership,
+        ),
+    )
     if (
         session.scalar(
             select(WorkspaceLease.id)
@@ -247,6 +266,80 @@ def _activity_integrity_reason(
     return None
 
 
+def _legacy_refresh_environments(
+    session: Session, instance: WorkspaceInstance
+) -> tuple[list[RemoteEnvironment], str | None]:
+    if (instance.pool_id is None) == (instance.dedicated_environment_id is None):
+        return [], "ASSIGNMENT_INVALID"
+    if instance.pool_id is not None:
+        pool = session.get(WorkspacePool, instance.pool_id)
+        if pool is None or not pool.enabled:
+            return [], "POOL_DISABLED"
+        if not pool.compatibility_key or pool.compatibility_key != instance.compatibility_key:
+            return [], "COMPATIBILITY_MISMATCH"
+        environments = list(
+            session.scalars(
+                select(RemoteEnvironment).where(
+                    RemoteEnvironment.workspace_pool_id == pool.id,
+                    RemoteEnvironment.asset_list_enabled.is_(False),
+                    RemoteEnvironment.workspace_policy == WorkspacePolicy.POOL,
+                    RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
+                )
+            )
+        )
+    else:
+        environment = session.get(RemoteEnvironment, instance.dedicated_environment_id)
+        if (
+            environment is None
+            or environment.asset_list_enabled
+            or environment.workspace_policy != WorkspacePolicy.DEDICATED
+            or environment.workspace_pool_id is not None
+            or environment.status != RemoteEnvironmentStatus.ENABLED
+        ):
+            return [], "ENVIRONMENT_DISABLED"
+        peers = list(
+            session.scalars(
+                select(WorkspaceInstance.id)
+                .where(WorkspaceInstance.dedicated_environment_id == environment.id)
+                .limit(2)
+            )
+        )
+        if peers != [instance.id]:
+            return [], "DEDICATED_NOT_UNIQUE"
+        environments = [environment]
+    return environments, None
+
+
+def _modern_refresh_environments(
+    session: Session, instance: WorkspaceInstance
+) -> list[RemoteEnvironment]:
+    candidates = session.scalars(
+        select(RemoteEnvironment)
+        .join(
+            RemoteEnvironmentAsset,
+            RemoteEnvironmentAsset.remote_environment_id == RemoteEnvironment.id,
+        )
+        .where(
+            RemoteEnvironmentAsset.workspace_instance_id == instance.id,
+            RemoteEnvironment.asset_list_enabled.is_(True),
+            RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
+        )
+    )
+    environments = []
+    for environment in candidates:
+        if environment.workspace_policy == WorkspacePolicy.DEDICATED:
+            if environment.workspace_pool_id is None:
+                environments.append(environment)
+        elif environment.workspace_pool_id is not None:
+            pool = session.get(WorkspacePool, environment.workspace_pool_id)
+            if (
+                pool and pool.enabled and pool.compatibility_key
+                and pool.compatibility_key == instance.compatibility_key
+            ):
+                environments.append(environment)
+    return environments
+
+
 def eligibility_reason(session: Session, instance: WorkspaceInstance, now: datetime) -> str | None:
     """Background-only conservative eligibility; never alters allocator rules."""
     if instance.status != WorkspaceInstanceStatus.AVAILABLE:
@@ -257,45 +350,14 @@ def eligibility_reason(session: Session, instance: WorkspaceInstance, now: datet
         return "PVE_BINDING_INCOMPLETE"
     if not instance.guacamole_connection_id:
         return "GUACAMOLE_BINDING_INCOMPLETE"
-    if (instance.pool_id is None) == (instance.dedicated_environment_id is None):
-        return "ASSIGNMENT_INVALID"
-    if instance.pool_id is not None:
-        pool = session.get(WorkspacePool, instance.pool_id)
-        if pool is None or not pool.enabled:
-            return "POOL_DISABLED"
-        if not pool.compatibility_key or pool.compatibility_key != instance.compatibility_key:
-            return "COMPATIBILITY_MISMATCH"
-        environments = list(
-            session.scalars(
-                select(RemoteEnvironment).where(
-                    RemoteEnvironment.workspace_pool_id == pool.id,
-                    RemoteEnvironment.workspace_policy == WorkspacePolicy.POOL,
-                    RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
-                )
-            )
-        )
-    else:
-        environment = session.get(RemoteEnvironment, instance.dedicated_environment_id)
-        if (
-            environment is None
-            or environment.workspace_policy != WorkspacePolicy.DEDICATED
-            or environment.workspace_pool_id is not None
-            or environment.status != RemoteEnvironmentStatus.ENABLED
-        ):
-            return "ENVIRONMENT_DISABLED"
-        peers = list(
-            session.scalars(
-                select(WorkspaceInstance.id)
-                .where(WorkspaceInstance.dedicated_environment_id == environment.id)
-                .limit(2)
-            )
-        )
-        if peers != [instance.id]:
-            return "DEDICATED_NOT_UNIQUE"
-        environments = [environment]
+
+    legacy, legacy_error = _legacy_refresh_environments(session, instance)
+    modern = _modern_refresh_environments(session, instance)
+    if not (legacy or modern):
+        return legacy_error or "HOSPITAL_UNAVAILABLE"
     if not any(
         hospital is not None and hospital.enabled and hospital.feishu_record_id
-        for hospital in (session.get(Hospital, item.hospital_id) for item in environments)
+        for hospital in (session.get(Hospital, item.hospital_id) for item in (*legacy, *modern))
     ):
         return "HOSPITAL_UNAVAILABLE"
 
@@ -482,15 +544,26 @@ def coverage_metrics(session: Session, now: datetime) -> dict[str, Any]:
                 WHERE peers.dedicated_environment_id=workspace_instances.dedicated_environment_id)=1
            AND EXISTS (SELECT 1 FROM remote_environments e JOIN hospitals h ON h.id=e.hospital_id
              WHERE e.id=dedicated_environment_id AND e.workspace_policy='DEDICATED'
-               AND e.workspace_pool_id IS NULL AND e.status='ENABLED'
+               AND e.asset_list_enabled=0 AND e.workspace_pool_id IS NULL AND e.status='ENABLED'
                AND h.enabled=1 AND h.feishu_record_id IS NOT NULL AND h.feishu_record_id<>''))
           OR (dedicated_environment_id IS NULL AND pool_id IS NOT NULL
            AND EXISTS (SELECT 1 FROM workspace_pools p
              WHERE p.id=pool_id AND p.enabled=1 AND p.compatibility_key<>''
                AND p.compatibility_key=workspace_instances.compatibility_key)
            AND EXISTS (SELECT 1 FROM remote_environments e JOIN hospitals h ON h.id=e.hospital_id
-             WHERE e.workspace_pool_id=pool_id AND e.workspace_policy='POOL' AND e.status='ENABLED'
+             WHERE e.workspace_pool_id=pool_id AND e.workspace_policy='POOL'
+               AND e.asset_list_enabled=0 AND e.status='ENABLED'
                AND h.enabled=1 AND h.feishu_record_id IS NOT NULL AND h.feishu_record_id<>''))
+          OR EXISTS (SELECT 1 FROM remote_environment_assets a
+             JOIN remote_environments e ON e.id=a.remote_environment_id
+             JOIN hospitals h ON h.id=e.hospital_id
+             WHERE a.workspace_instance_id=workspace_instances.id
+               AND e.asset_list_enabled=1 AND e.status='ENABLED'
+               AND h.enabled=1 AND h.feishu_record_id IS NOT NULL AND h.feishu_record_id<>''
+               AND ((e.workspace_policy='DEDICATED' AND e.workspace_pool_id IS NULL)
+                    OR (e.workspace_policy='POOL' AND EXISTS (SELECT 1 FROM workspace_pools p
+                      WHERE p.id=e.workspace_pool_id AND p.enabled=1 AND p.compatibility_key<>''
+                        AND p.compatibility_key=workspace_instances.compatibility_key))))
         )
         AND NOT EXISTS (SELECT 1 FROM workspace_lease_slots s
                         WHERE s.workspace_instance_id=workspace_instances.id)
@@ -500,7 +573,8 @@ def coverage_metrics(session: Session, now: datetime) -> dict[str, Any]:
             OR NOT EXISTS (SELECT 1 FROM users lu WHERE lu.id=l.user_id)
             OR NOT EXISTS (SELECT 1 FROM remote_environments le
               WHERE le.id=l.remote_environment_id AND (
-                (workspace_instances.pool_id IS NULL
+                le.asset_list_enabled=1
+                OR (workspace_instances.pool_id IS NULL
                  AND le.id=workspace_instances.dedicated_environment_id
                  AND le.workspace_pool_id IS NULL AND le.workspace_policy='DEDICATED')
                 OR (workspace_instances.pool_id IS NOT NULL

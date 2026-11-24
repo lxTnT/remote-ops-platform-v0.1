@@ -24,6 +24,7 @@ from app.db.models import (
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     RemoteSession,
     User,
@@ -39,6 +40,7 @@ from app.db.models import (
     utcnow,
 )
 from app.main import create_app
+from app.proxmox.provider import FakeProxmoxProvider, ProxmoxVmSnapshot
 from app.workspaces.assets import (
     WINDOWS_ASSET_INVENTORY_KEY,
     WINDOWS_ASSET_INVENTORY_POOL_ID,
@@ -341,9 +343,7 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
     assert named.json()["total"] >= len(named.json()["items"])
     assert wizard_page.status_code == 200
     assert wizard_page.json()["limit"] == 50
-    assert {str(first_id), str(second_id)} <= {
-        item["id"] for item in wizard_page.json()["items"]
-    }
+    assert {str(first_id), str(second_id)} <= {item["id"] for item in wizard_page.json()["items"]}
 
 
 @pytest.mark.parametrize(
@@ -710,7 +710,10 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(remote_contex
             session, _pool_member(pool, 3501), holding, other, status=WorkspaceLeaseStatus.IN_USE
         )
         second = _pool_lease(
-            session, _pool_member(pool, 3502), requested, operator,
+            session,
+            _pool_member(pool, 3502),
+            requested,
+            operator,
             status=WorkspaceLeaseStatus.DISCONNECTED,
         )
         foreign = _pool_lease(session, _pool_member(unrelated_pool, 3503), unrelated, behind)
@@ -1633,60 +1636,160 @@ def test_windows_asset_assignment_rolls_back_invalid_source(remote_context, monk
         )
 
 
-def test_windows_asset_group_enables_only_after_verified_member(
+def test_asset_list_followup_refresh_reaches_an_unobserved_member(remote_context, monkeypatch):
+    factory, hospital, _operator, admin = remote_context
+    assets = {number: _seed_inventory_asset(factory, number) for number in (901, 902, 903, 904)}
+    _approve_inventory_assets(monkeypatch, dict.fromkeys(assets, "STRICT"))
+    last_number = max(assets, key=lambda number: assets[number])
+    provider = FakeProxmoxProvider({
+        ("test-inventory-node", number): ProxmoxVmSnapshot(
+            node="test-inventory-node", vm_id=number, name=f"测试 Windows {number}",
+            status=ProxmoxStatus.RUNNING if number == last_number else ProxmoxStatus.STOPPED,
+            uptime_seconds=None, cpu_usage=None, memory_used_bytes=None,
+            memory_max_bytes=None, collected_at=utcnow(),
+        ) for number in assets
+    })
+    monkeypatch.setattr("app.api.remote_environments._asset_activation_provider", lambda: provider)
+    selected = [str(asset) for asset in assets.values()]
+    with _client(factory, user=admin, admin=admin) as client:
+        first = client.post("/api/v1/remote-environments", json=_payload(
+            hospital.id, status="ENABLED", asset_ids=selected, confirm_asset_cleanup=True,
+        ))
+        assert first.status_code == 201, first.json()
+        assert first.json()["status"] == "CONFIGURING"
+        assert len(provider.calls) == 3
+        second = client.patch(f"/api/v1/remote-environments/{first.json()['id']}", json={
+            "status": "ENABLED", "asset_ids": selected, "confirm_asset_cleanup": True,
+        })
+        assert second.status_code == 200, second.json()
+        assert second.json()["status"] == "ENABLED"
+        assert second.json()["requestable"] is True
+
+
+def test_windows_asset_lists_overlap_and_refresh_requires_cleanup_confirmation(
     remote_context, monkeypatch
 ) -> None:
-    factory, hospital, _operator, admin = remote_context
+    factory, hospital, operator, admin = remote_context
     first = _seed_inventory_asset(factory, 901)
-    second = _seed_inventory_asset(factory, 902)
-    ids = [str(first), str(second)]
-    _approve_inventory_assets(monkeypatch, {901: "STRICT", 902: "STRICT"})
+    overlap = _seed_inventory_asset(factory, 902)
+    last = _seed_inventory_asset(factory, 903)
+    _approve_inventory_assets(monkeypatch, {901: "STRICT", 902: "STRICT", 903: "STRICT"})
+    provider = FakeProxmoxProvider(
+        {
+            ("test-inventory-node", number): ProxmoxVmSnapshot(
+                node="test-inventory-node",
+                vm_id=number,
+                name=f"测试 Windows {number}",
+                status=ProxmoxStatus.RUNNING,
+                uptime_seconds=None,
+                cpu_usage=None,
+                memory_used_bytes=None,
+                memory_max_bytes=None,
+                collected_at=utcnow(),
+            )
+            for number in (901, 902, 903)
+        }
+    )
+    monkeypatch.setattr("app.api.remote_environments._asset_activation_provider", lambda: provider)
+    with factory() as session:
+        other = Hospital(
+            external_hospital_id="hospital-redacted-2",
+            feishu_record_id="rec-redacted-2",
+            name="另一测试医院",
+            enabled=True,
+            source_status="ACTIVE",
+        )
+        session.add(other)
+        session.commit()
+        other_id = other.id
     with _client(factory, user=admin, admin=admin) as client:
         created = client.post(
             "/api/v1/remote-environments",
-            json=_payload(hospital.id, workspace_policy="POOL", status="ENABLED", asset_ids=ids),
+            json=_payload(hospital.id, status="ENABLED", asset_ids=[str(first), str(overlap)]),
         )
-        assert created.status_code == 201
+        assert created.status_code == 201, created.json()
         data = created.json()
         assert data["status"] == "CONFIGURING"
-        assert {item["instance_id"] for item in data["evaluation"]["members"]} == set(ids)
-        path = f"/api/v1/remote-environments/{data['id']}"
-        assert client.patch(path, json={"status": "ENABLED"}).status_code == 409
-        with factory() as session:
-            instance = session.get(WorkspaceInstance, first)
-            assert instance is not None
-            assert instance.reuse_status == WorkspaceReuseStatus.CLEANUP_REQUIRED
-            instance.proxmox_status = ProxmoxStatus.RUNNING
-            instance.proxmox_last_synced_at = utcnow()
-            instance.proxmox_status_reason = None
-            session.commit()
-        verified = client.post(
-            f"/api/v1/workspace-instances/{first}/reuse-verifications",
-            json={"confirmed": True, "idempotency_key": "verified-instance"},
+        assert data["activation_error_code"] == "WINDOWS_ASSET_CLEANUP_REQUIRED"
+        assert set(data["asset_ids"]) == {str(first), str(overlap)}
+        assert data["workspace_pool_id"] is None
+        assert len(provider.calls) == 2
+        assert all(
+            item["status"] == "MAINTENANCE"
+            for item in client.get("/api/v1/admin/windows-assets").json()["items"]
         )
-        assert verified.status_code == 200
-        saved = client.patch(path, json={"asset_ids": ids[::-1], "status": "ENABLED"})
-        assert saved.status_code == 200
-        assert saved.json()["status"] == "ENABLED"
-        assert saved.json()["workspace_pool_id"] == data["workspace_pool_id"]
-        assert saved.json()["requestable"] is True
-        group = client.get(f"/api/v1/workspace-pools/{data['workspace_pool_id']}").json()
-        assert group["enabled"] is True and group["ready_member_count"] == 1
-        reused = client.post(
+
+        path = f"/api/v1/remote-environments/{data['id']}"
+        enabled = client.patch(
+            path,
+            json={
+                "status": "ENABLED",
+                "asset_ids": [str(overlap), str(first)],
+                "confirm_asset_cleanup": True,
+            },
+        )
+        assert enabled.status_code == 200, enabled.json()
+        assert enabled.json()["status"] == "ENABLED"
+        assert enabled.json()["requestable"] is True
+        assert len(provider.calls) == 2
+
+        second = client.post(
             "/api/v1/remote-environments",
             json=_payload(
-                hospital.id,
-                name="测试远程环境二",
-                workspace_policy="POOL",
-                workspace_pool_id=data["workspace_pool_id"],
-                asset_ids=[],
+                other_id,
+                status="ENABLED",
+                asset_ids=[str(overlap), str(last)],
+                confirm_asset_cleanup=True,
             ),
         )
-        assert reused.status_code == 201
-        assert client.patch(path, json={"asset_ids": [str(first)]}).json()["error"]["code"] == (
-            "WINDOWS_ASSET_ASSIGNMENT_CONFLICT"
-        )
-        assert client.get(f"/api/v1/workspace-pools/{data['workspace_pool_id']}").json() == group
+        assert second.status_code == 201, second.json()
+        assert second.json()["status"] == "ENABLED"
+        assert set(second.json()["asset_ids"]) == {str(overlap), str(last)}
+        assert len(provider.calls) == 3
+        per_asset = {
+            asset["id"]: asset
+            for asset in client.get("/api/v1/admin/windows-assets").json()["items"]
+        }
+        assert per_asset[str(overlap)]["asset_is_unassigned"] is False
+        assert set(per_asset[str(overlap)]["linked_environment_ids"]) == {
+            data["id"],
+            second.json()["id"],
+        }
+        assert client.get("/api/v1/workspace-pools").json() == []
+
+    with _client(factory, user=operator) as client:
+        details = client.get(f"/api/v1/hospitals/{hospital.id}").json()["remote_environments"][0]
+        assert details["asset_ids"] is None
+        assert details["occupancy"]["capacity_total"] == 2
+        assert details["occupancy"]["capacity_available"] == 2
+
+    with factory() as session:
+        second_id = uuid.UUID(second.json()["id"])
+        for item_id in (overlap, first):
+            now = utcnow()
+            instance = session.get(WorkspaceInstance, item_id)
+            assert instance is not None
+            instance.status = WorkspaceInstanceStatus.LEASED
+            lease = WorkspaceLease(
+                workspace_instance_id=item_id,
+                remote_environment_id=second_id if item_id == overlap else uuid.UUID(data["id"]),
+                user_id=admin.id,
+                status=WorkspaceLeaseStatus.LEASED,
+                started_at=now,
+                expected_end_at=now + timedelta(hours=1),
+            )
+            session.add(lease)
+            session.flush()
+            session.add(WorkspaceLeaseSlot(workspace_instance_id=item_id, lease_id=lease.id))
+        session.commit()
+
+    with _client(factory, user=operator) as client:
+        details = client.get(f"/api/v1/hospitals/{hospital.id}").json()["remote_environments"][0]
+        assert details["occupancy"]["capacity_total"] == 2
+        assert details["occupancy"]["capacity_available"] == 0
+        occupants = details["occupancy"]["pool_details"]["occupants"]
+        assert len(occupants) == 2
+        assert {item["display_name"] for item in occupants} == {None, admin.name}
 
 
 def test_windows_asset_dedicated_binding_respects_test_certificate_policy(
@@ -1696,17 +1799,156 @@ def test_windows_asset_dedicated_binding_respects_test_certificate_policy(
     asset = _seed_inventory_asset(factory, 901)
     _approve_inventory_assets(monkeypatch, {901: "TEST_DEDICATED_EXCEPTION"})
     with _client(factory, user=admin, admin=admin) as client:
+        for environment_type in ("PRODUCTION", "TEST"):
+            rejected = client.post(
+                "/api/v1/remote-environments",
+                json=_payload(
+                    hospital.id, environment_type=environment_type, asset_ids=[str(asset)]
+                ),
+            )
+            assert rejected.status_code == 409
+
+        origin = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, environment_type="TEST"),
+        )
+        assert origin.status_code == 201
+        origin_id = uuid.UUID(origin.json()["id"])
+        with factory() as session:
+            instance = session.get(WorkspaceInstance, asset)
+            assert instance is not None
+            instance.pool_id = None
+            instance.dedicated_environment_id = origin_id
+            session.commit()
+        attached = client.patch(
+            f"/api/v1/remote-environments/{origin_id}", json={"asset_ids": [str(asset)]}
+        )
+        assert attached.status_code == 200, attached.json()
         rejected = client.post(
-            "/api/v1/remote-environments", json=_payload(hospital.id, asset_ids=[str(asset)])
+            "/api/v1/remote-environments",
+            json=_payload(
+                hospital.id, name="另一测试环境", environment_type="TEST", asset_ids=[str(asset)]
+            ),
         )
         assert rejected.status_code == 409
-        accepted = client.post(
-            "/api/v1/remote-environments",
-            json=_payload(hospital.id, environment_type="TEST", asset_ids=[str(asset)]),
+
+
+@pytest.mark.parametrize("migrated_pool", [False, True])
+def test_windows_asset_config_rejects_transition_with_retained_active_member(
+    remote_context, monkeypatch, migrated_pool: bool
+) -> None:
+    factory, hospital, operator, admin = remote_context
+    active_asset = _seed_inventory_asset(factory, 901)
+    extra_asset = _seed_inventory_asset(factory, 902)
+    _approve_inventory_assets(monkeypatch, {901: "STRICT", 902: "STRICT"})
+    with factory() as session:
+        instance = session.get(WorkspaceInstance, active_asset)
+        assert instance is not None
+        pool_id = None
+        if migrated_pool:
+            pool = WorkspacePool(name="迁移前共享组", enabled=True, compatibility_key="seeded")
+            session.add(pool)
+            session.flush()
+            pool_id = pool.id
+            instance.pool_id = pool.id
+            instance.compatibility_key = pool.compatibility_key
+        instance.status = WorkspaceInstanceStatus.LEASED
+        environment = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="迁移环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL if migrated_pool else WorkspacePolicy.DEDICATED,
+            workspace_pool_id=pool_id,
+            status=RemoteEnvironmentStatus.ENABLED,
+            asset_list_enabled=True,
         )
-        assert accepted.status_code == 201
-        assert accepted.json()["workspace_policy"] == "DEDICATED"
-        assert accepted.json()["evaluation"]["members"][0]["instance_id"] == str(asset)
+        session.add(environment)
+        session.flush()
+        environment_id = environment.id
+        session.add(
+            RemoteEnvironmentAsset(
+                remote_environment_id=environment_id,
+                workspace_instance_id=active_asset,
+            )
+        )
+        now = utcnow()
+        lease = WorkspaceLease(
+            workspace_instance_id=active_asset,
+            remote_environment_id=environment_id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=now,
+            expected_end_at=now + timedelta(hours=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=active_asset, lease_id=lease.id))
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        path = f"/api/v1/remote-environments/{environment_id}"
+        for patch in (
+            {"status": "ENABLED", "asset_ids": [str(active_asset), str(extra_asset)]},
+            {"status": "CONFIGURING", "asset_ids": [str(active_asset)]},
+        ):
+            blocked = client.patch(path, json=patch)
+            assert blocked.status_code == 409, blocked.json()
+            assert blocked.json()["error"]["code"] == "WORKSPACE_IN_USE"
+        unchanged = client.patch(path, json={"status": "ENABLED", "asset_ids": [str(active_asset)]})
+        assert unchanged.status_code == 200, unchanged.json()
+        assert unchanged.json()["status"] == "ENABLED"
+        assert unchanged.json()["asset_ids"] == [str(active_asset)]
+        assert unchanged.json()["workspace_pool_id"] == (str(pool_id) if pool_id else None)
+
+
+def test_windows_asset_legacy_gate_requires_current_catalog_when_retired(
+    remote_context, monkeypatch
+) -> None:
+    factory, hospital, _operator, admin = remote_context
+    asset_id = _seed_inventory_asset(factory, 901)
+    _approve_inventory_assets(monkeypatch, {})
+    with factory() as session:
+        instance = session.get(WorkspaceInstance, asset_id)
+        assert instance is not None
+        pool = WorkspacePool(name="未启用的历史组", enabled=False, compatibility_key="seeded")
+        session.add(pool)
+        session.flush()
+        pool_id = pool.id
+        instance.pool_id = pool_id
+        environment = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="迁移环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool_id=pool_id,
+            status=RemoteEnvironmentStatus.CONFIGURING,
+            asset_list_enabled=True,
+        )
+        session.add(environment)
+        session.flush()
+        environment_id = environment.id
+        session.add(
+            RemoteEnvironmentAsset(
+                remote_environment_id=environment_id,
+                workspace_instance_id=asset_id,
+            )
+        )
+        session.commit()
+    with _client(factory, user=admin, admin=admin) as client:
+        refused = client.patch(
+            f"/api/v1/remote-environments/{environment_id}",
+            json={
+                "status": "ENABLED",
+                "asset_ids": [str(asset_id)],
+                "confirm_asset_cleanup": True,
+            },
+        )
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+    with factory() as session:
+        environment = session.get(RemoteEnvironment, environment_id)
+        assert environment is not None and environment.workspace_pool_id == pool_id
+        assert session.get(RemoteEnvironmentAsset, (environment_id, asset_id)) is not None
 
 
 def test_windows_asset_release_preserves_lease_history(remote_context, monkeypatch) -> None:
@@ -1726,8 +1968,6 @@ def test_windows_asset_release_preserves_lease_history(remote_context, monkeypat
         environment_id = uuid.UUID(created.json()["id"])
 
         with factory() as session:
-            pool = WorkspacePool(name="现有共享组", enabled=True, compatibility_key="test-profile")
-            session.add(pool)
             now = utcnow()
             lease = WorkspaceLease(
                 workspace_instance_id=asset,
@@ -1739,10 +1979,10 @@ def test_windows_asset_release_preserves_lease_history(remote_context, monkeypat
             )
             session.add(lease)
             session.commit()
-            lease_id, pool_id = lease.id, pool.id
+            lease_id = lease.id
 
         path = f"/api/v1/remote-environments/{environment_id}"
-        new_assignment = {"asset_ids": [], "workspace_pool_id": str(pool_id)}
+        new_assignment = {"asset_ids": []}
         blocked = client.patch(path, json=new_assignment)
         assert blocked.status_code == 409
         assert blocked.json()["error"]["code"] == "WORKSPACE_IN_USE"
@@ -1755,7 +1995,8 @@ def test_windows_asset_release_preserves_lease_history(remote_context, monkeypat
 
         moved = client.patch(path, json=new_assignment)
         assert moved.status_code == 200
-        assert moved.json()["workspace_pool_id"] == str(pool_id)
+        assert moved.json()["workspace_pool_id"] is None
+        assert moved.json()["asset_ids"] == []
         with factory() as session:
             instance = session.get(WorkspaceInstance, asset)
             assert instance is not None

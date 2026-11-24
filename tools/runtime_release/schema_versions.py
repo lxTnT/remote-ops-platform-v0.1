@@ -7,9 +7,11 @@ BACKEND_0025 = "20261016_0025"
 BACKEND_0026 = "20261019_0026"
 BACKEND_0027 = "20261029_0027"
 BACKEND_0028 = "20261121_0028"
+BACKEND_0029 = "20261124_0029"
 GATEWAY_0003 = "0003_fe01221_event_contract"
 GATEWAY_0004 = "0004_fe010_collaboration"
 FE010_SOURCE_COMMIT = "44b4bcb5bad470eba134d5ca0b964ca6c5c95711"
+ASSET_LIST_SOURCE_COMMIT = "2c381597faf6843e4fd8790d26031c104409c65e"
 SOURCE_0026_COMMIT = "06b35a505c28a49b1d997049203a87f15d7fcce7"
 SOURCE_0025_COMMIT = "717538c9295cf525e7b9d0d679accbbc199860a7"
 SOURCE_0026_COMMITS = frozenset(
@@ -24,6 +26,7 @@ APPROVED_SCHEMA_PAIRS = frozenset(
         (BACKEND_0025, BACKEND_0026),
         (BACKEND_0026, BACKEND_0027),
         (BACKEND_0027, BACKEND_0028),
+        (BACKEND_0028, BACKEND_0029),
     }
 )
 
@@ -40,16 +43,19 @@ def spec_schema_pair(spec):
         heads = (spec["source"]["head"], spec["target"]["head"])
         mode = spec.get("mode")
         retained = mode == "retained_rollback"
-        if mode not in {None, "dual_upgrade", "retained_rollback"}:
+        app_upgrade = mode == "app_upgrade"
+        if mode not in {None, "dual_upgrade", "retained_rollback", "app_upgrade"}:
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
-        if retained and heads != (BACKEND_0028, BACKEND_0028):
+        if retained and heads not in {(BACKEND_0028, BACKEND_0028), (BACKEND_0029, BACKEND_0029)}:
+            raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
+        if app_upgrade != (heads == (BACKEND_0028, BACKEND_0029)):
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
         backend = heads if retained else schema_pair(*heads)
-        if backend[1] == BACKEND_0028:
+        if backend[1] in {BACKEND_0028, BACKEND_0029}:
             gateway = spec["gateway"]
             if (
                 spec["version"] != 2
-                or gateway["source"]["head"] != (GATEWAY_0004 if retained else GATEWAY_0003)
+                or gateway["source"]["head"] != (GATEWAY_0004 if retained or app_upgrade else GATEWAY_0003)
                 or gateway["target"]["head"] != GATEWAY_0004
             ):
                 raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
@@ -66,6 +72,7 @@ def require_schema_source_commit(source_head, target_head, source_commit):
         (BACKEND_0025, BACKEND_0026): {SOURCE_0025_COMMIT},
         (BACKEND_0026, BACKEND_0027): SOURCE_0026_COMMITS,
         (BACKEND_0027, BACKEND_0028): {FE010_SOURCE_COMMIT},
+        (BACKEND_0028, BACKEND_0029): {ASSET_LIST_SOURCE_COMMIT},
     }.get((source_head, target_head))
     if allowed is not None and source_commit not in allowed:
         raise ReleaseError("SCHEMA_SOURCE_IMAGE_MISMATCH")

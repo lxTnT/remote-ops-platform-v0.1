@@ -28,6 +28,7 @@ BROKEN_COMMIT = "83657ea51cf1af5de7d0de7e4a93334a681ca7bd"
 BASE_COMMIT = "5685456b48573148df7ee5478423ceecd5265a56"
 REVISION = "20261029_0027"
 COLLABORATION_REVISION = "20261121_0028"
+ASSET_LIST_REVISION = "20261124_0029"
 CONSTANTS = ("BACKEND_SCHEMA_REVISIONS", "_ONBOARDING_COLUMNS", "_ONBOARDING_UNIQUES")
 
 
@@ -440,6 +441,25 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     )
     _, original = schema_definitions(consumers(git_source(BASE_COMMIT))["host"])
     assert host[1] == backend
-    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION, COLLABORATION_REVISION})
+    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION})
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("missing_table", [False, True])
+def test_asset_list_revision_requires_the_membership_table(mode, missing_table, tmp_path, monkeypatch):
+    inspector, connection = Inspector(), Connection()
+    connection.revision = ASSET_LIST_REVISION
+    monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    if missing_table:
+        inspector.columns.pop("remote_environment_assets")
+    code, _, stderr, *_ = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection,
+    )
+    if missing_table:
+        assert code == 1 and "ASSET_LIST_SCHEMA_INVALID" in stderr
+    else:
+        assert code == 0 and not stderr, stderr

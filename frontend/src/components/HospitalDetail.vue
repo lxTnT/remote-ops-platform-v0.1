@@ -18,6 +18,7 @@ import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 
 import StatePanel from './StatePanel.vue'
+import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
 
@@ -244,6 +245,11 @@ function findShortcutEnvironment(environmentId: string): RemoteEnvironment | und
       (item.hospital_id === undefined || item.hospital_id === props.id),
   )
 }
+
+const requestCapacityEnvironment = computed(() => {
+  const request = requestEnvironment.value
+  return request ? findShortcutEnvironment(request.id) : undefined
+})
 
 const busyReadback = computed<WorkspaceOccupancyReadback | null>(() => {
   const status = busyReadbackStatus.value
@@ -642,6 +648,11 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <h3>{{ environment.name }}</h3>
+              <WorkspaceAssetCapacity
+                v-if="user.role === 'OPERATOR'"
+                :environment="environment"
+                :current="poolDetailsCurrent"
+              />
               <p
                 v-if="user.role !== 'ADMIN' && environment.availability_message"
                 class="muted availability-message"
@@ -670,7 +681,7 @@ onBeforeUnmount(() => {
                   <dt>认证方式</dt>
                   <dd>{{ environment.vpn_auth_type || '未配置' }}</dd>
                 </div>
-                <div>
+                <div v-if="!environment.asset_list_enabled">
                   <dt>工作空间策略</dt>
                   <dd>
                     {{
@@ -797,6 +808,8 @@ onBeforeUnmount(() => {
         v-if="requestEnvironment"
         :api="api"
         :environment="requestEnvironment"
+        :capacity-environment="requestCapacityEnvironment"
+        :capacity-current="poolDetailsCurrent && Boolean(requestCapacityEnvironment)"
         :user-id="user.id"
         :busy-readback="busyReadback"
         @acquired="handleAcquired"

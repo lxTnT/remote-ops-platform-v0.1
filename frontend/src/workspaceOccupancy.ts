@@ -7,7 +7,7 @@ export type WorkspaceOccupancyReadback =
 export function blockedPoolDetails(environment: RemoteEnvironment) {
   const occupancy = environment.occupancy
   return environment.status === 'ENABLED' &&
-    environment.workspace_policy === 'POOL' &&
+    (environment.asset_list_enabled === true || environment.workspace_policy === 'POOL') &&
     environment.requestable === false &&
     occupancy?.state === 'CAPACITY' &&
     occupancy.capacity_available === 0

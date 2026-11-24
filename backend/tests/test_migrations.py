@@ -329,7 +329,8 @@ _TRANSFER_REVISION = "20260901_0021"
 _REFRESH_REVISION = "20260912_0022"
 _EVENT_CONTRACT_REVISION = "20260913_0023"
 _LDAP_REVISION = "20261029_0027"
-_BACKEND_HEAD = "20261121_0028"
+_COLLABORATION_REVISION = "20261121_0028"
+_BACKEND_HEAD = "20261124_0029"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1056,8 +1057,8 @@ def test_collaboration_migration_preserves_existing_workspaces_and_audit(tmp_pat
                 )
             )
 
-        command.upgrade(config, _BACKEND_HEAD)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        command.upgrade(config, _COLLABORATION_REVISION)
+        _assert_migration_revision(engine, _COLLABORATION_REVISION)
         inspector = inspect(engine)
         assert {
             "collaboration_operations",
@@ -1090,12 +1091,95 @@ def test_collaboration_migration_preserves_existing_workspaces_and_audit(tmp_pat
             )
         with pytest.raises(RuntimeError, match="retain collaboration audit data"):
             command.downgrade(config, _LDAP_REVISION)
-        command.upgrade(config, _BACKEND_HEAD)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        command.upgrade(config, _COLLABORATION_REVISION)
+        _assert_migration_revision(engine, _COLLABORATION_REVISION)
         with engine.connect() as connection:
             assert connection.execute(text("SELECT kind FROM collaboration_operations")).all() == [
                 ("end",),
             ]
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_hospital_asset_migration_preserves_and_backfills_legacy_config(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'asset-lists.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    try:
+        command.upgrade(config, _COLLABORATION_REVISION)
+        _seed_terminal_migration_evidence(engine)
+        before = _migration_evidence_snapshot(engine)
+        metadata = MetaData()
+        environments = Table("remote_environments", metadata, autoload_with=engine)
+        pool = Table("workspace_pools", metadata, autoload_with=engine)
+        instances = Table("workspace_instances", metadata, autoload_with=engine)
+        dedicated_env = before["remote_environments"][0]["id"]
+        dedicated_asset = before["workspace_instances"][0]["id"]
+        hospital = before["hospitals"][0]["id"]
+        pool_id, pooled_asset, first, second, empty = [uuid.uuid4().bytes for _ in range(5)]
+        with engine.begin() as connection:
+            connection.execute(
+                pool.insert().values(id=pool_id, name="synthetic-pool", pool_type="SHARED")
+            )
+            for env_id, name in ((first, "synthetic-A"), (second, "synthetic-B"), (empty, "empty")):
+                connection.execute(
+                    environments.insert().values(
+                        id=env_id,
+                        hospital_id=hospital,
+                        name=name,
+                        environment_type="TEST",
+                        workspace_policy="DEDICATED" if env_id == empty else "POOL",
+                        workspace_pool_id=None if env_id == empty else pool_id,
+                        status="CONFIGURING",
+                    )
+                )
+            connection.execute(
+                instances.insert().values(
+                    id=pooled_asset,
+                    pool_id=pool_id,
+                    vm_name="pooled-synthetic",
+                    proxmox_node="synthetic",
+                    proxmox_vm_id=9988,
+                    status="MAINTENANCE",
+                )
+            )
+
+        command.upgrade(config, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.connect() as connection:
+            assert set(
+                connection.execute(
+                    text(
+                        "SELECT remote_environment_id, workspace_instance_id FROM remote_environment_assets"
+                    )
+                )
+            ) == {(dedicated_env, dedicated_asset), (first, pooled_asset), (second, pooled_asset)}
+            assert connection.execute(
+                text("SELECT DISTINCT asset_list_enabled FROM remote_environments")
+            ).all() == [(1,)]
+            assert connection.execute(
+                text("SELECT workspace_instance_id, remote_environment_id FROM workspace_leases")
+            ).all() == [(dedicated_asset, dedicated_env)]
+        _assert_migration_integrity(engine)
+        command.downgrade(config, _COLLABORATION_REVISION)
+        _assert_migration_revision(engine, _COLLABORATION_REVISION)
+        assert "remote_environment_assets" not in inspect(engine).get_table_names()
+        command.upgrade(config, _BACKEND_HEAD)
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO remote_environment_assets (remote_environment_id, workspace_instance_id)"
+                    " VALUES (:environment_id, :asset_id)"
+                ),
+                {"environment_id": second, "asset_id": dedicated_asset},
+            )
+        with pytest.raises(RuntimeError, match="Changed hospital asset lists"):
+            command.downgrade(config, _COLLABORATION_REVISION)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        assert "remote_environment_assets" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
         get_settings.cache_clear()

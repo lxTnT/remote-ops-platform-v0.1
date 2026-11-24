@@ -28,7 +28,6 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceLease,
     WorkspaceLeaseStatus,
-    WorkspacePolicy,
 )
 from app.guacamole.provider import (
     GuacamoleFailureReason,
@@ -38,8 +37,10 @@ from app.guacamole.provider import (
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
-from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
+from app.workspaces.asset_membership import asset_is_member
 from app.workspaces.onboarding import assert_new_activity_allowed
+from app.workspaces.registration import require_admission
+from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
 from app.workspaces.service import (
     _locked_lease,
     complete_release,
@@ -275,6 +276,7 @@ def _validate_lease_mapping(
         select(RemoteEnvironment)
         .where(RemoteEnvironment.id == lease.remote_environment_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if environment is None:
         raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment is not available", 404)
@@ -284,16 +286,14 @@ def _validate_lease_mapping(
             "Remote environment is not enabled",
             409,
         )
-    if environment.workspace_policy == WorkspacePolicy.DEDICATED:
-        matches = instance.dedicated_environment_id == environment.id
-    else:
-        matches = instance.pool_id is not None and instance.pool_id == environment.workspace_pool_id
-    if not matches:
+    if not asset_is_member(session, environment, instance, for_update=True):
         raise AppError(
             "WORKSPACE_SESSION_INCONSISTENT",
             "Workspace session state requires administrator review",
             409,
         )
+    if require_enabled and environment.asset_list_enabled:
+        require_admission(instance, environment=environment)
     return environment
 
 
@@ -364,6 +364,11 @@ def _refresh_disconnected_instance_if_needed(
         return
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     if instance is None:
+        return
+    environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+    if environment is not None and environment.asset_list_enabled and not asset_is_member(
+        session, environment, instance
+    ):
         return
     settings = get_settings()
     if proxmox_snapshot_is_safe(
@@ -1260,6 +1265,12 @@ def commit_launch_claim(
     lease = _locked_lease(session, lease_id)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
+    environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+    if environment is not None and environment.asset_list_enabled:
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        if instance is None:
+            raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+        _validate_lease_mapping(session, lease=lease, instance=instance)
     intent = session.scalar(
         select(GuacamoleLaunchIntent)
         .where(

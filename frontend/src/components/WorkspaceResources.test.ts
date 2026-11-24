@@ -294,19 +294,19 @@ describe('WorkspaceResources', () => {
       pool_id: inventory.id,
       vm_name: '未分配测试资产',
     }
-    const dedicatedAsset = {
+    const linkedAsset = {
       ...secondInstance,
-      id: 'dedicated-test-asset',
-      vm_name: '待复核专属测试资产',
-      pool_id: null,
-      dedicated_environment_id: 'environment-test',
-      assignment_type: 'DEDICATED' as const,
+      id: 'linked-test-asset',
+      vm_name: '待复核关联测试资产',
+      pool_id: inventory.id,
+      asset_is_unassigned: false,
+      linked_environment_ids: ['a', 'b'],
       reuse_status: 'CLEANUP_REQUIRED' as const,
     }
     const api = apiWith({
       listWorkspacePools: vi.fn().mockResolvedValue([pool, inventory]),
       listWindowsAssets: vi.fn().mockResolvedValue({
-        items: [instance, stockAsset, dedicatedAsset],
+        items: [instance, stockAsset, linkedAsset],
         inventory_pool_id: inventory.id,
       }),
     })
@@ -320,16 +320,49 @@ describe('WorkspaceResources', () => {
     const stockRow = wrapper.findAll('tr').find((row) => row.text().includes(stockAsset.vm_name))!
     expect(stockRow.findAll('td')[1].text()).toBe('未分配')
     expect(stockRow.findAll('button').map((button) => button.text())).toEqual([
+      '绑定历史',
       '更新运行状态',
     ])
-    const dedicatedRow = wrapper.findAll('tr').find((row) => row.text().includes(dedicatedAsset.vm_name))!
-    expect(dedicatedRow.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
-    await wrapper.get('[data-testid="toggle-advanced-resource-management"]').trigger('click')
-    expect(wrapper.get('#pool-list-title').text()).toBe('共享池')
-    expect(wrapper.text()).toContain(pool.name)
+    const linkedRow = wrapper.findAll('tr').find((row) => row.text().includes(linkedAsset.vm_name))!
+    expect(linkedRow.findAll('td')[1].text()).toBe('2 个环境')
+    expect(linkedRow.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
+    expect(linkedRow.get('details').text()).toContain('更换已准备目标')
+    expect(wrapper.text()).not.toContain('高级管理')
+    expect(wrapper.text()).not.toContain(pool.name)
     expect(wrapper.text()).not.toContain(inventory.name)
     expect(wrapper.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
     wrapper.unmount()
+  })
+
+  it('registers an approved connection directly into the asset inventory', async () => {
+    const inventory = { ...pool, id: 'inventory-redacted', pool_config_version: 'synthetic-version' }
+    const createWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const prepareWindowsAssetInventory = vi.fn().mockResolvedValue(inventory)
+    const api = apiWith({
+      createWorkspaceInstance,
+      prepareWindowsAssetInventory,
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [], inventory_pool_id: inventory.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.findAll('button').find((button) => button.text() === '使用已批准的 RDP 连接')!.trigger('click')
+    await flushPromises()
+    expect(prepareWindowsAssetInventory).toHaveBeenCalledTimes(1)
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.find('#instance-assignment-type').exists()).toBe(false)
+    expect(dialog.find('#instance-pool-ready').exists()).toBe(false)
+    await dialog.get('#registration-vm').setValue('a'.repeat(64))
+    await flushPromises()
+    await dialog.get('#registration-rdp').setValue('synthetic-new-cid')
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      pool_id: inventory.id,
+      pool_config_version: inventory.pool_config_version,
+      dedicated_environment_id: null,
+      guacamole_connection_id: 'synthetic-new-cid',
+    }))
   })
 
   it('renders the effective site-wide certificate exception through the onboarding entry', async () => {

@@ -48,11 +48,13 @@ from app.db.models import (
 )
 from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.asset_membership import asset_is_member, modern_environment_ids
 from app.workspaces.file_transfer import (
     cancel_lease_transfers,
     new_lease_directory_name,
     prepare_lease_directory,
 )
+from app.workspaces.onboarding import lock_maintenance_fence
 from app.workspaces.resource_evaluator import (
     RemoteEnvironmentEvaluation,
     evaluate_remote_environment,
@@ -66,7 +68,6 @@ from app.workspaces.reuse import (
     binding_fingerprint,
     evaluate_reuse,
 )
-from app.workspaces.onboarding import lock_maintenance_fence
 
 logger = logging.getLogger(__name__)
 
@@ -563,7 +564,11 @@ def acquire_lease_with_on_demand_refresh(
         )
 
     refreshable_ids = set(evaluation.refreshable_instance_ids)
-    refresh_limit = 1 if environment.workspace_policy == WorkspacePolicy.DEDICATED else 2
+    legacy_dedicated = (
+        not environment.asset_list_enabled
+        and environment.workspace_policy == WorkspacePolicy.DEDICATED
+    )
+    refresh_limit = 1 if legacy_dedicated else 2
     refresh_targets = [
         (candidate.id, candidate.proxmox_node, candidate.proxmox_vm_id)
         for candidate in candidates
@@ -643,7 +648,7 @@ def _current_binding_fingerprint(
         if remote_environment.workspace_pool_id is not None
         else None
     )
-    return binding_fingerprint(remote_environment, resource, pool)
+    return binding_fingerprint(remote_environment, resource, pool, session=session)
 
 
 def _ensure_release_binding_fingerprint(
@@ -793,7 +798,9 @@ def _free_instance(
             instance.reuse_verified_at = None
             instance.reuse_verified_by = None
             instance.reuse_verification_key_hash = None
-    if instance.pool_id is not None:
+    if instance.pool_id is not None or (
+        reuse_status is None and modern_environment_ids(session, instance.id)
+    ):
         # A pooled VM is reusable only after the release decision has passed
         # every gate.  The legacy call without an explicit decision remains
         # fail-closed for compensation and compatibility paths.
@@ -829,13 +836,25 @@ def verify_workspace_reuse(
 
     key_hash = _hash_idempotency_key(idempotency_key.strip())
     instance = session.scalar(
-        select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id == instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", status_code=404)
     if instance.reuse_verification_key_hash == key_hash and instance.reuse_verified_at is not None:
         return instance
-    if instance_has_active_facts(session, instance.id):
+    linked_environments = modern_environment_ids(session, instance.id, for_update=True)
+    active_listed_asset = bool(linked_environments) and instance.status in {
+        WorkspaceInstanceStatus.LEASED,
+        WorkspaceInstanceStatus.IN_USE,
+        WorkspaceInstanceStatus.DISCONNECTED,
+        WorkspaceInstanceStatus.RELEASING,
+    }
+    if active_listed_asset or instance_has_active_facts(
+        session, instance.id, for_update=bool(linked_environments)
+    ):
         raise AppError(
             "WORKSPACE_IN_USE",
             "Workspace instance has active lease or remote-session facts",
@@ -847,7 +866,36 @@ def verify_workspace_reuse(
             "Workspace instance Proxmox configuration is incomplete",
             status_code=422,
         )
-    if instance.pool_id is not None:
+    if linked_environments:
+        from app.workspaces.registration import admission_reason
+
+        environments = session.scalars(
+            select(RemoteEnvironment).where(
+                RemoteEnvironment.id.in_(linked_environments),
+                RemoteEnvironment.asset_list_enabled.is_(True),
+            )
+        )
+
+        def valid_context(environment: RemoteEnvironment) -> bool:
+            if admission_reason(instance, environment=environment) is not None:
+                return False
+            if environment.workspace_policy == WorkspacePolicy.DEDICATED:
+                return environment.workspace_pool_id is None
+            if environment.workspace_pool_id is None:
+                return False
+            pool = session.get(WorkspacePool, environment.workspace_pool_id)
+            return bool(
+                pool and pool.compatibility_key
+                and pool.compatibility_key == instance.compatibility_key
+            )
+
+        if not any(valid_context(environment) for environment in environments):
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_INVALID",
+                "Workspace instance does not match a listed environment",
+                status_code=422,
+            )
+    elif instance.pool_id is not None:
         pool = session.get(WorkspacePool, instance.pool_id)
         if (
             pool is None
@@ -1320,6 +1368,15 @@ def renew_lease(
             raise AppError(
                 "LEASE_STATE_CONFLICT", "Lease cannot be renewed in its current state", 409
             )
+        environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+        if environment is not None and environment.asset_list_enabled:
+            instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+            if instance is None or not asset_is_member(session, environment, instance):
+                raise AppError(
+                    "WORKSPACE_SESSION_INCONSISTENT",
+                    "Workspace session state requires administrator review",
+                    409,
+                )
         settings = get_settings()
         if duration_minutes < 1 or duration_minutes * 60 > settings.workspace_renewal_max_seconds:
             raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)

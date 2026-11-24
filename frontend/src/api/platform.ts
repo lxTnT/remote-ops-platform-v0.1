@@ -230,6 +230,9 @@ export interface RemoteEnvironment {
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
   workspace_pool_id?: string | null
+  asset_list_enabled?: boolean
+  asset_ids?: string[] | null
+  activation_error_code?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
   file_upload_enabled?: boolean
@@ -362,6 +365,8 @@ export type WorkspaceInstanceCompatibilityMarker =
   'MATCHED' | 'MISMATCHED' | 'UNCONFIGURED'
 
 export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  asset_is_unassigned?: boolean
+  linked_environment_ids?: string[]
   workspace_instance_id: string
   proxmox_node: string
   proxmox_vm_id: number
@@ -1062,6 +1067,7 @@ export interface RemoteEnvironmentInput {
   workspace_policy: WorkspacePolicy
   workspace_pool_id?: string | null
   asset_ids?: string[]
+  confirm_asset_cleanup?: boolean
   status: RemoteEnvironmentStatus
   instructions: string | null
   file_upload_enabled?: boolean

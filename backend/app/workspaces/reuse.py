@@ -20,7 +20,7 @@ from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.config import get_settings
 from app.db.models import (
@@ -206,6 +206,8 @@ def binding_fingerprint(
     environment: RemoteEnvironment,
     instance: WorkspaceInstance,
     pool: WorkspacePool | None,
+    *,
+    session: Session | None = None,
 ) -> str:
     """Hash only the immutable lease-to-resource identity.
 
@@ -231,6 +233,13 @@ def binding_fingerprint(
         "guacamole_connection_id": instance.guacamole_connection_id,
         "compatibility_key": instance.compatibility_key,
     }
+    if environment.asset_list_enabled:
+        from app.workspaces.asset_membership import asset_is_member
+
+        owner_session = session or object_session(instance)
+        payload["asset_list_member"] = owner_session is not None and asset_is_member(
+            owner_session, environment, instance
+        )
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -371,7 +380,7 @@ def evaluate_reuse(
 
     current = now or _utcnow()
     reasons: list[str] = []
-    current_binding = binding_fingerprint(environment, instance, pool)
+    current_binding = binding_fingerprint(environment, instance, pool, session=session)
 
     active_session_ids = _active_session_ids(session, lease.id)
     external_fact = _has_current_external_fact(session, lease, current)
@@ -398,21 +407,39 @@ def evaluate_reuse(
     ):
         _append_reason(reasons, BINDING_DRIFT)
 
-    assignment_valid = (
-        environment.workspace_policy == WorkspacePolicy.DEDICATED
-        and environment.workspace_pool_id is None
-        and instance.dedicated_environment_id == environment.id
-        and instance.pool_id is None
-    ) or (
-        environment.workspace_policy == WorkspacePolicy.POOL
-        and environment.workspace_pool_id is not None
-        and pool is not None
-        and pool.enabled
-        and bool(pool.compatibility_key)
-        and instance.pool_id == environment.workspace_pool_id
-        and instance.dedicated_environment_id is None
-        and instance.compatibility_key == pool.compatibility_key
-    )
+    if environment.asset_list_enabled:
+        from app.workspaces.asset_membership import asset_is_member
+        from app.workspaces.registration import admission_reason
+
+        assignment_valid = (
+            asset_is_member(session, environment, instance)
+            and admission_reason(instance, environment=environment) is None
+            and (
+                environment.workspace_policy != WorkspacePolicy.POOL
+                or (
+                    pool is not None
+                    and pool.enabled
+                    and bool(pool.compatibility_key)
+                    and instance.compatibility_key == pool.compatibility_key
+                )
+            )
+        )
+    else:
+        assignment_valid = (
+            environment.workspace_policy == WorkspacePolicy.DEDICATED
+            and environment.workspace_pool_id is None
+            and instance.dedicated_environment_id == environment.id
+            and instance.pool_id is None
+        ) or (
+            environment.workspace_policy == WorkspacePolicy.POOL
+            and environment.workspace_pool_id is not None
+            and pool is not None
+            and pool.enabled
+            and bool(pool.compatibility_key)
+            and instance.pool_id == environment.workspace_pool_id
+            and instance.dedicated_environment_id is None
+            and instance.compatibility_key == pool.compatibility_key
+        )
     if (
         not assignment_valid
         or environment.status != RemoteEnvironmentStatus.ENABLED

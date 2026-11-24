@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -35,6 +36,7 @@ from app.db.models import (
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     RemoteSession,
     User,
@@ -46,11 +48,15 @@ from app.db.models import (
     WorkspacePolicy,
     WorkspacePool,
 )
-from app.proxmox.service import invalidate_observation_binding
+from app.proxmox.service import invalidate_observation_binding, refresh_workspace_instance
 from app.workspaces.assets import (
     WINDOWS_ASSET_INVENTORY_POOL_ID,
+    assert_asset_list_idle,
+    asset_list_ids,
     assign_windows_assets,
+    confirm_prepared_assets,
     enable_generated_pool_if_ready,
+    pending_asset_confirmations,
 )
 from app.workspaces.onboarding import assert_new_activity_allowed, lock_maintenance_fence
 from app.workspaces.resource_evaluator import (
@@ -191,6 +197,9 @@ class RemoteEnvironmentResponse(BaseModel):
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
     occupancy: WorkspaceOccupancyResponse | None = None
     availability_summary: AvailabilitySummaryResponse | None = None
+    asset_list_enabled: bool = False
+    asset_ids: list[UUID] | None = None
+    activation_error_code: str | None = None
 
 
 class AppliedSummaryQueryResponse(BaseModel):
@@ -252,6 +261,7 @@ class RemoteEnvironmentCreate(BaseModel):
     workspace_policy: WorkspacePolicy
     workspace_pool_id: UUID | None = None
     asset_ids: list[UUID] | None = Field(default=None, max_length=100)
+    confirm_asset_cleanup: bool = False
     status: RemoteEnvironmentStatus
     instructions: str | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool = True
@@ -278,6 +288,7 @@ class RemoteEnvironmentPatch(BaseModel):
     workspace_policy: WorkspacePolicy | None = None
     workspace_pool_id: UUID | None = None
     asset_ids: list[UUID] | None = Field(default=None, max_length=100)
+    confirm_asset_cleanup: bool = False
     status: RemoteEnvironmentStatus | None = None
     instructions: str | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool | None = None
@@ -419,7 +430,11 @@ def _operator_environment_visibility() -> tuple[ColumnElement[bool], ...]:
 
 
 def _pool_member_occupant(
-    rows: Sequence[RowMapping], pool_id: UUID, viewer_user_id: UUID
+    rows: Sequence[RowMapping],
+    pool_id: UUID | None,
+    viewer_user_id: UUID,
+    *,
+    hospital_id: UUID | None = None,
 ) -> PoolOccupantResponse | None:
     if len(rows) != 1:
         return None
@@ -428,28 +443,34 @@ def _pool_member_occupant(
         row["lease_status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
         or row["slot_lease_id"] != row["lease_id"]
         or row["member_status"] != row["lease_status"]
-        or row["member_pool_id"] != pool_id
-        or row["member_dedicated_id"] is not None
-        or row["lease_pool_id"] != pool_id
-        or row["lease_policy"] != WorkspacePolicy.POOL.value
         or row["lease_user_id"] is None
     ):
         return None
+    if pool_id is None:
+        if not row["lease_had_asset_membership"]:
+            return None
+    elif (
+        row["member_pool_id"] != pool_id
+        or row["member_dedicated_id"] is not None
+        or row["lease_pool_id"] != pool_id
+        or row["lease_policy"] != WorkspacePolicy.POOL.value
+    ):
+        return None
     is_self = row["lease_user_id"] == viewer_user_id
+    name_visible = hospital_id is None or row["lease_hospital_id"] == hospital_id
     return PoolOccupantResponse(
-        display_name="你" if is_self else row["visible_name"],
+        display_name="你" if is_self else (row["visible_name"] if name_visible else None),
         is_self=is_self,
         status=row["lease_status"],
     )
 
 
 def _pool_unavailable_reason(
-    member: ResourceMemberEvaluation, rows: Sequence[RowMapping], pool_id: UUID
+    member: ResourceMemberEvaluation, rows: Sequence[RowMapping], pool_id: UUID | None
 ) -> PoolUnavailableReason:
-    if (
-        not rows
-        or rows[0]["member_pool_id"] != pool_id
-        or rows[0]["member_dedicated_id"] is not None
+    if not rows or (
+        pool_id is not None
+        and (rows[0]["member_pool_id"] != pool_id or rows[0]["member_dedicated_id"] is not None)
     ):
         return "UNKNOWN"
     if any(row["lease_id"] is not None or row["slot_lease_id"] is not None for row in rows):
@@ -483,21 +504,26 @@ def _blocked_pool_details(
     *,
     viewer_user_id: UUID,
 ) -> dict[UUID, PoolDetailsResponse]:
-    pools: dict[UUID, tuple[UUID, tuple[ResourceMemberEvaluation, ...]]] = {}
+    memberships: dict[UUID, tuple[RemoteEnvironment, tuple[ResourceMemberEvaluation, ...]]] = {}
     for environment in environments:
         evaluation = evaluations.get(environment.id)
         if (
-            environment.workspace_policy == WorkspacePolicy.POOL
+            (
+                environment.asset_list_enabled
+                or (
+                    environment.workspace_policy == WorkspacePolicy.POOL
+                    and environment.workspace_pool_id is not None
+                )
+            )
             and environment.status == RemoteEnvironmentStatus.ENABLED
-            and environment.workspace_pool_id is not None
             and evaluation is not None
             and evaluation.members
             and not evaluation.safe_instance_ids
             and evaluation.hard_error_code is None
         ):
-            pools[environment.id] = environment.workspace_pool_id, evaluation.members
+            memberships[environment.id] = environment, evaluation.members
 
-    member_ids = {member.instance_id for _, members in pools.values() for member in members}
+    member_ids = {member.instance_id for _, members in memberships.values() for member in members}
     if not member_ids:
         return {}
 
@@ -530,6 +556,28 @@ def _blocked_pool_details(
         ),
         else_=None,
     )
+    lease_had_asset_membership = case(
+        (
+            RemoteEnvironment.asset_list_enabled.is_(True),
+            exists(
+                select(RemoteEnvironmentAsset.workspace_instance_id).where(
+                    RemoteEnvironmentAsset.remote_environment_id
+                    == WorkspaceLease.remote_environment_id,
+                    RemoteEnvironmentAsset.workspace_instance_id == WorkspaceInstance.id,
+                )
+            ),
+        ),
+        else_=or_(
+            and_(
+                RemoteEnvironment.workspace_policy == WorkspacePolicy.DEDICATED,
+                WorkspaceInstance.dedicated_environment_id == RemoteEnvironment.id,
+            ),
+            and_(
+                RemoteEnvironment.workspace_policy == WorkspacePolicy.POOL,
+                WorkspaceInstance.pool_id == RemoteEnvironment.workspace_pool_id,
+            ),
+        ),
+    )
     rows = session.execute(
         select(
             WorkspaceInstance.id.label("member_id"),
@@ -542,7 +590,9 @@ def _blocked_pool_details(
             WorkspaceLease.user_id.label("lease_user_id"),
             lease_status.label("lease_status"),
             RemoteEnvironment.workspace_pool_id.label("lease_pool_id"),
+            RemoteEnvironment.hospital_id.label("lease_hospital_id"),
             cast(RemoteEnvironment.workspace_policy, String).label("lease_policy"),
+            lease_had_asset_membership.label("lease_had_asset_membership"),
             visible_name.label("visible_name"),
         )
         .select_from(WorkspaceInstance)
@@ -574,7 +624,8 @@ def _blocked_pool_details(
         by_member[row["member_id"]].append(row)
 
     result: dict[UUID, PoolDetailsResponse] = {}
-    for environment_id, (pool_id, members) in pools.items():
+    for environment_id, (environment, members) in memberships.items():
+        pool_id = None if environment.asset_list_enabled else environment.workspace_pool_id
         occupants: list[PoolOccupantResponse] = []
         unavailable: Counter[PoolUnavailableReason] = Counter()
         for member in members:
@@ -584,7 +635,12 @@ def _blocked_pool_details(
             ):
                 unavailable["UNAVAILABLE"] += 1
                 continue
-            occupant = _pool_member_occupant(member_rows, pool_id, viewer_user_id)
+            occupant = _pool_member_occupant(
+                member_rows,
+                pool_id,
+                viewer_user_id,
+                hospital_id=environment.hospital_id if environment.asset_list_enabled else None,
+            )
             if occupant is not None:
                 occupants.append(occupant)
             else:
@@ -685,12 +741,12 @@ def build_occupancy_summaries(
         non_current_rows = [
             row for row in environment_rows if row["status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
         ]
-        if non_current_rows:
+        if non_current_rows and not environment.asset_list_enabled:
             result[environment.id] = WorkspaceOccupancyResponse(
                 state="UNKNOWN", observed_at=observed
             )
             continue
-        if environment.workspace_policy == WorkspacePolicy.POOL:
+        if environment.asset_list_enabled or environment.workspace_policy == WorkspacePolicy.POOL:
             if evaluation is None:
                 result[environment.id] = WorkspaceOccupancyResponse(
                     state="UNKNOWN", observed_at=observed
@@ -698,10 +754,14 @@ def build_occupancy_summaries(
             else:
                 result[environment.id] = WorkspaceOccupancyResponse(
                     state="CAPACITY",
-                    phase="共享池容量摘要",
+                    phase="资产容量摘要" if environment.asset_list_enabled else "共享池容量摘要",
                     observed_at=observed,
                     capacity_total=len(evaluation.members),
-                    capacity_available=len(evaluation.safe_instance_ids),
+                    capacity_available=(
+                        len(evaluation.safe_instance_ids)
+                        if not environment.asset_list_enabled or evaluation.requestable
+                        else 0
+                    ),
                     pool_details=pool_details.get(environment.id),
                 )
             continue
@@ -770,6 +830,7 @@ def remote_environment_response(
     evaluation: RemoteEnvironmentEvaluation | None = None,
     occupancy: WorkspaceOccupancyResponse | None = None,
     workspace_names: dict[UUID, str | None] | None = None,
+    activation_error_code: str | None = None,
 ) -> RemoteEnvironmentResponse:
     if evaluation is None and session is not None:
         evaluation = evaluate_remote_environment(session, environment.id)
@@ -873,6 +934,13 @@ def remote_environment_response(
         availability_summary=_availability_summary_response(
             evaluation.availability_summary if evaluation is not None else None
         ),
+        asset_list_enabled=bool(environment.asset_list_enabled),
+        asset_ids=(
+            [member.instance_id for member in evaluation.members]
+            if environment.asset_list_enabled and include_evaluation and evaluation is not None
+            else None
+        ),
+        activation_error_code=activation_error_code,
     )
 
 
@@ -1224,6 +1292,149 @@ def list_admin_remote_environment_options(
     )
 
 
+_MAX_ACTIVATION_REFRESHES = 3
+_ACTIVATION_REFRESH_TIMEOUT_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class _AssetActivationPlan:
+    updated_at: datetime
+    asset_ids: list[UUID]
+    confirmations: dict[UUID, tuple[str, int]]
+    status: RemoteEnvironmentStatus
+
+
+def _asset_activation_provider():
+    # The workspace API already owns construction of the read-only provider.
+    from app.api.workspaces import get_proxmox_provider
+
+    return get_proxmox_provider()
+
+
+def _activate_saved_assets(
+    session: Session,
+    environment_id: UUID,
+    *,
+    plan: _AssetActivationPlan,
+    admin_id: UUID,
+    request: Request,
+) -> str | None:
+    if not plan.asset_ids:
+        return "WINDOWS_ASSET_NONE_SELECTED"
+
+    evaluation = evaluate_remote_environment(session, environment_id)
+    candidates = []
+    if not evaluation.safe_instance_ids or plan.confirmations:
+        candidates = sorted(
+            (
+                item for item in evaluation.members
+                if "INSTANCE_ACTIVE_FACTS" not in item.reason_codes
+                and {
+                    "INSTANCE_PROXMOX_STALE",
+                    "INSTANCE_PROXMOX_ERROR",
+                    "INSTANCE_PROXMOX_NOT_RUNNING",
+                }.intersection(item.reason_codes)
+            ),
+            # Give members not examined by a previous bounded save their
+            # turn before refreshing an already observed unavailable VM.
+            key=lambda item: (item.last_attempt_at or datetime.min, item.instance_id),
+        )[:_MAX_ACTIVATION_REFRESHES]
+    refresh_error: str | None = None
+    if candidates:
+        provider = _asset_activation_provider()
+        for member in candidates:
+            try:
+                refresh_workspace_instance(
+                    session,
+                    instance_id=member.instance_id,
+                    actor_user_id=admin_id,
+                    provider=provider,
+                    timeout_seconds=_ACTIVATION_REFRESH_TIMEOUT_SECONDS,
+                    source_ip=_source_ip(request),
+                )
+            except AppError as exc:
+                session.rollback()
+                refresh_error = exc.code
+
+    session.rollback()
+    try:
+        assert_new_activity_allowed(session)
+    except AppError as exc:
+        session.rollback()
+        return exc.code
+    environment = session.scalar(
+        select(RemoteEnvironment)
+        .where(RemoteEnvironment.id == environment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        environment is None
+        or not environment.asset_list_enabled
+        or environment.status != plan.status
+        or environment.updated_at != plan.updated_at
+        or asset_list_ids(session, environment_id, for_update=True) != plan.asset_ids
+    ):
+        session.rollback()
+        return "WINDOWS_ASSET_CONFIGURATION_CHANGED"
+
+    try:
+        confirm_prepared_assets(
+            session,
+            environment,
+            plan.confirmations,
+            admin_id=admin_id,
+            source_ip=_source_ip(request),
+        )
+    except AppError as exc:
+        session.rollback()
+        return exc.code
+    if plan.status == RemoteEnvironmentStatus.ENABLED:
+        # Retrying pending members in an enabled configuration leaves current
+        # leases and the environment's admission state alone.
+        session.commit()
+        return refresh_error
+    environment.status = RemoteEnvironmentStatus.ENABLED
+    session.flush()
+    evaluation = evaluate_remote_environment(session, environment_id, for_update=True)
+    if not evaluation.requestable:
+        environment.status = RemoteEnvironmentStatus.CONFIGURING
+        session.commit()
+        if any("INSTANCE_REUSE_NOT_READY" in member.reason_codes for member in evaluation.members):
+            return "WINDOWS_ASSET_CLEANUP_REQUIRED"
+        return refresh_error or evaluation.acquisition_error_code or "REMOTE_ENVIRONMENT_NOT_READY"
+    _audit(
+        session,
+        request,
+        actor_user_id=admin_id,
+        action="REMOTE_ENVIRONMENT_UPDATED",
+        object_id=environment_id,
+        fields=["status"],
+    )
+    session.commit()
+    return None
+
+
+def _prepared_activation(
+    session: Session,
+    environment: RemoteEnvironment,
+    confirm_cleanup: bool,
+    *,
+    keep_enabled: bool = False,
+) -> _AssetActivationPlan:
+    if not keep_enabled:
+        environment.status = RemoteEnvironmentStatus.CONFIGURING
+    environment.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    session.flush()
+    ids = asset_list_ids(session, environment.id, for_update=True)
+    return _AssetActivationPlan(
+        environment.updated_at,
+        ids,
+        pending_asset_confirmations(session, ids) if confirm_cleanup else {},
+        environment.status,
+    )
+
+
 @router.post(
     "/remote-environments",
     response_model=RemoteEnvironmentResponse,
@@ -1238,12 +1449,16 @@ def create_remote_environment(
 ) -> RemoteEnvironmentResponse:
     if payload.asset_ids is not None:
         assert_new_activity_allowed(session)
+        if payload.workspace_pool_id is not None:
+            raise AppError("WINDOWS_ASSET_SELECTION_INVALID", "Select assets directly", 422)
+    elif payload.confirm_asset_cleanup:
+        raise AppError("WINDOWS_ASSET_SELECTION_INVALID", "Select assets directly", 422)
     elif payload.workspace_policy == WorkspacePolicy.POOL:
         lock_maintenance_fence(session)
     hospital = session.get(Hospital, payload.hospital_id)
     if hospital is None or hospital.feishu_record_id is None:
         raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
-    values = payload.model_dump(exclude={"asset_ids"})
+    values = payload.model_dump(exclude={"asset_ids", "confirm_asset_cleanup"})
     if payload.asset_ids is None:
         _validate_workspace_assignment(
             session, policy=payload.workspace_policy, pool_id=payload.workspace_pool_id
@@ -1254,18 +1469,16 @@ def create_remote_environment(
     _check_name_conflict(session, hospital_id=payload.hospital_id, name=payload.name)
     environment = RemoteEnvironment(**values)
     session.add(environment)
+    activation = None
+    admin_id = admin.id
     try:
         session.flush()
         if payload.asset_ids is not None:
-            assign_windows_assets(
-                session, environment, payload.asset_ids, existing_pool_id=payload.workspace_pool_id
-            )
-            if (
-                not payload.asset_ids
-                and payload.workspace_pool_id is None
-                and environment.status == RemoteEnvironmentStatus.ENABLED
-            ):
-                environment.status = RemoteEnvironmentStatus.CONFIGURING
+            assign_windows_assets(session, environment, payload.asset_ids)
+            if environment.status == RemoteEnvironmentStatus.ENABLED:
+                activation = _prepared_activation(
+                    session, environment, payload.confirm_asset_cleanup
+                )
             session.flush()
         if environment.status == RemoteEnvironmentStatus.ENABLED:
             evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
@@ -1284,6 +1497,7 @@ def create_remote_environment(
             object_id=environment.id,
             fields=list(payload.model_fields_set),
         )
+        environment_id = environment.id
         session.commit()
     except IntegrityError as exc:
         session.rollback()
@@ -1292,7 +1506,18 @@ def create_remote_environment(
             "Remote environment could not be created",
             status_code=409,
         ) from exc
-    return remote_environment_response(environment, session, include_evaluation=True)
+    activation_error = None
+    if activation is not None:
+        activation_error = _activate_saved_assets(
+            session,
+            environment_id,
+            plan=activation,
+            admin_id=admin_id,
+            request=request,
+        )
+    return remote_environment_response(
+        environment, session, include_evaluation=True, activation_error_code=activation_error
+    )
 
 
 @router.patch(
@@ -1307,9 +1532,13 @@ def update_remote_environment(
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
-    if payload.asset_ids is not None:
+    if payload.asset_ids is not None or payload.confirm_asset_cleanup:
         assert_new_activity_allowed(session)
-    elif payload.model_fields_set & {"workspace_policy", "workspace_pool_id"}:
+    elif payload.model_fields_set & {
+        "workspace_policy",
+        "workspace_pool_id",
+        "environment_type",
+    } or payload.status not in {None, RemoteEnvironmentStatus.ENABLED}:
         lock_maintenance_fence(session)
     environment = session.scalar(
         select(RemoteEnvironment)
@@ -1327,21 +1556,29 @@ def update_remote_environment(
         )
 
     previous_status = environment.status
-    updates: dict[str, Any] = payload.model_dump(exclude_unset=True, exclude={"asset_ids"})
+    previous_type = environment.environment_type
+    modern = environment.asset_list_enabled or payload.asset_ids is not None
+    if not modern and payload.confirm_asset_cleanup:
+        raise AppError("WINDOWS_ASSET_SELECTION_INVALID", "Select assets directly", 422)
+    if payload.asset_ids is not None and payload.workspace_pool_id is not None:
+        raise AppError("WINDOWS_ASSET_SELECTION_INVALID", "Select assets directly", 422)
+    updates: dict[str, Any] = payload.model_dump(
+        exclude_unset=True, exclude={"asset_ids", "confirm_asset_cleanup"}
+    )
     policy = updates.get("workspace_policy", environment.workspace_policy)
     pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
     assignment_changed = (
         policy != environment.workspace_policy or pool_id != environment.workspace_pool_id
     )
     assignment_instances: list[WorkspaceInstance] = []
-    if payload.asset_ids is None:
+    if not modern:
         _validate_workspace_assignment(
             session,
             policy=policy,
             pool_id=pool_id,
             allow_existing_disabled_pool=not assignment_changed,
         )
-    if payload.asset_ids is None and assignment_changed:
+    if not modern and assignment_changed:
         assignment_instances = _lock_assignment_instances(
             session,
             environment_id=environment.id,
@@ -1357,11 +1594,14 @@ def update_remote_environment(
                 "Remote environment has active workspace facts and cannot change assignment",
                 status_code=409,
             )
-    if payload.asset_ids is not None:
+    if modern:
+        if payload.asset_ids is None and assignment_changed:
+            raise AppError("WINDOWS_ASSET_SELECTION_INVALID", "Select assets directly", 422)
         # Explicit asset selection defines the final assignment rather than
         # temporarily writing these fields before the membership transaction.
         updates.pop("workspace_policy", None)
         updates.pop("workspace_pool_id", None)
+        assignment_changed = False
     if "name" in updates:
         _check_name_conflict(
             session,
@@ -1372,37 +1612,69 @@ def update_remote_environment(
     fields = sorted(updates)
     for key, value in updates.items():
         setattr(environment, key, value)
+    activation = None
+    admin_id = admin.id
     try:
-        if payload.asset_ids is not None:
+        type_changed = previous_type != environment.environment_type
+        if modern and (payload.asset_ids is not None or type_changed):
+            selected = payload.asset_ids
+            if selected is None:
+                selected = asset_list_ids(session, environment.id, for_update=True)
             assignment_changed = assign_windows_assets(
-                session, environment, payload.asset_ids, existing_pool_id=payload.workspace_pool_id
+                session,
+                environment,
+                selected,
+                retire_legacy_gate=(
+                    environment.workspace_pool_id is not None
+                    and payload.asset_ids is not None
+                    and previous_status != RemoteEnvironmentStatus.ENABLED
+                    and environment.status == RemoteEnvironmentStatus.ENABLED
+                ),
+                revalidate=type_changed,
             )
-            fields.append("asset_ids")
-            if (
-                not payload.asset_ids
-                and payload.workspace_pool_id is None
-                and environment.status == RemoteEnvironmentStatus.ENABLED
-            ):
-                environment.status = RemoteEnvironmentStatus.CONFIGURING
+            if payload.asset_ids is not None:
+                fields.append("asset_ids")
+            if assignment_changed:
+                # Links are stored separately and can change even when every
+                # scalar field remains the same.
+                environment.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        if (
+            modern
+            and not assignment_changed
+            and previous_status == RemoteEnvironmentStatus.ENABLED
+            and environment.status != RemoteEnvironmentStatus.ENABLED
+        ):
+            assert_asset_list_idle(session, environment.id)
         session.flush()
         requires_enable_gate = (
             previous_status != RemoteEnvironmentStatus.ENABLED
             or assignment_changed
             or any(field in updates for field in ("workspace_policy", "workspace_pool_id"))
-            or (payload.asset_ids is not None and "environment_type" in updates)
+            or (modern and type_changed)
         )
         if environment.status == RemoteEnvironmentStatus.ENABLED and requires_enable_gate:
-            if not assignment_changed:
-                enable_generated_pool_if_ready(session, environment)
-                session.flush()
-            evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
-            if not evaluation.requestable:
-                session.rollback()
-                raise AppError(
-                    "REMOTE_ENVIRONMENT_NOT_READY",
-                    "Remote environment configuration is not ready to enable",
-                    status_code=409,
+            if modern:
+                activation = _prepared_activation(
+                    session, environment, payload.confirm_asset_cleanup
                 )
+            else:
+                if not assignment_changed:
+                    enable_generated_pool_if_ready(session, environment)
+                    session.flush()
+                evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
+                if not evaluation.requestable:
+                    session.rollback()
+                    raise AppError(
+                        "REMOTE_ENVIRONMENT_NOT_READY",
+                        "Remote environment configuration is not ready to enable",
+                        status_code=409,
+                    )
+        elif (
+            modern
+            and environment.status == RemoteEnvironmentStatus.ENABLED
+            and payload.confirm_asset_cleanup
+        ):
+            activation = _prepared_activation(session, environment, True, keep_enabled=True)
         for instance in assignment_instances:
             invalidate_observation_binding(instance)
         _audit(
@@ -1421,7 +1693,18 @@ def update_remote_environment(
             "Remote environment could not be updated",
             status_code=409,
         ) from exc
-    return remote_environment_response(environment, session, include_evaluation=True)
+    activation_error = None
+    if activation is not None:
+        activation_error = _activate_saved_assets(
+            session,
+            environment_id,
+            plan=activation,
+            admin_id=admin_id,
+            request=request,
+        )
+    return remote_environment_response(
+        environment, session, include_evaluation=True, activation_error_code=activation_error
+    )
 
 
 __all__ = [

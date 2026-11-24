@@ -27,10 +27,13 @@ import { navigate } from '@/router'
 import type { WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
+import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 
 const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
+  capacityEnvironment?: RemoteEnvironment
+  capacityCurrent?: boolean
   userId: string
   busyReadback?: WorkspaceOccupancyReadback | null
 }>()
@@ -294,6 +297,11 @@ onMounted(async () => {
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
+          <WorkspaceAssetCapacity
+            v-if="requestState === 'EDITING' && !(busyRejected && busyReadback)"
+            :environment="capacityEnvironment ?? environment"
+            :current="capacityCurrent ?? true"
+          />
           <p
             v-if="requestState !== 'EDITING'"
             class="notice"
@@ -305,7 +313,7 @@ onMounted(async () => {
             {{ stateMessage[requestState] }}
           </p>
           <p class="muted">
-            申请成功后将进入受控远程桌面；VPN、堡垒机和资产选择仍在医院环境内完成。
+            平台为此环境分配一台可申请的资产，申请成功后可进入受控远程桌面。
           </p>
         </div>
         <button
@@ -373,6 +381,7 @@ onMounted(async () => {
         <div v-if="busyRejected && busyReadback" class="full-width" aria-live="polite" data-testid="request-occupancy-readback">
           <p v-if="busyReadback.status === 'loading'" class="muted">正在刷新占用情况…</p>
           <template v-else-if="busyReadback.status === 'ready'">
+            <WorkspaceAssetCapacity :environment="busyReadback.environment" />
             <p v-if="busyReadback.environment.requestable === true" class="muted">
               当前已有可用工作空间。请关闭弹窗后重新申请。
             </p>

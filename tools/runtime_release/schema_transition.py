@@ -26,6 +26,7 @@ from .config import GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
+    BACKEND_0029,
     GATEWAY_0003,
     GATEWAY_0004,
     require_schema_source_commit,
@@ -177,14 +178,17 @@ def fe010_schema_mode(source, target, services):
     target_heads = tuple(tuple(target[role]["heads"]) for role in ("backend", "gateway"))
     old = ((BACKEND_0027,), (GATEWAY_0003,))
     new = ((BACKEND_0028,), (GATEWAY_0004,))
+    asset_lists = ((BACKEND_0029,), (GATEWAY_0004,))
     if not any(
-        BACKEND_0028 in pair[0] or GATEWAY_0004 in pair[1]
+        set(pair[0]) & {BACKEND_0028, BACKEND_0029} or GATEWAY_0004 in pair[1]
         for pair in (source_heads, target_heads)
     ):
         return None
     if (source_heads, target_heads) == (old, new):
         return "dual_upgrade"
-    if (source_heads, target_heads) != (new, new):
+    if (source_heads, target_heads) == (new, asset_lists):
+        return "app_upgrade"
+    if (source_heads, target_heads) not in {(new, new), (asset_lists, asset_lists)}:
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     if set(services) & (set(FE010_WRITERS) | set(DATA) | {"app-migrate", "gateway-migrate"}):
         return "retained_rollback"
@@ -322,11 +326,12 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         fail("SCHEMA_MATERIAL_CONTRACT_INVALID")
     mode = fe010_schema_mode(source, target, plan.services)
     retained = plan.metadata.get("profile") == "retained-rollback" or mode == "retained_rollback"
+    app_upgrade = mode == "app_upgrade"
     changing_guacd = old.version_record.get("guacd_image", STOCK_GUACD_IMAGE) != (
         new.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
     )
     if changing_guacd and (
-        mode != "retained_rollback" or default_services or "guacd" not in plan.services
+        mode not in {"retained_rollback", "app_upgrade"} or default_services or "guacd" not in plan.services
     ):
         fail("SCHEMA_GUACD_REPLACEMENT_UNSUPPORTED")
     if retained:
@@ -341,15 +346,15 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
     if retained:
-        if (source_head, target_head) != (BACKEND_0028, BACKEND_0028):
+        if (source_head, target_head) not in {(BACKEND_0028, BACKEND_0028), (BACKEND_0029, BACKEND_0029)}:
             fail("SCHEMA_TRANSITION_UNSUPPORTED")
     else:
         schema_pair(source_head, target_head)
     require_schema_source_commit(source_head, target_head, source_revision.source.source_commit)
-    paired = retained or (source_head, target_head) == (BACKEND_0027, BACKEND_0028)
+    paired = retained or app_upgrade or (source_head, target_head) == (BACKEND_0027, BACKEND_0028)
     old_gateway = source["gateway"]["heads"][0]
     new_gateway = target["gateway"]["heads"][0]
-    if paired and (old_gateway, new_gateway) != (GATEWAY_0004 if retained else GATEWAY_0003, GATEWAY_0004):
+    if paired and (old_gateway, new_gateway) != (GATEWAY_0004 if retained or app_upgrade else GATEWAY_0003, GATEWAY_0004):
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     if not paired and old_gateway != new_gateway:
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
@@ -378,13 +383,15 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
     }
     if retained:
         spec["mode"] = "retained_rollback"
+    elif app_upgrade:
+        spec["mode"] = "app_upgrade"
     if paired:
         spec["gateway"] = {
             "database": {},
             "source": {"head": old_gateway},
             "target": {
                 "head": new_gateway,
-                "graph_sha256": None if retained else _migration_graph(target["gateway"], old_gateway, new_gateway),
+                "graph_sha256": None if retained or app_upgrade else _migration_graph(target["gateway"], old_gateway, new_gateway),
             },
             "migration_container": "remoteops-fe010-gateway-migrate-" + plan.operation_id,
         }
@@ -407,7 +414,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         fail("SCHEMA_C2_MUST_BE_STAGED")
     if paired and target_env.get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
         fail("SCHEMA_FE010_MUST_BE_DISABLED")
-    if retained and native.values.get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
+    if (retained or app_upgrade) and native.values.get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
         fail("SCHEMA_FE010_MUST_BE_DISABLED")
     manifest = json.loads(
         read_ordinary(target_root / "offline-images" / "MANIFEST.json")
@@ -778,6 +785,7 @@ class SchemaTransition:
              "schema_gateway_backup", "schema_gateway_migration_receipt"),
         )
         effects = context.get("schema_effects", {})
+        app_upgrade = spec.get("mode") == "app_upgrade"
         # Check both protected backups before either permanent DDL operation.
         for role, binding, backup_name, _, backup_key, _ in members:
             record = effects.get(backup_name, {})
@@ -793,7 +801,10 @@ class SchemaTransition:
         # A previous process may have exited between issuing the command and
         # recording its native receipt. Read back those one-shots before
         # the stopped-writer event audit examines their Docker lifecycle.
-        for role, binding, _, migration_name, backup_key, receipt_key in members:
+        migration_members = members[:1] if app_upgrade else members
+        if app_upgrade:
+            self.retained_gateway_proof(context, native, plan)
+        for role, binding, _, migration_name, backup_key, receipt_key in migration_members:
             issued = effects.get(migration_name)
             if issued is None:
                 if role.migration_object() is not None or role.schema()["head"] != binding["source"]["head"]:
@@ -814,7 +825,7 @@ class SchemaTransition:
                 fail("SCHEMA_PAIRED_EFFECT_INVALID")
             context[receipt_key] = issued["receipt"]
 
-        for role, binding, _, migration_name, backup_key, receipt_key in members:
+        for role, binding, _, migration_name, backup_key, receipt_key in migration_members:
             native.confirm_stopped(context["schema_source_baseline"])
             native.assert_data(context["schema_data_baseline"])
             context[receipt_key] = self.effect(
@@ -824,6 +835,36 @@ class SchemaTransition:
             )
         native.assert_data(context["schema_data_baseline"])
         native.confirm_stopped(context["schema_source_baseline"])
+        if app_upgrade:
+            context["schema_gateway_retained"] = self.retained_gateway_proof(context, native, plan)
+
+    def retained_gateway_proof(self, context, native, plan):
+        """The application-only upgrade preserves the exact Gateway database."""
+        spec = plan.metadata["schema_transition"]
+        binding = spec["gateway"]
+        gateway = native.gateway()
+        effects = context.get("schema_effects", {})
+        backup = context.get("schema_gateway_backup")
+        baseline = context["schema_data_baseline"]
+        if (
+            spec.get("mode") != "app_upgrade"
+            or "gateway-migration" in effects
+            or gateway.migration_object() is not None
+            or gateway.schema()["head"] != binding["target"]["head"]
+            or binding["source"]["head"] != binding["target"]["head"]
+            or baseline["gateway_schema"]["head"] != binding["source"]["head"]
+            or baseline["data_objects"].get("gateway-db") != binding["database"]
+            or effects.get("gateway-backup", {}).get("state") != "CONFIRMED"
+            or not isinstance(backup, dict) or not backup.get("sha256")
+            or gateway.read_backup() != backup
+        ):
+            fail("SCHEMA_TARGET_UP_GATEWAY_PROOF_CHANGED")
+        return {
+            "gateway_head": binding["target"]["head"],
+            "gateway_data_baseline": baseline["gateway_data"],
+            "backup_sha256": backup["sha256"],
+            "migration_issued": False,
+        }
 
     def issued_target_basis(self, context, native, plan):
         """The original pre-up preservation gates precede the durable up intent.
@@ -884,7 +925,10 @@ class SchemaTransition:
             fail("SCHEMA_TARGET_UP_BACKUP_CHANGED")
         if not _same_migration(native.confirm_migration(), migration):
             fail("SCHEMA_TARGET_UP_MIGRATION_CHANGED")
-        if spec["version"] == 2:
+        if spec.get("mode") == "app_upgrade":
+            if context.get("schema_gateway_retained") != self.retained_gateway_proof(context, native, plan):
+                fail("SCHEMA_TARGET_UP_GATEWAY_PROOF_CHANGED")
+        elif spec["version"] == 2:
             binding = spec["gateway"]
             gateway = native.gateway()
             gateway_backup = context.get("schema_gateway_backup")
@@ -904,7 +948,14 @@ class SchemaTransition:
                 or not _same_migration(gateway.confirm_migration(), gateway_migration)
             ):
                 fail("SCHEMA_TARGET_UP_GATEWAY_PROOF_CHANGED")
-        native.assert_objects(data)
+        replacement = spec.get("guacd_replacement")
+        if replacement is None:
+            native.assert_objects(data)
+        else:
+            native.assert_objects(
+                data, guacd_replacement=replacement,
+                guacd_target_required=up["state"] == "CONFIRMED",
+            )
 
     def confirm_retained_databases(self, context, native, plan, *, target_issued=False):
         """A code rollback keeps both new database schemas and their rows."""
@@ -1287,6 +1338,7 @@ class SchemaTransition:
         self.source_head, self.target_head = spec_schema_pair(spec)
         paired = spec.get("version") == 2
         retained = spec.get("mode") == "retained_rollback"
+        app_upgrade = spec.get("mode") == "app_upgrade"
         replacement = spec.get("guacd_replacement")
         if context.get("status") == "ABORTED_SOURCE_RESTORED":
             return engine._result(context)
@@ -1303,9 +1355,9 @@ class SchemaTransition:
             or spec["target"]["head"] != self.target_head
         ):
             fail("SCHEMA_TRANSITION_INVALID")
-        allowed_data = {"guacd"} if replacement is not None and retained else set()
+        allowed_data = {"guacd"} if replacement is not None and (retained or app_upgrade) else set()
         if (set(plan.services) & set(DATA)) - allowed_data or (
-            replacement is not None and ("guacd" not in plan.services or not retained)
+            replacement is not None and ("guacd" not in plan.services or not (retained or app_upgrade))
         ):
             fail("SCHEMA_DATA_RECREATE_FORBIDDEN")
         if replacement is not None and set(plan.services) != _GUACD_REPLACEMENT_SERVICES:
@@ -1353,7 +1405,7 @@ class SchemaTransition:
                         root / name,
                         private=name.startswith(".") or name == "docker-compose.yml",
                     )
-                    if paired and name == ".env" and (axis == "target" or retained):
+                    if paired and name == ".env" and (axis == "target" or retained or app_upgrade):
                         if parse_env(raw.decode()).get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
                             fail("SCHEMA_FE010_MUST_BE_DISABLED")
                     if sha256(raw) != spec[axis][key]:
@@ -1500,7 +1552,10 @@ class SchemaTransition:
                             fail("SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID")
                     else:
                         native.confirm_migration()
-                        if paired:
+                        if app_upgrade:
+                            if context.get("schema_gateway_retained") != self.retained_gateway_proof(context, native, plan):
+                                fail("SCHEMA_TARGET_UP_GATEWAY_PROOF_CHANGED")
+                        elif paired:
                             native.gateway().confirm_migration()
                         native.confirm_stopped(context["schema_source_baseline"])
                         native.assert_data(context["schema_data_baseline"])

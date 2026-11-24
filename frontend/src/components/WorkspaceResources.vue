@@ -65,7 +65,8 @@ const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
 const poolsLoaded = ref(false)
 const inventoryPoolId = ref<string>()
-const advancedResourcesOpen = ref(false)
+const preparingApprovedRegistration = ref(false)
+const approvedRegistrationInventory = ref<WorkspacePool | null>(null)
 const hospitalAccessOpen = ref(Boolean(props.initialHospitalId))
 const hospitalAccessMounted = ref(hospitalAccessOpen.value)
 const hospitalResourceAction = ref<HospitalResourceAction | null>(null)
@@ -523,12 +524,8 @@ async function selectRegistrationVm(): Promise<void> {
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
 const assetInventoryEnabled = computed(() => Boolean(props.api.listWindowsAssets))
-const showAdvancedResources = computed(
-  () =>
-    !assetInventoryEnabled.value ||
-    advancedResourcesOpen.value ||
-    Boolean(hospitalResourceAction.value),
-)
+const inventoryPage = computed(() => assetInventoryEnabled.value && !hospitalResourceAction.value)
+const showLegacyResources = computed(() => !inventoryPage.value)
 watch(
   () => props.user.role,
   (role) => {
@@ -639,6 +636,9 @@ const instanceDetailReady = computed(() => {
     ready.generation === activeInstanceDialogGeneration,
   )
 })
+const registrationPool = computed(() => approvedRegistrationInventory.value ??
+  pools.value.find((pool) => pool.id === instanceForm.pool_id),
+)
 const instanceEnvironmentResolved = computed(() => {
   if (instanceForm.pool_id) return true
   const id = instanceForm.dedicated_environment_id
@@ -655,8 +655,7 @@ const instanceSubmitLocked = computed(
         !registrationSourceMarker.value ||
         !instanceForm.guacamole_connection_id ||
         registrationLoading.value ||
-        (pools.value.find((pool) => pool.id === instanceForm.pool_id)
-          ?.pool_config_version &&
+        (!approvedRegistrationInventory.value && registrationPool.value?.pool_config_version &&
           !instanceForm.poolReadyConfirmed))) ||
     !instanceDetailReady.value,
 )
@@ -667,6 +666,17 @@ const poolLabel = (id: string | null): string =>
 const environmentLabel = (id: string | null): string => {
   if (!id) return '专属环境'
   return environmentOptionCache.value[id]?.name ?? '环境名称无法读取'
+}
+function isUnassignedAsset(instance: WorkspaceInstanceAdmin): boolean {
+  return instance.asset_is_unassigned ??
+    Boolean(inventoryPoolId.value && instance.pool_id === inventoryPoolId.value)
+}
+function assetLinkLabel(instance: WorkspaceInstanceAdmin): string {
+  if (Array.isArray(instance.linked_environment_ids)) {
+    const count = instance.linked_environment_ids.length
+    return count ? `${count} 个环境` : '未分配'
+  }
+  return isUnassignedAsset(instance) ? '未分配' : '关联待确认'
 }
 const selectedEnvironmentOptionIsMissing = (): boolean => {
   const id = instanceForm.dedicated_environment_id
@@ -1875,6 +1885,7 @@ function closeModal(force = false): void {
   poolEditing.value = null
   writeUnconfirmed.value = false
   instanceMode.value = null
+  approvedRegistrationInventory.value = null
   selectedInstance.value = null
   reuseCandidate.value = null
   clearModalErrors()
@@ -1901,7 +1912,7 @@ function handleCloseModal(): void {
 function openInstanceDialog(
   instance?: WorkspaceInstanceAdmin,
   event?: MouseEvent,
-  preset?: { poolId?: string; dedicatedEnvironmentId?: string },
+  preset?: { poolId?: string; dedicatedEnvironmentId?: string; inventoryPool?: WorkspacePool },
 ): void {
   if (instance && hospitalResourceAction.value) return
   modalLifecycleGeneration += 1
@@ -1929,6 +1940,7 @@ function openInstanceDialog(
   instanceDetailReadyFor.value = null
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
+  approvedRegistrationInventory.value = preset?.inventoryPool ?? null
   if (!instance) instanceForm.status = 'MAINTENANCE'
   clearRegistrationSources()
   if (!instance && preset?.poolId) {
@@ -1940,7 +1952,7 @@ function openInstanceDialog(
     instanceForm.dedicated_environment_id = preset.dedicatedEnvironmentId
   }
   if (!instance) void loadRegistrationVms()
-  void loadEnvironmentOptions(0, optionGeneration)
+  if (!approvedRegistrationInventory.value) void loadEnvironmentOptions(0, optionGeneration)
   if (instance) {
     applySelectedInstance(instance)
     if (instanceForm.dedicated_environment_id) {
@@ -1952,6 +1964,37 @@ function openInstanceDialog(
     void loadInstanceDetail(instance, detailGeneration)
   }
   focusInstanceDialog(detailGeneration)
+}
+
+async function openApprovedRegistration(event: MouseEvent): Promise<void> {
+  if (!isAdmin.value || requestInFlight.value || preparingApprovedRegistration.value) return
+  if (!inventoryPage.value) {
+    openInstanceDialog(undefined, event)
+    return
+  }
+  const api = props.api
+  if (!api.prepareWindowsAssetInventory) return
+  const userId = props.user.id
+  const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  const stillCurrent = currentResourceModal()
+  const mayOpen = () => stillCurrent() && api === props.api && userId === props.user.id &&
+    !hospitalAccessOpen.value
+  preparingApprovedRegistration.value = true
+  noticeMessage.value = ''
+  try {
+    const pool = await api.prepareWindowsAssetInventory()
+    if (!mayOpen()) return
+    if (!pool?.id || pool.enabled || !pool.compatibility_configured ||
+      !pool.pool_config_version || (inventoryPoolId.value && pool.id !== inventoryPoolId.value)) {
+      throw new Error('资产登记入口待确认')
+    }
+    openInstanceDialog(undefined, undefined, { poolId: pool.id, inventoryPool: pool })
+    returnFocus = trigger
+  } catch (error) {
+    if (mayOpen()) noticeMessage.value = errorText(error, '无法准备资产登记，请刷新后重试。')
+  } finally {
+    preparingApprovedRegistration.value = false
+  }
 }
 
 function requestReuse(instance: WorkspaceInstanceAdmin): void {
@@ -2192,7 +2235,7 @@ function instancePayload(): Record<string, unknown> {
   if (instanceForm.pool_id) {
     payload.pool_id = instanceForm.pool_id
     payload.dedicated_environment_id = null
-    const pool = pools.value.find((item) => item.id === instanceForm.pool_id)
+    const pool = registrationPool.value
     if (pool?.pool_config_version) {
       payload.pool_config_version = pool.pool_config_version
     } else if (instanceForm.compatibility_key.trim()) {
@@ -2231,7 +2274,7 @@ function hasSensitiveChanges(): boolean {
 }
 
 function changeAssignment(event: Event): void {
-  if (instanceMode.value === 'edit' || contextualRegistration.value) return
+  if (instanceMode.value === 'edit' || contextualRegistration.value || approvedRegistrationInventory.value) return
   const value = (event.target as HTMLSelectElement).value
   if (value === 'POOL') {
     instanceForm.pool_id =
@@ -2302,12 +2345,9 @@ async function submitInstance(): Promise<void> {
     modalError.value = '登记归属已变化，请返回原配置重新读取。'
     return
   }
-  const selectedRegistrationPool = pools.value.find(
-    (pool) => pool.id === instanceForm.pool_id,
-  )
   if (
     instanceMode.value === 'create' &&
-    selectedRegistrationPool?.pool_config_version &&
+    !approvedRegistrationInventory.value && registrationPool.value?.pool_config_version &&
     !instanceForm.poolReadyConfirmed
   ) {
     setFieldError(
@@ -2332,7 +2372,7 @@ async function submitInstance(): Promise<void> {
     environmentId: instanceForm.dedicated_environment_id || null,
   }
   const contextualWrite = Boolean(
-    scopedAssignment && props.api.createWorkspaceInstance,
+    (scopedAssignment || approvedRegistrationInventory.value) && props.api.createWorkspaceInstance,
   )
   instanceSubmitting.value = true
   markMutationStarted()
@@ -2354,8 +2394,9 @@ async function submitInstance(): Promise<void> {
         payload as unknown as WorkspaceInstanceCreateInput,
       )
       if (!modalStillCurrent()) return
-      noticeMessage.value =
-        '工作空间资源已创建。实例处于维护中，实际 RDP 待验证。'
+      noticeMessage.value = approvedRegistrationInventory.value
+        ? 'Windows 资产已登记。可在医院远程配置中选择。'
+        : '工作空间资源已创建。实例处于维护中，实际 RDP 待验证。'
     } else throw new Error('资源写接口尚未加载')
     closeModal(true)
     if (await load(true)) polling.markFresh()
@@ -2592,7 +2633,7 @@ onBeforeUnmount(() => {
     <div class="section-heading">
       <div>
         <p class="eyebrow">管理员资源管理</p>
-        <h1 id="workspace-resources-title">工作空间资源</h1>
+        <h1 id="workspace-resources-title">{{ inventoryPage ? 'Windows 资产库' : '工作空间资源' }}</h1>
         <p class="muted">
           {{
             assetInventoryEnabled
@@ -2643,17 +2684,7 @@ onBeforeUnmount(() => {
           查看当前占用
         </button>
         <button
-          v-if="isAdmin && assetInventoryEnabled && !hospitalResourceAction"
-          class="secondary-button"
-          type="button"
-          :aria-expanded="advancedResourcesOpen"
-          data-testid="toggle-advanced-resource-management"
-          @click="advancedResourcesOpen = !advancedResourcesOpen"
-        >
-          {{ advancedResourcesOpen ? '收起高级管理' : '高级管理' }}
-        </button>
-        <button
-          v-if="!hospitalResourceAction && showAdvancedResources"
+          v-if="!hospitalResourceAction && showLegacyResources"
           class="primary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
@@ -2662,11 +2693,11 @@ onBeforeUnmount(() => {
           新建共享池
         </button>
         <button
-          v-if="!hospitalResourceAction && showAdvancedResources"
+          v-if="!hospitalResourceAction && (showLegacyResources || api.prepareWindowsAssetInventory)"
           class="secondary-button"
           type="button"
-          :disabled="requestInFlight || !isAdmin"
-          @click="openInstanceDialog()"
+          :disabled="requestInFlight || !isAdmin || preparingApprovedRegistration"
+          @click="openApprovedRegistration"
         >
           使用已批准的 RDP 连接
         </button>
@@ -2823,7 +2854,7 @@ onBeforeUnmount(() => {
     />
     <template v-else>
       <section
-        v-if="!hospitalResourceAction && showAdvancedResources"
+        v-if="!hospitalResourceAction && showLegacyResources"
         class="panel"
         aria-labelledby="resource-checklist-title"
         data-testid="resource-checklist-panel"
@@ -3163,7 +3194,7 @@ onBeforeUnmount(() => {
 
       <section
         v-if="
-          showAdvancedResources &&
+          showLegacyResources &&
           (!hospitalResourceAction ||
             hospitalResourceAction.kind === 'pool' ||
             focusedPoolCreationPending) &&
@@ -3317,9 +3348,9 @@ onBeforeUnmount(() => {
                   : '工作空间实例'
               }}
             </h2>
-            <p class="muted">
-              池内实例必须完成复用复核后才会再次进入分配候选。
-            </p>
+            <p class="muted">{{ inventoryPage
+              ? '待复用确认的资产暂不可申请。'
+              : '池内实例必须完成复用复核后才会再次进入分配候选。' }}</p>
           </div>
           <span class="source-state">{{ displayedInstances.length }} 个</span>
         </div>
@@ -3348,7 +3379,7 @@ onBeforeUnmount(() => {
             <thead>
               <tr>
                 <th>名称</th>
-                <th>归属</th>
+                <th>{{ inventoryPage ? '关联环境' : '归属' }}</th>
                 <th>状态</th>
                 <th>复用状态</th>
                 <th>Proxmox</th>
@@ -3371,9 +3402,11 @@ onBeforeUnmount(() => {
                 <td>{{ instance.vm_name }}</td>
                 <td>
                   {{
-                    instance.assignment_type === 'POOL'
-                      ? poolLabel(instance.pool_id)
-                      : environmentLabel(instance.dedicated_environment_id)
+                    inventoryPage
+                      ? assetLinkLabel(instance)
+                      : instance.assignment_type === 'POOL'
+                        ? poolLabel(instance.pool_id)
+                        : environmentLabel(instance.dedicated_environment_id)
                   }}
                 </td>
                 <td>
@@ -3404,7 +3437,7 @@ onBeforeUnmount(() => {
                           : 'status-configuring',
                     ]"
                     >{{
-                      instance.pool_id === inventoryPoolId
+                      isUnassignedAsset(instance) && instance.reuse_status !== 'READY'
                         ? '分配后复核'
                         : reuseLabels[instance.reuse_status]
                     }}</span
@@ -3423,7 +3456,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="
                       !hospitalResourceAction &&
-                      instance.pool_id !== inventoryPoolId
+                      !isUnassignedAsset(instance)
                     "
                     class="secondary-button compact-button"
                     type="button"
@@ -3432,27 +3465,23 @@ onBeforeUnmount(() => {
                   >
                     编辑
                   </button>
-                  <button
-                    v-if="
-                      !hospitalResourceAction &&
-                      showAdvancedResources &&
-                      instance.pool_id !== inventoryPoolId
-                    "
-                    class="secondary-button compact-button"
-                    type="button"
-                    :disabled="requestInFlight || instanceSubmitting"
-                    @click="bindingDialog = { instance, tab: 'replace' }"
-                  >
-                    更换已准备目标
-                  </button>
-                  <button
-                    v-if="!hospitalResourceAction && showAdvancedResources"
-                    class="secondary-button compact-button"
-                    type="button"
-                    @click="bindingDialog = { instance, tab: 'history' }"
-                  >
-                    绑定历史
-                  </button>
+                  <details v-if="!hospitalResourceAction" class="asset-row-more">
+                    <summary class="secondary-button compact-button">更多</summary>
+                    <div class="asset-row-more-actions">
+                      <button
+                        v-if="!isUnassignedAsset(instance)"
+                        class="secondary-button compact-button"
+                        type="button"
+                        :disabled="requestInFlight || instanceSubmitting"
+                        @click="bindingDialog = { instance, tab: 'replace' }"
+                      >更换已准备目标</button>
+                      <button
+                        class="secondary-button compact-button"
+                        type="button"
+                        @click="bindingDialog = { instance, tab: 'history' }"
+                      >绑定历史</button>
+                    </div>
+                  </details>
                   <button
                     class="secondary-button compact-button"
                     type="button"
@@ -3469,7 +3498,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      (instance.assignment_type !== 'POOL' || instance.pool_id !== inventoryPoolId) &&
+                      !isUnassignedAsset(instance) &&
                       instance.reuse_status !== 'READY'
                     "
                     class="primary-button compact-button"
@@ -3525,7 +3554,9 @@ onBeforeUnmount(() => {
                   ? poolEditing
                     ? '补填共享池兼容性'
                     : '新建共享池'
-                  : instanceMode === 'edit'
+                  : approvedRegistrationInventory
+                    ? '使用已批准的 RDP 连接'
+                    : instanceMode === 'edit'
                     ? '编辑工作空间'
                     : '新建工作空间'
             }}
@@ -3785,7 +3816,7 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.status'] }}
             </p></label
           >
-          <label for="instance-assignment-type"
+          <label v-if="!approvedRegistrationInventory && !(inventoryPage && instanceMode === 'edit')" for="instance-assignment-type"
             >归属类型<select
               id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
@@ -3813,7 +3844,7 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.assignment_type'] }}
             </p></label
           >
-          <label v-if="instanceForm.pool_id" for="instance-pool"
+          <label v-if="instanceForm.pool_id && !approvedRegistrationInventory && !(inventoryPage && instanceMode === 'edit')" for="instance-pool"
             >共享池<select
               id="instance-pool"
               v-model="instanceForm.pool_id"
@@ -3857,7 +3888,7 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.pool_id'] }}
             </p></label
           >
-          <label v-else for="instance-environment"
+          <label v-else-if="!instanceForm.pool_id && !approvedRegistrationInventory && !(inventoryPage && instanceMode === 'edit')" for="instance-environment"
             >专属环境<select
               id="instance-environment"
               v-model="instanceForm.dedicated_environment_id"
@@ -4011,6 +4042,7 @@ onBeforeUnmount(() => {
           <label
             v-if="
               instanceMode === 'create' &&
+              !approvedRegistrationInventory &&
               instanceForm.pool_id &&
               pools.find((pool) => pool.id === instanceForm.pool_id)
                 ?.pool_config_version
@@ -4226,7 +4258,10 @@ onBeforeUnmount(() => {
               </p></label
             >
           </div>
-          <p class="muted">池内实例保存后会进入“待复核”，不会立即参与分配。</p>
+          <p v-if="approvedRegistrationInventory" class="muted">
+            登记后，可在医院远程配置中选择这台资产。
+          </p>
+          <p v-else-if="showLegacyResources" class="muted">池内实例保存后会进入“待复核”，不会立即参与分配。</p>
           <p
             v-if="modalError"
             id="resource-modal-error"
@@ -4297,5 +4332,18 @@ onBeforeUnmount(() => {
 <style scoped>
 .has-hospital-resource-action :deep(.onboarding-entry) {
   display: none;
+}
+.asset-row-more {
+  display: inline-block;
+  vertical-align: middle;
+}
+.asset-row-more > summary {
+  cursor: pointer;
+}
+.asset-row-more-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-block-start: 0.25rem;
 }
 </style>

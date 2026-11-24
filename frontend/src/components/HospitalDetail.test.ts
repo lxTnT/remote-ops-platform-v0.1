@@ -582,6 +582,58 @@ describe('HospitalDetail', () => {
     expect(occupancy[0]?.text()).not.toContain('共享池可用成员')
     expect(occupancy[1]?.text()).toContain('容量状态待确认')
     expect(occupancy[1]?.text()).not.toContain('8')
+    expect(wrapper.findAll('[data-testid="workspace-asset-capacity"]').map((item) => item.text())).toEqual([
+      '当前可申请 至少 1 台 / 已配置 4 台',
+      '当前可申请 待确认 / 已配置 待确认',
+    ])
+  })
+
+  it('shows exact modern capacity next to availability and occupancy', async () => {
+    const environment = occupiedPool({ asset_list_enabled: true, workspace_policy: 'DEDICATED' })
+    environment.occupancy!.pool_details = {
+      occupants: [{ display_name: null, is_self: false, status: 'IN_USE' }],
+      unavailable: [{ reason: 'OFFLINE', count: 1 }],
+    }
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="workspace-asset-capacity"]').text()).toBe('当前可申请 0 台 / 已配置 2 台')
+    expect(wrapper.get('[aria-label="资产当前占用"]').text()).toContain('其他用户 · 使用中')
+    expect(wrapper.text()).not.toContain('工作空间策略')
+  })
+
+  it('updates capacity in an open request from the same environment readback', async () => {
+    const capacity = occupiedPool().availability_summary!
+    const environment = {
+      ...operatorHospital.remote_environments[0],
+      asset_list_enabled: true,
+      availability_summary: {
+        ...capacity,
+        state: 'AVAILABLE' as const,
+        capacity_confirmed_available: 2,
+        capacity_unavailable: 0,
+      },
+    }
+    const getHospital = vi.fn()
+      .mockResolvedValueOnce(detailWith(environment))
+      .mockResolvedValue(detailWith({
+        ...environment,
+        availability_summary: { ...environment.availability_summary, capacity_confirmed_available: 1, capacity_unavailable: 1 },
+      }))
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(getHospital), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    const apply = wrapper.findAll('button').find((button) => button.text() === '申请工作空间')!
+    await apply.trigger('click')
+    const selector = '[aria-labelledby="workspace-request-title"] [data-testid="workspace-asset-capacity"]'
+    expect(wrapper.get(selector).text()).toBe('当前可申请 2 台 / 已配置 2 台')
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(selector).text()).toBe('当前可申请 1 台 / 已配置 2 台')
+    wrapper.unmount()
   })
 
   it('shows confirmed pool users and separate unavailable reasons even with a disabled apply button', async () => {

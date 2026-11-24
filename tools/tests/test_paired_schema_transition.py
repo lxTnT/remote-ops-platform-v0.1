@@ -20,8 +20,10 @@ from runtime_release.schema_transition import (
     SchemaTransition, _migration_graph, _target_up_intent, fe010_schema_mode, optional_plan,
 )
 from runtime_release.schema_versions import (
+    ASSET_LIST_SOURCE_COMMIT,
     BACKEND_0027,
     BACKEND_0028,
+    BACKEND_0029,
     GATEWAY_0003,
     GATEWAY_0004,
     spec_schema_pair,
@@ -89,15 +91,15 @@ class NativePair(Database):
         return None
 
 
-def pair(*, retained=False):
+def pair(*, retained=False, app_upgrade=False):
     spec = {
         "version": 2,
-        "source": {"head": BACKEND_0028 if retained else BACKEND_0027},
-        "target": {"head": BACKEND_0028, "image_id": "backend-target"},
+        "source": {"head": BACKEND_0028 if retained or app_upgrade else BACKEND_0027},
+        "target": {"head": BACKEND_0029 if app_upgrade else BACKEND_0028, "image_id": "backend-target"},
         "database": {"id": "application-database"},
         "migration_container": "app-migrate",
         "gateway": {
-            "source": {"head": GATEWAY_0004 if retained else GATEWAY_0003},
+            "source": {"head": GATEWAY_0004 if retained or app_upgrade else GATEWAY_0003},
             "target": {"head": GATEWAY_0004, "image_id": "gateway-target"},
             "database": {"id": "gateway-database"},
             "migration_container": "gateway-migrate",
@@ -105,6 +107,8 @@ def pair(*, retained=False):
     }
     if retained:
         spec["mode"] = "retained_rollback"
+    elif app_upgrade:
+        spec["mode"] = "app_upgrade"
     metadata = {"schema_transition": spec}
     plan = SimpleNamespace(metadata=metadata, as_dict=lambda: {"metadata": metadata})
     events = []
@@ -113,6 +117,12 @@ def pair(*, retained=False):
     native = NativePair(spec, events)
     lock = SimpleNamespace(assert_valid=lambda: None)
     context = {"schema_source_baseline": {}, "schema_data_baseline": {}}
+    if app_upgrade:
+        context["schema_data_baseline"] = {
+            "gateway_schema": {"head": GATEWAY_0004},
+            "gateway_data": "same-gateway-rows",
+            "data_objects": {"gateway-db": spec["gateway"]["database"]},
+        }
     return SimpleNamespace(
         spec=spec, plan=plan, events=events, journal=journal, native=native,
         lock=lock, context=context,
@@ -155,6 +165,25 @@ def test_missing_or_changed_gateway_backup_blocks_application_ddl():
     with pytest.raises(ReleaseError, match="SCHEMA_PAIRED_BACKUP_UNCONFIRMED"):
         run.migrate()
     assert run.native.calls == run.native.gateway().calls == 0
+
+
+def test_application_only_schema_upgrade_recovers_without_gateway_migration():
+    run = pair(app_upgrade=True)
+    assert spec_schema_pair(run.spec) == (BACKEND_0028, BACKEND_0029)
+    previous = {"backend": {"heads": [BACKEND_0028]}, "gateway": {"heads": [GATEWAY_0004]}}
+    updated = {**previous, "backend": {"heads": [BACKEND_0029]}}
+    assert fe010_schema_mode(previous, updated, ("api",)) == "app_upgrade"
+    run.backup()
+    run.native.reply_lost = True
+    with pytest.raises(ReleaseError, match="SCHEMA_NATIVE_COMMAND_UNKNOWN"):
+        run.migrate()
+    resumed = deepcopy(run.journal[-1])
+    run.migrate(resumed)
+    assert run.native.calls == 1
+    assert run.native.gateway().calls == 0
+    assert resumed["schema_migration_receipt"]["schema"]["head"] == BACKEND_0029
+    assert resumed["schema_gateway_retained"]["gateway_head"] == GATEWAY_0004
+    assert "gateway-migration" not in resumed["schema_effects"]
 
 
 def test_pair_and_retained_rollback_only_accept_the_reviewed_heads():
@@ -204,9 +233,9 @@ class RetainedPlan:
 @pytest.fixture
 def guacd_plan(tmp_path, monkeypatch):
     def build(*, returning_to_stock=False, active_collaboration=False, extra_service=None,
-              replace_guacd=True, retag=False, retag_drift=None):
+              replace_guacd=True, retag=False, retag_drift=None, app_upgrade=False):
         source_root, target_root = tmp_path / "source", tmp_path / "target"
-        source_sha, target_sha = "1" * 40, "2" * 40
+        source_sha, target_sha = ASSET_LIST_SOURCE_COMMIT if app_upgrade else "1" * 40, "2" * 40
         stock_id, patched_id = "sha256:" + "3" * 64, "sha256:" + "4" * 64
         manifest_by_root = {}
         record_by_root = {}
@@ -254,7 +283,13 @@ def guacd_plan(tmp_path, monkeypatch):
                 values["REMOTE_OPS_GUACD_IMAGE"] = patched_tag
             env_by_root[root] = values
             (root / ".env").write_text("\n".join(f"{key}={value}" for key, value in values.items()))
-            version = {"required_db_schemas": list(schemas.values())}
+            root_schemas = schemas
+            if app_upgrade and root == target_root:
+                root_schemas = {**schemas, "backend": {
+                    "service": "backend", "heads": [BACKEND_0029],
+                    "revisions": {BACKEND_0028: None, BACKEND_0029: BACKEND_0028},
+                }}
+            version = {"required_db_schemas": list(root_schemas.values())}
             if patched:
                 version.update({"image_tag": image_tag, "guacd_image": patched_tag})
             record_by_root[root] = SimpleNamespace(version_record=version)
@@ -263,7 +298,9 @@ def guacd_plan(tmp_path, monkeypatch):
         monkeypatch.setattr("runtime_release.source_material.verify_bound_source",
                             lambda root, identity: record_by_root[root])
         monkeypatch.setattr(schema_transition, "material_schema",
-                            lambda root: (record_by_root[root], schemas))
+                            lambda root: (record_by_root[root], {
+                                x["service"]: x for x in record_by_root[root].version_record["required_db_schemas"]
+                            }))
 
         source_image = manifest_by_root[source_root][0]
         target_image = manifest_by_root[target_root][0]
@@ -336,6 +373,19 @@ def guacd_plan(tmp_path, monkeypatch):
         return plan, source_revision, source_image, target_image, volumes
 
     return build
+
+
+def test_app_upgrade_plan_retains_gateway_and_only_retags_same_guacd(guacd_plan):
+    plan, revision, old, new, _ = guacd_plan(retag=True, app_upgrade=True)
+    planned = optional_plan(plan, revision)
+    spec = planned.metadata["schema_transition"]
+    assert planned.metadata["profile"] == "ordinary"
+    assert spec["mode"] == "app_upgrade"
+    assert spec_schema_pair(spec) == (BACKEND_0028, BACKEND_0029)
+    assert spec["target"]["graph_sha256"] and spec["gateway"]["target"]["graph_sha256"] is None
+    retag = spec["guacd_replacement"]
+    assert retag["source"]["image_id"] == retag["target"]["image_id"] == old["image_id"] == new["image_id"]
+    assert set(planned.services) & set(DATA) == {"guacd"}
 
 
 @pytest.mark.parametrize("returning_to_stock", [False, True])
