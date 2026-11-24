@@ -32,8 +32,10 @@ const props = withDefaults(
     api: AdminDashboardApi
     user: CurrentUser
     longOccupancyThresholdSeconds?: number
+    initialLeaseId?: string
+    showTransferSettings?: boolean
   }>(),
-  { longOccupancyThresholdSeconds: 4 * 60 * 60 },
+  { longOccupancyThresholdSeconds: 4 * 60 * 60, initialLeaseId: undefined },
 )
 
 const summary = ref<AdminWorkspaceSummary | null>(null)
@@ -88,27 +90,33 @@ const dialog = ref<HTMLElement | null>(null)
 const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
 const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
+const leaseLookupHeading = ref<HTMLElement | null>(null)
+const transferSettingsHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 let recoveryReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
 let activeLoadCount = 0
+let transferReadGeneration = 0
 
 async function loadTransferSettings(): Promise<void> {
-  if (!props.api.getFileTransferSettings) return
+  if (props.user.role !== 'ADMIN' || !props.api.getFileTransferSettings) return
+  const generation = ++transferReadGeneration
   transferSettingsLoading.value = true
   transferSettingsError.value = ''
   try {
-    transferSettings.value = await props.api.getFileTransferSettings()
+    const settings = await props.api.getFileTransferSettings()
+    if (generation === transferReadGeneration) transferSettings.value = settings
   } catch (error) {
+    if (generation !== transferReadGeneration) return
     transferSettings.value = null
     transferSettingsError.value = safeErrorMessage(
       error,
       '文件中转状态暂时无法读取。',
     )
   } finally {
-    transferSettingsLoading.value = false
+    if (generation === transferReadGeneration) transferSettingsLoading.value = false
   }
 }
 
@@ -230,7 +238,7 @@ watch(
   { flush: 'sync' },
 )
 
-async function findLease(): Promise<void> {
+async function findLease(readRecovery = false): Promise<void> {
   resetLeaseLookup()
   if (props.user.role !== 'ADMIN') return
   const leaseId = lookupInput.value.trim().toLowerCase()
@@ -261,6 +269,7 @@ async function findLease(): Promise<void> {
         lease?.lease_id === leaseId
       ) {
         leaseLookup.value = { kind: 'ready', lease }
+        if (readRecovery) void readLookupRecovery()
         return
       }
     }
@@ -275,6 +284,15 @@ async function findLease(): Promise<void> {
         message: safeErrorMessage(error, '租约查询失败，请重试。'),
       }
     }
+  }
+}
+
+function applyLeaseTarget(): void {
+  lookupInput.value = props.initialLeaseId ?? ''
+  if (props.initialLeaseId !== undefined) {
+    void findLease(true)
+  } else {
+    resetLeaseLookup()
   }
 }
 
@@ -330,8 +348,7 @@ function readUrlState(): void {
     Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
 }
 
-function replaceUrlState(nextOffset: number): void {
-  if (typeof window === 'undefined') return
+function dashboardSearchParams(nextOffset: number): URLSearchParams {
   const params = new URLSearchParams()
   const values: Record<string, string> = {
     hospital_id: selectedHospitalId.value,
@@ -343,6 +360,16 @@ function replaceUrlState(nextOffset: number): void {
     if (value) params.set(key, value)
   })
   if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const current = new URLSearchParams(window.location.search)
+  const leaseId = current.get('lease_id')
+  if (leaseId) params.set('lease_id', leaseId)
+  else if (current.get('section') === 'transfer') params.set('section', 'transfer')
+  return params
+}
+
+function replaceUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = dashboardSearchParams(nextOffset)
   const search = params.toString()
   window.history.replaceState(
     {},
@@ -407,17 +434,7 @@ function sanitizeUrlDateRange(): void {
 
 function writeUrlState(nextOffset: number): void {
   if (typeof window === 'undefined') return
-  const params = new URLSearchParams()
-  const values: Record<string, string> = {
-    hospital_id: selectedHospitalId.value,
-    user_id: selectedUserId.value,
-    started_from: startedFrom.value,
-    started_to: startedTo.value,
-  }
-  Object.entries(values).forEach(([key, value]) => {
-    if (value) params.set(key, value)
-  })
-  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const params = dashboardSearchParams(nextOffset)
   const search = params.toString()
   window.history.pushState(
     {},
@@ -603,9 +620,11 @@ const freshnessIsStale = computed(() => {
 })
 
 function handlePopState(): void {
-  resetLeaseLookup()
-  if (window.location.pathname.replace(/\/+$/, '') !== '/admin/workspaces')
+  if (window.location.pathname.replace(/\/+$/, '') !== '/admin/workspaces') {
+    resetLeaseLookup()
     return
+  }
+  if (props.initialLeaseId === undefined) resetLeaseLookup()
   if (requestInFlight.value) {
     pendingPopState = true
     return
@@ -828,9 +847,45 @@ async function submitForceRelease() {
 
 let mounted = false
 
+watch(
+  () => props.initialLeaseId,
+  () => {
+    if (mounted) applyLeaseTarget()
+  },
+  { flush: 'sync' },
+)
+
+watch(() => props.showTransferSettings, (show) => {
+  if (mounted && show && !transferSettingsSaving.value) void loadTransferSettings()
+})
+
+watch(
+  [() => props.api, () => props.user.id, () => props.user.role, () => props.user.status],
+  () => {
+    transferReadGeneration += 1
+    transferSettings.value = null
+    transferSettingsLoading.value = false
+    if (mounted) {
+      if (props.initialLeaseId !== undefined) applyLeaseTarget()
+      void loadTransferSettings()
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  [() => props.initialLeaseId, () => props.showTransferSettings, leaseLookupHeading, transferSettingsHeading],
+  ([leaseId, showTransferSettings]) => {
+    if (leaseId !== undefined) leaseLookupHeading.value?.focus()
+    else if (showTransferSettings) transferSettingsHeading.value?.focus()
+  },
+  { flush: 'post' },
+)
+
 onMounted(() => {
   mounted = true
   readUrlState()
+  if (props.initialLeaseId !== undefined) applyLeaseTarget()
   void loadTransferSettings()
   void load(offset.value).finally(() => {
     if (mounted) polling.start()
@@ -840,6 +895,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   mounted = false
   lookupGeneration += 1
+  transferReadGeneration += 1
   polling.stop()
   window.removeEventListener('popstate', handlePopState)
 })
@@ -902,11 +958,11 @@ onBeforeUnmount(() => {
     <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
 
     <section class="panel" aria-labelledby="lease-lookup-title">
-      <h2 id="lease-lookup-title">按租约定位</h2>
+      <h2 id="lease-lookup-title" ref="leaseLookupHeading" tabindex="-1">按租约定位</h2>
       <form
         class="lease-lookup-form"
         data-testid="lease-lookup-form"
-        @submit.prevent="findLease"
+        @submit.prevent="findLease()"
       >
         <label>
           租约编号
@@ -1110,14 +1166,14 @@ onBeforeUnmount(() => {
     </div>
 
     <section
-      v-if="api.getFileTransferSettings"
+      v-if="api.getFileTransferSettings || showTransferSettings"
       class="panel transfer-settings-panel"
       aria-labelledby="transfer-settings-title"
       data-testid="file-transfer-settings"
     >
       <div class="panel-heading">
         <div>
-          <h2 id="transfer-settings-title">文件中转紧急开关</h2>
+          <h2 id="transfer-settings-title" ref="transferSettingsHeading" tabindex="-1">文件中转紧急开关</h2>
           <p class="muted">
             仅影响文件传输，不会关闭现有 RDP；开启后会取消活动传输并阻断新传输。
           </p>

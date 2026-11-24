@@ -5,6 +5,7 @@ import type {
   AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
   AdminWorkspaceSummary,
+  OpsHealthSummary,
 } from './admin'
 import { createUuid } from '@/uuid'
 import { openDesktopTab } from '@/desktopTab'
@@ -1240,6 +1241,7 @@ export interface PlatformApi {
   listHospitals(query: HospitalQuery): Promise<HospitalPage>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<ApiCollection<SyncRun>>
+  getSyncRun?(runId: string): Promise<SyncRun>
   listSyncErrors(
     runId?: string,
     offset?: number,
@@ -1493,6 +1495,9 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         include_freshness: true,
       }),
     ).then(normalizeApiCollection),
+
+  getSyncRun: (runId) =>
+    request<SyncRun>(`/api/v1/sync/runs/${encodeURIComponent(runId)}`),
 
   listSyncErrors: (runId, offset = 0, limit = 20) =>
     request<SyncError[]>(
@@ -1785,6 +1790,8 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       method: 'POST',
       body: JSON.stringify({ reconnect_attempt_id: attemptId }),
     }),
+
+  getOpsHealth: () => request<OpsHealthSummary>('/api/v1/admin/ops-health'),
 
   getAdminWorkspaceSummary: () =>
     request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),

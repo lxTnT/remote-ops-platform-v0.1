@@ -42,6 +42,12 @@ export const routeMetadata = {
     activeName: 'admin-resources',
     icon: 'sliders',
   },
+  'admin-ops-health': {
+    name: 'admin-ops-health',
+    label: '系统健康总览',
+    activeName: 'admin-ops-health',
+    icon: 'monitor',
+  },
   sync: {
     name: 'sync',
     label: '同步状态',
@@ -87,6 +93,7 @@ const adminGroups = [
   {
     label: '系统管理',
     items: [
+      routeMetadata['admin-ops-health'],
       routeMetadata.sync,
       routeMetadata['admin-users'],
       routeMetadata['admin-audit'],

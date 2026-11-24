@@ -27,6 +27,7 @@ describe('AppSidebar', () => {
     expect(wrapper.text()).toContain('我的会话')
     expect(wrapper.text()).not.toContain('同步状态')
     expect(wrapper.text()).not.toContain('用户管理')
+    expect(wrapper.text()).not.toContain('系统健康总览')
     expect(wrapper.get('[aria-current="page"]').text()).toContain('我的会话')
     expect(wrapper.findAll('.sidebar-group')).toHaveLength(1)
   })
@@ -47,6 +48,8 @@ describe('AppSidebar', () => {
 
     await wrapper.get('button[data-route="admin-audit"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit' })
+    await wrapper.get('button[data-route="admin-ops-health"]').trigger('click')
+    expect(navigate).toHaveBeenCalledWith({ name: 'admin-ops-health' })
   })
 
   it('keeps the directory route selected while viewing a hospital detail', () => {

@@ -16,6 +16,7 @@ import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
 import AdminDashboard from '@/components/AdminDashboard.vue'
 import AdminAudit from '@/components/AdminAudit.vue'
+import OpsHealth from '@/components/OpsHealth.vue'
 import WorkspaceResources from '@/components/WorkspaceResources.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
@@ -371,6 +372,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           v-else-if="user && route.name === 'sync'"
           :api="platformApi"
           :user="user"
+          :initial-run-id="route.initialRunId"
         />
         <AdminUsers
           v-else-if="user && route.name === 'admin-users'"
@@ -379,6 +381,13 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         />
         <AdminDashboard
           v-else-if="user && route.name === 'admin-dashboard'"
+          :api="platformApi"
+          :user="user"
+          :initial-lease-id="route.initialLeaseId"
+          :show-transfer-settings="route.showTransferSettings"
+        />
+        <OpsHealth
+          v-else-if="user && route.name === 'admin-ops-health'"
           :api="platformApi"
           :user="user"
         />

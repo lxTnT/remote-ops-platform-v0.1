@@ -76,7 +76,90 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   }
 }
 
+const firstRun = 'aaaaaaaa-1111-2222-3333-444444444444'
+const secondRun = 'bbbbbbbb-1111-2222-3333-444444444444'
+
+function syncRun(id: string): SyncRun {
+  return {
+    id,
+    provider: 'feishu_base',
+    trigger: 'scheduled',
+    status: 'PARTIAL',
+    started_at: '2026-08-11T00:00:00Z',
+    finished_at: '2026-08-11T00:02:00Z',
+    records_read: 2,
+    records_created: 1,
+    records_updated: 0,
+    records_deactivated: 0,
+    records_failed: 1,
+    error_code: null,
+  }
+}
+
 describe('SyncAdmin', () => {
+  it('reads and focuses the exact sync run with only its failed rows', async () => {
+    const getSyncRun = vi.fn().mockResolvedValue(syncRun(firstRun))
+    const listSyncRuns = vi.fn()
+    const listSyncErrors = vi.fn().mockResolvedValue([{
+      id: 'error-redacted',
+      sync_run_id: firstRun,
+      feishu_record_id: null,
+      external_hospital_id: null,
+      field_name: 'name',
+      error_code: 'HOSPITAL_NAME_REQUIRED',
+      message: '批次错误校验',
+      created_at: '2026-08-11T00:01:00Z',
+    }])
+    const wrapper = mount(SyncAdmin, {
+      attachTo: document.body,
+      props: {
+        api: baseApi({ getSyncRun, listSyncErrors, listSyncRuns }),
+        user: admin,
+        initialRunId: firstRun,
+      },
+    })
+    await flushPromises()
+
+    expect(getSyncRun).toHaveBeenCalledExactlyOnceWith(firstRun)
+    expect(listSyncErrors).toHaveBeenCalledExactlyOnceWith(firstRun, 0, 8)
+    expect(listSyncRuns).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="sync-target-run"]').text()).toContain(firstRun)
+    expect(wrapper.get('[data-testid="sync-target-errors"]').text()).toContain('批次错误校验')
+    expect(document.activeElement).toBe(wrapper.get('#run-list-title').element)
+    wrapper.unmount()
+  })
+
+  it('ignores delayed sync targets and refuses mismatched or unauthorized results', async () => {
+    let finishFirst!: (value: SyncRun) => void
+    const getSyncRun = vi.fn()
+      .mockImplementationOnce(() => new Promise<SyncRun>((resolve) => { finishFirst = resolve }))
+      .mockResolvedValueOnce(syncRun(secondRun))
+      .mockResolvedValueOnce(syncRun(secondRun))
+    const listSyncErrors = vi.fn().mockResolvedValue([])
+    const wrapper = mount(SyncAdmin, {
+      props: { api: baseApi({ getSyncRun, listSyncErrors }), user: admin, initialRunId: firstRun },
+    })
+
+    await wrapper.setProps({ initialRunId: secondRun })
+    await flushPromises()
+    finishFirst(syncRun(firstRun))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="sync-target-run"]').text()).toContain(secondRun)
+    expect(listSyncErrors).toHaveBeenCalledExactlyOnceWith(secondRun, 0, 8)
+
+    await wrapper.setProps({ initialRunId: firstRun })
+    await flushPromises()
+    expect(wrapper.text()).toContain('同步批次待核对')
+    expect(wrapper.find('[data-testid="sync-target-run"]').exists()).toBe(false)
+    expect(listSyncErrors).toHaveBeenCalledOnce()
+
+    await wrapper.setProps({ user: operator, initialRunId: secondRun })
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权查看同步状态')
+    expect(getSyncRun).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
   it('keeps the PVE card independent from the Feishu list request', async () => {
     const getProxmoxRefreshStatus = vi.fn().mockResolvedValue(pveStatus)
     const wrapper = mount(SyncAdmin, {

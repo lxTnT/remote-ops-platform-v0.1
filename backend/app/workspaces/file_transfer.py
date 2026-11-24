@@ -402,6 +402,17 @@ class FileTransferService:
             query = query.where(FileTransferRecord.lease_id == lease_id)
         return int(self.session.scalar(query) or 0)
 
+    def capacity_protection_reason(self) -> str | None:
+        """Report the existing disk admission guard without mutating transfer state."""
+        try:
+            self._check_disk()
+        except (OSError, ValueError) as exc:
+            reason = str(exc)
+            if reason in {"TRANSFER_VOLUME_THRESHOLD", "HOST_DISK_THRESHOLD"}:
+                return reason
+            return "TRANSFER_DISK_STATE_UNAVAILABLE"
+        return None
+
     def _check_disk(self) -> None:
         if self.transfer_root is None or not self.transfer_root.exists():
             raise ValueError("TRANSFER_DISK_STATE_UNAVAILABLE")

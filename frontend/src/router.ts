@@ -4,9 +4,10 @@ export type Route =
   | { name: 'directory' }
   | { name: 'hospital'; id: string; initialEnvironmentId?: string }
   | { name: 'sessions'; initialLeaseId?: string }
-  | { name: 'sync' }
+  | { name: 'sync'; initialRunId?: string }
   | { name: 'admin-users' }
-  | { name: 'admin-dashboard' }
+  | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
+  | { name: 'admin-ops-health' }
   | { name: 'admin-audit'; leaseObjectId?: string; leaseTimelineId?: string }
   | {
       name: 'admin-resources'
@@ -36,9 +37,20 @@ export function parseRoute(
       ? { name: 'sessions', initialLeaseId }
       : { name: 'sessions' }
   }
-  if (normalized === '/admin/sync') return { name: 'sync' }
+  if (normalized === '/admin/sync') {
+    const initialRunId = new URLSearchParams(queryString).get('run_id')
+    return initialRunId ? { name: 'sync', initialRunId } : { name: 'sync' }
+  }
   if (normalized === '/admin/users') return { name: 'admin-users' }
-  if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
+  if (normalized === '/admin/ops-health') return { name: 'admin-ops-health' }
+  if (normalized === '/admin/workspaces') {
+    const params = new URLSearchParams(queryString)
+    const initialLeaseId = params.get('lease_id')
+    if (initialLeaseId) return { name: 'admin-dashboard', initialLeaseId }
+    return params.get('section') === 'transfer'
+      ? { name: 'admin-dashboard', showTransferSettings: true }
+      : { name: 'admin-dashboard' }
+  }
   if (normalized === '/admin/audit') {
     const params = new URLSearchParams(queryString)
     const leaseTimelineId = params.get('audit_lease_id')
@@ -87,23 +99,34 @@ function resourcesPath(route: Extract<Route, { name: 'admin-resources' }>): stri
   return search.size ? `/admin/resources?${search}` : '/admin/resources'
 }
 
+function dashboardPath(route: Extract<Route, { name: 'admin-dashboard' }>): string {
+  if (route.initialLeaseId) {
+    return `/admin/workspaces?lease_id=${encodeURIComponent(route.initialLeaseId)}`
+  }
+  return route.showTransferSettings
+    ? '/admin/workspaces?section=transfer'
+    : '/admin/workspaces'
+}
+
 export function navigate(route: Route): void {
   const path =
     route.name === 'directory'
       ? '/'
       : route.name === 'sync'
-        ? '/admin/sync'
+        ? `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`
         : route.name === 'sessions'
           ? `/sessions${route.initialLeaseId ? `?lease_id=${encodeURIComponent(route.initialLeaseId)}` : ''}`
           : route.name === 'admin-users'
             ? '/admin/users'
             : route.name === 'admin-dashboard'
-              ? '/admin/workspaces'
-              : route.name === 'admin-audit'
-                ? auditPath(route)
-                : route.name === 'admin-resources'
-                  ? resourcesPath(route)
-                  : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
+              ? dashboardPath(route)
+              : route.name === 'admin-ops-health'
+                ? '/admin/ops-health'
+                : route.name === 'admin-audit'
+                  ? auditPath(route)
+                  : route.name === 'admin-resources'
+                    ? resourcesPath(route)
+                    : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
       ? { directorySearch: window.location.search }

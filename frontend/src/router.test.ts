@@ -86,6 +86,31 @@ describe('router query context', () => {
     })
   })
 
+  it('round trips each system health destination with its own exact context', () => {
+    navigate({ name: 'admin-ops-health' })
+    expect(window.location.pathname).toBe('/admin/ops-health')
+    expect(parseRoute()).toEqual({ name: 'admin-ops-health' })
+
+    const sync = { name: 'sync', initialRunId: 'run + one' } as const
+    navigate(sync)
+    expect(window.location.pathname).toBe('/admin/sync')
+    expect(parseRoute()).toEqual(sync)
+
+    const release = { name: 'admin-dashboard', initialLeaseId: 'lease + one' } as const
+    navigate(release)
+    expect(window.location.pathname).toBe('/admin/workspaces')
+    expect(parseRoute()).toEqual(release)
+
+    const transfer = { name: 'admin-dashboard', showTransferSettings: true } as const
+    navigate(transfer)
+    expect(window.location.search).toBe('?section=transfer')
+    expect(parseRoute()).toEqual(transfer)
+
+    navigate({ name: 'admin-dashboard' })
+    expect(window.location.search).toBe('')
+    expect(parseRoute()).toEqual({ name: 'admin-dashboard' })
+  })
+
   it('navigates to the existing audit route with the exact lease object pair', () => {
     const leaseObjectId = 'aaaaaaaa-1111-2222-3333-444444444444'
     navigate({ name: 'admin-audit', leaseObjectId })

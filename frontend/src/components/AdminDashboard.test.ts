@@ -124,6 +124,89 @@ describe('AdminDashboard', () => {
     window.history.replaceState({}, '', '/admin/workspaces')
   })
 
+  it('loads the link’s exact lease and read-only release diagnosis without retaining a superseded result', async () => {
+    let finishOldRecovery!: (value: typeof readOnlyRecovery) => void
+    const listAdminWorkspaceLeases = vi.fn().mockImplementation(({ lease_id: id }) =>
+      Promise.resolve({
+        items: id ? [{ ...lease, lease_id: id, status: 'RELEASING' }] : [],
+        offset: 0,
+        limit: id ? 1 : 20,
+        total: id ? 1 : 0,
+      }),
+    )
+    const getReleaseRecovery = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOldRecovery = resolve }))
+      .mockResolvedValueOnce({
+        ...readOnlyRecovery,
+        release_delivery_status: 'WAITING_FOR_DISCONNECT',
+        blocker_reason: 'ACTIVE_SESSION',
+        failed_count: 0,
+      })
+    const forceReleaseLease = vi.fn()
+    const retryReleaseRecovery = vi.fn()
+    const wrapper = mount(AdminDashboard, {
+      attachTo: document.body,
+      props: {
+        api: apiWith({ listAdminWorkspaceLeases, getReleaseRecovery, forceReleaseLease, retryReleaseRecovery }),
+        user: admin,
+        initialLeaseId: oldLeaseId,
+      },
+    })
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('#lease-lookup-title').element)
+    expect(getReleaseRecovery).toHaveBeenCalledExactlyOnceWith(oldLeaseId)
+
+    await wrapper.setProps({ initialLeaseId: currentLeaseId })
+    await flushPromises()
+    finishOldRecovery(readOnlyRecovery)
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      lease_id: currentLeaseId, current_only: false, offset: 0, limit: 1,
+    })
+    expect(getReleaseRecovery.mock.calls).toEqual([[oldLeaseId], [currentLeaseId]])
+    const result = wrapper.get('[data-testid="lease-lookup-result"]')
+    expect(result.text()).toContain(currentLeaseId)
+    expect(result.text()).not.toContain(oldLeaseId)
+    expect(result.get('[data-testid="lease-lookup-diagnosis-result"]').text())
+      .toContain('等待远程桌面断开')
+    expect(result.text()).not.toContain('撤销失败')
+    expect(forceReleaseLease).not.toHaveBeenCalled()
+    expect(retryReleaseRecovery).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ initialLeaseId: undefined })
+    expect(wrapper.find('[data-testid="lease-lookup-result"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('focuses the existing transfer settings when opening the transfer link', async () => {
+    const updateFileTransferSettings = vi.fn()
+    const getFileTransferSettings = vi.fn().mockResolvedValue({
+      kill_switch_enabled: true,
+      state_version: 1,
+      state_available: true,
+      updated_by: null,
+      updated_by_name: '系统',
+      updated_at: null,
+      active_transfer_count: 0,
+    })
+    const wrapper = mount(AdminDashboard, {
+      attachTo: document.body,
+      props: {
+        api: apiWith({ getFileTransferSettings, updateFileTransferSettings }),
+        user: admin,
+        showTransferSettings: true,
+      },
+    })
+    await flushPromises()
+
+    const panel = wrapper.get('[data-testid="file-transfer-settings"]')
+    expect(panel.text()).toContain('已停止传输')
+    expect(document.activeElement).toBe(panel.get('h2').element)
+    expect(updateFileTransferSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('locates an old lease independently of the current list and offers read-only diagnostics and exact auditing', async () => {
     const historical = {
       ...lease,

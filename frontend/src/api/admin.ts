@@ -1,6 +1,8 @@
 import type {
   ApiFreshness,
   FileTransferSettings,
+  ProxmoxRefreshState,
+  SyncRunStatus,
   WorkspaceBinding,
   WorkspaceLeaseStatus,
 } from './platform'
@@ -23,6 +25,51 @@ export interface AdminWorkspaceSummary {
   snapshot_stale_count: number
   active_lease_count: number
   freshness?: ApiFreshness
+}
+
+export interface OpsHealthSummary {
+  server_time: string
+  sync: {
+    state: SyncRunStatus | 'UNKNOWN'
+    run_id: string | null
+    started_at: string | null
+    finished_at: string | null
+    last_success_at: string | null
+    reason_code: string | null
+  }
+  pve: {
+    state: ProxmoxRefreshState
+    reason_code: string | null
+    last_success_at: string | null
+    missing_count: number
+    stale_count: number
+    error_count: number
+    items: {
+      asset_id: string
+      vm_name: string
+      vm_id: number
+      state: Exclude<AdminSnapshotState, 'FRESH'>
+      observed_at: string | null
+    }[]
+  }
+  releases: {
+    total: number
+    items: {
+      lease_id: string
+      vm_name: string | null
+      environment_name: string
+      status: Exclude<AdminReleaseDeliveryStatus, 'READY_TO_COMPLETE'>
+      reason_code: string | null
+      since: string | null
+    }[]
+  }
+  transfer: {
+    enabled: boolean
+    kill_switch_enabled: boolean | null
+    active_count: number
+    capacity_status: 'OK' | 'BLOCKED' | 'UNKNOWN' | 'DISABLED'
+    reason_code: string | null
+  }
 }
 
 export interface AdminSnapshot {
@@ -176,6 +223,7 @@ export interface AdminLeaseAuditPage {
 
 export interface AdminPlatformApi {
   getAdminWorkspaceSummary(): Promise<AdminWorkspaceSummary>
+  getOpsHealth?(): Promise<OpsHealthSummary>
   listAdminWorkspaceLeases(
     query?: AdminWorkspaceLeaseQuery,
   ): Promise<AdminWorkspaceLeasePage>

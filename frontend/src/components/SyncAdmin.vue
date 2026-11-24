@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   type ApiCollection,
@@ -14,6 +14,7 @@ import {
 } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { navigate } from '@/router'
 
 import PveRefreshStatus from './PveRefreshStatus.vue'
 import StatePanel from './StatePanel.vue'
@@ -21,6 +22,7 @@ import StatePanel from './StatePanel.vue'
 const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
+  initialRunId?: string
 }>()
 
 const runs = ref<SyncRun[]>([])
@@ -43,7 +45,11 @@ const refreshing = ref(false)
 const requestInFlight = ref(false)
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
+const targetRunHeading = ref<HTMLHeadingElement | null>(null)
+const targetRunId = computed(() => props.initialRunId?.trim().toLowerCase())
+const syncRunIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 let viewRevision = 0
+let mounted = false
 
 function applyRunFreshness(result: ApiCollection<SyncRun>): void {
   freshness.value = result.freshness ?? result[0]?.freshness ?? null
@@ -82,6 +88,18 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
 
+function isCurrentView(revision: number): boolean {
+  return mounted && revision === viewRevision
+}
+
+async function readErrors(runId: string | undefined, pageOffset: number) {
+  const result = await props.api.listSyncErrors(runId, pageOffset, errorPageSize)
+  if (runId !== undefined && result.some((entry) => entry.sync_run_id !== runId)) {
+    throw new Error('同步失败明细与目标批次不一致。')
+  }
+  return result
+}
+
 async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
@@ -89,6 +107,7 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
   }
   if (requestInFlight.value) return false
   const requestRevision = viewRevision
+  const runId = targetRunId.value
   requestInFlight.value = true
   const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
@@ -101,21 +120,37 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
     }
     runPageError.value = ''
     errorPageError.value = ''
-    const [runResult, errorResult] = await Promise.all([
-      props.api.listSyncRuns(runOffset.value, runPageSize),
-      props.api.listSyncErrors(undefined, errorOffset.value, errorPageSize),
-    ])
-    if (requestRevision !== viewRevision) return false
+    let runResult: ApiCollection<SyncRun>
+    let errorResult: SyncError[]
+    if (runId !== undefined) {
+      if (!syncRunIdPattern.test(runId) || !props.api.getSyncRun) {
+        throw new Error('无法确认指定同步批次。')
+      }
+      const run = await props.api.getSyncRun(runId)
+      if (!isCurrentView(requestRevision)) return false
+      if (run?.id !== runId) throw new Error('同步结果与目标批次不一致。')
+      runResult = [run]
+      errorResult = await readErrors(runId, errorOffset.value)
+    } else {
+      [runResult, errorResult] = await Promise.all([
+        props.api.listSyncRuns(runOffset.value, runPageSize),
+        readErrors(undefined, errorOffset.value),
+      ])
+    }
+    if (!isCurrentView(requestRevision)) return false
     runs.value = runResult
-    hasNextRuns.value = runResult.length === runPageSize
+    hasNextRuns.value = runId === undefined && runResult.length === runPageSize
     errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
     applyRunFreshness(runResult)
     state.value = 'ready'
     return true
   } catch (error) {
-    const message = safeErrorMessage(error, '同步状态加载失败')
-    if (!hasVisibleData) {
+    if (!isCurrentView(requestRevision)) return false
+    const message = runId === undefined
+      ? safeErrorMessage(error, '同步状态加载失败')
+      : '无法确认指定同步批次，请重试或查看全部批次。'
+    if (!hasVisibleData || runId !== undefined) {
       state.value = isPermissionError(error) ? 'forbidden' : 'error'
       errorMessage.value = message
     } else {
@@ -123,9 +158,11 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
     }
     return false
   } finally {
-    refreshing.value = false
-    requestInFlight.value = false
-    polling.reschedule()
+    if (isCurrentView(requestRevision)) {
+      refreshing.value = false
+      requestInFlight.value = false
+      polling.reschedule()
+    }
   }
 }
 
@@ -150,15 +187,16 @@ const freshnessIsStale = computed(() => {
 })
 
 async function changeRunPage(delta: number) {
-  if (requestInFlight.value || runPageLoading.value) return
+  if (targetRunId.value !== undefined || requestInFlight.value || runPageLoading.value) return
   const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
   requestInFlight.value = true
-  viewRevision += 1
+  const requestRevision = ++viewRevision
   runRetryOffset.value = nextOffset
   runPageLoading.value = true
   runPageError.value = ''
   try {
     const result = await props.api.listSyncRuns(nextOffset, runPageSize)
+    if (!isCurrentView(requestRevision)) return
     applyRunFreshness(result)
     if (result.length === 0) {
       hasNextRuns.value = false
@@ -169,11 +207,15 @@ async function changeRunPage(delta: number) {
     runOffset.value = nextOffset
     hasNextRuns.value = result.length === runPageSize
   } catch (error) {
-    runPageError.value = safeErrorMessage(error, '同步批次加载失败')
+    if (isCurrentView(requestRevision)) {
+      runPageError.value = safeErrorMessage(error, '同步批次加载失败')
+    }
   } finally {
-    runPageLoading.value = false
-    requestInFlight.value = false
-    polling.reschedule()
+    if (isCurrentView(requestRevision)) {
+      runPageLoading.value = false
+      requestInFlight.value = false
+      polling.reschedule()
+    }
   }
 }
 
@@ -186,15 +228,13 @@ async function loadErrorPage(requestedOffset: number) {
   if (requestInFlight.value || errorPageLoading.value) return
   errorRetryOffset.value = requestedOffset
   requestInFlight.value = true
-  viewRevision += 1
+  const requestRevision = ++viewRevision
+  const runId = targetRunId.value
   errorPageLoading.value = true
   errorPageError.value = ''
   try {
-    const result = await props.api.listSyncErrors(
-      undefined,
-      requestedOffset,
-      errorPageSize,
-    )
+    const result = await readErrors(runId, requestedOffset)
+    if (!isCurrentView(requestRevision)) return
     if (requestedOffset > 0 && result.length === 0) {
       hasNextErrors.value = false
       errorPageError.value = '已到失败明细最后一页，当前页数据已保留。'
@@ -204,11 +244,17 @@ async function loadErrorPage(requestedOffset: number) {
     errorOffset.value = requestedOffset
     hasNextErrors.value = result.length === errorPageSize
   } catch (error) {
-    errorPageError.value = safeErrorMessage(error, '失败明细加载失败')
+    if (isCurrentView(requestRevision)) {
+      errorPageError.value = runId === undefined
+        ? safeErrorMessage(error, '失败明细加载失败')
+        : '无法确认该批次的失败明细。'
+    }
   } finally {
-    errorPageLoading.value = false
-    requestInFlight.value = false
-    polling.reschedule()
+    if (isCurrentView(requestRevision)) {
+      errorPageLoading.value = false
+      requestInFlight.value = false
+      polling.reschedule()
+    }
   }
 }
 
@@ -220,16 +266,46 @@ function retryErrorPage() {
   void loadErrorPage(errorRetryOffset.value)
 }
 
-let mounted = false
+watch(
+  [targetRunId, () => props.api, () => props.user.id, () => props.user.role, () => props.user.status],
+  () => {
+    const revision = ++viewRevision
+    runs.value = []
+    errors.value = []
+    freshness.value = null
+    freshnessReceivedAt.value = null
+    requestInFlight.value = false
+    refreshing.value = false
+    runPageLoading.value = false
+    errorPageLoading.value = false
+    hasNextRuns.value = false
+    hasNextErrors.value = false
+    polling.markFresh()
+    void nextTick(() => {
+      if (isCurrentView(revision)) void load()
+    })
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  [state, targetRunId, () => runs.value[0]?.id],
+  ([status, runId, loadedId]) => {
+    if (status === 'ready' && runId && loadedId === runId) {
+      targetRunHeading.value?.focus()
+    }
+  },
+  { flush: 'post' },
+)
 
 onMounted(() => {
   mounted = true
-  void load().finally(() => {
-    if (mounted) polling.start()
-  })
+  polling.start()
+  void load()
 })
 onBeforeUnmount(() => {
   mounted = false
+  viewRevision += 1
   polling.stop()
 })
 </script>
@@ -260,6 +336,14 @@ onBeforeUnmount(() => {
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
+      <button
+        v-if="targetRunId !== undefined"
+        class="secondary-button"
+        type="button"
+        @click="navigate({ name: 'sync' })"
+      >
+        查看全部批次
+      </button>
 
       <p
         v-if="freshness || freshnessIsStale"
@@ -288,18 +372,25 @@ onBeforeUnmount(() => {
       />
       <StatePanel
         v-else-if="state === 'error'"
-        title="同步状态加载失败"
+        :title="targetRunId === undefined ? '同步状态加载失败' : '同步批次待核对'"
         :message="errorMessage"
         action-label="重试"
         @retry="load"
       />
       <template v-else>
-        <section class="panel" aria-labelledby="run-list-title">
+        <section
+          class="panel"
+          aria-labelledby="run-list-title"
+          :data-testid="targetRunId === undefined ? undefined : 'sync-target-run'"
+        >
           <div class="panel-heading">
-            <h2 id="run-list-title">最近同步批次</h2>
-            <span class="source-state"
+            <h2 id="run-list-title" ref="targetRunHeading" tabindex="-1">
+              {{ targetRunId === undefined ? '最近同步批次' : '指定同步批次' }}
+            </h2>
+            <span v-if="targetRunId === undefined" class="source-state"
               >第 {{ Math.floor(runOffset / runPageSize) + 1 }} 页</span
             >
+            <span v-else class="source-state">批次 {{ targetRunId }}</span>
           </div>
           <div v-if="runPageError" class="notice error-notice" role="alert">
             <span>{{ runPageError }}</span>
@@ -355,7 +446,7 @@ onBeforeUnmount(() => {
             </table>
           </div>
           <nav
-            v-if="runs.length > 0"
+            v-if="targetRunId === undefined && runs.length > 0"
             class="pagination"
             aria-label="同步批次分页"
           >
@@ -391,9 +482,15 @@ onBeforeUnmount(() => {
           </nav>
         </section>
 
-        <section class="panel" aria-labelledby="error-list-title">
+        <section
+          class="panel"
+          aria-labelledby="error-list-title"
+          :data-testid="targetRunId === undefined ? undefined : 'sync-target-errors'"
+        >
           <div class="panel-heading">
-            <h2 id="error-list-title">最近失败明细</h2>
+            <h2 id="error-list-title">
+              {{ targetRunId === undefined ? '最近失败明细' : '该批次的失败明细' }}
+            </h2>
             <span class="source-state"
               >第 {{ Math.floor(errorOffset / errorPageSize) + 1 }} 页</span
             >
