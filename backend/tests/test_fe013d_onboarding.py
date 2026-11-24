@@ -44,6 +44,7 @@ from app.db.models import (
 )
 from app.onboarding_contract import OnboardingMode, certificate_exception_approval
 from app.registration_source import RegistrationSource, configuration_identity
+from app.workspaces.assets import WINDOWS_ASSET_INVENTORY_POOL_ID
 from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     begin_maintenance,
@@ -1446,25 +1447,38 @@ def test_cli_authorize_does_not_regress_in_progress_operation_or_reread_source(
     assert response["operation"]["last_host_sequence"] == 1
 
 
-def test_api_create_rejects_an_existing_approved_vm_before_reservation(local_context, monkeypatch):
+@pytest.mark.parametrize(
+    ("source_case", "expected_code"),
+    [
+        ("approved", "REGISTRATION_CONFLICT"),
+        ("missing", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
+        ("empty", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
+        ("staged", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
+        ("disabled", "CATALOG_OPTION_SOURCE_UNAVAILABLE"),
+    ],
+)
+def test_api_create_checks_approved_source_before_reservation(
+    local_context, monkeypatch, source_case, expected_code
+):
     client, session, _admin = local_context
     source = RegistrationSource(
-        state="ACTIVE",
+        state="STAGED" if source_case == "staged" else "ACTIVE",
         marker=str(uuid.uuid4()),
         declared=({
             "provider": "primary",
             "proxmox_node": "api-node",
-            "proxmox_vm_id": 6789,
+            "proxmox_vm_id": 6789 if source_case == "approved" else 7890,
             "connection_id": "existing-approved-cid",
             "certificate_policy": "COMPANY_TEST_VM_EXCEPTION",
         },),
     )
+    source_json = {"missing": None, "empty": ""}.get(source_case, _registration_json(source))
     settings = Settings(
         database_url=SecretStr("sqlite://"),
         resource_onboarding_enabled=True,
         resource_onboarding_socket_path="/run/fe013d/onboarding.sock",
-        registration_enabled=True,
-        registration_source_json=_registration_json(source),
+        registration_enabled=source_case not in {"missing", "empty", "disabled"},
+        registration_source_json=source_json,
         company_test_rdp_certificate_exception_enabled=True,
     )
     client.app.dependency_overrides[get_settings] = lambda: settings
@@ -1472,14 +1486,18 @@ def test_api_create_rejects_an_existing_approved_vm_before_reservation(local_con
         "username": "admin", "password": "Admin-Password-123!",
     })
     assert login.status_code == 200
-    pool = WorkspacePool(name="API duplicate test pool", compatibility_key="rdp-default")
+    pool = WorkspacePool(
+        id=uuid.uuid4() if source_case == "approved" else WINDOWS_ASSET_INVENTORY_POOL_ID,
+        name="API source check pool",
+        compatibility_key="rdp-default",
+    )
     session.add(pool)
     session.commit()
     original_fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
     original_generation = original_fence.generation if original_fence is not None else None
     monkeypatch.setattr(
         "app.api.resource_onboarding.OnboardingRpcClient",
-        lambda _settings: pytest.fail("duplicate CREATE must not reach the host worker"),
+        lambda _settings: pytest.fail("rejected CREATE must not reach the host worker"),
     )
     result = client.post("/api/v1/admin/resource-onboarding/operations", json={
         "operation_key": str(uuid.uuid4()),
@@ -1493,7 +1511,7 @@ def test_api_create_rejects_an_existing_approved_vm_before_reservation(local_con
                         "domain": None},
     })
     assert result.status_code == 409, result.text
-    assert result.json()["error"]["code"] == "REGISTRATION_CONFLICT"
+    assert result.json()["error"]["code"] == expected_code
     assert "synthetic-password" not in result.text
     session.expire_all()
     assert session.scalars(select(ResourceOnboardingOperation)).all() == []

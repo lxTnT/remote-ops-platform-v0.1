@@ -132,6 +132,7 @@ const fixedReasonLabels: Record<string, string> = {
   WORKSPACE_CONFIGURATION_MAINTENANCE: '配置维护正在进行',
   ACTOR_NOT_AUTHORIZED: '当前账号没有接入权限',
   SOURCE_CHANGED: '受控来源已变化',
+  CATALOG_OPTION_SOURCE_UNAVAILABLE: '当前无法核实已获准的连接来源，请返回并刷新来源。',
   TARGET_CHANGED: '目标状态已变化',
   WAITING_FOR_IDLE: '等待当前会话结束',
   CONFIG_FAILED: '配置应用失败',

@@ -24,15 +24,18 @@ from app.core.config import Settings, get_settings
 from app.db.models import ResourceOnboardingOperation, User
 from app.onboarding_contract import (
     MAX_REQUEST_BYTES,
+    PROTOCOL_VERSION,
     PUBLIC_CERTIFICATE_POLICIES,
     PUBLIC_STATUSES,
-    PROTOCOL_VERSION,
     REASON_CODES,
     OnboardingMode,
     OnboardingStage,
     certificate_exception_approval,
     site_certificate_policy,
 )
+from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
+from app.registration_source import SourceError, active_source, configuration_identity
+from app.workspaces.assets import WINDOWS_ASSET_INVENTORY_POOL_ID
 from app.workspaces.onboarding import (
     apply_host_projection,
     confirm_operation,
@@ -41,8 +44,6 @@ from app.workspaces.onboarding import (
     submit_credentials,
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient
-from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
-from app.registration_source import SourceError, active_source, configuration_identity, parse_source
 
 router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -464,7 +465,11 @@ def create_onboarding_operation(
     _ensure_feature(settings)
     actor_user_id = admin.id
     pve_selection_marker = payload.pve_selection_marker
-    if payload.mode == OnboardingMode.CREATE and settings.registration_source_json:
+    if payload.mode == OnboardingMode.CREATE and (
+        payload.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID
+        or settings.registration_enabled
+        or settings.registration_source_json
+    ):
         existing_id = session.scalar(
             select(ResourceOnboardingOperation.id).where(
                 ResourceOnboardingOperation.actor_user_id == actor_user_id,
@@ -473,7 +478,9 @@ def create_onboarding_operation(
         )
         if existing_id is None:
             try:
-                source = parse_source(settings.registration_source_json)
+                source = active_source(
+                    settings.registration_source_json, settings.registration_enabled
+                )
             except SourceError:
                 raise AppError(
                     "CATALOG_OPTION_SOURCE_UNAVAILABLE",
