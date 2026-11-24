@@ -1,7 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { AdminAuditLogPage, AdminPlatformApi } from '@/api/admin'
+import type {
+  AdminAuditLogPage,
+  AdminLeaseAuditPage,
+  AdminPlatformApi,
+  AdminWorkspaceLease,
+} from '@/api/admin'
 import type { PlatformApi } from '@/api/platform'
 
 import AdminAudit from './AdminAudit.vue'
@@ -43,6 +48,10 @@ function apiWith(
 }
 
 describe('AdminAudit', () => {
+  beforeEach(() => {
+    window.history.replaceState({}, '', '/admin/audit')
+  })
+
   it('submits filters and uses server pagination metadata', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [
@@ -275,5 +284,188 @@ describe('AdminAudit', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('无权查看审计记录')
     expect(listAdminAuditLogs).not.toHaveBeenCalled()
+  })
+
+  it('switches log categories while a previous request is pending and applies date shortcuts', async () => {
+    let finishPrevious!: (value: AdminAuditLogPage) => void
+    const previous = new Promise<AdminAuditLogPage>((resolve) => {
+      finishPrevious = resolve
+    })
+    const loginRecord = {
+      id: 'identified-login',
+      action: 'AUTH_LOGIN_FAILED',
+      object_type: 'LOCAL_USER',
+      object_id: 'user-redacted',
+      actor_name: '脱敏运维',
+      actor_user_id: 'user-redacted',
+      object_name: '脱敏账号',
+      auth_method: 'LOCAL',
+      reason_code: 'PASSWORD_MISMATCH',
+      result: 'FAILURE',
+      occurred_at: '2026-08-11T00:00:01Z',
+    } as const
+    const listAdminAuditLogs = vi
+      .fn()
+      .mockReturnValueOnce(previous)
+      .mockResolvedValue({
+        items: [loginRecord],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+
+    await wrapper.get('[data-testid="audit-view-login"]').trigger('click')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({ category: 'LOGIN' }),
+    )
+    expect(wrapper.text()).toContain('脱敏账号')
+    await wrapper.get('.audit-detail-button').trigger('click')
+    expect(wrapper.text()).toContain('本地账号')
+    expect(wrapper.text()).toContain('PASSWORD_MISMATCH')
+
+    finishPrevious({
+      items: [{ ...loginRecord, object_name: '上一分类结果' }],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('上一分类结果')
+    await wrapper.findAll('.audit-shortcuts button')[1]!.trigger('click')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        category: 'LOGIN',
+        occurred_from: expect.any(String),
+        occurred_to: expect.any(String),
+        offset: 0,
+      }),
+    )
+    expect(new URLSearchParams(window.location.search).get('view')).toBe(
+      'login',
+    )
+    wrapper.unmount()
+  })
+
+  it('keeps historical filters across timeline navigation and ignores an older lease response', async () => {
+    const lease: AdminWorkspaceLease = {
+      lease_id: 'lease-first',
+      workspace_instance_id: 'asset-redacted',
+      remote_environment_id: 'environment-redacted',
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      user_name: '原使用者',
+      hospital_name: '脱敏医院',
+      remote_environment_name: '远程环境',
+      vm_name: null,
+      current_business_name: '新绑定资产',
+      binding_history_state: 'UNKNOWN',
+      status: 'RELEASED',
+      started_at: '2026-08-11T00:00:00Z',
+      expected_end_at: '2026-08-11T01:00:00Z',
+      last_activity_at: null,
+      released_at: '2026-08-11T00:30:00Z',
+      occupied_seconds: 1800,
+      current_occupancy: false,
+      consistency: 'CONSISTENT',
+      proxmox: null,
+    }
+    const second = {
+      ...lease,
+      lease_id: 'lease-second',
+      binding_history_state: 'RECORDED' as const,
+      historical_binding: {
+        proxmox_vm_id: 117,
+        proxmox_node: 'never-rendered',
+        guacamole_connection_id: 'never-rendered',
+      },
+    }
+    const detail: AdminLeaseAuditPage = {
+      lease: { ...second, historical_binding: { proxmox_vm_id: 117 } },
+      items: [
+        {
+          key: 'safe-transfer',
+          category: 'FILE_TRANSFER',
+          action: 'FILE_TRANSFER_CANCELLED',
+          outcome: 'CANCELLED',
+          occurred_at: '2026-08-11T00:15:00Z',
+          actor_name: '实际发起人',
+          subject_name: null,
+          direction: 'DOWNLOAD',
+          byte_count: 20,
+          reason_code: null,
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    }
+    let finishFirst!: (value: AdminLeaseAuditPage) => void
+    const first = new Promise<AdminLeaseAuditPage>((resolve) => {
+      finishFirst = resolve
+    })
+    const getAdminLeaseAuditTimeline = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockResolvedValueOnce(detail)
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({
+        items: [lease, second],
+        offset: 0,
+        limit: 20,
+        total: 2,
+      })
+    window.history.replaceState(
+      {},
+      '',
+      '/admin/audit?view=history&status=RELEASED',
+    )
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: {
+          ...apiWith(vi.fn()),
+          listAdminWorkspaceLeases,
+          getAdminLeaseAuditTimeline,
+        },
+        user: admin,
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('原目标未记录')
+    expect(wrapper.text()).not.toContain('新绑定资产')
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scope: 'history', status: 'RELEASED' }),
+    )
+    await wrapper
+      .get('[data-testid="open-lease-audit-timeline"]')
+      .trigger('click')
+    expect(
+      new URLSearchParams(window.location.search).get('audit_lease_id'),
+    ).toBe('lease-first')
+    await wrapper.get('[data-testid="lease-audit-return"]').trigger('click')
+    await flushPromises()
+    expect(window.location.search).toBe('?view=history&status=RELEASED')
+    await wrapper
+      .findAll('[data-testid="open-lease-audit-timeline"]')[1]!
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.get('[data-testid="lease-audit-timeline"]').text(),
+    ).toContain('VM 117')
+    const event = wrapper.get('[data-testid="lease-audit-event"]').text()
+    for (const text of ['文件中转已取消', '下载', '实际发起人', '20 字节'])
+      expect(event).toContain(text)
+    finishFirst({ ...detail, lease })
+    await flushPromises()
+    expect(
+      wrapper.get('[data-testid="lease-audit-timeline"]').text(),
+    ).not.toContain('lease-first')
+    expect(wrapper.find('[data-testid="audit-view-login"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 })

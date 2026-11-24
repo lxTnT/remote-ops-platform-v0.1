@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -316,7 +316,17 @@ def test_admin_current_view_includes_orphan_sessions_without_double_counting_sta
             expected_end_at=now - timedelta(minutes=30),
             released_at=now - timedelta(minutes=10),
         )
-        session.add(orphan_lease)
+        ended_lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=offline_instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.EXPIRED,
+            started_at=now - timedelta(hours=3),
+            expected_end_at=now - timedelta(hours=2),
+            released_at=now - timedelta(hours=2),
+        )
+        session.add_all([orphan_lease, ended_lease])
         session.flush()
         session.add(
             RemoteSession(
@@ -345,6 +355,21 @@ def test_admin_current_view_includes_orphan_sessions_without_double_counting_sta
             item["consistency"] == "ORPHAN_ACTIVE_SESSION" and item["current_occupancy"] is True
             for item in current_body["items"]
         )
+        scoped_current = client.get(
+            "/api/v1/admin/workspace-leases", params={"scope": "current"}
+        ).json()
+        assert scoped_current["total"] == 2
+        assert [item["lease_id"] for item in scoped_current["items"]] == [
+            item["lease_id"] for item in current_body["items"]
+        ]
+        scoped_history = client.get(
+            "/api/v1/admin/workspace-leases", params={"scope": "history", "limit": 1}
+        ).json()
+        assert scoped_history["total"] == 1
+        assert [item["lease_id"] for item in scoped_history["items"]] == [str(ended_lease.id)]
+        assert scoped_history["items"][0]["current_occupancy"] is False
+        all_leases = client.get("/api/v1/admin/workspace-leases").json()
+        assert all_leases["total"] == 3
 
 
 def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_context) -> None:
@@ -386,6 +411,137 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         )
         assert time_filtered.status_code == 200
         assert time_filtered.json()["total"] >= 1
+
+
+def test_admin_audit_categories_filter_before_pagination_and_allowlist_metadata(
+    admin_context,
+) -> None:
+    factory, admin, operator = admin_context
+    start = datetime(2025, 3, 1, 0, 0)
+    with factory() as session:
+        environment = session.scalar(select(RemoteEnvironment))
+        assert environment is not None
+        session.add_all(
+            [
+                AuditLog(
+                    id=uuid.UUID(int=1),
+                    action="AUTH_LOGIN_FAILED",
+                    object_type="AUTHENTICATION",
+                    result="FAILURE",
+                    source_ip="192.0.2.23",
+                    change_summary={
+                        "provider": "local",
+                        "reason": "invalid_credentials",
+                        "raw": "arbitrary-legacy-input",
+                    },
+                    occurred_at=start,
+                ),
+                AuditLog(
+                    id=uuid.UUID(int=2),
+                    actor_user_id=operator.id,
+                    action="AUTH_LOGOUT",
+                    object_type="USER",
+                    object_id=operator.id,
+                    result="SUCCESS",
+                    change_summary={"provider": "feishu"},
+                    occurred_at=start,
+                ),
+                AuditLog(
+                    id=uuid.UUID(int=3),
+                    action="AUTH_LOGIN",
+                    object_type="AUTHENTICATION",
+                    result="FAILURE",
+                    change_summary={"provider": "unknown", "reason": "arbitrary-legacy-input"},
+                    occurred_at=start + timedelta(minutes=1),
+                ),
+                AuditLog(
+                    actor_user_id=admin.id,
+                    action="USER_PASSWORD_RESET",
+                    object_type="USER",
+                    object_id=operator.id,
+                    result="SUCCESS",
+                    change_summary={"provider": "local"},
+                    occurred_at=start,
+                ),
+                AuditLog(
+                    actor_user_id=admin.id,
+                    action="REMOTE_ENVIRONMENT_UPDATED",
+                    object_type="REMOTE_ENVIRONMENT",
+                    object_id=environment.id,
+                    result="SUCCESS",
+                    change_summary={
+                        "fields": ["status", "arbitrary-legacy-input", "status", "name"]
+                    },
+                    occurred_at=start,
+                ),
+                AuditLog(
+                    actor_user_id=operator.id,
+                    action="LEASE_ACQUIRE_FAILED",
+                    object_type="REMOTE_ENVIRONMENT",
+                    object_id=environment.id,
+                    result="FAILURE",
+                    change_summary={"error_code": "WORKSPACE_BUSY"},
+                    occurred_at=start,
+                ),
+            ]
+        )
+        session.commit()
+
+    with _client(factory, admin=admin) as client:
+        endpoint = "/api/v1/admin/audit-logs"
+        bounds = {
+            "occurred_from": "2025-03-01T08:00:00+08:00",
+            "occurred_to": "2025-03-01T08:01:00+08:00",
+        }
+        login = client.get(endpoint, params={**bounds, "category": "LOGIN", "limit": 1})
+        assert login.status_code == 200
+        assert login.headers["cache-control"] == "no-store"
+        assert login.json()["total"] == 2
+        logout = login.json()["items"][0]
+        assert logout["action"] == "AUTH_LOGOUT"
+        assert logout["object_name"] == operator.name
+        assert logout["auth_method"] is None
+
+        next_page = client.get(
+            endpoint, params={**bounds, "category": "LOGIN", "limit": 1, "offset": 1}
+        )
+        failed_login = next_page.json()["items"][0]
+        assert failed_login["action"] == "AUTH_LOGIN_FAILED"
+        assert failed_login["object_name"] is None
+        assert failed_login["auth_method"] == "LOCAL"
+        assert failed_login["reason_code"] == "INVALID_CREDENTIALS"
+        assert "192.0.2.23" not in next_page.text
+        assert "arbitrary-legacy-input" not in next_page.text
+
+        upper = client.get(
+            endpoint,
+            params={
+                "category": "LOGIN",
+                "occurred_from": bounds["occurred_to"],
+                "occurred_to": "2025-03-01T08:02:00+08:00",
+            },
+        ).json()["items"][0]
+        assert upper["reason_code"] is None
+        assert upper["auth_method"] is None
+
+        password = client.get(endpoint, params={**bounds, "category": "PASSWORD"}).json()
+        assert password["total"] == 1
+        assert password["items"][0]["action"] == "USER_PASSWORD_RESET"
+        assert password["items"][0]["object_name"] == operator.name
+
+        operation = client.get(endpoint, params={**bounds, "category": "OPERATION"})
+        assert "arbitrary-legacy-input" not in operation.text
+        operations = {item["action"]: item for item in operation.json()["items"]}
+        assert set(operations) == {"REMOTE_ENVIRONMENT_UPDATED", "LEASE_ACQUIRE_FAILED"}
+        assert operations["REMOTE_ENVIRONMENT_UPDATED"]["object_name"] == "脱敏生产环境"
+        assert operations["REMOTE_ENVIRONMENT_UPDATED"]["detail_fields"] == ["name", "status"]
+        assert operations["LEASE_ACQUIRE_FAILED"]["reason_code"] == "WORKSPACE_BUSY"
+
+        explicit_action = client.get(
+            endpoint, params={**bounds, "category": "OPERATION", "action": "AUTH_LOGIN_FAILED"}
+        )
+        assert explicit_action.json()["total"] == 0
+        assert client.get(endpoint, params={"category": "UNKNOWN"}).status_code == 422
 
 
 def test_operator_cannot_access_admin_queries(admin_context) -> None:

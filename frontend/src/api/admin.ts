@@ -72,6 +72,7 @@ export interface AdminWorkspaceLeaseQuery {
   started_from?: string
   started_to?: string
   current_only?: boolean
+  scope?: 'current' | 'history'
   offset?: number
   limit?: number
 }
@@ -115,9 +116,16 @@ export interface AdminAuditLog {
   object_id: string | null
   result: string
   occurred_at: string
+  object_name?: string | null
+  auth_method?: 'LOCAL' | 'LDAP' | 'FEISHU' | null
+  reason_code?: string | null
+  detail_fields?: string[]
 }
 
+export type AdminAuditCategory = 'LOGIN' | 'PASSWORD' | 'OPERATION'
+
 export interface AdminAuditLogQuery {
+  category?: AdminAuditCategory
   actor_user_id?: string
   action?: string
   result?: string
@@ -136,12 +144,46 @@ export interface AdminAuditLogPage {
   total: number
 }
 
+export interface AdminLeaseAuditEvent {
+  key: string
+  category: 'LEASE' | 'RDP' | 'COLLABORATION' | 'FILE_TRANSFER'
+  action: string
+  outcome:
+    | 'SUCCESS'
+    | 'FAILURE'
+    | 'DENIED'
+    | 'CANCELLED'
+    | 'PENDING'
+    | 'RECORDED'
+    | 'UNKNOWN'
+  occurred_at: string
+  actor_name: string | null
+  subject_name: string | null
+  direction: 'UPLOAD' | 'DOWNLOAD' | null
+  byte_count: number | null
+  reason_code: string | null
+}
+
+export interface AdminLeaseAuditPage {
+  lease: Omit<AdminWorkspaceLease, 'historical_binding'> & {
+    historical_binding?: Pick<WorkspaceBinding, 'proxmox_vm_id'> | null
+  }
+  items: AdminLeaseAuditEvent[]
+  offset: number
+  limit: number
+  total: number
+}
+
 export interface AdminPlatformApi {
   getAdminWorkspaceSummary(): Promise<AdminWorkspaceSummary>
   listAdminWorkspaceLeases(
     query?: AdminWorkspaceLeaseQuery,
   ): Promise<AdminWorkspaceLeasePage>
   listAdminAuditLogs(query?: AdminAuditLogQuery): Promise<AdminAuditLogPage>
+  getAdminLeaseAuditTimeline?(
+    leaseId: string,
+    query?: { offset?: number; limit?: number },
+  ): Promise<AdminLeaseAuditPage>
   forceReleaseLease(
     leaseId: string,
     input: { reason: string; confirmed: true },

@@ -6,6 +6,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
 from app.api.admin_workspaces import router as admin_workspaces_router
+from app.api.audit_timeline import router as audit_timeline_router
 from app.api.auth import router as auth_router
 from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
 from app.api.collaboration import router as collaboration_router
@@ -86,6 +87,7 @@ def create_app() -> FastAPI:
     application.include_router(workspaces_router)
     application.include_router(collaboration_router)
     application.include_router(admin_workspaces_router)
+    application.include_router(audit_timeline_router)
     application.include_router(p2_003e_acceptance_router)
     application.include_router(proxmox_refresh_router)
     application.include_router(resource_onboarding_router)

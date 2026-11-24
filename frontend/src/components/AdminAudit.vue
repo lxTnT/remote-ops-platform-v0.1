@@ -1,15 +1,23 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { safeErrorMessage } from '@/api/platform'
-import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
+import type {
+  AdminAuditCategory,
+  AdminAuditLog,
+  AdminPlatformApi,
+} from '@/api/admin'
 import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { navigateToDashboardPreservingSearch } from '@/router'
+import AuditLeasePanel from './AuditLeasePanel.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
-  api: AdminPlatformApi & Pick<PlatformApi, 'listLocalUsers'>
+  api: AdminPlatformApi &
+    Pick<PlatformApi, 'listLocalUsers'> &
+    Partial<Pick<PlatformApi, 'listHospitals'>>
   user: CurrentUser
 }>()
 const pageSize = 20
@@ -29,7 +37,36 @@ const users = ref<LocalUser[]>([])
 const filterError = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
-const pendingPopState = ref(false)
+const sessionViews = [
+  { id: 'current', label: '在线工作空间' },
+  { id: 'history', label: '历史租约' },
+] as const
+const logViews = [
+  { id: 'login', label: '登录日志' },
+  { id: 'password', label: '改密日志' },
+  { id: 'operation', label: '操作日志' },
+  { id: 'all', label: '全部日志' },
+] as const
+type AuditView = (typeof sessionViews | typeof logViews)[number]['id']
+const auditView = ref<AuditView>('all')
+const timelineLeaseId = ref('')
+const auditSearch = ref('')
+const sessionScope = computed(() => {
+  const view = auditView.value
+  return view === 'current' || view === 'history' ? view : undefined
+})
+const showLeasePanel = computed(
+  () => !!sessionScope.value || !!timelineLeaseId.value,
+)
+const logCategories: Partial<Record<AuditView, AdminAuditCategory>> = {
+  login: 'LOGIN',
+  password: 'PASSWORD',
+  operation: 'OPERATION',
+}
+const expandedLogId = ref('')
+const copyNotice = ref('')
+let loadGeneration = 0
+
 const actionLabels = {
   LEASE_ACQUIRED: '申请工作空间',
   LEASE_RELEASED: '释放工作空间',
@@ -40,7 +77,65 @@ const actionLabels = {
   FEISHU_HOSPITAL_SYNC: '医院目录同步',
 } as const
 type AuditAction = keyof typeof actionLabels
-const actionOptions = Object.keys(actionLabels) as AuditAction[]
+const classifiedActions: Record<string, string> = {
+  AUTH_LOGIN_STARTED: '发起登录',
+  AUTH_LOGIN: '登录',
+  AUTH_LOGIN_FAILED: '登录失败',
+  AUTH_LOGOUT: '退出登录',
+  AUTH_PASSWORD_CHANGED: '修改密码',
+  USER_PASSWORD_RESET: '重置密码',
+  USER_CREATED: '创建用户',
+  USER_UPDATED: '更新用户',
+  USER_UNLOCKED: '解锁用户',
+  LDAP_USER_APPROVED: '开通域账号',
+  LDAP_SESSIONS_REVOKED: '撤销域账号登录会话',
+  REMOTE_ENVIRONMENT_CREATED: '创建远程环境',
+  REMOTE_ENVIRONMENT_UPDATED: '更新远程环境',
+  WORKSPACE_INSTANCE_CREATED: '登记工作空间资产',
+  WORKSPACE_INSTANCE_UPDATED: '更新工作空间资产',
+  WORKSPACE_INSTANCE_REBOUND: '重新绑定工作空间资产',
+  WORKSPACE_REUSE_VERIFIED: '确认资产可复用',
+  WORKSPACE_POOL_CREATED: '创建工作空间池',
+  WORKSPACE_POOL_UPDATED: '更新工作空间池',
+  RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED: '登记受控连接凭据',
+  LEASE_ACQUIRE_FAILED: '申请工作空间失败',
+  LEASE_RELEASE_RETRY_REQUESTED: '请求重试释放',
+  FILE_TRANSFER_KILL_SWITCH_UPDATED: '更新文件中转紧急开关',
+}
+const loginActionCodes = [
+  'AUTH_LOGIN_STARTED',
+  'AUTH_LOGIN',
+  'AUTH_LOGIN_FAILED',
+  'AUTH_LOGOUT',
+]
+const passwordActionCodes = ['AUTH_PASSWORD_CHANGED', 'USER_PASSWORD_RESET']
+const actionOptions = computed(() => {
+  if (auditView.value === 'login') return loginActionCodes
+  if (auditView.value === 'password') return passwordActionCodes
+  if (auditView.value === 'operation') {
+    return [
+      ...Object.keys(classifiedActions).filter(
+        (code) =>
+          !loginActionCodes.includes(code) &&
+          !passwordActionCodes.includes(code),
+      ),
+      'LEASE_FORCE_RELEASE_REQUESTED',
+      'LEASE_FORCE_RELEASED',
+    ]
+  }
+  return Object.keys(actionLabels)
+})
+const resultLabels: Record<string, string> = {
+  SUCCESS: '成功',
+  FAILURE: '失败',
+  DISCARDED: '未采用',
+  DENIED: '拒绝',
+  CANCELLED: '已取消',
+  PENDING: '处理中',
+  RECORDED: '已记录',
+  UNKNOWN: '结果待确认',
+}
+const authLabels = { LOCAL: '本地账号', LDAP: '域账号', FEISHU: '飞书' }
 
 const objectTypeLabels: Record<string, string> = {
   WORKSPACE_LEASE: '工作空间租约',
@@ -48,12 +143,39 @@ const objectTypeLabels: Record<string, string> = {
   REMOTE_ENVIRONMENT: '远程环境',
   HOSPITAL: '医院',
   LOCAL_USER: '本地用户',
+  USER: '用户',
+  AUTHENTICATION: '登录认证',
+  WORKSPACE_POOL: '共享池',
 }
 
 function actionLabel(value: string): string {
-  return value in actionLabels
+  return Object.hasOwn(actionLabels, value)
     ? actionLabels[value as AuditAction]
-    : '其他管理动作'
+    : Object.hasOwn(classifiedActions, value)
+      ? classifiedActions[value]
+      : '其他管理动作'
+}
+
+function resultLabel(log: AdminAuditLog): string {
+  if (log.result === 'SUCCESS') {
+    if (log.action === 'AUTH_LOGIN_STARTED') return '已发起'
+    if (log.action.endsWith('_REQUESTED')) return '请求已记录'
+  }
+  return Object.hasOwn(resultLabels, log.result)
+    ? resultLabels[log.result]
+    : '结果待确认'
+}
+
+async function copyAction(actionCode: string): Promise<void> {
+  const generation = loadGeneration
+  let notice: string
+  try {
+    await navigator.clipboard.writeText(actionCode)
+    notice = '已复制动作码。'
+  } catch {
+    notice = '无法使用剪贴板，请选择动作码后手动复制。'
+  }
+  if (loadGeneration === generation) copyNotice.value = notice
 }
 
 function objectTypeLabel(value: string): string {
@@ -67,6 +189,11 @@ function formatDate(value: string): string {
 function readUrlState(): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams(window.location.search)
+  auditSearch.value = params.toString()
+  const view = params.get('view')
+  auditView.value =
+    [...sessionViews, ...logViews].find((item) => item.id === view)?.id ?? 'all'
+  timelineLeaseId.value = params.get('audit_lease_id') ?? ''
   action.value = params.get('action') ?? ''
   result.value = params.get('result') ?? ''
   objectType.value = params.get('object_type') ?? ''
@@ -82,6 +209,7 @@ function readUrlState(): void {
 function writeUrlState(nextOffset: number): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams()
+  if (auditView.value !== 'all') params.set('view', auditView.value)
   const values: Record<string, string> = {
     action: action.value.trim(),
     result: result.value,
@@ -96,6 +224,7 @@ function writeUrlState(nextOffset: number): void {
   })
   if (nextOffset > 0) params.set('offset', String(nextOffset))
   const search = params.toString()
+  auditSearch.value = search
   window.history.pushState(
     {},
     '',
@@ -108,7 +237,13 @@ async function load(requestedOffset = offset.value) {
     state.value = 'forbidden'
     return
   }
-  if (requestInFlight.value) return
+  if (requestInFlight.value || showLeasePanel.value) return
+  const generation = ++loadGeneration
+  const userId = props.user.id
+  const stillCurrent = () =>
+    generation === loadGeneration &&
+    props.user.id === userId &&
+    props.user.role === 'ADMIN'
   requestInFlight.value = true
   const hasVisibleLogs = logs.value.length > 0
   if (!hasVisibleLogs) state.value = 'loading'
@@ -117,6 +252,7 @@ async function load(requestedOffset = offset.value) {
   try {
     const [page, userItems] = await Promise.all([
       props.api.listAdminAuditLogs({
+        category: logCategories[auditView.value],
         action: action.value.trim() || undefined,
         result: result.value || undefined,
         object_type: objectType.value.trim() || undefined,
@@ -133,14 +269,16 @@ async function load(requestedOffset = offset.value) {
       }),
       users.value.length
         ? Promise.resolve(users.value)
-        : props.api.listLocalUsers(),
+        : props.api.listLocalUsers().catch(() => []),
     ])
+    if (!stillCurrent()) return
     offset.value = page.offset
     total.value = page.total
     logs.value = page.items
     users.value = userItems
     state.value = 'ready'
   } catch (error) {
+    if (!stillCurrent()) return
     const message = safeErrorMessage(error, '审计查询失败')
     if (!hasVisibleLogs) {
       state.value = 'error'
@@ -149,14 +287,29 @@ async function load(requestedOffset = offset.value) {
       filterError.value = message
     }
   } finally {
-    refreshing.value = false
-    requestInFlight.value = false
-    if (pendingPopState.value) {
-      pendingPopState.value = false
-      readUrlState()
-      void load(offset.value)
+    if (stillCurrent()) {
+      refreshing.value = false
+      requestInFlight.value = false
     }
   }
+}
+
+function localDateInput(value: Date): string {
+  const localValue = new Date(
+    value.getTime() - value.getTimezoneOffset() * 60_000,
+  )
+  return localValue.toISOString().slice(0, 16)
+}
+
+function selectTimeRange(days: number): void {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  const end = new Date(start)
+  end.setDate(end.getDate() + 1)
+  start.setDate(start.getDate() - days + 1)
+  occurredFrom.value = localDateInput(start)
+  occurredTo.value = localDateInput(end)
+  search()
 }
 
 function search() {
@@ -198,20 +351,57 @@ function clearFilters(): void {
 }
 
 function handlePopState() {
-  if (requestInFlight.value) {
-    pendingPopState.value = true
+  const priorView = auditView.value
+  const wasLeasePanel = showLeasePanel.value
+  readUrlState()
+  loadGeneration += 1
+  requestInFlight.value = false
+  refreshing.value = false
+  filterError.value = ''
+  expandedLogId.value = ''
+  copyNotice.value = ''
+  if (wasLeasePanel || priorView !== auditView.value) logs.value = []
+  if (!showLeasePanel.value) void load(offset.value)
+}
+
+function applySearch(params: URLSearchParams): void {
+  window.history.pushState(
+    {},
+    '',
+    `/admin/audit${params.size ? `?${params}` : ''}`,
+  )
+  handlePopState()
+}
+
+function openView(view: AuditView): void {
+  if (view === auditView.value && !timelineLeaseId.value) return
+  applySearch(new URLSearchParams(view === 'all' ? {} : { view }))
+}
+
+function openLeaseTimeline(leaseId: string): void {
+  const params = new URLSearchParams(auditSearch.value)
+  params.set('audit_lease_id', leaseId)
+  applySearch(params)
+}
+
+function closeLeaseTimeline(): void {
+  if (typeof window.history.state?.dashboardSearch === 'string') {
+    navigateToDashboardPreservingSearch()
     return
   }
-  readUrlState()
-  void load(offset.value)
+  const params = new URLSearchParams(auditSearch.value)
+  params.delete('audit_lease_id')
+  applySearch(params)
 }
 
 onMounted(() => {
-  readUrlState()
-  void load(offset.value)
+  handlePopState()
   window.addEventListener('popstate', handlePopState)
 })
-onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
+onBeforeUnmount(() => {
+  loadGeneration += 1
+  window.removeEventListener('popstate', handlePopState)
+})
 </script>
 
 <template>
@@ -220,28 +410,13 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
     title="无权查看审计记录"
     message="仅管理员可以查询脱敏审计记录。"
   />
-  <StatePanel
-    v-else-if="state === 'loading'"
-    title="正在查询审计记录"
-    message="正在读取服务端分页结果。"
-  />
-  <StatePanel
-    v-else-if="state === 'error'"
-    title="审计查询失败"
-    :message="errorMessage"
-    action-label="重试"
-    @retry="load"
-  />
   <section v-else class="content-section" aria-labelledby="admin-audit-title">
     <div class="section-heading">
       <div>
-        <p class="eyebrow">管理员</p>
-        <h1 id="admin-audit-title">审计查询</h1>
-        <p class="muted">
-          仅展示操作者、动作、对象和结果；请求体、来源地址及敏感摘要不会返回。
-        </p>
+        <h1 id="admin-audit-title">审计中心</h1>
       </div>
       <button
+        v-if="!showLeasePanel && state === 'ready'"
         class="secondary-button"
         type="button"
         :disabled="requestInFlight"
@@ -250,151 +425,323 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
-    <p v-if="filterError" class="form-error" role="alert">
-      {{ filterError }}
-    </p>
-    <form class="toolbar dashboard-filters" @submit.prevent="search">
-      <label
-        >动作<input
-          v-model="action"
-          data-testid="audit-action-filter"
-          list="audit-action-options"
-          placeholder="全部动作或输入完整动作名"
-        />
-        <datalist id="audit-action-options">
-          <option v-for="item in actionOptions" :key="item" :value="item" />
-        </datalist>
-      </label>
-      <label
-        >结果<select v-model="result">
-          <option value="">全部</option>
-          <option value="SUCCESS">成功</option>
-          <option value="FAILURE">失败</option>
-        </select></label
+    <nav class="audit-navigation" aria-label="审计分类">
+      <div
+        v-for="group in [
+          { label: '会话审计', items: sessionViews },
+          { label: '日志审计', items: logViews },
+        ]"
+        :key="group.label"
       >
-      <label
-        >对象类型<input
-          v-model="objectType"
-          maxlength="128"
-          placeholder="例如 WORKSPACE_LEASE"
-      /></label>
-      <label
-        >操作者<select v-model="actorUserId" data-testid="audit-actor-filter">
-          <option value="">全部用户</option>
-          <option v-for="item in users" :key="item.id" :value="item.id">
-            {{ item.name }}（{{ item.username }}）
-          </option>
-        </select></label
-      >
-      <label
-        >对象 ID<input
-          v-model="objectId"
-          maxlength="64"
-          placeholder="对象 ID"
-        />
-      </label>
-      <label
-        >开始时间<input v-model="occurredFrom" type="datetime-local"
-      /></label>
-      <label
-        >结束时间<input v-model="occurredTo" type="datetime-local"
-      /></label>
-      <button
-        class="secondary-button"
-        type="button"
-        :disabled="requestInFlight"
-        @click="clearFilters"
-      >
-        清空筛选
-      </button>
-      <button class="primary-button" type="submit" :disabled="requestInFlight">
-        查询
-      </button>
-    </form>
-    <StatePanel
-      v-if="logs.length === 0"
-      title="暂无审计记录"
-      message="当前筛选条件没有匹配结果。"
-    />
-    <div v-else class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>时间</th>
-            <th>操作者</th>
-            <th>动作</th>
-            <th>对象类型</th>
-            <th>对象</th>
-            <th>结果</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="log in logs" :key="log.id">
-            <td>{{ formatDate(log.occurred_at) }}</td>
-            <td>{{ log.actor_name || '系统' }}</td>
-            <td>
-              <span>{{ actionLabel(log.action) }}</span>
-              <small class="status-code">{{ log.action }}</small>
-            </td>
-            <td>
-              <span>{{ objectTypeLabel(log.object_type) }}</span>
-              <small class="status-code">{{ log.object_type }}</small>
-            </td>
-            <td>{{ log.object_id || '—' }}</td>
-            <td>
-              <span
-                :class="[
-                  'status-pill',
-                  log.result === 'SUCCESS'
-                    ? 'audit-success'
-                    : log.result === 'DISCARDED'
-                      ? 'audit-discarded'
-                      : 'audit-failure',
-                ]"
-              >
-                {{
-                  log.result === 'SUCCESS'
-                    ? '成功'
-                    : log.result === 'DISCARDED'
-                      ? '未采用'
-                      : '失败'
-                }}
-              </span>
-              <small v-if="log.result === 'DISCARDED'" class="status-code">
-                DISCARDED
-              </small>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <nav class="pagination" aria-label="审计记录分页">
-      <span
-        >共 {{ total }} 条，第
-        {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
-      >
-      <div>
+        <strong>{{ group.label }}</strong>
         <button
-          class="secondary-button"
+          v-for="view in group.items"
+          :key="view.id"
           type="button"
-          :disabled="offset === 0 || requestInFlight"
-          @click="changePage(-1)"
+          :class="view.id === auditView ? 'primary-button' : 'secondary-button'"
+          :aria-current="view.id === auditView ? 'page' : undefined"
+          :data-testid="`audit-view-${view.id}`"
+          @click="openView(view.id)"
         >
-          上一页</button
-        ><button
-          class="secondary-button"
-          type="button"
-          :disabled="offset + pageSize >= total || requestInFlight"
-          @click="changePage(1)"
-        >
-          下一页
+          {{ view.label }}
         </button>
       </div>
     </nav>
+    <AuditLeasePanel
+      v-if="showLeasePanel"
+      :api="api"
+      :user="user"
+      :scope="sessionScope ?? 'history'"
+      :query-string="auditSearch"
+      :lease-id="timelineLeaseId"
+      :return-label="sessionScope ? '返回会话记录' : '返回上一页'"
+      @open="openLeaseTimeline"
+      @back="closeLeaseTimeline"
+      @search="applySearch"
+    />
+    <StatePanel
+      v-else-if="state === 'loading'"
+      title="正在查询审计记录"
+      message="正在读取服务端分页结果。"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      title="审计查询失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load()"
+    />
+    <template v-else>
+      <p v-if="filterError" class="form-error" role="alert">
+        {{ filterError }}
+      </p>
+      <div class="form-actions audit-shortcuts" aria-label="常用时间">
+        <button
+          v-for="range in [
+            { days: 1, label: '今天' },
+            { days: 7, label: '近 7 天' },
+            { days: 30, label: '近 30 天' },
+          ]"
+          :key="range.days"
+          type="button"
+          class="secondary-button"
+          :disabled="requestInFlight"
+          @click="selectTimeRange(range.days)"
+        >
+          {{ range.label }}
+        </button>
+      </div>
+      <form class="toolbar dashboard-filters" @submit.prevent="search">
+        <label
+          >动作<input
+            v-model="action"
+            data-testid="audit-action-filter"
+            list="audit-action-options"
+            placeholder="全部动作或输入完整动作名"
+          />
+          <datalist id="audit-action-options">
+            <option v-for="item in actionOptions" :key="item" :value="item">
+              {{ actionLabel(item) }}
+            </option>
+          </datalist>
+        </label>
+        <label
+          >结果<select v-model="result">
+            <option value="">全部</option>
+            <option value="SUCCESS">成功</option>
+            <option value="FAILURE">失败</option>
+            <option value="DISCARDED">未采用</option>
+          </select></label
+        >
+        <label
+          >对象类型<input
+            v-model="objectType"
+            maxlength="128"
+            placeholder="例如 WORKSPACE_LEASE"
+        /></label>
+        <label
+          >操作者<select v-model="actorUserId" data-testid="audit-actor-filter">
+            <option value="">全部用户</option>
+            <option v-for="item in users" :key="item.id" :value="item.id">
+              {{ item.name }}（{{ item.username }}）
+            </option>
+          </select></label
+        >
+        <label
+          >对象 ID<input
+            v-model="objectId"
+            maxlength="64"
+            placeholder="对象 ID"
+          />
+        </label>
+        <label
+          >开始时间<input v-model="occurredFrom" type="datetime-local"
+        /></label>
+        <label
+          >结束时间<input v-model="occurredTo" type="datetime-local"
+        /></label>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="requestInFlight"
+          @click="clearFilters"
+        >
+          清空筛选
+        </button>
+        <button
+          class="primary-button"
+          type="submit"
+          :disabled="requestInFlight"
+        >
+          查询
+        </button>
+      </form>
+      <StatePanel
+        v-if="logs.length === 0"
+        title="暂无审计记录"
+        message="当前筛选条件没有匹配结果。"
+      />
+      <div v-else class="table-wrap audit-table">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>操作者</th>
+              <th>动作</th>
+              <th>对象类型</th>
+              <th>对象（当前名称）</th>
+              <th>结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="log in logs" :key="log.id">
+              <tr>
+                <td>{{ formatDate(log.occurred_at) }}</td>
+                <td>{{ log.actor_name || '未记录' }}</td>
+                <td>
+                  <span>{{ actionLabel(log.action) }}</span>
+                  <small class="status-code">{{ log.action }}</small>
+                </td>
+                <td>
+                  <span>{{ objectTypeLabel(log.object_type) }}</span>
+                  <small class="status-code">{{ log.object_type }}</small>
+                </td>
+                <td>{{ log.object_name || log.object_id || '—' }}</td>
+                <td>
+                  <span
+                    :class="[
+                      'status-pill',
+                      log.result === 'SUCCESS'
+                        ? 'audit-success'
+                        : ['FAILURE', 'DENIED'].includes(log.result)
+                          ? 'audit-failure'
+                          : 'audit-discarded',
+                    ]"
+                  >
+                    {{ resultLabel(log) }}
+                  </span>
+                  <small v-if="log.result === 'DISCARDED'" class="status-code">
+                    DISCARDED
+                  </small>
+                  <button
+                    type="button"
+                    class="secondary-button audit-detail-button"
+                    :aria-expanded="expandedLogId === log.id"
+                    :aria-controls="`audit-record-${log.id}`"
+                    @click="
+                      expandedLogId = expandedLogId === log.id ? '' : log.id
+                    "
+                  >
+                    详情
+                  </button>
+                </td>
+              </tr>
+              <tr
+                v-if="expandedLogId === log.id"
+                :id="`audit-record-${log.id}`"
+              >
+                <td colspan="6" class="audit-record-detail">
+                  <dl class="compact-details">
+                    <div>
+                      <dt>对象编号</dt>
+                      <dd>{{ log.object_id || '未记录' }}</dd>
+                    </div>
+                    <div>
+                      <dt>结果码</dt>
+                      <dd>{{ log.result }}</dd>
+                    </div>
+                    <div v-if="auditView === 'login'">
+                      <dt>登录方式</dt>
+                      <dd>
+                        {{
+                          log.auth_method
+                            ? authLabels[log.auth_method]
+                            : '未记录'
+                        }}
+                      </dd>
+                    </div>
+                    <div v-if="auditView === 'login' || log.reason_code">
+                      <dt>原因</dt>
+                      <dd>{{ log.reason_code || '未记录' }}</dd>
+                    </div>
+                    <div
+                      v-if="
+                        auditView === 'operation' || log.detail_fields?.length
+                      "
+                    >
+                      <dt>变更字段</dt>
+                      <dd>{{ log.detail_fields?.join('、') || '未记录' }}</dd>
+                    </div>
+                  </dl>
+                  <div class="form-actions">
+                    <button
+                      class="secondary-button"
+                      type="button"
+                      @click="copyAction(log.action)"
+                    >
+                      复制动作码
+                    </button>
+                    <button
+                      v-if="
+                        log.object_type === 'WORKSPACE_LEASE' && log.object_id
+                      "
+                      class="secondary-button"
+                      type="button"
+                      data-testid="open-lease-audit-timeline"
+                      @click="openLeaseTimeline(log.object_id)"
+                    >
+                      查看租约详情
+                    </button>
+                  </div>
+                  <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <nav class="pagination" aria-label="审计记录分页">
+        <span
+          >共 {{ total }} 条{{
+            total ? `，第 ${Math.floor(offset / pageSize) + 1} 页` : ''
+          }}</span
+        >
+        <div>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="offset === 0 || requestInFlight"
+            @click="changePage(-1)"
+          >
+            上一页</button
+          ><button
+            class="secondary-button"
+            type="button"
+            :disabled="offset + pageSize >= total || requestInFlight"
+            @click="changePage(1)"
+          >
+            下一页
+          </button>
+        </div>
+      </nav>
+    </template>
   </section>
 </template>
 
 <style scoped>
+.audit-navigation,
+.audit-navigation > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.audit-navigation {
+  gap: 12px 22px;
+  margin-block: 12px 20px;
+}
+.audit-shortcuts {
+  justify-content: flex-start;
+}
+.audit-table table {
+  table-layout: fixed;
+  min-width: 560px;
+}
+.audit-table :is(th, td) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.audit-table th:last-child {
+  width: 96px;
+}
+.audit-detail-button {
+  display: block;
+  margin-top: 6px;
+}
+.audit-record-detail {
+  background-color: var(--fe-surface-soft);
+}
 .audit-discarded {
   background-color: #f1f5f9;
   border: 1px solid #cbd5e1;

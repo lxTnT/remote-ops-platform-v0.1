@@ -7,14 +7,14 @@ addresses, request bodies and general audit JSON are never returned.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import and_, case, exists, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -35,15 +35,23 @@ from app.db.models import (
     WorkspaceLease,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
+    WorkspacePool,
     utcnow,
 )
 from app.workspaces.bindings import lease_binding_snapshots
-from app.workspaces.service import release_recovery_diagnostics, retry_release_revokes
+from app.workspaces.service import (
+    ACQUISITION_ERROR_MESSAGES,
+    release_recovery_diagnostics,
+    retry_release_revokes,
+)
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 DBSession = Annotated[Session, Depends(get_db)]
 AdminUser = Annotated[User, Depends(require_admin)]
 SettingsDependency = Annotated[Settings, Depends(get_settings)]
+LeaseScope = Literal["current", "history"]
+AuditCategory = Literal["LOGIN", "PASSWORD", "OPERATION"]
+AuditAuthMethod = Literal["LOCAL", "LDAP", "FEISHU"]
 
 ACTIVE_LEASE_STATUSES = (
     WorkspaceLeaseStatus.LEASED,
@@ -56,6 +64,102 @@ OCCUPIED_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.IN_USE,
     WorkspaceInstanceStatus.DISCONNECTED,
     WorkspaceInstanceStatus.RELEASING,
+}
+
+AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
+    "LOGIN": ("AUTH_LOGIN", "AUTH_LOGIN_FAILED", "AUTH_LOGIN_STARTED", "AUTH_LOGOUT"),
+    "PASSWORD": ("AUTH_PASSWORD_CHANGED", "USER_PASSWORD_RESET"),
+    "OPERATION": (
+        "USER_CREATED",
+        "USER_UPDATED",
+        "USER_UNLOCKED",
+        "LDAP_USER_APPROVED",
+        "LDAP_SESSIONS_REVOKED",
+        "REMOTE_ENVIRONMENT_CREATED",
+        "REMOTE_ENVIRONMENT_UPDATED",
+        "WORKSPACE_POOL_CREATED",
+        "WORKSPACE_POOL_UPDATED",
+        "WORKSPACE_INSTANCE_CREATED",
+        "WORKSPACE_INSTANCE_UPDATED",
+        "WORKSPACE_INSTANCE_REBOUND",
+        "WORKSPACE_REUSE_VERIFIED",
+        "RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED",
+        "LEASE_ACQUIRE_FAILED",
+        "LEASE_FORCE_RELEASE_REQUESTED",
+        "LEASE_FORCE_RELEASED",
+        "LEASE_RELEASE_RETRY_REQUESTED",
+        "FILE_TRANSFER_KILL_SWITCH_UPDATED",
+    ),
+}
+
+AUDIT_AUTH_METHODS: dict[str, AuditAuthMethod] = {
+    "local": "LOCAL",
+    "ldap": "LDAP",
+    "feishu": "FEISHU",
+}
+AUDIT_LOGIN_REASONS = frozenset(
+    {
+        "ACCOUNT_DISABLED",
+        "ACCOUNT_EXPIRED",
+        "ACCOUNT_LOCKED",
+        "ADAPTER_ERROR",
+        "AUTH_IDENTITY_INVALID",
+        "AUTH_TENANT_MISMATCH",
+        "IDENTITY_CHANGED",
+        "INVALID_AUTHORIZATION_CODE",
+        "INVALID_CREDENTIALS",
+        "INVALID_INPUT",
+        "INVALID_PROVIDER_IDENTITY_RESPONSE",
+        "INVALID_PROVIDER_RESPONSE",
+        "INVALID_PROVIDER_TOKEN_RESPONSE",
+        "LIMITED",
+        "LOCKED",
+        "MISSING_CODE",
+        "MISSING_PROVIDER_USER_ID",
+        "MISSING_PROVIDER_USER_NAME",
+        "NOT_APPROVED",
+        "NOT_FOUND",
+        "PASSWORD_EXPIRED",
+        "PASSWORD_MUST_CHANGE",
+        "PROVIDER_DENIED",
+        "PROVIDER_NOT_CONFIGURED",
+        "PROVIDER_REJECTED_REQUEST",
+        "PROVIDER_UNAVAILABLE",
+        "SOURCE_LIMITED",
+        "STATE_MISMATCH",
+        "STATE_UNKNOWN_EXPIRED_OR_REPLAYED",
+        "UNAVAILABLE",
+        "USER_DISABLED",
+        "VERIFICATION_FAILED",
+    }
+)
+AUDIT_CHANGE_FIELDS = {
+    "USER": frozenset({"name", "role", "status"}),
+    "REMOTE_ENVIRONMENT": frozenset(
+        {
+            "name",
+            "environment_type",
+            "workspace_policy",
+            "workspace_pool_id",
+            "asset_ids",
+            "status",
+            "file_upload_enabled",
+            "file_download_enabled",
+        }
+    ),
+    "WORKSPACE_INSTANCE": frozenset(
+        {"vm_name", "pool_id", "dedicated_environment_id", "status", "collaboration_enabled"}
+    ),
+    "WORKSPACE_POOL": frozenset({"name", "pool_type", "enabled"}),
+}
+AUDIT_FIELD_ACTIONS = {
+    "USER_UPDATED": "USER",
+    "REMOTE_ENVIRONMENT_CREATED": "REMOTE_ENVIRONMENT",
+    "REMOTE_ENVIRONMENT_UPDATED": "REMOTE_ENVIRONMENT",
+    "WORKSPACE_INSTANCE_CREATED": "WORKSPACE_INSTANCE",
+    "WORKSPACE_INSTANCE_UPDATED": "WORKSPACE_INSTANCE",
+    "WORKSPACE_POOL_CREATED": "WORKSPACE_POOL",
+    "WORKSPACE_POOL_UPDATED": "WORKSPACE_POOL",
 }
 
 
@@ -187,6 +291,10 @@ class AdminAuditLogResponse(ApiModel):
     object_id: UUID | None
     result: str
     occurred_at: datetime
+    object_name: str | None = None
+    auth_method: AuditAuthMethod | None = None
+    reason_code: str | None = None
+    detail_fields: list[str] = Field(default_factory=list)
 
 
 class AdminAuditLogListResponse(ApiModel):
@@ -309,6 +417,19 @@ def workspace_summary(
     )
 
 
+def _active_session_predicate() -> ColumnElement[bool]:
+    return exists(
+        select(RemoteSession.id).where(
+            RemoteSession.lease_id == WorkspaceLease.id,
+            RemoteSession.disconnected_at.is_(None),
+        )
+    )
+
+
+def _utc_query_time(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
 def _lease_filters(
     *,
     status: WorkspaceLeaseStatus | None,
@@ -319,16 +440,14 @@ def _lease_filters(
     started_from: datetime | None,
     started_to: datetime | None,
     current_only: bool,
+    scope: LeaseScope | None = None,
 ) -> list[ColumnElement[bool]]:
     conditions: list[ColumnElement[bool]] = []
-    if current_only:
-        active_session = exists(
-            select(RemoteSession.id).where(
-                RemoteSession.lease_id == WorkspaceLease.id,
-                RemoteSession.disconnected_at.is_(None),
-            )
+    if current_only or scope is not None:
+        is_current = or_(
+            WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES), _active_session_predicate()
         )
-        conditions.append(or_(WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES), active_session))
+        conditions.append(~is_current if scope == "history" else is_current)
     if status is not None:
         conditions.append(WorkspaceLease.status == status)
     if user_id is not None:
@@ -340,19 +459,14 @@ def _lease_filters(
     if workspace_instance_id is not None:
         conditions.append(WorkspaceLease.workspace_instance_id == workspace_instance_id)
     if started_from is not None:
-        conditions.append(WorkspaceLease.started_at >= started_from)
+        conditions.append(WorkspaceLease.started_at >= _utc_query_time(started_from))
     if started_to is not None:
-        conditions.append(WorkspaceLease.started_at < started_to)
+        conditions.append(WorkspaceLease.started_at < _utc_query_time(started_to))
     return conditions
 
 
 def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
-    active_session = exists(
-        select(RemoteSession.id).where(
-            RemoteSession.lease_id == WorkspaceLease.id,
-            RemoteSession.disconnected_at.is_(None),
-        )
-    ).label("has_active_session")
+    active_session = _active_session_predicate().label("has_active_session")
     revoke_summary = (
         select(
             GuacamoleRevokeOutbox.lease_id.label("revoke_lease_id"),
@@ -505,6 +619,7 @@ def list_workspace_leases(
     current_only: bool = False,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
+    scope: LeaseScope | None = None,
 ) -> AdminWorkspaceLeaseListResponse:
     conditions = _lease_filters(
         status=status,
@@ -515,6 +630,7 @@ def list_workspace_leases(
         started_from=started_from,
         started_to=started_to,
         current_only=current_only,
+        scope=scope,
     )
     if lease_id is not None:
         conditions.append(WorkspaceLease.id == lease_id)
@@ -646,10 +762,46 @@ def _release_delivery(
     }
 
 
+def _audit_log_details(audit: AuditLog) -> tuple[AuditAuthMethod | None, str | None, list[str]]:
+    summary = audit.change_summary
+    if not isinstance(summary, dict):
+        return None, None, []
+
+    auth_method = None
+    reason_code = None
+    detail_fields: list[str] = []
+    if audit.action in (*AUDIT_CATEGORY_ACTIONS["LOGIN"], *AUDIT_CATEGORY_ACTIONS["PASSWORD"]):
+        provider = summary.get("provider")
+        # Historical logout was written with a default provider unrelated to the session.
+        if audit.action != "AUTH_LOGOUT" and isinstance(provider, str):
+            auth_method = AUDIT_AUTH_METHODS.get(provider)
+        reason = summary.get("reason")
+        if audit.result == "FAILURE" and isinstance(reason, str):
+            code = reason.upper()
+            if code in AUDIT_LOGIN_REASONS:
+                reason_code = code
+    elif audit.action == "LEASE_ACQUIRE_FAILED" and audit.object_type == "REMOTE_ENVIRONMENT":
+        acquisition_code = summary.get("error_code")
+        if isinstance(acquisition_code, str) and acquisition_code in ACQUISITION_ERROR_MESSAGES:
+            reason_code = acquisition_code
+    elif AUDIT_FIELD_ACTIONS.get(audit.action) == audit.object_type:
+        fields = summary.get("fields")
+        if audit.action == "USER_UPDATED" and audit.object_type == "USER":
+            reason = summary.get("reason")
+            fields = reason.split(",") if isinstance(reason, str) else None
+        if isinstance(fields, list):
+            allowed_fields = AUDIT_CHANGE_FIELDS[audit.object_type]
+            detail_fields = sorted(
+                {field for field in fields if isinstance(field, str) and field in allowed_fields}
+            )
+    return auth_method, reason_code, detail_fields
+
+
 @router.get("/audit-logs", response_model=AdminAuditLogListResponse)
 def list_audit_logs(
     session: DBSession,
     _admin: AdminUser,
+    response: Response,
     actor_user_id: UUID | None = None,
     action: Annotated[str | None, Query(max_length=128)] = None,
     result: Annotated[str | None, Query(max_length=32)] = None,
@@ -659,8 +811,12 @@ def list_audit_logs(
     occurred_to: datetime | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
+    category: AuditCategory | None = None,
 ) -> AdminAuditLogListResponse:
+    response.headers["Cache-Control"] = "no-store"
     conditions: list[ColumnElement[bool]] = []
+    if category is not None:
+        conditions.append(AuditLog.action.in_(AUDIT_CATEGORY_ACTIONS[category]))
     if actor_user_id is not None:
         conditions.append(AuditLog.actor_user_id == actor_user_id)
     if action is not None:
@@ -672,14 +828,53 @@ def list_audit_logs(
     if object_id is not None:
         conditions.append(AuditLog.object_id == object_id)
     if occurred_from is not None:
-        conditions.append(AuditLog.occurred_at >= occurred_from)
+        conditions.append(AuditLog.occurred_at >= _utc_query_time(occurred_from))
     if occurred_to is not None:
-        conditions.append(AuditLog.occurred_at < occurred_to)
+        conditions.append(AuditLog.occurred_at < _utc_query_time(occurred_to))
     base = select(AuditLog.id).select_from(AuditLog)
     if conditions:
         base = base.where(and_(*conditions))
     total = int(session.scalar(select(func.count()).select_from(base.subquery())) or 0)
-    statement = select(AuditLog, User).outerjoin(User, User.id == AuditLog.actor_user_id)
+    target_user = aliased(User)
+    statement = (
+        select(
+            AuditLog,
+            User.name,
+            func.coalesce(
+                target_user.name,
+                RemoteEnvironment.name,
+                WorkspaceInstance.vm_name,
+                WorkspacePool.name,
+                Hospital.name,
+            ),
+        )
+        .select_from(AuditLog)
+        .outerjoin(User, User.id == AuditLog.actor_user_id)
+        .outerjoin(
+            target_user, and_(AuditLog.object_type == "USER", AuditLog.object_id == target_user.id)
+        )
+        .outerjoin(
+            RemoteEnvironment,
+            and_(
+                AuditLog.object_type == "REMOTE_ENVIRONMENT",
+                AuditLog.object_id == RemoteEnvironment.id,
+            ),
+        )
+        .outerjoin(
+            WorkspaceInstance,
+            and_(
+                AuditLog.object_type == "WORKSPACE_INSTANCE",
+                AuditLog.object_id == WorkspaceInstance.id,
+            ),
+        )
+        .outerjoin(
+            WorkspacePool,
+            and_(AuditLog.object_type == "WORKSPACE_POOL", AuditLog.object_id == WorkspacePool.id),
+        )
+        .outerjoin(
+            Hospital, and_(AuditLog.object_type == "HOSPITAL", AuditLog.object_id == Hospital.id)
+        )
+    )
     if conditions:
         statement = statement.where(and_(*conditions))
     rows = session.execute(
@@ -687,19 +882,25 @@ def list_audit_logs(
         .offset(offset)
         .limit(limit)
     ).all()
-    items = [
-        AdminAuditLogResponse(
-            id=audit.id,
-            actor_user_id=audit.actor_user_id,
-            actor_name=actor.name if actor is not None else None,
-            action=audit.action,
-            object_type=audit.object_type,
-            object_id=audit.object_id,
-            result=audit.result,
-            occurred_at=audit.occurred_at,
+    items = []
+    for audit, actor_name, object_name in rows:
+        auth_method, reason_code, detail_fields = _audit_log_details(audit)
+        items.append(
+            AdminAuditLogResponse(
+                id=audit.id,
+                actor_user_id=audit.actor_user_id,
+                actor_name=actor_name,
+                action=audit.action,
+                object_type=audit.object_type,
+                object_id=audit.object_id,
+                result=audit.result,
+                occurred_at=audit.occurred_at,
+                object_name=object_name,
+                auth_method=auth_method,
+                reason_code=reason_code,
+                detail_fields=detail_fields,
+            )
         )
-        for audit, actor in rows
-    ]
     return AdminAuditLogListResponse(items=items, offset=offset, limit=limit, total=total)
 
 

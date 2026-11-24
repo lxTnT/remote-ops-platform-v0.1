@@ -898,6 +898,25 @@ describe('platform API session handling', () => {
     expect(init.method ?? 'GET').toBe('GET')
   })
 
+  it('sends classified audit scope and paginates the exact read-only timeline request', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 0, limit: 20, total: 0 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listAdminWorkspaceLeases({ scope: 'history' })
+    await platformApi.listAdminAuditLogs({ category: 'PASSWORD' })
+    await platformApi.getAdminLeaseAuditTimeline?.('lease-redacted', { offset: 20, limit: 20 })
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('scope=history')
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('category=PASSWORD')
+    const [path, init] = fetchMock.mock.calls[2] as [string, RequestInit]
+    expect(path).toBe('/api/v1/admin/workspace-leases/lease-redacted/audit-timeline?offset=20&limit=20')
+    expect(init.method ?? 'GET').toBe('GET')
+  })
+
   it('sends user disconnect as a separate idempotent lease command', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

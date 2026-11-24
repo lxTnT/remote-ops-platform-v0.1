@@ -1,5 +1,6 @@
 import type {
   AdminAuditLogPage,
+  AdminLeaseAuditPage,
   AdminPlatformApi,
   AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
@@ -1808,6 +1809,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         started_from: query.started_from,
         started_to: query.started_to,
         current_only: query.current_only,
+        scope: query.scope,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),
@@ -1816,6 +1818,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   listAdminAuditLogs: (query = {}) =>
     request<AdminAuditLogPage>(
       pathWithQuery('/api/v1/admin/audit-logs', {
+        category: query.category,
         actor_user_id: query.actor_user_id,
         action: query.action,
         result: query.result,
@@ -1823,6 +1826,14 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         object_id: query.object_id,
         occurred_from: query.occurred_from,
         occurred_to: query.occurred_to,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
+
+  getAdminLeaseAuditTimeline: (leaseId, query = {}) =>
+    request<AdminLeaseAuditPage>(
+      pathWithQuery(`/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/audit-timeline`, {
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),

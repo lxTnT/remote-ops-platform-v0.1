@@ -314,6 +314,10 @@ function openLeaseAudit(): void {
   }
 }
 
+function openLeaseTimeline(leaseId: string): void {
+  if (props.user.role === 'ADMIN') navigate({ name: 'admin-audit', leaseTimelineId: leaseId })
+}
+
 function readUrlState(): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams(window.location.search)
@@ -962,6 +966,14 @@ onBeforeUnmount(() => {
           <button
             class="secondary-button"
             type="button"
+            data-testid="open-lease-audit-timeline"
+            @click="openLeaseTimeline(leaseLookup.lease.lease_id)"
+          >
+            查看租约详情
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
             data-testid="lease-lookup-audit"
             @click="openLeaseAudit"
           >
@@ -1262,6 +1274,14 @@ onBeforeUnmount(() => {
                 <span v-else class="muted">历史观察未记录 / 不适用</span>
               </td>
               <td>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  data-testid="open-lease-audit-timeline"
+                  @click="openLeaseTimeline(lease.lease_id)"
+                >
+                  查看租约详情
+                </button>
                 <button
                   class="secondary-button"
                   type="button"

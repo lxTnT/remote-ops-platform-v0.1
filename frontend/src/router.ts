@@ -7,7 +7,7 @@ export type Route =
   | { name: 'sync' }
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
-  | { name: 'admin-audit'; leaseObjectId?: string }
+  | { name: 'admin-audit'; leaseObjectId?: string; leaseTimelineId?: string }
   | { name: 'admin-resources'; initialHospitalId?: string }
 
 export function parseRoute(
@@ -36,6 +36,8 @@ export function parseRoute(
   if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
   if (normalized === '/admin/audit') {
     const params = new URLSearchParams(queryString)
+    const leaseTimelineId = params.get('audit_lease_id')
+    if (leaseTimelineId) return { name: 'admin-audit', leaseTimelineId }
     const leaseObjectId = params.get('object_id')
     return params.get('object_type') === 'WORKSPACE_LEASE' && leaseObjectId
       ? { name: 'admin-audit', leaseObjectId }
@@ -52,6 +54,17 @@ export function parseRoute(
   return { name: 'directory' }
 }
 
+function auditPath(route: Extract<Route, { name: 'admin-audit' }>): string {
+  const search = new URLSearchParams()
+  if (route.leaseTimelineId) {
+    search.set('audit_lease_id', route.leaseTimelineId)
+  } else if (route.leaseObjectId) {
+    search.set('object_type', 'WORKSPACE_LEASE')
+    search.set('object_id', route.leaseObjectId)
+  }
+  return search.size ? `/admin/audit?${search}` : '/admin/audit'
+}
+
 export function navigate(route: Route): void {
   const path =
     route.name === 'directory'
@@ -65,15 +78,30 @@ export function navigate(route: Route): void {
             : route.name === 'admin-dashboard'
               ? '/admin/workspaces'
               : route.name === 'admin-audit'
-                ? `/admin/audit${route.leaseObjectId ? `?object_type=WORKSPACE_LEASE&object_id=${encodeURIComponent(route.leaseObjectId)}` : ''}`
+                ? auditPath(route)
                 : route.name === 'admin-resources'
                   ? `/admin/resources${route.initialHospitalId ? `?hospital_id=${encodeURIComponent(route.initialHospitalId)}` : ''}`
                   : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
       ? { directorySearch: window.location.search }
-      : {}
+      : route.name === 'admin-audit' &&
+          route.leaseTimelineId &&
+          window.location.pathname === '/admin/workspaces'
+        ? { dashboardSearch: window.location.search }
+        : {}
   window.history.pushState(state, '', path)
+  window.dispatchEvent(new PopStateEvent('popstate'))
+}
+
+export function navigateToDashboardPreservingSearch(): void {
+  const stored = window.history.state?.dashboardSearch
+  const search = typeof stored === 'string' ? new URLSearchParams(stored) : null
+  window.history.pushState(
+    {},
+    '',
+    `/admin/workspaces${search?.size ? `?${search}` : ''}`,
+  )
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
