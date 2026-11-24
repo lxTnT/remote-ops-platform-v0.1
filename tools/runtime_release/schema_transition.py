@@ -209,6 +209,12 @@ def _migration_graph(contract, source_head, target_head):
     return sha256(canonical_bytes(graph))
 
 
+def _gateway_migration_graph(contract, source_head, target_head):
+    if source_head == target_head:
+        return None
+    return _migration_graph(contract, source_head, target_head)
+
+
 def _guacd_manifest_row(root, material, tag):
     version = material.version_record
     if tag != STOCK_GUACD_IMAGE and tag != f"remote-ops/guacd:{version.get('image_tag')}":
@@ -391,7 +397,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
             "source": {"head": old_gateway},
             "target": {
                 "head": new_gateway,
-                "graph_sha256": None if retained or app_upgrade else _migration_graph(target["gateway"], old_gateway, new_gateway),
+                "graph_sha256": _gateway_migration_graph(target["gateway"], old_gateway, new_gateway),
             },
             "migration_container": "remoteops-fe010-gateway-migrate-" + plan.operation_id,
         }
@@ -1453,7 +1459,7 @@ class SchemaTransition:
                 if paired and not retained and (
                     _migration_graph(contracts["backend"], self.source_head, self.target_head)
                     != spec["target"]["graph_sha256"]
-                    or _migration_graph(
+                    or _gateway_migration_graph(
                         contracts["gateway"], spec["gateway"]["source"]["head"],
                         spec["gateway"]["target"]["head"],
                     ) != spec["gateway"]["target"]["graph_sha256"]

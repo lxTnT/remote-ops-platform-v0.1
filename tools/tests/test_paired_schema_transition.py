@@ -17,7 +17,8 @@ from runtime_release.core import ReleaseError
 from runtime_release.material import GUACD_UPSTREAM
 from runtime_release.schema_native import DATA, WRITERS
 from runtime_release.schema_transition import (
-    SchemaTransition, _migration_graph, _target_up_intent, fe010_schema_mode, optional_plan,
+    SchemaTransition, _gateway_migration_graph, _migration_graph, _target_up_intent, fe010_schema_mode,
+    optional_plan,
 )
 from runtime_release.schema_versions import (
     ASSET_LIST_SOURCE_COMMIT,
@@ -386,6 +387,16 @@ def test_app_upgrade_plan_retains_gateway_and_only_retags_same_guacd(guacd_plan)
     retag = spec["guacd_replacement"]
     assert retag["source"]["image_id"] == retag["target"]["image_id"] == old["image_id"] == new["image_id"]
     assert set(planned.services) & set(DATA) == {"guacd"}
+
+
+def test_apply_gateway_graph_matches_the_retained_head_planned_value():
+    current = {"revisions": {GATEWAY_0003: None, GATEWAY_0004: GATEWAY_0003}}
+    assert _gateway_migration_graph(current, GATEWAY_0004, GATEWAY_0004) is None
+    assert _gateway_migration_graph(current, GATEWAY_0003, GATEWAY_0004) == _migration_graph(
+        current, GATEWAY_0003, GATEWAY_0004,
+    )
+    with pytest.raises(ReleaseError, match="SCHEMA_MIGRATION_GRAPH_INVALID"):
+        _gateway_migration_graph(current, GATEWAY_0004, GATEWAY_0003)
 
 
 @pytest.mark.parametrize("returning_to_stock", [False, True])
