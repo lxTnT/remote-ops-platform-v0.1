@@ -40,6 +40,7 @@ from runtime_release.config import (
 )
 from runtime_release.core import canonical_bytes, file_identity, sha256
 from runtime_release.material import prepare_release
+from runtime_release.operations import OperationError, validate_supersession_link
 
 import test_runtime_release_default_actual as defaults
 import test_runtime_release_migration_d117_public as d117  # noqa: F401
@@ -947,6 +948,53 @@ class D122SupersessionLinuxTests(unittest.TestCase):
         python_trace = Path(facts["root"] / "python-trace.jsonl").read_text(encoding="utf-8")
         self.assertIn("--parent-fd", python_trace)
         self.assertIn("--parent-journal", python_trace)
+
+        # Retire the historical version after a different completed runtime
+        # and its current revision have been selected in this disposable registry.
+        successor = new_root.with_name('successor')
+        successor.mkdir()
+        successor_id = '55555555-5555-4555-a555-555555555555'
+        successor_revision = ConfigRevision.from_values(
+            'successor', 'synthetic', SourceIdentity(str(successor), '9' * 40), after.values,
+            parent_revision=after.revision, role_values=after.role_values,
+            capability_rules=after.capability_rules,
+        )
+        with finished_app.engine._operation_lock():
+            finished_app.store.publish(base_revision=after.revision, revision=successor_revision)
+        write_json(registry / 'active-deployment.json', {
+            'operation_id': successor_id, 'project': child['plan']['project'], 'environment_ref': 'synthetic',
+            'version_root': str(successor), 'source_commit': '9' * 40,
+            'config_revision_at_selection': successor_revision.revision, 'previous_version_root': str(new_root),
+        })
+        journal = registry / 'journal'
+        write_json(journal / f'{successor_id}.json', {
+            'status': 'COMPLETE', 'kind': 'deploy', 'operation_id': successor_id,
+            'active_published': True, 'effect_completed': True,
+            'plan': {
+                'operation_id': successor_id, 'kind': 'deploy', 'environment': 'synthetic',
+                'project': child['plan']['project'], 'version_root': str(successor), 'source_commit': '9' * 40,
+                'target_revision': successor_revision.revision, 'metadata': {'previous_version_root': str(new_root)},
+            },
+        })
+        new_root.rename(new_root.with_name('retired'))
+        with patch.object(legacy, 'D122_PLAN_SHA256', sha256(canonical_bytes(old_plan))):
+            finished_app.engine._assert_no_pending()
+            with self.assertRaisesRegex(OperationError, 'SUPERSESSION_TARGET_CONFIG_INVALID'):
+                validate_supersession_link(journal, OLD_OPERATION)
+            new_root.mkdir()
+            with self.assertRaisesRegex(OperationError, 'OPERATION_IN_PROGRESS'):
+                finished_app.engine._assert_no_pending()
+            new_root.rmdir()
+            new_root.symlink_to(new_root.with_name('absent'))
+            with self.assertRaisesRegex(OperationError, 'OPERATION_IN_PROGRESS'):
+                finished_app.engine._assert_no_pending()
+            new_root.unlink()
+            # Losing the sealed proof once the directory is absent cannot
+            # silently turn the earlier operation into confirmed completion.
+            env_snapshot = journal / CHILD_OPERATION / 'completion' / 'env.snapshot'
+            env_snapshot.write_bytes(env_snapshot.read_bytes() + b'\n')
+            with self.assertRaisesRegex(OperationError, 'OPERATION_IN_PROGRESS'):
+                finished_app.engine._assert_no_pending()
 
     @staticmethod
     def _extend_python_wrapper(path: Path, trace_path: Path) -> None:

@@ -211,16 +211,81 @@ _SUPERSESSION_DATA = {'app-mysql', 'gateway-db', 'guac-db', 'guacd'}
 DATA_ROLES_FOR_SUPERSESSION = tuple(sorted(_SUPERSESSION_DATA))
 
 
+def _require_retired_supersession_successor(root, target_root, child_id, child_plan, continuing_ids):
+    """Bind retired completion evidence to a later, selected deployment."""
+    try:
+        active = read_private_json(root.parent / 'active-deployment.json')
+        successor_id = str(uuid.UUID(active['operation_id']))
+        active_root = Path(active['version_root'])
+        if (
+            active['operation_id'] != successor_id or successor_id == child_id
+            or active_root == target_root or active_root.parent != target_root.parent
+            or active_root.resolve(strict=True) != active_root or not active_root.is_dir()
+        ):
+            raise ValueError('successor selection is not a distinct runtime')
+        successor = read_private_json(root / f'{successor_id}.json')
+        plan = successor['plan']
+        receipt = successor.get('activation_receipt') or {}
+        confirmed_continuation = (
+            successor_id in continuing_ids
+            and successor.get('status') in {'IN_PROGRESS', 'FINALIZATION_PENDING', 'UNKNOWN'}
+            and successor.get('external_effects_confirmed') is True
+            and isinstance(receipt, dict)
+            and all(receipt.get(key) is True for key in (
+                'source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy'
+            ))
+        )
+        already_complete = successor.get('status') == 'COMPLETE' and successor.get('active_published') is True
+        if (
+            not (already_complete or confirmed_continuation)
+            or successor.get('operation_id') != successor_id
+            or successor.get('kind') != 'deploy'
+            or successor.get('effect_completed') is not True
+            or plan.get('kind') != 'deploy' or plan.get('operation_id') != successor_id
+            or plan.get('environment') != active['environment_ref']
+            or plan.get('environment') != child_plan.get('environment')
+            or plan.get('project') != active['project'] or plan.get('project') != child_plan.get('project')
+            or plan.get('version_root') != str(active_root)
+            or plan.get('source_commit') != active['source_commit']
+            or not re.fullmatch(r'[0-9a-f]{40}', active['source_commit'])
+            or plan.get('target_revision') != active['config_revision_at_selection']
+            or plan.get('metadata', {}).get('previous_version_root') != active['previous_version_root']
+        ):
+            raise ValueError('successor journal does not confirm the selection')
+        store = CurrentConfigStore(root.parent, environment=active['environment_ref'])
+        current = store.read_current()
+        if current is None:
+            raise ValueError('current configuration is absent')
+        revision = store.read_revision(current.revision)
+        if revision.config_digest != current.config_digest:
+            raise ValueError('current configuration digest does not match')
+        source = revision.source
+        if (str(source.version_root), source.source_commit) != (str(active_root), active['source_commit']):
+            previous = Path(source.version_root)
+            if (
+                not confirmed_continuation or current.revision != plan.get('base_revision')
+                or str(previous) != active['previous_version_root'] or previous == target_root
+                or previous.parent != target_root.parent or previous.resolve(strict=True) != previous
+                or not previous.is_dir()
+                or source.source_commit != plan.get('metadata', {}).get('previous_source_commit')
+            ):
+                raise ValueError('current configuration does not match the selected runtime or exact base')
+    except (OSError, ReleaseError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID') from exc
+
+
 def validate_supersession_link(
-    journal_dir: str | os.PathLike[str], operation_id: str,
+    journal_dir: str | os.PathLike[str], operation_id: str, *, allow_retired_target: bool = False,
+    continuing_ids: Iterable[str] = (),
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Validate the complete immutable D-122 old->child authority link.
 
     This function is shared by the public old-resume route and pending
     operation arbitration.  It intentionally validates the approval bytes,
     old snapshot, child plan, target/config binding and completion provenance;
-    callers may add live material checks but cannot replace this contract with
-    a status flag.
+    pending arbitration alone may use the sealed completion of a fully
+    retired runtime, once a different completed deployment is selected or
+    its exact, already confirmed deployment is being resumed.
     """
     try:
         old_id = str(uuid.UUID(str(operation_id)))
@@ -479,35 +544,50 @@ def validate_supersession_link(
             raise OperationError('SUPERSESSION_COMPLETION_INVALID')
         return raw
     target_root = Path(str(target.get('version_root')))
-    if target_root.is_symlink() or not target_root.is_dir() or (target_root / 'config').is_symlink() or not (target_root / 'config').is_dir():
-        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    retired = False
+    if allow_retired_target and child.get('status') == 'COMPLETE':
+        try:
+            target_root.lstat()
+        except FileNotFoundError:
+            _require_retired_supersession_successor(root, target_root, child_id, child_plan, continuing_ids)
+            retired = True
+        except OSError as exc:
+            raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID') from exc
     env_path = target_root / '.env'
     compose_path = target_root / 'docker-compose.yml'
     configured_path = target_root / 'config' / 'CONFIGURED.json'
-    if any(path.is_symlink() or not path.is_file() for path in (env_path, compose_path, configured_path)):
+    if not retired and (
+        target_root.is_symlink() or not target_root.is_dir()
+        or configured_path.parent.is_symlink() or not configured_path.parent.is_dir()
+        or any(path.is_symlink() or not path.is_file() for path in (env_path, compose_path, configured_path))
+    ):
         raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
     try:
         env_raw = completion_snapshot('env') if child.get('status') == 'COMPLETE' else read_ordinary(env_path, private=True)
         compose_raw = completion_snapshot('compose') if child.get('status') == 'COMPLETE' else read_ordinary(compose_path, private=True)
-        configured = read_private_json(configured_path)
+        if not retired:
+            configured = read_private_json(configured_path)
     except (OSError, ReleaseError, ValueError, TypeError) as exc:
         raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID') from exc
     if (
         sha256(env_raw) != target.get('env_sha256')
         or sha256(compose_raw) != target.get('compose_sha256')
-        or not isinstance(configured, dict)
+    ):
+        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
+    if not retired and (
+        not isinstance(configured, dict)
         or configured.get('status') != 'CONFIGURED'
         or configured.get('target_revision') != target.get('revision')
         or configured.get('source_commit') != target.get('source_commit')
         or configured.get('version_root') != str(target_root)
         or configured.get('env_sha256') != target.get('env_sha256')
         or configured.get('compose_sha256') != target.get('compose_sha256')
+        or target.get('revision_fingerprint') is not None
+        and configured.get('revision_fingerprint') != target.get('revision_fingerprint')
     ):
         raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
-    if target.get('revision_fingerprint') is not None and configured.get('revision_fingerprint') != target.get('revision_fingerprint'):
-        raise OperationError('SUPERSESSION_TARGET_CONFIG_INVALID')
     material_sha = target.get('material_sha256')
-    if material_sha is not None:
+    if not retired and material_sha is not None:
         manifest_path = target_root / 'MANIFEST-SHA256.txt'
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise OperationError('SUPERSESSION_TARGET_MATERIAL_INVALID')
@@ -3426,7 +3506,7 @@ class OperationEngine:
                 # never discover a child by scanning ambient journals.
                 try:
                     _link, _old, child, _approval = validate_supersession_link(
-                        self.journal_dir, str(operation_id)
+                        self.journal_dir, str(operation_id), allow_retired_target=True, continuing_ids=allowed_ids,
                     )
                     linked = child.get('status') == 'COMPLETE'
                 except OperationError:
