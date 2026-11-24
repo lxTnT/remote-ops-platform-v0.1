@@ -254,7 +254,14 @@ def test_lease_schema_requires_status_and_user_foreign_key() -> None:
 
 def test_admin_environment_options_are_bounded_literal_and_no_store(remote_context) -> None:
     factory, hospital, _operator, admin = remote_context
+    other_hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="hospital-redacted-2",
+        feishu_record_id="rec-redacted-2",
+        name="脱敏医院-第二家",
+    )
     with factory() as session:
+        session.add(other_hospital)
         environments = [
             RemoteEnvironment(
                 id=uuid.uuid4(),
@@ -288,10 +295,20 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
                 workspace_policy=WorkspacePolicy.DEDICATED,
                 status=RemoteEnvironmentStatus.ENABLED,
             ),
+            RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=other_hospital.id,
+                name="禁用维护环境",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.ENABLED,
+                vpn_entry="https://redacted.invalid/fe013m-private-entry",
+            ),
         ]
         session.add_all(environments)
         session.commit()
         first_id, second_id = environments[0].id, environments[1].id
+        same_name_id = environments[-1].id
 
     with _client(factory, user=admin, admin=admin) as client:
         literal = client.get("/api/v1/admin/remote-environment-options", params={"name": "%"})
@@ -307,6 +324,7 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
                 ("ids", str(first_id)),
                 ("ids", str(first_id)),
                 ("ids", str(second_id)),
+                ("ids", str(same_name_id)),
                 ("ids", str(uuid.uuid4())),
                 ("limit", "1"),
             ],
@@ -328,13 +346,20 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
     assert [item["name"] for item in literal_underscore.json()["items"]] == ["字面下划线_环境"]
     assert [item["name"] for item in literal_backslash.json()["items"]] == ["字面反斜线\\环境"]
     assert by_id.status_code == 200
-    assert {item["id"] for item in by_id.json()["items"]} == {str(first_id), str(second_id)}
-    assert by_id.json()["total"] == 2
+    options = {item["id"]: item for item in by_id.json()["items"]}
+    assert set(options) == {str(first_id), str(second_id), str(same_name_id)}
+    assert by_id.json()["total"] == 3
     assert by_id.json()["limit"] == 50
-    assert set(by_id.json()["items"][0]) == {
+    assert options[str(second_id)]["name"] == options[str(same_name_id)]["name"]
+    assert options[str(second_id)]["hospital_name"] == hospital.name
+    assert options[str(same_name_id)]["hospital_name"] == other_hospital.name
+    assert options[str(same_name_id)]["hospital_id"] == str(other_hospital.id)
+    assert "fe013m-private-entry" not in by_id.text
+    assert set(options[str(same_name_id)]) == {
         "id",
         "name",
         "hospital_id",
+        "hospital_name",
         "status",
         "workspace_policy",
     }

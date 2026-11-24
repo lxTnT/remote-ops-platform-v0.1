@@ -192,6 +192,11 @@ describe('HospitalDetail', () => {
       .trigger('click')
     expect(window.location.pathname).toBe('/admin/resources')
     expect(window.location.search).toBe('?hospital_id=hospital-redacted-1')
+    await wrapper.get('[data-testid="edit-exact-hospital-environment"]').trigger('click')
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
+      hospital_id: 'hospital-redacted-1',
+      environment_id: 'environment-redacted-1',
+    })
   })
 
   it('shows server freshness and supports in-place manual refresh', async () => {

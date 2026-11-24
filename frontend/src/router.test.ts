@@ -54,6 +54,29 @@ describe('router query context', () => {
     })
   })
 
+  it('round trips an exact environment inside its hospital configuration route', () => {
+    const selection = {
+      name: 'admin-resources',
+      initialHospitalId: 'hospital + a',
+      initialEnvironmentId: 'environment/b',
+    } as const
+    navigate(selection)
+    expect(parseRoute()).toEqual(selection)
+    expect(parseRoute('/admin/resources?environment_id=orphan')).toEqual({
+      name: 'admin-resources',
+    })
+  })
+
+  it('opens an exact asset without inferring a hospital or environment', () => {
+    const selection = { name: 'admin-resources', initialAssetId: 'asset + one' } as const
+    navigate(selection)
+    expect(parseRoute()).toEqual(selection)
+    expect(parseRoute('/admin/resources?hospital_id=other&asset_id=one')).toEqual({
+      name: 'admin-resources',
+      initialHospitalId: 'other',
+    })
+  })
+
   it('keeps the exact lease target on the sessions route', () => {
     navigate({ name: 'sessions', initialLeaseId: 'lease-redacted + id' })
     expect(window.location.pathname).toBe('/sessions')

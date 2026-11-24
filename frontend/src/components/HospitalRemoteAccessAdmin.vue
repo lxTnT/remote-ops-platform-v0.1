@@ -21,7 +21,9 @@ import {
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
   type WorkspaceInstanceAdmin,
+  type WorkspaceInstanceStatus,
   type WorkspacePool,
+  type WorkspaceReuseStatus,
 } from '@/api/platform'
 import StatePanel from './StatePanel.vue'
 import {
@@ -36,16 +38,18 @@ const props = withDefaults(
   defineProps<{
     api: PlatformApi
     initialHospitalId?: string
+    initialEnvironmentId?: string
     pools: WorkspacePool[]
     poolsLoaded?: boolean
     resourceReturn?: HospitalResourceContext
   }>(),
-  { poolsLoaded: true, initialHospitalId: undefined, resourceReturn: undefined },
+  { poolsLoaded: true, initialHospitalId: undefined, initialEnvironmentId: undefined, resourceReturn: undefined },
 )
 
 const emit = defineEmits<{
   close: []
   changed: []
+  'inspect-asset': [assetId: string]
   'resource-action': [HospitalResourceAction]
 }>()
 
@@ -60,6 +64,9 @@ const hospitalError = ref('')
 const saving = ref(false)
 const saveError = ref('')
 const notice = ref('')
+const targetNotice = ref('')
+const requestedTarget = ref<{ hospitalId: string; environmentId?: string }>()
+let deferredTarget = false
 const editing = ref<RemoteEnvironment | null>(null)
 const formOpen = ref(false)
 const pendingPoolId = ref<string>()
@@ -71,6 +78,8 @@ const assetInventory = ref<
 >()
 const assetsLoading = ref(false)
 const assetsError = ref('')
+const assetSearch = ref('')
+const invalidField = ref<'name' | 'assets' | 'pool'>()
 let assetLoadGeneration = 0
 const acknowledgedSave = ref<RemoteEnvironment>()
 interface PendingSave {
@@ -136,6 +145,22 @@ const currentAssetIds = computed(() => editing.value?.asset_ids ??
   assetInventory.value?.items.filter(belongsToEditingEnvironment).map((asset) => asset.id) ?? [],
 )
 const selectableAssets = computed(() => assetInventory.value?.items ?? [])
+const visibleAssets = computed(() => {
+  const selected = new Set(selectedAssetIds.value)
+  const term = assetSearch.value.trim().toLowerCase()
+  const vmId = /^(?:vm\s*)?(\d+)$/.exec(term)?.[1]
+  const selectedAssets: WorkspaceInstanceAdmin[] = []
+  const otherAssets: WorkspaceInstanceAdmin[] = []
+  for (const asset of selectableAssets.value) {
+    if (selected.has(asset.id)) {
+      selectedAssets.push(asset)
+    } else if (!term || asset.vm_name.toLowerCase().includes(term) ||
+      (vmId !== undefined && asset.proxmox_vm_id === Number(vmId))) {
+      otherAssets.push(asset)
+    }
+  }
+  return { items: [...selectedAssets, ...otherAssets], otherCount: otherAssets.length }
+})
 const selectedAssetsNeedCleanup = computed(() => selectableAssets.value.some((asset) =>
   selectedAssetIds.value.includes(asset.id) && asset.reuse_status === 'CLEANUP_REQUIRED',
 ))
@@ -162,9 +187,28 @@ const resourceBlockers = computed(
       ]),
     ),
 )
+const assetIssues = computed(() => new Map(
+  environments.value.map((environment) => [environment.id, assetEnvironmentIssues(environment)]),
+))
 const mayWrite = computed(
   () => hospitalCurrent.value && !saving.value && !pendingSave.value,
 )
+const assetStatusLabels: Record<WorkspaceInstanceStatus, string> = {
+  PROVISIONING: '准备中',
+  AVAILABLE: '可用',
+  LEASED: '已分配租约',
+  IN_USE: '使用中',
+  DISCONNECTED: '连接已断开',
+  RELEASING: '释放中',
+  MAINTENANCE: '维护中',
+  OFFLINE: '离线',
+  ERROR: '异常',
+}
+const reuseLabels: Record<WorkspaceReuseStatus, string> = {
+  READY: '已复核',
+  CLEANUP_REQUIRED: '待复用确认',
+  BLOCKED: '暂不可复用，请核对资产',
+}
 
 const environmentTypes: Record<EnvironmentType, string> = {
   PRODUCTION: '生产',
@@ -196,6 +240,7 @@ const errorMessages: Record<string, string> = {
   WORKSPACE_POOL_NOT_READY: '共享池还没有可复用成员，完成复用复核后再启用。',
   WORKSPACE_IN_USE: '相关资产仍有活动会话。请在会话结束后再调整分配。',
   WINDOWS_ASSET_ASSIGNMENT_CONFLICT: '资产配置已变化，请重新读取资产清单后保存。',
+  WINDOWS_ASSET_SELECTION_INVALID: '资产选择不完整或已变化，请核对后重新选择。',
   WORKSPACE_COMPATIBILITY_INVALID: '所选资产的兼容性配置不一致，请检查资产或调整选择。',
 }
 
@@ -221,14 +266,15 @@ async function loadHospital(
     returnFocus = null
   }
   requestedHospitalId.value = id
+  const api = props.api
   const pending = pendingSaves.get(id)
   if (pending) pending.reviewedId = undefined
   const generation = ++loadGeneration
   state.value = 'loading'
   errorMessage.value = ''
   try {
-    const detail = await props.api.getHospital(id)
-    if (generation !== loadGeneration) return false
+    const detail = await api.getHospital(id)
+    if (generation !== loadGeneration || api !== props.api) return false
     if (detail?.id !== id) throw new Error('医院身份未读回')
     if (
       acknowledgedSave.value?.hospital_id === id &&
@@ -242,13 +288,52 @@ async function loadHospital(
     selectedHospital.value = detail
     state.value = 'ready'
     if (review) reviewReadback(detail)
+    openRequestedTarget(detail)
     return true
   } catch (error) {
-    if (generation !== loadGeneration) return false
+    if (generation !== loadGeneration || api !== props.api) return false
     state.value = 'error'
     errorMessage.value = errorText(error, '医院远程配置读取失败。')
     return false
   }
+}
+
+function openRequestedTarget(detail: HospitalDetailsResponse): void {
+  const target = requestedTarget.value
+  if (!target || target.hospitalId !== detail.id || saving.value) return
+  if (!target.environmentId) {
+    requestedTarget.value = undefined
+    return
+  }
+  if (pendingSaves.has(detail.id)) {
+    targetNotice.value = '请先核对该医院上一笔保存的结果，再打开指定环境。'
+    return
+  }
+  const listedEnvironments = detail.remote_environments
+  const matches = Array.isArray(listedEnvironments)
+    ? listedEnvironments.filter((environment) => environment?.id === target.environmentId)
+    : []
+  const match = matches[0]
+  if (!match || matches.length !== 1 || !mayWrite.value ||
+    (match.hospital_id !== undefined && match.hospital_id !== detail.id)) {
+    targetNotice.value = '未能核对指定环境，请重新读取医院配置，或在此列表中选择要编辑的环境。'
+    return
+  }
+  openEdit(match)
+}
+
+function loadRequestedTarget(): void {
+  const target = requestedTarget.value
+  if (!target) return
+  if (saving.value) {
+    deferredTarget = true
+    return
+  }
+  deferredTarget = false
+  if (formOpen.value && target.hospitalId === requestedHospitalId.value && !pendingSave.value) {
+    closeForm()
+  }
+  void loadHospital(target.hospitalId, { review: pendingSaves.has(target.hospitalId) })
 }
 
 async function searchHospitals(): Promise<void> {
@@ -282,6 +367,8 @@ function retryHospital(): void {
 
 async function chooseHospital(hospital: Hospital): Promise<void> {
   if (saving.value) return
+  requestedTarget.value = undefined
+  targetNotice.value = ''
   await loadHospital(hospital.id)
 }
 
@@ -307,6 +394,8 @@ function resetForm(environment?: RemoteEnvironment): void {
   confirmAssetCleanup.value = false
   assetInventory.value = undefined
   assetsError.value = ''
+  assetSearch.value = ''
+  invalidField.value = undefined
 }
 
 function belongsToEditingEnvironment(asset: WorkspaceInstanceAdmin): boolean {
@@ -363,6 +452,8 @@ async function loadWindowsAssets(): Promise<void> {
 
 function openCreate(event?: MouseEvent): void {
   if (!mayWrite.value) return
+  requestedTarget.value = undefined
+  targetNotice.value = ''
   returnFocus = (event?.currentTarget as HTMLElement | null) ?? null
   editing.value = null
   resetForm()
@@ -373,6 +464,9 @@ function openCreate(event?: MouseEvent): void {
 
 function openEdit(environment: RemoteEnvironment, event?: MouseEvent): void {
   if (!mayWrite.value) return
+  if (environment.hospital_id !== undefined && environment.hospital_id !== selectedHospital.value?.id) return
+  requestedTarget.value = undefined
+  targetNotice.value = ''
   returnFocus = (event?.currentTarget as HTMLElement | null) ?? null
   editing.value = environment
   resetForm(environment)
@@ -383,12 +477,14 @@ function openEdit(environment: RemoteEnvironment, event?: MouseEvent): void {
 
 function closeForm(): void {
   if (saving.value) return
+  const environmentId = editing.value?.id
   formOpen.value = false
   editing.value = null
   resumeSharedForm.value = false
   saveError.value = ''
   void nextTick(() => {
-    returnFocus?.focus()
+    if (returnFocus) returnFocus.focus()
+    else if (environmentId && !formOpen.value) void focusContext(environmentId)
     returnFocus = null
   })
 }
@@ -484,6 +580,8 @@ async function useReviewedRecord(): Promise<void> {
     return
   }
   pendingSaves.delete(hospitalId)
+  requestedTarget.value = undefined
+  targetNotice.value = ''
   closeForm()
   notice.value = '已使用读回的环境记录继续。原保存请求的结果仍待确认。'
   void focusContext(reviewedId)
@@ -496,6 +594,112 @@ function isDefiniteRejection(error: unknown): boolean {
     error.code !== 'HTTP_ERROR' &&
     [400, 401, 403, 404, 409, 422].includes(error.status)
   )
+}
+
+interface AssetEnvironmentIssue {
+  message: string
+  assetId?: string
+}
+
+const assetBlockers: Record<string, string> = {
+  INSTANCE_PROXMOX_STALE: '运行状态已过期，请刷新资产状态。',
+  INSTANCE_PROXMOX_ERROR: '运行状态读取失败，请刷新资产状态。',
+  INSTANCE_PROXMOX_NOT_RUNNING: 'VM 当前未运行，请核对资产状态。',
+  INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE: 'VM 运行配置不完整，请核对资产。',
+  INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE: 'RDP 连接映射不完整，请核对资产登记。',
+  CATALOG_OPTION_SOURCE_UNAVAILABLE: '受控连接来源待核对，请检查资产获准用途。',
+  INSTANCE_ACTIVE_FACTS: '资产仍有活动租约或会话，请等待会话结束。',
+  INSTANCE_REUSE_NOT_READY: '资产待复用确认，请检查清理结果并复核。',
+  INSTANCE_OFFLINE: '资产处于离线状态，请检查后刷新。',
+  INSTANCE_NOT_AVAILABLE: '资产当前不可分配，请核对状态。',
+}
+
+const environmentSetupBlockers: Record<string, string> = {
+  WINDOWS_ASSET_CONFIGURATION_CHANGED: '环境或资产配置已变化，请重新读取后核对配置。',
+  WINDOWS_ASSET_CLEANUP_REQUIRED: '资产待复用确认，请核对清理结果后再启用。',
+  VM_EXTERNAL_STATUS_UNSAFE: '资产运行状态待确认，请在资产库刷新状态。',
+  WORKSPACE_ASSIGNMENT_INVALID: '资产归属配置待核对，请检查环境中选择的资产。',
+  HOSPITAL_NOT_AVAILABLE: '医院主数据不可用，请先核对医院同步状态。',
+}
+
+function assetEnvironmentIssues(environment: RemoteEnvironment): AssetEnvironmentIssue[] {
+  const assetIds = environment.asset_ids
+  if (!Array.isArray(assetIds) || environment.requestable === true) return []
+  if (environment.activation_error_code === 'WINDOWS_ASSET_NONE_SELECTED' || !assetIds.length) {
+    return [{ message: '尚未选择 Windows 资产。请编辑配置并选择至少一台资产。' }]
+  }
+
+  const evaluation = environment.evaluation
+  const members = evaluation?.members
+  const issues: AssetEnvironmentIssue[] = []
+  if (Array.isArray(members) && evaluation?.member_count === members.length) {
+    const linked = new Set(assetIds)
+    const memberIds = members.map((member) => member?.instance_id)
+    if (memberIds.length === linked.size && new Set(memberIds).size === linked.size &&
+      memberIds.every((id) => typeof id === 'string' && linked.has(id))) {
+      for (const member of members) {
+        if (member.safe !== false || !Array.isArray(member.reason_codes)) continue
+        const labels = [...new Set(member.reason_codes)]
+          .filter((reason) => typeof reason === 'string' && Object.hasOwn(assetBlockers, reason))
+          .map((reason) => assetBlockers[reason])
+        if (!labels.length) continue
+        const name = typeof member.workspace_name === 'string' && member.workspace_name.trim()
+          ? member.workspace_name
+          : '已选资产'
+        issues.push({ message: `${name} · ${labels.join(' ')}`, assetId: member.instance_id })
+      }
+    }
+  }
+  const codes = [
+    environment.activation_error_code,
+    ...(Array.isArray(evaluation?.reason_codes) ? evaluation.reason_codes : []),
+    ...(Array.isArray(evaluation?.checks)
+      ? evaluation.checks.filter((check) => check?.passed === false).map((check) => check.reason_code)
+      : []),
+  ]
+  const code = codes.find((reason) => typeof reason === 'string' &&
+    Object.hasOwn(environmentSetupBlockers, reason))
+  if (!issues.length && code) issues.push({ message: environmentSetupBlockers[code] })
+  if (!issues.length && environment.status === 'CONFIGURING' && codes.includes('ENVIRONMENT_NOT_ENABLED')) {
+    issues.push({ message: '环境尚未启用，请编辑配置并核对可申请条件。' })
+  }
+  return issues
+}
+
+function inspectAsset(assetId: string): void {
+  if (mayWrite.value && !formOpen.value) emit('inspect-asset', assetId)
+}
+
+function focusInvalidField(field: NonNullable<typeof invalidField.value>): void {
+  invalidField.value = field
+  const selectors = {
+    name: '#hospital-environment-name',
+    assets: '#hospital-asset-selector',
+    pool: '#hospital-workspace-pool',
+  }
+  void nextTick(() => {
+    if (formOpen.value && invalidField.value === field) {
+      formDialog.value?.querySelector<HTMLElement>(selectors[field])?.focus()
+    }
+  })
+}
+
+function focusRejection(error: ApiError): void {
+  switch (error.code) {
+    case 'WINDOWS_ASSET_ASSIGNMENT_CONFLICT':
+    case 'WINDOWS_ASSET_SELECTION_INVALID':
+    case 'CATALOG_OPTION_SOURCE_UNAVAILABLE':
+    case 'RESOURCE_ONBOARDING_IN_PROGRESS':
+    case 'REMOTE_ENVIRONMENT_NOT_READY':
+    case 'WORKSPACE_IN_USE':
+    case 'WORKSPACE_COMPATIBILITY_INVALID':
+      if (assetsEnabled.value) focusInvalidField('assets')
+      break
+    case 'WORKSPACE_POOL_INVALID':
+    case 'WORKSPACE_POOL_NOT_READY':
+      if (!assetsEnabled.value && form.workspace_policy === 'POOL') focusInvalidField('pool')
+      break
+  }
 }
 
 function enableHoldMessage(environment: RemoteEnvironment): string {
@@ -521,8 +725,10 @@ function enableHoldMessage(environment: RemoteEnvironment): string {
 
 async function saveEnvironment(enable = false): Promise<void> {
   if (!selectedHospital.value || !mayWrite.value) return
+  invalidField.value = undefined
   if (!form.name.trim()) {
     saveError.value = '请填写远程环境名称。'
+    focusInvalidField('name')
     return
   }
   let assetIds: string[] | undefined
@@ -530,12 +736,14 @@ async function saveEnvironment(enable = false): Promise<void> {
     const inventory = assetInventory.value
     if (!inventory) {
       saveError.value = '请先读取 Windows 资产清单。'
+      focusInvalidField('assets')
       return
     }
     const selected = [...selectedAssetIds.value].sort()
     const availableIds = new Set(selectableAssets.value.map((asset) => asset.id))
     if (selected.some((id) => !availableIds.has(id))) {
       saveError.value = '部分资产已不可选，请重新读取后选择。'
+      focusInvalidField('assets')
       return
     }
     assetIds = selected
@@ -544,12 +752,14 @@ async function saveEnvironment(enable = false): Promise<void> {
   const pool = policy === 'POOL' ? form.workspace_pool_id : null
   if (policy === 'POOL' && !pool) {
     saveError.value = '请选择一个共享池。'
+    focusInvalidField('pool')
     return
   }
   if (
     policy === 'POOL' && (!props.poolsLoaded || !selectedPool.value?.enabled)
   ) {
     saveError.value = '尚未确认此共享池已启用，请先核对池内资源配置。'
+    focusInvalidField('pool')
     return
   }
   saving.value = true
@@ -629,6 +839,7 @@ async function saveEnvironment(enable = false): Promise<void> {
     if (isDefiniteRejection(error)) {
       if (requestedHospitalId.value === targetHospitalId) {
         saveError.value = errorText(error, '远程环境保存失败，请检查后重试。')
+        if (error instanceof ApiError) focusRejection(error)
       }
     } else {
       pendingSaves.set(targetHospitalId, {
@@ -638,7 +849,10 @@ async function saveEnvironment(enable = false): Promise<void> {
       })
     }
   } finally {
-    if (requestGeneration === saveGeneration) saving.value = false
+    if (requestGeneration === saveGeneration) {
+      saving.value = false
+      if (deferredTarget) loadRequestedTarget()
+    }
   }
 }
 
@@ -783,9 +997,12 @@ function readinessLabel(environment: RemoteEnvironment): string {
 }
 
 watch(
-  () => props.initialHospitalId,
-  (id) => {
-    if (id) void loadHospital(id)
+  () => [props.initialHospitalId, props.initialEnvironmentId, props.api] as const,
+  ([hospitalId, environmentId]) => {
+    requestedTarget.value = hospitalId ? { hospitalId, environmentId } : undefined
+    targetNotice.value = ''
+    deferredTarget = false
+    loadRequestedTarget()
   },
   { immediate: true },
 )
@@ -946,6 +1163,18 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+        <div v-if="targetNotice" data-testid="environment-target-unconfirmed" class="form-actions">
+          <p class="muted" role="status">{{ targetNotice }}</p>
+          <button
+            v-if="!pendingSave"
+            class="secondary-button"
+            type="button"
+            :disabled="state === 'loading' || saving"
+            @click="retryHospital"
+          >
+            重新读取指定环境
+          </button>
+        </div>
         <p v-if="state === 'loading'" class="muted" role="status">
           正在读取所选医院。页面保留上次确认的配置。
         </p>
@@ -1051,8 +1280,27 @@ onBeforeUnmount(() => {
                 </dd>
               </div>
             </dl>
+            <ul
+              v-if="assetsEnabled && hospitalCurrent && assetIssues.get(environment.id)?.length"
+              class="environment-asset-issues"
+              data-testid="environment-blocker"
+            >
+              <li v-for="issue in assetIssues.get(environment.id)" :key="issue.assetId ?? issue.message">
+                <span>{{ issue.message }}</span>
+                <button
+                  v-if="issue.assetId"
+                  class="secondary-button compact-button"
+                  type="button"
+                  data-testid="inspect-environment-asset"
+                  :disabled="!mayWrite || formOpen"
+                  @click="inspectAsset(issue.assetId)"
+                >
+                  查看资产
+                </button>
+              </li>
+            </ul>
             <p
-              v-if="assetsEnabled && hospitalCurrent && environment.availability_message"
+              v-else-if="assetsEnabled && hospitalCurrent && environment.availability_message"
               class="muted"
               data-testid="environment-blocker"
             >
@@ -1157,7 +1405,7 @@ onBeforeUnmount(() => {
     <div v-if="formOpen" class="modal-backdrop" role="presentation">
       <section
         ref="formDialog"
-        class="modal-card"
+        class="modal-card hospital-environment-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="hospital-environment-form-title"
@@ -1180,189 +1428,217 @@ onBeforeUnmount(() => {
             ×
           </button>
         </div>
-        <form class="environment-form" @submit.prevent="saveEnvironment()">
-          <label for="hospital-environment-name">环境名称<input
-            id="hospital-environment-name"
-            v-model="form.name"
-            required
-            maxlength="255"
-            :disabled="saving || Boolean(pendingSave)"
-          ></label>
-          <label for="hospital-environment-type">环境类型<select
-            id="hospital-environment-type"
-            v-model="form.environment_type"
-            :disabled="saving || Boolean(pendingSave)"
-          >
-            <option
-              v-for="(label, value) in environmentTypes"
-              :key="value"
-              :value="value"
+        <form class="hospital-environment-form" @submit.prevent="saveEnvironment()">
+          <div class="environment-form hospital-environment-fields">
+            <label for="hospital-environment-name">环境名称<input
+              id="hospital-environment-name"
+              v-model="form.name"
+              required
+              maxlength="255"
+              :disabled="saving || Boolean(pendingSave)"
+              :aria-invalid="invalidField === 'name' || undefined"
+              :aria-describedby="invalidField === 'name' ? 'hospital-environment-error' : undefined"
+              @input="invalidField = undefined"
+            ></label>
+            <label for="hospital-environment-type">环境类型<select
+              id="hospital-environment-type"
+              v-model="form.environment_type"
+              :disabled="saving || Boolean(pendingSave)"
             >
-              {{ label }}
-            </option>
-          </select></label>
-          <label for="hospital-vpn-vendor">VPN 厂商<input
-            id="hospital-vpn-vendor"
-            v-model="form.vpn_vendor"
-            maxlength="128"
-            :disabled="saving || Boolean(pendingSave)"
-          ></label>
-          <label for="hospital-vpn-auth-type">认证方式<input
-            id="hospital-vpn-auth-type"
-            v-model="form.vpn_auth_type"
-            maxlength="128"
-            :disabled="saving || Boolean(pendingSave)"
-          ></label>
-          <fieldset
-            v-if="assetsEnabled"
-            class="full-width transfer-policy-fieldset"
-            aria-describedby="hospital-asset-hint"
-            :disabled="saving || Boolean(pendingSave)"
-          >
-            <legend>Windows 资产</legend>
-            <p id="hospital-asset-hint" class="muted">
-              选择能访问此环境的 Windows 资产。申请时平台从本环境可申请的资产中分配一台。
-            </p>
-            <p v-if="assetsLoading" class="muted" role="status">正在读取资产清单。</p>
-            <div v-else-if="assetsError" class="form-actions">
-              <p class="form-error" role="alert">{{ assetsError }}</p>
-              <button type="button" class="secondary-button" @click="loadWindowsAssets">
-                重新读取资产
+              <option
+                v-for="(label, value) in environmentTypes"
+                :key="value"
+                :value="value"
+              >
+                {{ label }}
+              </option>
+            </select></label>
+            <label for="hospital-vpn-vendor">VPN 厂商<input
+              id="hospital-vpn-vendor"
+              v-model="form.vpn_vendor"
+              maxlength="128"
+              :disabled="saving || Boolean(pendingSave)"
+            ></label>
+            <label for="hospital-vpn-auth-type">认证方式<input
+              id="hospital-vpn-auth-type"
+              v-model="form.vpn_auth_type"
+              maxlength="128"
+              :disabled="saving || Boolean(pendingSave)"
+            ></label>
+            <fieldset
+              v-if="assetsEnabled"
+              id="hospital-asset-selector"
+              class="full-width transfer-policy-fieldset"
+              tabindex="-1"
+              :aria-invalid="invalidField === 'assets' || undefined"
+              :aria-describedby="invalidField === 'assets' ? 'hospital-asset-hint hospital-environment-error' : 'hospital-asset-hint'"
+              :disabled="saving || Boolean(pendingSave)"
+            >
+              <legend>Windows 资产</legend>
+              <p id="hospital-asset-hint" class="muted">
+                选择能访问此环境的 Windows 资产。申请时平台从本环境可申请的资产中分配一台。
+              </p>
+              <p v-if="assetsLoading" class="muted" role="status">正在读取资产清单。</p>
+              <div v-else-if="assetsError" class="form-actions">
+                <p class="form-error" role="alert">{{ assetsError }}</p>
+                <button type="button" class="secondary-button" @click="loadWindowsAssets">
+                  重新读取资产
+                </button>
+              </div>
+              <p v-else-if="!selectableAssets.length" class="muted">
+                暂无可选资产。可先保存环境，再返回资源页登记 Windows 资产。
+              </p>
+              <label v-else for="hospital-asset-search" class="asset-search">搜索资产<input
+                id="hospital-asset-search"
+                v-model="assetSearch"
+                type="search"
+                data-testid="hospital-asset-search"
+                placeholder="输入资产名称或 VM 编号"
+              ></label>
+              <p v-if="assetSearch.trim() && !visibleAssets.otherCount && selectableAssets.length" class="muted" role="status">
+                {{ selectedAssetIds.length ? '没有匹配的未选资产。已选资产继续显示。' : '没有匹配的资产。' }}
+              </p>
+              <label
+                v-for="asset in visibleAssets.items"
+                :key="asset.id"
+                class="windows-asset-option"
+                data-testid="hospital-asset-option"
+                :data-asset-id="asset.id"
+              >
+                <input v-model="selectedAssetIds" type="checkbox" :value="asset.id">
+                <span>{{ asset.vm_name }}</span>
+                <span v-if="Number.isInteger(asset.proxmox_vm_id)" class="muted">VM {{ asset.proxmox_vm_id }}</span>
+                <span class="muted">{{ assetStatusLabels[asset.status] ?? '状态待确认' }}</span>
+                <span class="muted">{{ reuseLabels[asset.reuse_status] ?? '复用状态待确认' }}</span>
+              </label>
+              <p v-if="currentAssetIds.length && !selectedAssetIds.length" class="muted">
+                保存空清单会解除此环境的资产关联。
+              </p>
+              <label v-if="selectedAssetsNeedCleanup" class="checkbox-label">
+                <input v-model="confirmAssetCleanup" type="checkbox" data-testid="confirm-asset-cleanup">
+                我已确认所选待复用资产完成所需清理，可以使用
+              </label>
+            </fieldset>
+            <label v-if="!assetsEnabled" for="hospital-workspace-policy">工作空间策略<select
+              id="hospital-workspace-policy"
+              v-model="form.workspace_policy"
+              :disabled="saving || Boolean(pendingSave)"
+              @change="changePolicy"
+            >
+              <option value="DEDICATED">专属 VM</option>
+              <option value="POOL">共享池</option>
+            </select></label>
+            <label
+              v-if="!assetsEnabled && form.workspace_policy === 'POOL'"
+              for="hospital-workspace-pool"
+            >共享池<select
+              id="hospital-workspace-pool"
+              v-model="form.workspace_pool_id"
+              required
+              :disabled="saving || Boolean(pendingSave) || !poolsLoaded"
+              :aria-invalid="invalidField === 'pool' || undefined"
+              :aria-describedby="invalidField === 'pool' ? 'hospital-environment-error' : undefined"
+              @change="invalidField = undefined"
+            >
+              <option value="" disabled>请选择已启用共享池</option>
+              <option
+                v-for="pool in enabledPools"
+                :key="pool.id"
+                :value="pool.id"
+              >
+                {{ pool.name }}
+              </option></select><span v-if="!poolsLoaded" class="muted">共享池清单待确认。</span><span v-else-if="!enabledPools.length" class="muted">当前没有已启用的共享池。</span></label>
+            <div
+              v-if="!assetsEnabled && form.workspace_policy === 'POOL'"
+              class="form-actions full-width"
+            >
+              <button
+                class="secondary-button"
+                type="button"
+                :disabled="!mayWrite"
+                @click="newPoolInForm"
+              >
+                新建共享池
               </button>
             </div>
-            <p v-else-if="!selectableAssets.length" class="muted">
-              暂无可选资产。可先保存环境，再返回资源页登记 Windows 资产。
-            </p>
-            <label
-              v-for="asset in selectableAssets"
-              :key="asset.id"
-              class="windows-asset-option"
+            <label for="hospital-environment-status">状态<select
+              id="hospital-environment-status"
+              v-model="form.status"
+              :disabled="saving || Boolean(pendingSave)"
             >
-              <input v-model="selectedAssetIds" type="checkbox" :value="asset.id">
-              <span>{{ asset.vm_name }}</span>
-              <span v-if="asset.reuse_status === 'CLEANUP_REQUIRED'" class="muted">待复用确认</span>
+              <option value="CONFIGURING">配置中</option>
+              <option value="ENABLED">已启用</option>
+              <option value="MAINTENANCE">维护中</option>
+              <option value="DISABLED">停用</option>
+            </select></label>
+            <fieldset
+              class="full-width transfer-policy-fieldset"
+              :disabled="saving || Boolean(pendingSave)"
+            >
+              <legend>文件中转策略</legend>
+              <label class="checkbox-label"><input
+                v-model="form.file_upload_enabled"
+                type="checkbox"
+              >允许上传</label><label class="checkbox-label"><input
+                v-model="form.file_download_enabled"
+                type="checkbox"
+              >允许下载</label>
+            </fieldset>
+            <label class="full-width">使用说明<textarea
+              v-model="form.instructions"
+              rows="4"
+              maxlength="2000"
+              :disabled="saving || Boolean(pendingSave)"
+            />
             </label>
-            <p v-if="currentAssetIds.length && !selectedAssetIds.length" class="muted">
-              保存空清单会解除此环境的资产关联。
-            </p>
-            <label v-if="selectedAssetsNeedCleanup" class="checkbox-label">
-              <input v-model="confirmAssetCleanup" type="checkbox" data-testid="confirm-asset-cleanup">
-              我已确认所选待复用资产完成所需清理，可以使用
-            </label>
-          </fieldset>
-          <label v-if="!assetsEnabled" for="hospital-workspace-policy">工作空间策略<select
-            id="hospital-workspace-policy"
-            v-model="form.workspace_policy"
-            :disabled="saving || Boolean(pendingSave)"
-            @change="changePolicy"
-          >
-            <option value="DEDICATED">专属 VM</option>
-            <option value="POOL">共享池</option>
-          </select></label>
-          <label
-            v-if="!assetsEnabled && form.workspace_policy === 'POOL'"
-            for="hospital-workspace-pool"
-          >共享池<select
-            id="hospital-workspace-pool"
-            v-model="form.workspace_pool_id"
-            required
-            :disabled="saving || Boolean(pendingSave) || !poolsLoaded"
-          >
-            <option value="" disabled>请选择已启用共享池</option>
-            <option
-              v-for="pool in enabledPools"
-              :key="pool.id"
-              :value="pool.id"
-            >
-              {{ pool.name }}
-            </option></select><span v-if="!poolsLoaded" class="muted">共享池清单待确认。</span><span v-else-if="!enabledPools.length" class="muted">当前没有已启用的共享池。</span></label>
-          <div
-            v-if="!assetsEnabled && form.workspace_policy === 'POOL'"
-            class="form-actions full-width"
-          >
-            <button
-              class="secondary-button"
-              type="button"
-              :disabled="!mayWrite"
-              @click="newPoolInForm"
-            >
-              新建共享池
-            </button>
+            <div v-if="pendingSave" class="full-width form-actions">
+              <p class="form-error" role="alert">
+                保存结果待确认。请核对当前记录，避免重复提交。
+              </p>
+              <button
+                class="secondary-button"
+                type="button"
+                :disabled="state === 'loading'"
+                @click="retryHospital"
+              >
+                核对保存结果
+              </button>
+              <button
+                v-if="reviewedCandidate"
+                class="secondary-button"
+                type="button"
+                @click="useReviewedRecord"
+              >
+                使用此记录继续
+              </button>
+            </div>
           </div>
-          <label for="hospital-environment-status">状态<select
-            id="hospital-environment-status"
-            v-model="form.status"
-            :disabled="saving || Boolean(pendingSave)"
-          >
-            <option value="CONFIGURING">配置中</option>
-            <option value="ENABLED">已启用</option>
-            <option value="MAINTENANCE">维护中</option>
-            <option value="DISABLED">停用</option>
-          </select></label>
-          <fieldset
-            class="full-width transfer-policy-fieldset"
-            :disabled="saving || Boolean(pendingSave)"
-          >
-            <legend>文件中转策略</legend>
-            <label class="checkbox-label"><input
-              v-model="form.file_upload_enabled"
-              type="checkbox"
-            >允许上传</label><label class="checkbox-label"><input
-              v-model="form.file_download_enabled"
-              type="checkbox"
-            >允许下载</label>
-          </fieldset>
-          <label class="full-width">使用说明<textarea
-            v-model="form.instructions"
-            rows="4"
-            maxlength="2000"
-            :disabled="saving || Boolean(pendingSave)"
-          />
-          </label>
-          <p v-if="saveError" class="form-error" role="alert">
-            {{ saveError }}
-          </p>
-          <div v-if="pendingSave" class="full-width form-actions">
-            <p class="form-error" role="alert">
-              保存结果待确认。请核对当前记录，避免重复提交。
+          <div class="hospital-environment-actions" data-testid="hospital-environment-actions">
+            <p v-if="saveError" id="hospital-environment-error" class="form-error" role="alert">
+              {{ saveError }}
             </p>
-            <button
-              class="secondary-button"
-              type="button"
-              :disabled="state === 'loading'"
-              @click="retryHospital"
-            >
-              核对保存结果
-            </button>
-            <button
-              v-if="reviewedCandidate"
-              class="secondary-button"
-              type="button"
-              @click="useReviewedRecord"
-            >
-              使用此记录继续
-            </button>
-          </div>
-          <div class="form-actions">
-            <button class="secondary-button" type="button" @click="closeForm">
-              取消
-            </button>
-            <button
-              :class="assetsEnabled ? 'secondary-button' : 'primary-button'"
-              type="submit"
-              :disabled="!mayWrite || (assetsEnabled && !assetInventory)"
-            >
-              {{ saving ? '保存中…' : '保存配置' }}
-            </button>
-            <button
-              v-if="assetsEnabled"
-              class="primary-button"
-              type="button"
-              :disabled="!mayWrite || !assetInventory || !selectedAssetIds.length"
-              @click="saveEnvironment(true)"
-            >
-              保存并启用
-            </button>
+            <div class="form-actions">
+              <button class="secondary-button" type="button" data-testid="hospital-environment-cancel" @click="closeForm">
+                取消
+              </button>
+              <button
+                :class="assetsEnabled ? 'secondary-button' : 'primary-button'"
+                type="submit"
+                :disabled="!mayWrite || (assetsEnabled && !assetInventory)"
+              >
+                {{ saving ? '保存中…' : '保存配置' }}
+              </button>
+              <button
+                v-if="assetsEnabled"
+                class="primary-button"
+                type="button"
+                data-testid="hospital-environment-enable"
+                :disabled="!mayWrite || !assetInventory || !selectedAssetIds.length"
+                @click="saveEnvironment(true)"
+              >
+                保存并启用
+              </button>
+            </div>
           </div>
         </form>
       </section>
@@ -1371,6 +1647,59 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.hospital-environment-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 36px);
+  overflow: hidden;
+}
+
+.hospital-environment-dialog > .panel-heading,
+.hospital-environment-actions {
+  flex-shrink: 0;
+}
+
+.hospital-environment-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.hospital-environment-fields {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 4px 8px;
+}
+
+.hospital-environment-actions {
+  border-top: 1px solid var(--fe-border);
+  padding-top: 10px;
+  margin-top: 8px;
+}
+
+.hospital-environment-actions .form-error {
+  margin: 0 0 8px;
+}
+
+.environment-asset-issues {
+  margin: 0;
+  padding-inline-start: 20px;
+}
+
+.environment-asset-issues > li {
+  margin-block: 6px;
+}
+
+.environment-asset-issues button {
+  margin-inline-start: 8px;
+  vertical-align: middle;
+}
+
+.asset-search {
+  margin-block: 8px;
+}
+
 .environment-form .windows-asset-option {
   display: flex;
   align-items: center;

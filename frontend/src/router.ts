@@ -8,7 +8,12 @@ export type Route =
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
   | { name: 'admin-audit'; leaseObjectId?: string; leaseTimelineId?: string }
-  | { name: 'admin-resources'; initialHospitalId?: string }
+  | {
+      name: 'admin-resources'
+      initialHospitalId?: string
+      initialEnvironmentId?: string
+      initialAssetId?: string
+    }
 
 export function parseRoute(
   pathname = `${window.location.pathname}${window.location.search}`,
@@ -44,11 +49,17 @@ export function parseRoute(
       : { name: 'admin-audit' }
   }
   if (normalized === '/admin/resources') {
-    const initialHospitalId = new URLSearchParams(queryString).get(
-      'hospital_id',
-    )
-    return initialHospitalId
-      ? { name: 'admin-resources', initialHospitalId }
+    const params = new URLSearchParams(queryString)
+    const initialHospitalId = params.get('hospital_id')
+    const initialEnvironmentId = params.get('environment_id')
+    const initialAssetId = params.get('asset_id')
+    if (initialHospitalId) {
+      return initialEnvironmentId
+        ? { name: 'admin-resources', initialHospitalId, initialEnvironmentId }
+        : { name: 'admin-resources', initialHospitalId }
+    }
+    return initialAssetId
+      ? { name: 'admin-resources', initialAssetId }
       : { name: 'admin-resources' }
   }
   return { name: 'directory' }
@@ -63,6 +74,17 @@ function auditPath(route: Extract<Route, { name: 'admin-audit' }>): string {
     search.set('object_id', route.leaseObjectId)
   }
   return search.size ? `/admin/audit?${search}` : '/admin/audit'
+}
+
+function resourcesPath(route: Extract<Route, { name: 'admin-resources' }>): string {
+  const search = new URLSearchParams()
+  if (route.initialHospitalId) {
+    search.set('hospital_id', route.initialHospitalId)
+    if (route.initialEnvironmentId) search.set('environment_id', route.initialEnvironmentId)
+  } else if (route.initialAssetId) {
+    search.set('asset_id', route.initialAssetId)
+  }
+  return search.size ? `/admin/resources?${search}` : '/admin/resources'
 }
 
 export function navigate(route: Route): void {
@@ -80,7 +102,7 @@ export function navigate(route: Route): void {
               : route.name === 'admin-audit'
                 ? auditPath(route)
                 : route.name === 'admin-resources'
-                  ? `/admin/resources${route.initialHospitalId ? `?hospital_id=${encodeURIComponent(route.initialHospitalId)}` : ''}`
+                  ? resourcesPath(route)
                   : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'

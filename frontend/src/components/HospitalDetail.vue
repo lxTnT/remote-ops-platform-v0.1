@@ -747,10 +747,12 @@ onBeforeUnmount(() => {
                 v-if="user.role === 'ADMIN'"
                 class="secondary-button"
                 type="button"
+                data-testid="edit-exact-hospital-environment"
                 @click="
                   navigate({
                     name: 'admin-resources',
                     initialHospitalId: hospital.id,
+                    initialEnvironmentId: environment.id,
                   })
                 "
               >

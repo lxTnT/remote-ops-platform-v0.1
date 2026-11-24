@@ -235,6 +235,7 @@ class RemoteEnvironmentOptionResponse(ApiModel):
     id: UUID
     name: str
     hospital_id: UUID
+    hospital_name: str
     status: RemoteEnvironmentStatus
     workspace_policy: WorkspacePolicy
 
@@ -1254,7 +1255,14 @@ def list_admin_remote_environment_options(
             )
 
     query = (
-        select(RemoteEnvironment)
+        select(
+            RemoteEnvironment.id,
+            RemoteEnvironment.name,
+            RemoteEnvironment.hospital_id,
+            Hospital.name.label("hospital_name"),
+            RemoteEnvironment.status,
+            RemoteEnvironment.workspace_policy,
+        )
         .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
         .where(Hospital.feishu_record_id.is_not(None))
     )
@@ -1267,25 +1275,14 @@ def list_admin_remote_environment_options(
 
     total = int(session.scalar(select(func.count()).select_from(query.subquery())) or 0)
     effective_limit = 50 if ids is not None else limit
-    environments = list(
-        session.scalars(
-            query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)
-            .offset(offset)
-            .limit(effective_limit)
-        ).all()
-    )
+    environments = session.execute(
+        query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)
+        .offset(offset)
+        .limit(effective_limit)
+    ).mappings()
     response.headers["Cache-Control"] = "no-store"
     return RemoteEnvironmentOptionListResponse(
-        items=[
-            RemoteEnvironmentOptionResponse(
-                id=environment.id,
-                name=environment.name,
-                hospital_id=environment.hospital_id,
-                status=environment.status,
-                workspace_policy=environment.workspace_policy,
-            )
-            for environment in environments
-        ],
+        items=[RemoteEnvironmentOptionResponse.model_validate(row) for row in environments],
         total=total,
         offset=offset,
         limit=effective_limit,

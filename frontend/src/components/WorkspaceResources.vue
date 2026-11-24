@@ -49,6 +49,8 @@ const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
   initialHospitalId?: string
+  initialEnvironmentId?: string
+  initialAssetId?: string
 }>()
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
@@ -92,6 +94,17 @@ const onboardingWizard = ref<InstanceType<
   typeof ResourceOnboardingWizard
 > | null>(null)
 const instances = ref<WorkspaceInstanceAdmin[]>([])
+const emptyAssetFilters = {
+  query: '',
+  status: '' as WorkspaceInstanceStatus | '',
+  assignment: '' as 'assigned' | 'unassigned' | '',
+  reuse: '' as WorkspaceReuseStatus | '',
+}
+const assetFilters = reactive({ ...emptyAssetFilters })
+const expandedAssetId = ref<string>()
+const assetEnvironmentOptions = ref<RemoteEnvironmentOption[]>([])
+const assetEnvironmentState = ref<'loading' | 'ready' | 'error'>('ready')
+let assetEnvironmentRevision = 0
 const environments = ref<RemoteEnvironment[]>([])
 const environmentOptions = ref<RemoteEnvironmentOption[]>([])
 const environmentOptionCache = ref<Record<string, RemoteEnvironmentOption>>({})
@@ -142,6 +155,16 @@ function openHospitalAccess(): void {
   hospitalAccessMounted.value = true
   hospitalAccessOpen.value = true
   registrationContext.value = null
+}
+
+function closeHospitalAccess(): void {
+  hospitalAccessOpen.value = false
+  if (props.initialEnvironmentId) navigate({ name: 'admin-resources' })
+}
+
+function inspectAsset(id: string): void {
+  if (!id || !isAdmin.value) return
+  navigate({ name: 'admin-resources', initialAssetId: id })
 }
 
 function clearHospitalResourceAction(): void {
@@ -570,8 +593,35 @@ const displayedInstances = computed(() => {
       instanceMatchesAction(instance, action),
     )
   }
+  if (inventoryPage.value) {
+    return instances.value.filter((instance) =>
+      Object.values(assetFilterMatches(instance)).every(Boolean),
+    )
+  }
   return instances.value
 })
+const expandedInventoryAsset = computed(() =>
+  inventoryPage.value && isAdmin.value && !hospitalAccessOpen.value
+    ? displayedInstances.value.find((asset) => asset.id === expandedAssetId.value)
+    : undefined,
+)
+const expandedEnvironmentIds = computed(() =>
+  [...new Set(expandedInventoryAsset.value?.linked_environment_ids ?? [])].sort(),
+)
+watch(
+  [() => expandedInventoryAsset.value?.id, () => expandedEnvironmentIds.value.join('|')],
+  () => { void loadAssetEnvironmentLinks() },
+  { flush: 'sync' },
+)
+watch(
+  () => [props.api, props.user.id, props.user.role] as const,
+  () => {
+    expandedAssetId.value = undefined
+    assetEnvironmentRevision += 1
+    assetEnvironmentOptions.value = []
+  },
+  { flush: 'sync' },
+)
 const poolMembersNeedReadback = computed(
   () =>
     hospitalResourceAction.value?.kind === 'pool' &&
@@ -677,8 +727,9 @@ const environmentLabel = (id: string | null): string => {
   return environmentOptionCache.value[id]?.name ?? '环境名称无法读取'
 }
 function isUnassignedAsset(instance: WorkspaceInstanceAdmin): boolean {
-  return instance.asset_is_unassigned ??
-    Boolean(inventoryPoolId.value && instance.pool_id === inventoryPoolId.value)
+  return instance.asset_is_unassigned ?? (Array.isArray(instance.linked_environment_ids)
+    ? instance.linked_environment_ids.length === 0
+    : Boolean(inventoryPoolId.value && instance.pool_id === inventoryPoolId.value))
 }
 function assetLinkLabel(instance: WorkspaceInstanceAdmin): string {
   if (Array.isArray(instance.linked_environment_ids)) {
@@ -686,6 +737,82 @@ function assetLinkLabel(instance: WorkspaceInstanceAdmin): string {
     return count ? `${count} 个环境` : '未分配'
   }
   return isUnassignedAsset(instance) ? '未分配' : '关联待确认'
+}
+
+function assetFilterMatches(instance: WorkspaceInstanceAdmin) {
+  const query = assetFilters.query.trim().normalize('NFKC').toLowerCase()
+  const vmNumber = /^(?:vm\s*)?(\d+)$/.exec(query)?.[1]
+  const assignment = isUnassignedAsset(instance)
+    ? 'unassigned'
+    : instance.asset_is_unassigned === false || Boolean(instance.linked_environment_ids?.length)
+      ? 'assigned'
+      : undefined
+  return {
+    query: !query || instance.vm_name.normalize('NFKC').toLowerCase().includes(query) ||
+      (vmNumber !== undefined && Number(vmNumber) === instance.proxmox_vm_id),
+    status: !assetFilters.status || instance.status === assetFilters.status,
+    assignment: !assetFilters.assignment || assetFilters.assignment === assignment,
+    reuse: !assetFilters.reuse || instance.reuse_status === assetFilters.reuse,
+  }
+}
+
+function revealInventoryAsset(instance: WorkspaceInstanceAdmin): void {
+  const matches = assetFilterMatches(instance)
+  for (const key of Object.keys(matches) as (keyof typeof matches)[]) {
+    if (!matches[key]) assetFilters[key] = ''
+  }
+}
+
+function toggleAssetEnvironments(id: string): void {
+  expandedAssetId.value = expandedAssetId.value === id ? undefined : id
+}
+
+async function loadAssetEnvironmentLinks(): Promise<void> {
+  const revision = ++assetEnvironmentRevision
+  const assetId = expandedInventoryAsset.value?.id
+  const ids = expandedEnvironmentIds.value
+  const idsKey = ids.join('|')
+  const listOptions = props.api.listRemoteEnvironmentOptions
+  assetEnvironmentOptions.value = []
+  assetEnvironmentState.value = 'ready'
+  if (!assetId || !ids.length) return
+  if (!listOptions) {
+    assetEnvironmentState.value = 'error'
+    return
+  }
+  const isCurrent = () => mounted && revision === assetEnvironmentRevision &&
+    expandedInventoryAsset.value?.id === assetId && expandedEnvironmentIds.value.join('|') === idsKey
+  assetEnvironmentState.value = 'loading'
+  try {
+    const pages = await readEnvironmentOptionPages(listOptions, ids)
+    if (!isCurrent()) return
+    const options = pages.flatMap((page) => page.items)
+    const byId = new Map<string, RemoteEnvironmentOption>()
+    const duplicates = new Set<string>()
+    for (const option of options) {
+      if (byId.has(option.id)) duplicates.add(option.id)
+      byId.set(option.id, option)
+    }
+    assetEnvironmentOptions.value = ids.flatMap((id) => {
+      const option = byId.get(id)
+      return option && !duplicates.has(id) && option.hospital_id && option.name ? [option] : []
+    })
+  } catch {
+    if (isCurrent()) assetEnvironmentState.value = 'error'
+    return
+  }
+  assetEnvironmentState.value = 'ready'
+}
+
+function openLinkedEnvironment(option: RemoteEnvironmentOption): void {
+  if (assetEnvironmentState.value !== 'ready' || !expandedEnvironmentIds.value.includes(option.id) ||
+      !assetEnvironmentOptions.value.includes(option)) return
+  expandedAssetId.value = undefined
+  navigate({
+    name: 'admin-resources',
+    initialHospitalId: option.hospital_id,
+    initialEnvironmentId: option.id,
+  })
 }
 const selectedEnvironmentOptionIsMissing = (): boolean => {
   const id = instanceForm.dedicated_environment_id
@@ -1316,26 +1443,30 @@ async function loadEnvironmentOptions(
   }
 }
 
+function readEnvironmentOptionPages(
+  listOptions: NonNullable<PlatformApi['listRemoteEnvironmentOptions']>,
+  ids: string[],
+) {
+  const chunks: string[][] = []
+  for (let index = 0; index < ids.length; index += 50) {
+    chunks.push(ids.slice(index, index + 50))
+  }
+  return Promise.all(chunks.map((chunk) => listOptions({ ids: chunk, limit: 50 })))
+}
+
 async function loadEnvironmentOptionIds(
   ids: string[],
   generation?: number,
 ): Promise<void> {
   const uniqueIds = [...new Set(ids.filter(Boolean))]
-  if (!uniqueIds.length || !props.api.listRemoteEnvironmentOptions) return
+  const listOptions = props.api.listRemoteEnvironmentOptions
+  if (!uniqueIds.length || !listOptions) return
   const requestId = ++environmentOptionLookupRevision
   uniqueIds.forEach((id) => pendingEnvironmentOptionRequests.set(id, requestId))
   environmentOptionLookupLoading.value = true
   environmentOptionError.value = ''
-  const chunks: string[][] = []
-  for (let index = 0; index < uniqueIds.length; index += 50) {
-    chunks.push(uniqueIds.slice(index, index + 50))
-  }
   try {
-    const pages = await Promise.all(
-      chunks.map((chunk) =>
-        props.api.listRemoteEnvironmentOptions!({ ids: chunk, limit: 50 }),
-      ),
-    )
+    const pages = await readEnvironmentOptionPages(listOptions, uniqueIds)
     if (!optionLookupIsCurrent(requestId, generation)) return
     const foundIds = new Set(
       pages.flatMap((page) => page.items.map((item) => item.id)),
@@ -1513,9 +1644,13 @@ async function load(
   const action = hospitalResourceAction.value
   const requestRevision = mutationRevision
   const requestId = ++loadRevision
+  const requestUserId = props.user.id
+  const requestApi = props.api
   const isCurrentRequest = () =>
     mounted &&
     isAdmin.value &&
+    props.user.id === requestUserId &&
+    props.api === requestApi &&
     action === hospitalResourceAction.value &&
     requestId === loadRevision &&
     requestRevision === mutationRevision
@@ -1697,10 +1832,14 @@ function markMutationStarted(): void {
 function currentResourceScope(): () => boolean {
   const action = hospitalResourceAction.value
   const hospitalId = props.initialHospitalId
+  const environmentId = props.initialEnvironmentId
+  const assetId = props.initialAssetId
   return () =>
     mounted &&
     isAdmin.value &&
     props.initialHospitalId === hospitalId &&
+    props.initialEnvironmentId === environmentId &&
+    props.initialAssetId === assetId &&
     hospitalResourceAction.value === action
 }
 
@@ -1711,10 +1850,11 @@ function currentResourceModal(): () => boolean {
 }
 
 async function focusInventoryAsset(
-  asset: Pick<WorkspaceInstanceAdmin, 'id' | 'proxmox_node' | 'proxmox_vm_id'>,
-  outcome: 'existing' | 'registered',
+  asset: Pick<WorkspaceInstanceAdmin, 'id'> & Partial<Pick<WorkspaceInstanceAdmin, 'proxmox_node' | 'proxmox_vm_id'>>,
+  outcome: 'existing' | 'registered' | 'link',
 ): Promise<void> {
-  if (!asset.id || !unifiedAssetRegistration.value || hospitalAccessOpen.value)
+  const canLocate = () => (outcome === 'link' ? inventoryPage.value : unifiedAssetRegistration.value)
+  if (!asset.id || !canLocate() || hospitalAccessOpen.value)
     return
   const modalStillCurrent = currentResourceModal()
   const userId = props.user.id
@@ -1725,7 +1865,7 @@ async function focusInventoryAsset(
     revision === inventoryFocusRevision &&
     api === props.api &&
     userId === props.user.id &&
-    unifiedAssetRegistration.value &&
+    canLocate() &&
     !hospitalAccessOpen.value
 
   await nextTick()
@@ -1733,24 +1873,28 @@ async function focusInventoryAsset(
   const focusBeforeReload = document.activeElement
   noticeMessage.value = ''
   const loaded = await load(true)
-  await nextTick()
   if (!stillCurrent()) return
   if (loaded) polling.markFresh()
-  const matchingAsset = loaded && instances.value.some((instance) =>
+  const matchingAsset = loaded && instances.value.find((instance) =>
     instance.id === asset.id &&
-    instance.proxmox_node === asset.proxmox_node &&
-    instance.proxmox_vm_id === asset.proxmox_vm_id,
+    (outcome === 'link' || (instance.proxmox_node === asset.proxmox_node &&
+    instance.proxmox_vm_id === asset.proxmox_vm_id)),
   )
+  if (matchingAsset) revealInventoryAsset(matchingAsset)
+  await nextTick()
+  if (!stillCurrent()) return
   const rows = resourceSection.value?.querySelectorAll<HTMLElement>(
     '[data-windows-asset-id]',
   )
   const row = matchingAsset && Array.from(rows ?? []).find((item) => item.dataset.windowsAssetId === asset.id)
   if (!row) {
-    noticeMessage.value = '暂未能在资产库确认该资产，请刷新列表后核对。'
+    noticeMessage.value = loaded && outcome === 'link'
+      ? '未在当前资产库找到该资产。'
+      : '暂未能在资产库确认该资产，请刷新列表后核对。'
     return
   }
   noticeMessage.value =
-    outcome === 'existing'
+    outcome !== 'registered'
       ? '已定位现有 Windows 资产。'
       : 'Windows 资产已登记，可在医院远程配置中选择。'
   if (document.activeElement === focusBeforeReload || document.activeElement === document.body)
@@ -2637,23 +2781,28 @@ let mounted = false
 
 onMounted(() => {
   mounted = true
-  void load().finally(() => {
+  const initialLoad = props.initialAssetId && !props.initialHospitalId && inventoryPage.value
+    ? focusInventoryAsset({ id: props.initialAssetId }, 'link')
+    : load()
+  void initialLoad.finally(() => {
     if (mounted) polling.start()
   })
 })
 
 watch(
-  () => props.initialHospitalId,
-  (id) => {
+  [() => props.initialHospitalId, () => props.initialEnvironmentId, () => props.initialAssetId],
+  ([id, , assetId], [previousId]) => {
     const hadResourceAction = Boolean(hospitalResourceAction.value)
     if (hadResourceAction) {
       clearHospitalResourceAction()
       if (poolDialog.value || instanceMode.value || reuseCandidate.value)
         closeModal(true)
-      void load(true)
+      if (!assetId) void load(true)
     }
     resourceReturn.value = undefined
     if (id) openHospitalAccess()
+    else if (previousId || assetId) hospitalAccessOpen.value = false
+    if (assetId && !id) void focusInventoryAsset({ id: assetId }, 'link')
   },
 )
 onBeforeUnmount(() => {
@@ -2663,6 +2812,7 @@ onBeforeUnmount(() => {
   environmentOptionDialogGeneration += 1
   environmentOptionListRevision += 1
   environmentOptionLookupRevision += 1
+  assetEnvironmentRevision += 1
   activeInstanceDialogGeneration = 0
   instanceDialogGeneration += 1
   instanceDetailReadyFor.value = null
@@ -2677,10 +2827,12 @@ onBeforeUnmount(() => {
     v-show="hospitalAccessOpen"
     :api="props.api"
     :initial-hospital-id="props.initialHospitalId"
+    :initial-environment-id="props.initialEnvironmentId"
     :pools="pools"
     :pools-loaded="poolsLoaded"
     :resource-return="resourceReturn"
-    @close="hospitalAccessOpen = false"
+    @close="closeHospitalAccess"
+    @inspect-asset="inspectAsset"
     @changed="handleHospitalAccessChanged"
     @resource-action="openHospitalResourceAction"
   />
@@ -3419,22 +3571,69 @@ onBeforeUnmount(() => {
               ? '待复用确认的资产暂不可申请。'
               : '池内实例必须完成复用复核后才会再次进入分配候选。' }}</p>
           </div>
-          <span class="source-state">{{ displayedInstances.length }} 个</span>
+          <span class="source-state">{{ displayedInstances.length }} 个{{
+            inventoryPage && displayedInstances.length !== instances.length
+              ? ` / 共 ${instances.length} 个`
+              : ''
+          }}</span>
         </div>
+        <form v-if="inventoryPage && instances.length" class="toolbar dashboard-filters" @submit.prevent>
+          <label>
+            资产名称或 VM 编号
+            <input
+              v-model="assetFilters.query"
+              type="search"
+              data-testid="asset-inventory-search"
+              placeholder="例如 VM 112"
+            />
+          </label>
+          <label>
+            资产状态
+            <select v-model="assetFilters.status" data-testid="asset-inventory-status">
+              <option value="">全部状态</option>
+              <option v-for="(label, status) in instanceStatusLabels" :key="status" :value="status">
+                {{ label }}
+              </option>
+            </select>
+          </label>
+          <label>
+            分配状态
+            <select v-model="assetFilters.assignment" data-testid="asset-inventory-assignment">
+              <option value="">不限</option>
+              <option value="assigned">已分配</option>
+              <option value="unassigned">未分配</option>
+            </select>
+          </label>
+          <label>
+            复用状态
+            <select v-model="assetFilters.reuse" data-testid="asset-inventory-reuse">
+              <option value="">不限</option>
+              <option v-for="(label, status) in reuseLabels" :key="status" :value="status">
+                {{ label }}
+              </option>
+            </select>
+          </label>
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="asset-inventory-clear"
+            @click="Object.assign(assetFilters, emptyAssetFilters)"
+          >清除筛选</button>
+        </form>
         <StatePanel
           v-if="!displayedInstances.length"
           :title="
             poolMembersNeedReadback
               ? '池内实例待确认'
               : assetInventoryEnabled && !hospitalResourceAction
-                ? '暂无 Windows 资产'
+                ? instances.length ? '没有符合筛选条件的资产' : '暂无 Windows 资产'
                 : '暂无工作空间实例'
           "
           :message="
             poolMembersNeedReadback
               ? '共享池已有成员记录。请刷新列表后核对实例。'
               : assetInventoryEnabled && !hospitalResourceAction
-                ? '登记资产后，可在医院远程配置中选择。'
+                ? instances.length ? '请调整筛选条件。' : '登记资产后，可在医院远程配置中选择。'
                 : '请先创建或绑定一个工作空间资源。'
           "
         />
@@ -3467,15 +3666,59 @@ onBeforeUnmount(() => {
                   inventoryPage || hospitalResourceAction?.kind === 'instance' ? -1 : undefined
                 "
               >
-                <td>{{ instance.vm_name }}</td>
                 <td>
-                  {{
-                    inventoryPage
-                      ? assetLinkLabel(instance)
-                      : instance.assignment_type === 'POOL'
-                        ? poolLabel(instance.pool_id)
-                        : environmentLabel(instance.dedicated_environment_id)
-                  }}
+                  {{ instance.vm_name }}
+                  <small v-if="inventoryPage && Number.isInteger(instance.proxmox_vm_id)" class="muted asset-vm-id">
+                    VM {{ instance.proxmox_vm_id }}
+                  </small>
+                </td>
+                <td>
+                  <template v-if="inventoryPage">
+                    <button
+                      v-if="instance.linked_environment_ids?.length"
+                      class="secondary-button compact-button"
+                      type="button"
+                      data-testid="asset-linked-environments"
+                      :aria-label="`${instance.vm_name}的关联环境，${assetLinkLabel(instance)}`"
+                      :aria-expanded="expandedAssetId === instance.id"
+                      @click="toggleAssetEnvironments(instance.id)"
+                    >{{ assetLinkLabel(instance) }}</button>
+                    <template v-else>{{ assetLinkLabel(instance) }}</template>
+                    <div
+                      v-if="expandedAssetId === instance.id && instance.linked_environment_ids?.length"
+                      class="asset-linked-environment-panel"
+                    >
+                      <span v-if="assetEnvironmentState === 'loading'" role="status" class="muted">正在核对关联环境…</span>
+                      <template v-else>
+                        <ul v-if="assetEnvironmentOptions.length" class="asset-linked-environment-list">
+                          <li v-for="option in assetEnvironmentOptions" :key="option.id">
+                            <button
+                              class="link-button"
+                              type="button"
+                              data-testid="asset-linked-environment"
+                              @click="openLinkedEnvironment(option)"
+                            >{{ option.hospital_name ? `${option.hospital_name} / ` : '' }}{{ option.name }}</button>
+                            <span class="muted"> · {{ environmentStatusLabels[option.status] ?? '状态待确认' }}</span>
+                          </li>
+                        </ul>
+                        <div v-if="assetEnvironmentOptions.length < expandedEnvironmentIds.length" role="status" class="muted">
+                          <span>{{ assetEnvironmentState === 'error'
+                            ? '关联环境读取失败。'
+                            : assetEnvironmentOptions.length ? '部分关联环境暂未确认。' : '关联环境暂未确认。'
+                          }}</span>
+                          <button
+                            v-if="props.api.listRemoteEnvironmentOptions"
+                            class="link-button"
+                            type="button"
+                            @click="loadAssetEnvironmentLinks"
+                          >重新核对</button>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                  <template v-else>{{ instance.assignment_type === 'POOL'
+                    ? poolLabel(instance.pool_id)
+                    : environmentLabel(instance.dedicated_environment_id) }}</template>
                 </td>
                 <td>
                   <span
@@ -4404,6 +4647,27 @@ onBeforeUnmount(() => {
 [data-windows-asset-id]:focus {
   outline: 2px solid var(--fe-brand);
   outline-offset: -2px;
+}
+.asset-vm-id {
+  display: block;
+}
+.asset-linked-environment-panel {
+  margin-block-start: 0.375rem;
+}
+.asset-linked-environment-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.asset-linked-environment-panel .link-button {
+  border: 0;
+  background: transparent;
+  color: var(--fe-brand);
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0.125rem 0;
+  overflow-wrap: anywhere;
 }
 .asset-row-more {
   display: inline-block;

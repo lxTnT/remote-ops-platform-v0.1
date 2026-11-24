@@ -390,6 +390,7 @@ export interface RemoteEnvironmentOption {
   id: string
   name: string
   hospital_id: string
+  hospital_name?: string
   status: RemoteEnvironmentStatus
   workspace_policy: WorkspacePolicy
 }

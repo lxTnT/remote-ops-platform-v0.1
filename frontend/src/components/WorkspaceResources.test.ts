@@ -335,6 +335,120 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it('combines asset search and status, assignment and reuse filters without concealing an empty match', async () => {
+    const items: WorkspaceInstanceAdmin[] = [
+      { ...instance, vm_name: 'Ops Alpha', proxmox_vm_id: 112, linked_environment_ids: [] },
+      { ...secondInstance, vm_name: 'Ops Beta', proxmox_vm_id: 113,
+        linked_environment_ids: ['target-environment'], status: 'AVAILABLE', reuse_status: 'READY' },
+      { ...instance, id: 'legacy-asset', workspace_instance_id: 'legacy-asset', vm_name: '旧资产', proxmox_vm_id: 114 },
+    ]
+    const api = apiWith({ listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: 'inventory-redacted' }) })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const rows = () => wrapper.findAll('[data-windows-asset-id]').map((row) => row.attributes('data-windows-asset-id'))
+    const search = wrapper.get('[data-testid="asset-inventory-search"]')
+    await search.setValue('oPs')
+    expect(rows()).toEqual([instance.id, secondInstance.id])
+    await wrapper.get('[data-testid="asset-inventory-status"]').setValue('MAINTENANCE')
+    await wrapper.get('[data-testid="asset-inventory-assignment"]').setValue('unassigned')
+    await wrapper.get('[data-testid="asset-inventory-reuse"]').setValue('CLEANUP_REQUIRED')
+    expect(rows()).toEqual([instance.id])
+    await search.setValue('vm 113')
+    expect(rows()).toEqual([])
+    expect(wrapper.text()).toContain('没有符合筛选条件的资产')
+    expect(wrapper.text()).not.toContain('暂无 Windows 资产')
+    await wrapper.get('[data-testid="asset-inventory-clear"]').trigger('click')
+    await search.setValue('VM 113')
+    expect(rows()).toEqual([secondInstance.id])
+    await search.setValue('')
+    expect(wrapper.get('[data-windows-asset-id="legacy-asset"]').text()).toContain('关联待确认')
+    await wrapper.get('[data-testid="asset-inventory-assignment"]').setValue('assigned')
+    expect(rows()).toEqual([secondInstance.id])
+    expect(api.listWindowsAssets).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('retries an unavailable association and navigates using only an exactly read-back environment', async () => {
+    const asset = { ...instance, linked_environment_ids: ['env-confirmed', 'env-missing'] }
+    const confirmed = { ...environmentOption('env-confirmed', '测试环境'), hospital_name: '测试医院' }
+    const listRemoteEnvironmentOptions = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce(optionPage([confirmed, environmentOption('not-associated', '不相关环境')], 2, 0))
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+      listRemoteEnvironmentOptions,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    expect(listRemoteEnvironmentOptions).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="asset-linked-environments"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('关联环境读取失败。')
+    expect(wrapper.find('[data-testid="asset-linked-environment"]').exists()).toBe(false)
+    await wrapper.get('.asset-linked-environment-panel .link-button').trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironmentOptions).toHaveBeenLastCalledWith({ ids: ['env-confirmed', 'env-missing'], limit: 50 })
+    expect(wrapper.text()).toContain('部分关联环境暂未确认。')
+    expect(wrapper.text()).not.toContain('不相关环境')
+    const link = wrapper.get('[data-testid="asset-linked-environment"]')
+    expect(link.text()).toBe('测试医院 / 测试环境')
+    await link.trigger('click')
+    expect(window.location.pathname).toBe('/admin/resources')
+    const query = new URLSearchParams(window.location.search)
+    expect(query.get('hospital_id')).toBe(confirmed.hospital_id)
+    expect(query.get('environment_id')).toBe(confirmed.id)
+    wrapper.unmount()
+  })
+
+  it('ignores a late association response after another asset is expanded', async () => {
+    const items = [
+      { ...instance, linked_environment_ids: ['first-linked'] },
+      { ...secondInstance, linked_environment_ids: ['second-linked'] },
+    ]
+    let fulfillFirst!: (page: ReturnType<typeof optionPage>) => void
+    const listRemoteEnvironmentOptions = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { fulfillFirst = resolve }))
+      .mockResolvedValueOnce(optionPage([environmentOption('second-linked', '当前核对环境')], 1, 0))
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: pool.id }),
+      listRemoteEnvironmentOptions,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    const toggles = wrapper.findAll('[data-testid="asset-linked-environments"]')
+    await toggles[0].trigger('click')
+    await toggles[1].trigger('click')
+    await flushPromises()
+    fulfillFirst(optionPage([environmentOption('first-linked', '过期核对环境')], 1, 0))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="asset-linked-environment"]').text()).toBe('当前核对环境')
+    expect(wrapper.text()).not.toContain('过期核对环境')
+    wrapper.unmount()
+  })
+
+  it('focuses the exact requested asset on fresh readback and removes only conflicting filters', async () => {
+    const asset = { ...secondInstance, proxmox_vm_id: 112 }
+    const listWindowsAssets = vi.fn().mockResolvedValue({ items: [instance, asset], inventory_pool_id: pool.id })
+    const api = apiWith({ listWindowsAssets })
+    const wrapper = mount(WorkspaceResources, { attachTo: document.body, props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-testid="asset-inventory-search"]').setValue('VM 1001')
+    await wrapper.get('[data-testid="asset-inventory-status"]').setValue('MAINTENANCE')
+    expect(wrapper.find(`[data-windows-asset-id="${asset.id}"]`).exists()).toBe(false)
+
+    await wrapper.setProps({ initialAssetId: asset.id })
+    await flushPromises()
+    expect(listWindowsAssets).toHaveBeenCalledTimes(2)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="asset-inventory-search"]').element.value).toBe('')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="asset-inventory-status"]').element.value).toBe('MAINTENANCE')
+    expect(document.activeElement).toBe(wrapper.get(`[data-windows-asset-id="${asset.id}"]`).element)
+    await wrapper.setProps({ initialAssetId: 'missing-asset' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('未在当前资产库找到该资产。')
+    wrapper.unmount()
+  })
+
   it.each([
     ['open-existing', '已定位现有 Windows 资产。'],
     ['asset-registered', 'Windows 资产已登记，可在医院远程配置中选择。'],

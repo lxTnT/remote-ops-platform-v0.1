@@ -143,6 +143,174 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('HospitalRemoteAccessAdmin', () => {
+  it('opens only the requested environment after reading the matching hospital', async () => {
+    const target = { ...dedicated, id: 'requested', name: '指定远程环境' }
+    const getHospital = vi.fn().mockResolvedValue({
+      ...hospital('one'),
+      remote_environments: [dedicated, target],
+    })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({ getHospital }),
+        pools: [],
+        initialHospitalId: 'one',
+        initialEnvironmentId: target.id,
+      },
+    })
+    await flushPromises()
+    expect(getHospital).toHaveBeenCalledExactlyOnceWith('one')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect((dialog.get('#hospital-environment-name').element as HTMLInputElement).value).toBe(target.name)
+    expect(dialog.get('[data-testid=hospital-environment-actions]').text()).toContain('保存配置')
+    await dialog.get('[data-testid=hospital-environment-cancel]').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['missing', 'wrong-hospital', 'duplicate'])('leaves the hospital usable when the requested target is %s', async (kind) => {
+    const requested = { ...dedicated, id: 'requested', hospital_id: kind === 'wrong-hospital' ? 'two' : 'one' }
+    const remote_environments = kind === 'missing'
+      ? [dedicated]
+      : kind === 'duplicate' ? [dedicated, requested, requested] : [dedicated, requested]
+    const getHospital = vi.fn().mockResolvedValue({ ...hospital('one'), remote_environments })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: { api: apiWith({ getHospital }), pools: [], initialHospitalId: 'one', initialEnvironmentId: 'requested' },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid=environment-target-unconfirmed]').text()).toContain('未能核对指定环境')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await wrapper.get(`[data-environment-id="${dedicated.id}"] button`).trigger('click')
+    expect((wrapper.get('#hospital-environment-name').element as HTMLInputElement).value).toBe(dedicated.name)
+    wrapper.unmount()
+  })
+
+  it('ignores an older route response after switching targets within one hospital', async () => {
+    let finishOlder: (detail: HospitalDetailsResponse) => void = () => {}
+    const older = new Promise<HospitalDetailsResponse>((resolve) => { finishOlder = resolve })
+    const target = { ...dedicated, id: 'newer', name: '最新指定环境' }
+    const getHospital = vi.fn().mockReturnValueOnce(older).mockResolvedValue({
+      ...hospital('one'), remote_environments: [dedicated, target],
+    })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: { api: apiWith({ getHospital }), pools: [], initialHospitalId: 'one', initialEnvironmentId: dedicated.id },
+    })
+    await wrapper.setProps({ initialEnvironmentId: target.id })
+    await flushPromises()
+    finishOlder({ ...hospital('one'), remote_environments: [dedicated] })
+    await flushPromises()
+    expect((wrapper.get('#hospital-environment-name').element as HTMLInputElement).value).toBe(target.name)
+    wrapper.unmount()
+  })
+
+  it('preserves a pending save when a new environment is requested during the write', async () => {
+    const target = { ...dedicated, id: 'newer', name: '下一个环境' }
+    let failUpdate: (reason: Error) => void = () => {}
+    const update = vi.fn().mockReturnValue(new Promise<RemoteEnvironment>((_, reject) => { failUpdate = reject }))
+    const getHospital = vi.fn().mockResolvedValue({ ...hospital('one'), remote_environments: [dedicated, target] })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({ getHospital, updateRemoteEnvironment: update }), pools: [],
+        initialHospitalId: 'one', initialEnvironmentId: dedicated.id,
+      },
+    })
+    await flushPromises()
+    await wrapper.get('#hospital-environment-name').setValue('保存结果未知的编辑')
+    await wrapper.get('[role="dialog"] form').trigger('submit')
+    await wrapper.setProps({ initialEnvironmentId: target.id })
+    expect(getHospital).toHaveBeenCalledTimes(1)
+    failUpdate(new Error('response unavailable'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('保存结果待确认')
+    expect(wrapper.get('[data-testid=environment-target-unconfirmed]').text()).toContain('请先核对')
+    expect((wrapper.get('#hospital-environment-name').element as HTMLInputElement).value).toBe('保存结果未知的编辑')
+    expect(update).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('keeps selected assets at the top and in the saved configuration while searching', async () => {
+    const assets = [
+      { ...windowsAsset('one'), vm_name: 'Finance desktop', proxmox_vm_id: 112, status: 'IN_USE' as const },
+      { ...windowsAsset('two'), vm_name: 'Training desktop', proxmox_vm_id: 113 },
+      { ...windowsAsset('other'), vm_name: 'Spare desktop', proxmox_vm_id: 114 },
+    ]
+    const environment = { ...dedicated, asset_list_enabled: true, asset_ids: ['two'] }
+    const saved = { ...environment, asset_ids: ['one', 'two'] }
+    const save = vi.fn().mockResolvedValue(saved)
+    const getHospital = vi.fn()
+      .mockResolvedValueOnce({ ...hospital('one'), remote_environments: [environment] })
+      .mockResolvedValue({ ...hospital('one'), remote_environments: [saved] })
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({ getHospital, updateRemoteEnvironment: save, listWindowsAssets: vi.fn().mockResolvedValue({ ...inventory, items: assets }) }),
+        pools: [], initialHospitalId: 'one', initialEnvironmentId: environment.id,
+      },
+    })
+    await flushPromises()
+    const search = wrapper.get('[data-testid=hospital-asset-search]')
+    await search.setValue('VM 112')
+    const options = () => wrapper.findAll('[data-testid=hospital-asset-option]')
+    expect(options().map((option) => option.attributes('data-asset-id'))).toEqual(['two', 'one'])
+    expect(options()[1]!.text()).toContain('使用中')
+    expect(options()[1]!.text()).toContain('待复用确认')
+    await options()[1]!.get('input[type=checkbox]').setValue(true)
+    await search.setValue('finance DESKTOP')
+    expect(options().map((option) => option.attributes('data-asset-id'))).toEqual(['one', 'two'])
+    await search.setValue('does not match')
+    expect(wrapper.text()).toContain('已选资产继续显示')
+    for (const option of options()) expect((option.get('input').element as HTMLInputElement).checked).toBe(true)
+    await wrapper.get('[role="dialog"] form').trigger('submit')
+    await flushPromises()
+    expect(save).toHaveBeenCalledExactlyOnceWith(environment.id, expect.objectContaining({ asset_ids: ['one', 'two'] }))
+    wrapper.unmount()
+  })
+
+  it('links an exact evaluated asset from the card and focuses known invalid fields', async () => {
+    const environment = {
+      ...dedicated,
+      asset_list_enabled: true,
+      asset_ids: ['one'],
+      evaluation: {
+        ...dedicated.evaluation!,
+        members: [{ instance_id: 'one', workspace_name: '待处理资产', safe: false, reason_codes: ['INSTANCE_PROXMOX_STALE'] }],
+        member_count: 1,
+      },
+    }
+    const getHospital = vi.fn().mockResolvedValue({ ...hospital('one'), remote_environments: [environment] })
+    const save = vi.fn().mockRejectedValue(new ApiError(409, 'WINDOWS_ASSET_ASSIGNMENT_CONFLICT', 'conflict'))
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({ getHospital, updateRemoteEnvironment: save, listWindowsAssets: vi.fn().mockResolvedValue(inventory) }),
+        pools: [], initialHospitalId: 'one',
+      },
+      attachTo: document.body,
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid=environment-blocker]').text()).toContain('运行状态已过期，请刷新资产状态')
+      const inspect = wrapper.get('[data-testid=inspect-environment-asset]')
+      await inspect.trigger('click')
+      expect(wrapper.emitted('inspect-asset')).toEqual([['one']])
+      const edit = wrapper.findAll('button').find((button) => button.text() === '编辑配置')!
+      await edit.trigger('click')
+      await flushPromises()
+      expect(inspect.attributes()).toHaveProperty('disabled')
+      const field = wrapper.get('#hospital-environment-name')
+      await field.setValue('  ')
+      await wrapper.get('[role="dialog"] form').trigger('submit')
+      await flushPromises()
+      expect(document.activeElement).toBe(field.element)
+      expect(save).not.toHaveBeenCalled()
+      await field.setValue('新配置')
+      await wrapper.get('[role="dialog"] form').trigger('submit')
+      await flushPromises()
+      const selector = wrapper.get('#hospital-asset-selector')
+      expect(selector.attributes('aria-invalid')).toBe('true')
+      expect(document.activeElement).toBe(selector.element)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each([{ ids: ['one'] }, { ids: ['one', 'other'] }])(
     'saves and requests activation from the full inventory',
     async ({ ids }) => {

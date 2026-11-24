@@ -392,6 +392,8 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           :api="platformApi"
           :user="user"
           :initial-hospital-id="route.initialHospitalId"
+          :initial-environment-id="route.initialEnvironmentId"
+          :initial-asset-id="route.initialAssetId"
         />
       </main>
     </div>
