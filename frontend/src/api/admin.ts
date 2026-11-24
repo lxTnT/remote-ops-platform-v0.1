@@ -191,6 +191,40 @@ export interface AdminAuditLogPage {
   total: number
 }
 
+export type AdminFileTransferDirection = 'UPLOAD' | 'DOWNLOAD'
+export type AdminFileTransferStatus = 'STARTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+
+export interface AdminFileTransferAuditQuery {
+  started_from?: string
+  started_to?: string
+  hospital_name?: string
+  operator_name?: string
+  direction?: AdminFileTransferDirection
+  status?: AdminFileTransferStatus
+  lease_id?: string
+  offset?: number
+  limit?: number
+}
+
+export interface AdminFileTransferAuditPage {
+  items: {
+    id: string
+    lease_id: string
+    hospital_name: string
+    environment_name: string
+    operator_name: string | null
+    direction: AdminFileTransferDirection
+    status: AdminFileTransferStatus
+    byte_count: number
+    started_at: string
+    finished_at: string | null
+    reason_code: string | null
+  }[]
+  offset: number
+  limit: number
+  total: number
+}
+
 export interface AdminLeaseAuditEvent {
   key: string
   category: 'LEASE' | 'RDP' | 'COLLABORATION' | 'FILE_TRANSFER'
@@ -228,6 +262,9 @@ export interface AdminPlatformApi {
     query?: AdminWorkspaceLeaseQuery,
   ): Promise<AdminWorkspaceLeasePage>
   listAdminAuditLogs(query?: AdminAuditLogQuery): Promise<AdminAuditLogPage>
+  listAdminFileTransferAudit?(
+    query?: AdminFileTransferAuditQuery,
+  ): Promise<AdminFileTransferAuditPage>
   getAdminLeaseAuditTimeline?(
     leaseId: string,
     query?: { offset?: number; limit?: number },

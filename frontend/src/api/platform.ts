@@ -1,5 +1,6 @@
 import type {
   AdminAuditLogPage,
+  AdminFileTransferAuditPage,
   AdminLeaseAuditPage,
   AdminPlatformApi,
   AdminReleaseRecovery,
@@ -1837,6 +1838,21 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         object_id: query.object_id,
         occurred_from: query.occurred_from,
         occurred_to: query.occurred_to,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
+
+  listAdminFileTransferAudit: (query = {}) =>
+    request<AdminFileTransferAuditPage>(
+      pathWithQuery('/api/v1/admin/file-transfer-audit', {
+        started_from: query.started_from,
+        started_to: query.started_to,
+        hospital_name: query.hospital_name,
+        operator_name: query.operator_name,
+        direction: query.direction,
+        status: query.status,
+        lease_id: query.lease_id,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),

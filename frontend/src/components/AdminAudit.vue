@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { safeErrorMessage } from '@/api/platform'
 import type {
@@ -12,6 +12,7 @@ import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import { navigateToDashboardPreservingSearch } from '@/router'
 import AuditLeasePanel from './AuditLeasePanel.vue'
+import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -40,6 +41,7 @@ const requestInFlight = ref(false)
 const sessionViews = [
   { id: 'current', label: '在线工作空间' },
   { id: 'history', label: '历史租约' },
+  { id: 'files', label: '文件传输' },
 ] as const
 const logViews = [
   { id: 'login', label: '登录日志' },
@@ -57,6 +59,10 @@ const sessionScope = computed(() => {
 })
 const showLeasePanel = computed(
   () => !!sessionScope.value || !!timelineLeaseId.value,
+)
+const showFilePanel = computed(() => auditView.value === 'files' && !showLeasePanel.value)
+const canViewAudit = computed(
+  () => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE' && !props.user.password_change_required,
 )
 const logCategories: Partial<Record<AuditView, AdminAuditCategory>> = {
   login: 'LOGIN',
@@ -233,17 +239,18 @@ function writeUrlState(nextOffset: number): void {
 }
 
 async function load(requestedOffset = offset.value) {
-  if (props.user.role !== 'ADMIN') {
+  if (!canViewAudit.value) {
     state.value = 'forbidden'
     return
   }
-  if (requestInFlight.value || showLeasePanel.value) return
+  if (requestInFlight.value || showLeasePanel.value || showFilePanel.value) return
   const generation = ++loadGeneration
   const userId = props.user.id
+  const api = props.api
   const stillCurrent = () =>
     generation === loadGeneration &&
     props.user.id === userId &&
-    props.user.role === 'ADMIN'
+    api === props.api && canViewAudit.value
   requestInFlight.value = true
   const hasVisibleLogs = logs.value.length > 0
   if (!hasVisibleLogs) state.value = 'loading'
@@ -361,7 +368,7 @@ function handlePopState() {
   expandedLogId.value = ''
   copyNotice.value = ''
   if (wasLeasePanel || priorView !== auditView.value) logs.value = []
-  if (!showLeasePanel.value) void load(offset.value)
+  if (!showLeasePanel.value && !showFilePanel.value) void load(offset.value)
 }
 
 function applySearch(params: URLSearchParams): void {
@@ -398,6 +405,17 @@ onMounted(() => {
   handlePopState()
   window.addEventListener('popstate', handlePopState)
 })
+watch(
+  () => [props.api, props.user.id, canViewAudit.value] as const,
+  () => {
+    logs.value = []
+    users.value = []
+    total.value = 0
+    state.value = 'loading'
+    handlePopState()
+  },
+  { flush: 'sync' },
+)
 onBeforeUnmount(() => {
   loadGeneration += 1
   window.removeEventListener('popstate', handlePopState)
@@ -406,7 +424,7 @@ onBeforeUnmount(() => {
 
 <template>
   <StatePanel
-    v-if="user.role !== 'ADMIN' || state === 'forbidden'"
+    v-if="!canViewAudit || state === 'forbidden'"
     title="无权查看审计记录"
     message="仅管理员可以查询脱敏审计记录。"
   />
@@ -416,7 +434,7 @@ onBeforeUnmount(() => {
         <h1 id="admin-audit-title">审计中心</h1>
       </div>
       <button
-        v-if="!showLeasePanel && state === 'ready'"
+        v-if="!showLeasePanel && !showFilePanel && state === 'ready'"
         class="secondary-button"
         type="button"
         :disabled="requestInFlight"
@@ -454,9 +472,17 @@ onBeforeUnmount(() => {
       :scope="sessionScope ?? 'history'"
       :query-string="auditSearch"
       :lease-id="timelineLeaseId"
-      :return-label="sessionScope ? '返回会话记录' : '返回上一页'"
+      :return-label="auditView === 'files' ? '返回文件传输' : sessionScope ? '返回会话记录' : '返回上一页'"
       @open="openLeaseTimeline"
       @back="closeLeaseTimeline"
+      @search="applySearch"
+    />
+    <FileTransferAuditPanel
+      v-else-if="showFilePanel"
+      :api="api"
+      :user="user"
+      :query-string="auditSearch"
+      @open="openLeaseTimeline"
       @search="applySearch"
     />
     <StatePanel

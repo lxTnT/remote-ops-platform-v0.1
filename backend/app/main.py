@@ -12,6 +12,7 @@ from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
 from app.api.collaboration import router as collaboration_router
 from app.api.domain_auth import router as domain_auth_router
 from app.api.errors import error_response, register_error_handlers
+from app.api.file_transfer_audit import router as file_transfer_audit_router
 from app.api.file_transfers import router as file_transfers_router
 from app.api.health import router as health_router
 from app.api.local_auth import router as local_auth_router
@@ -86,6 +87,7 @@ def create_app() -> FastAPI:
     application.include_router(sync_router)
     application.include_router(remote_environments_router)
     application.include_router(file_transfers_router)
+    application.include_router(file_transfer_audit_router)
     application.include_router(workspaces_router)
     application.include_router(collaboration_router)
     application.include_router(admin_workspaces_router)

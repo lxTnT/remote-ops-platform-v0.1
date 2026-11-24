@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   AdminAuditLogPage,
+  AdminFileTransferAuditQuery,
   AdminLeaseAuditPage,
   AdminPlatformApi,
   AdminWorkspaceLease,
@@ -466,6 +467,91 @@ describe('AdminAudit', () => {
       wrapper.get('[data-testid="lease-audit-timeline"]').text(),
     ).not.toContain('lease-first')
     expect(wrapper.find('[data-testid="audit-view-login"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('opens the selected transfer lease and restores the applied file filters and page', async () => {
+    const lease: AdminWorkspaceLease = {
+      lease_id: '20000000-0000-0000-0000-000000000002',
+      workspace_instance_id: 'asset-redacted',
+      remote_environment_id: 'environment-redacted',
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      user_name: '原使用者',
+      hospital_name: '脱敏医院',
+      remote_environment_name: '远程环境',
+      vm_name: null,
+      status: 'RELEASED',
+      started_at: '2026-08-11T00:00:00Z',
+      expected_end_at: '2026-08-11T01:00:00Z',
+      last_activity_at: null,
+      released_at: '2026-08-11T00:30:00Z',
+      occupied_seconds: 1800,
+      current_occupancy: false,
+      consistency: 'CONSISTENT',
+      proxmox: null,
+    }
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({ items: [], offset: 0, limit: 20, total: 0 })
+    const listAdminFileTransferAudit = vi.fn(async (query?: AdminFileTransferAuditQuery) => ({
+      items: [{
+        id: 'transfer-redacted',
+        lease_id: query?.offset ? lease.lease_id : '10000000-0000-0000-0000-000000000001',
+        hospital_name: lease.hospital_name,
+        environment_name: lease.remote_environment_name,
+        operator_name: '实际发起人',
+        direction: 'DOWNLOAD' as const,
+        status: 'CANCELLED' as const,
+        byte_count: 20,
+        started_at: lease.started_at,
+        finished_at: lease.released_at,
+        reason_code: 'TRANSFER_CANCELLED',
+      }],
+      offset: query?.offset ?? 0,
+      limit: 20,
+      total: 21,
+    }))
+    const getAdminLeaseAuditTimeline = vi.fn().mockResolvedValue({ lease, items: [], offset: 0, limit: 20, total: 0 })
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: { ...apiWith(listAdminAuditLogs), listAdminFileTransferAudit, getAdminLeaseAuditTimeline },
+        user: admin,
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="audit-view-files"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('已取消')
+    await wrapper.get('[data-testid="file-transfer-audit-hospital"]').setValue('脱敏')
+    await wrapper.get('[data-testid="file-transfer-audit-status"]').setValue('CANCELLED')
+    await wrapper.get('[data-testid="file-transfer-audit"] form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="file-transfer-audit-next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('第 2 页')
+    const appliedSearch = window.location.search
+    expect(new URLSearchParams(appliedSearch).get('offset')).toBe('20')
+    const link = wrapper.get('[data-testid="file-transfer-audit-lease"]')
+    expect(link.attributes('data-lease-id')).toBe(lease.lease_id)
+    await link.trigger('click')
+    await flushPromises()
+    expect(getAdminLeaseAuditTimeline).toHaveBeenCalledExactlyOnceWith(lease.lease_id, { offset: 0, limit: 20 })
+    const back = wrapper.get('[data-testid="lease-audit-return"]')
+    expect(back.text()).toBe('返回文件传输')
+    await back.trigger('click')
+    await flushPromises()
+    expect(window.location.search).toBe(appliedSearch)
+    expect(listAdminFileTransferAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+      hospital_name: '脱敏', status: 'CANCELLED', offset: 20,
+    }))
+    expect(listAdminAuditLogs).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('第 2 页')
+
+    await wrapper.get('[data-testid="file-transfer-audit-lease"]').trigger('click')
+    window.history.back()
+    await vi.waitFor(() => {
+      expect(window.location.search).toBe(appliedSearch)
+      expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('第 2 页')
+    })
     wrapper.unmount()
   })
 })
