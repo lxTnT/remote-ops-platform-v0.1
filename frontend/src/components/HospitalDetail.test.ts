@@ -181,6 +181,7 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).not.toContain('password-redacted')
     expect(wrapper.text()).not.toContain('token-redacted')
     expect(wrapper.find('input').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workspace-request-guidance"]').exists()).toBe(false)
     expect(
       wrapper
         .findAll('.detail-grid > .panel')[0]
@@ -1354,6 +1355,12 @@ describe('HospitalDetail', () => {
         '[data-environment-id="same-name-environment"] button.primary-button',
       ).element,
     )
+    const card = wrapper.get('[data-environment-id="same-name-environment"]')
+    const guide = card.get('[data-testid="workspace-request-guidance"]')
+    expect(guide.text()).toContain('30 分钟、1 小时、2 小时、4 小时（默认）、8 小时')
+    expect(guide.text()).toContain('到期后会触发远程桌面断开和租约释放')
+    expect(guide.text()).toContain('实际到期时间以租约记录为准')
+    expect(card.get('[data-testid="workspace-asset-capacity"]').text()).toContain('当前可申请 待确认')
     await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
@@ -1401,7 +1408,10 @@ describe('HospitalDetail', () => {
         },
       })
       await flushPromises()
-      expect(wrapper.text()).toContain(message)
+      const recovery = wrapper.get('[data-testid="request-shortcut-recovery"]')
+      expect(recovery.text()).toContain(message)
+      expect(recovery.get('[data-testid="request-shortcut-directory"]').text()).toContain('回目录重新选择')
+      expect(recovery.get('[data-testid="request-shortcut-history"]').text()).toContain('查看本人会话历史')
       expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
       expect(api.acquireLease).not.toHaveBeenCalled()
       wrapper.unmount()
@@ -1429,6 +1439,34 @@ describe('HospitalDetail', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('无权查看该医院')
     expect(wrapper.text()).not.toContain(operatorHospital.name)
+    const recovery = wrapper.get('[data-testid="request-shortcut-recovery"]')
+    expect(recovery.text()).toContain('当前账号无权查看原医院')
+    await recovery.get('[data-testid="request-shortcut-history"]').trigger('click')
+    expect(window.location.pathname).toBe('/sessions')
+    expect(window.location.search).toBe('?section=history')
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+    window.history.replaceState({}, '', '/')
+  })
+
+  it('offers recovery without guessing when the original hospital is missing', async () => {
+    const api = apiWith(vi.fn().mockRejectedValue(new ApiError(404, 'HOSPITAL_NOT_FOUND', 'private details')))
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api,
+        user: operator,
+        id: operatorHospital.id,
+        initialEnvironmentId: operatorHospital.remote_environments[0]?.id,
+      },
+    })
+    await flushPromises()
+
+    const recovery = wrapper.get('[data-testid="request-shortcut-recovery"]')
+    expect(recovery.text()).toContain('当前可见目录中找不到原医院')
+    expect(wrapper.text()).not.toContain('private details')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    await recovery.get('[data-testid="request-shortcut-directory"]').trigger('click')
+    expect(window.location.pathname).toBe('/')
     expect(api.acquireLease).not.toHaveBeenCalled()
     wrapper.unmount()
   })

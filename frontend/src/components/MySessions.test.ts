@@ -130,6 +130,56 @@ describe('MySessions', () => {
     }
   }
 
+  it('focuses linked invitations again after visiting history and emits confirmed invitation changes', async () => {
+    const invitations = [{
+      id: 'invitation-redacted', lease_id: activeLease.id, owner_display_name: '脱敏同事',
+      expires_at: '2026-08-11T02:03:00Z',
+    }]
+    let settleOverview!: (value: { enabled: boolean; invitations: []; collaborations: [] }) => void
+    const status = vi.fn()
+      .mockResolvedValueOnce({ enabled: true, invitations, collaborations: [] })
+      .mockImplementationOnce(() => new Promise((resolve) => { settleOverview = resolve }))
+    const api = apiWith({
+      collaboration: collaborationApi({
+        status,
+        accept: vi.fn(async (): Promise<CollaborationOperation> => {
+          return { operation_id: 'accept-redacted', collaboration: { ...ownerSession, id: 'invitation-redacted', role: 'guest' } }
+        }),
+      }),
+    })
+    const wrapper = mount(MySessions, {
+      attachTo: document.body,
+      props: { api, user: operator, initialSection: 'invitations', sectionNavigationId: 1 },
+    })
+    await flushPromises()
+    const heading = () => wrapper.get('#collaboration-invitations-title').element
+    expect(document.activeElement).toBe(heading())
+    expect(wrapper.emitted('invitationsChanged')).toHaveLength(1)
+
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="collaboration-invitations"]').exists()).toBe(false)
+    await wrapper.setProps({ sectionNavigationId: 2 })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="scope-current"]').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(heading())
+
+    const panel = wrapper.get('[data-testid="collaboration-invitations"]')
+    const accept = panel.findAll('button').find((button) => button.text() === '接受邀请')
+    expect(accept).toBeDefined()
+    await accept!.trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('invitationsChanged')).toHaveLength(2)
+    expect(panel.text()).toContain('接受邀请')
+    settleOverview({ enabled: true, invitations: [], collaborations: [] })
+    await flushPromises()
+    expect(panel.text()).toContain('暂无待处理邀请')
+    expect(wrapper.emitted('invitationsChanged')).toHaveLength(2)
+    await wrapper.setProps({ initialSection: 'history', sectionNavigationId: 3 })
+    expect(wrapper.get('[data-testid="scope-history"]').attributes('aria-selected')).toBe('true')
+    wrapper.unmount()
+  })
+
   it('sends a named invitation to the selected account and shows its expiry', async () => {
     const pending = {
       ...ownerSession,

@@ -560,7 +560,14 @@ describe('HospitalDirectory', () => {
     expect(history.findAll('li')).toHaveLength(2)
     expect(history.text()).not.toContain('同一环境旧记录')
     expect(history.text()).not.toContain('其他账号')
-    expect(history.text()).toContain('当前环境无法直接定位')
+    const recovery = history.get('[data-testid="recent-application-recovery"]')
+    expect(recovery.text()).toContain('此记录缺少医院或环境定位信息')
+    const focus = vi.spyOn(wrapper.get<HTMLInputElement>('input[type="search"]').element, 'focus')
+    await recovery.get('[data-testid="recent-application-directory"]').trigger('click')
+    expect(focus).toHaveBeenCalledOnce()
+    await recovery.get('[data-testid="recent-application-history"]').trigger('click')
+    expect(window.location.pathname).toBe('/sessions')
+    expect(window.location.search).toBe('?section=history')
 
     await history.get('button').trigger('click')
     expect(decodeURIComponent(window.location.pathname)).toBe(

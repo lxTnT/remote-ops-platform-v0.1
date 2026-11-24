@@ -42,6 +42,7 @@ export function useSessionCollaboration(
   getApi: () => CollaborationApi | undefined,
   reloadLeases: () => void,
   canOpenDesktop: () => boolean,
+  onInvitationsChanged?: () => void,
 ) {
   const status = ref<CollaborationStatus>({
     enabled: false,
@@ -65,6 +66,14 @@ export function useSessionCollaboration(
   let timer: number | undefined
   let active = false
   let refreshing = false
+  let reportedInvitationIds: string[] = []
+
+  function reportInvitationIds(ids: string[]) {
+    const changed = ids.length !== reportedInvitationIds.length ||
+      ids.some((id, index) => id !== reportedInvitationIds[index])
+    reportedInvitationIds = ids
+    if (changed) onInvitationsChanged?.()
+  }
 
   function schedule() {
     if (timer !== undefined) window.clearTimeout(timer)
@@ -88,6 +97,7 @@ export function useSessionCollaboration(
       if (snapshot === revision && active) {
         status.value = next
         stale.value = false
+        reportInvitationIds(next.invitations.map((invitation) => invitation.id))
         if (inviteLease.value && next.collaborations.some((session) =>
           session.lease_id === inviteLease.value &&
           session.role === 'owner' &&
@@ -114,6 +124,7 @@ export function useSessionCollaboration(
     if (timer !== undefined) window.clearTimeout(timer)
     timer = undefined
     keys.clear()
+    reportedInvitationIds = []
     status.value = { enabled: false, invitations: [], collaborations: [] }
     working.value = false
     pairing.value = null
@@ -262,8 +273,16 @@ export function useSessionCollaboration(
   }
 
   function accept(invitation: CollaborationInvitation) {
-    return operation(`accept:${invitation.id}`, (api, key) =>
-      api.accept(invitation.id, key),
+    return operation(
+      `accept:${invitation.id}`,
+      (api, key) => api.accept(invitation.id, key),
+      ({ collaboration }) => {
+        if (collaboration.id === invitation.id && collaboration.lease_id === invitation.lease_id &&
+            collaboration.role === 'guest' &&
+            ['preparing', 'active', 'stopping', 'closed'].includes(collaboration.state)) {
+          reportInvitationIds(reportedInvitationIds.filter((id) => id !== invitation.id))
+        }
+      },
     )
   }
 

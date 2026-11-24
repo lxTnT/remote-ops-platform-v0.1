@@ -25,6 +25,10 @@ import {
 import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
 import type { WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
+import {
+  DEFAULT_WORKSPACE_DURATION_MINUTES,
+  WORKSPACE_DURATION_OPTIONS,
+} from '@/workspaceRequestDuration'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
@@ -58,7 +62,7 @@ type RequestState =
 const form = reactive({
   reason: '',
   ticketNo: '',
-  durationMinutes: 240,
+  durationMinutes: DEFAULT_WORKSPACE_DURATION_MINUTES,
 })
 let acquireKey = createIdempotencyKey('lease-acquire')
 let launchKey = createUuid()
@@ -266,7 +270,11 @@ watch(
     lease.value = null
     requestState.value = 'EDITING'
     releaseConfirmOpen.value = false
-    Object.assign(form, { reason: '', ticketNo: '', durationMinutes: 240 })
+    Object.assign(form, {
+      reason: '',
+      ticketNo: '',
+      durationMinutes: DEFAULT_WORKSPACE_DURATION_MINUTES,
+    })
     clearFailure()
   },
   { flush: 'sync' },
@@ -363,11 +371,13 @@ onMounted(async () => {
             v-model.number="form.durationMinutes"
             :disabled="requestState !== 'EDITING'"
           >
-            <option :value="30">30 分钟</option>
-            <option :value="60">1 小时</option>
-            <option :value="120">2 小时</option>
-            <option :value="240">4 小时（默认）</option>
-            <option :value="480">8 小时</option>
+            <option
+              v-for="option in WORKSPACE_DURATION_OPTIONS"
+              :key="option.minutes"
+              :value="option.minutes"
+            >
+              {{ option.label }}
+            </option>
           </select>
         </label>
         <p

@@ -50,6 +50,39 @@ describe('App', () => {
     ).toHaveLength(2)
   })
 
+  it('reads only the invitation count outside sessions and enters the invitation area from the badge', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/auth/me')) {
+        return response({ id: 'operator-redacted', name: '脱敏运维', role: 'OPERATOR', status: 'ACTIVE' })
+      }
+      if (url.endsWith('/me/collaborations/pending-count')) return response({ pending_count: 1 })
+      if (url.endsWith('/me/collaborations')) {
+        return response({ enabled: true, invitations: [], collaborations: [] })
+      }
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState({}, '', '/')
+    const wrapper = mount(App, { attachTo: document.body })
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid="collaboration-invite-badge"]').text()).toBe('1')
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain('/api/v1/me/collaborations')
+
+      await wrapper.get('[data-route="sessions"]').trigger('click')
+      await flushPromises()
+      expect(window.location.search).toBe('?section=invitations')
+      expect(document.activeElement).toBe(wrapper.get('#collaboration-invitations-title').element)
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toContain('/api/v1/me/collaborations')
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+      hidden.mockRestore()
+    }
+  })
+
   it('shows administrator navigation without exposing secret fields', async () => {
     vi.stubGlobal(
       'fetch',

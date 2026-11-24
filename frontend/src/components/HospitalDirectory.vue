@@ -23,6 +23,11 @@ const props = defineProps<{
   user: CurrentUser
 }>()
 
+const canUsePersonalShortcuts = computed(
+  () => props.user.role === 'OPERATOR' && props.user.status === 'ACTIVE',
+)
+const directorySearch = ref<HTMLInputElement | null>(null)
+
 const shortcutSections = [
   { key: 'current', title: '当前会话', empty: '暂无当前会话' },
   { key: 'recent', title: '最近申请', empty: '暂无可展示的最近申请' },
@@ -74,15 +79,11 @@ const recentApplications = computed(() => {
   const result: WorkspaceLease[] = []
   for (const lease of shortcuts.recent.items) {
     const environmentId = lease.remote_environment_id
-    if (
-      !terminalLeaseStatuses.has(lease.status) ||
-      typeof environmentId !== 'string' ||
-      !environmentId.trim() ||
-      seen.has(environmentId)
-    ) {
-      continue
+    if (!terminalLeaseStatuses.has(lease.status)) continue
+    if (hasEnvironmentTarget(lease)) {
+      if (seen.has(environmentId)) continue
+      seen.add(environmentId)
     }
-    seen.add(environmentId)
     result.push(lease)
     if (result.length === 5) break
   }
@@ -90,20 +91,22 @@ const recentApplications = computed(() => {
 })
 
 async function loadShortcut(kind: ShortcutKind): Promise<void> {
-  if (props.user.role !== 'OPERATOR' || shortcuts[kind].phase === 'loading') {
+  if (!canUsePersonalShortcuts.value || shortcuts[kind].phase === 'loading') {
     return
   }
   const owner = props.user.id
+  const api = props.api
   const request = ++shortcutRequests[kind]
   const isCurrent = () =>
     mounted &&
-    props.user.role === 'OPERATOR' &&
+    canUsePersonalShortcuts.value &&
     props.user.id === owner &&
+    props.api === api &&
     request === shortcutRequests[kind]
   shortcuts[kind] = { phase: 'loading', items: [], error: '' }
   try {
     const current = kind === 'current'
-    const page = await props.api.listMyLeases(0, current ? 20 : 50, current ? 'current' : 'all')
+    const page = await api.listMyLeases(0, current ? 20 : 50, current ? 'current' : 'all')
     if (!isCurrent()) return
     const items = page.items.filter(
       (lease) =>
@@ -127,15 +130,23 @@ async function loadShortcut(kind: ShortcutKind): Promise<void> {
   }
 }
 
-function hasHospitalTarget(lease: WorkspaceLease): lease is WorkspaceLease & { hospital_id: string } {
-  return typeof lease.hospital_id === 'string' && Boolean(lease.hospital_id.trim())
+function hasEnvironmentTarget(lease: WorkspaceLease): boolean {
+  return typeof lease.remote_environment_id === 'string' && Boolean(lease.remote_environment_id.trim())
+}
+
+function hasRequestTarget(lease: WorkspaceLease): lease is WorkspaceLease & { hospital_id: string } {
+  return (
+    typeof lease.hospital_id === 'string' &&
+    Boolean(lease.hospital_id.trim()) &&
+    hasEnvironmentTarget(lease)
+  )
 }
 
 function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
-  if (props.user.role !== 'OPERATOR' || lease.user_id !== props.user.id) return
+  if (!canUsePersonalShortcuts.value || lease.user_id !== props.user.id) return
   if (kind === 'current') {
     navigate({ name: 'sessions', initialLeaseId: lease.id })
-  } else if (hasHospitalTarget(lease)) {
+  } else if (hasRequestTarget(lease)) {
     navigate({
       name: 'hospital',
       id: lease.hospital_id,
@@ -322,7 +333,7 @@ function refreshDirectory(): void {
   void polling.refreshManually()
 }
 
-watch(() => [props.user.id, props.user.role], loadPersonalShortcuts)
+watch(() => [props.api, props.user.id, canUsePersonalShortcuts.value], loadPersonalShortcuts)
 
 onMounted(() => {
   mounted = true
@@ -355,7 +366,7 @@ onBeforeUnmount(() => {
       }}</span>
     </div>
 
-    <div v-if="user.role === 'OPERATOR'" class="shortcut-panels">
+    <div v-if="canUsePersonalShortcuts" class="shortcut-panels">
       <section
         v-for="section in shortcutSections"
         :key="section.key"
@@ -390,14 +401,34 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <button
-                v-if="section.key === 'current' || hasHospitalTarget(lease)"
+                v-if="section.key === 'current' || hasRequestTarget(lease)"
                 class="secondary-button"
                 type="button"
                 @click="openShortcut(section.key, lease)"
               >
                 {{ section.key === 'recent' ? '再次申请' : canContinue(lease) ? '继续工作' : '查看会话' }}
               </button>
-              <span v-else class="muted">当前环境无法直接定位</span>
+              <div v-else class="shortcut-recovery" data-testid="recent-application-recovery">
+                <p class="muted">此记录缺少医院或环境定位信息，请从目录重新选择。</p>
+                <div class="form-actions">
+                  <button
+                    class="secondary-button"
+                    type="button"
+                    data-testid="recent-application-directory"
+                    @click="directorySearch?.focus()"
+                  >
+                    在目录中查找
+                  </button>
+                  <button
+                    class="secondary-button"
+                    type="button"
+                    data-testid="recent-application-history"
+                    @click="navigate({ name: 'sessions', showHistory: true })"
+                  >
+                    查看本人会话历史
+                  </button>
+                </div>
+              </div>
             </li>
           </ul>
           <p
@@ -414,6 +445,7 @@ onBeforeUnmount(() => {
       <label class="search-field">
         <span>搜索医院名称</span>
         <input
+          ref="directorySearch"
           v-model="query"
           :disabled="pageLoading"
           type="search"
@@ -617,5 +649,9 @@ onBeforeUnmount(() => {
 
 .shortcut-item p {
   margin-block: 0.2rem 0;
+}
+
+.shortcut-recovery {
+  flex-basis: 100%;
 }
 </style>

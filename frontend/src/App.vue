@@ -22,6 +22,7 @@ import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
+import { useInvitationBadge } from '@/invitationBadge'
 import { navigate, useRouter } from '@/router'
 import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
@@ -48,6 +49,8 @@ const newPassword = ref('')
 const passwordSubmitting = ref(false)
 const passwordError = ref('')
 const route = useRouter()
+const sessionNavigationId = ref(0)
+watch(route, () => { sessionNavigationId.value += 1 })
 function resetLoginCredentials() {
   loginPassword.value = ''
   loginError.value = ''
@@ -57,6 +60,15 @@ const sidebarVisible = computed(
     authState.value === 'ready' &&
     user.value !== null &&
     !user.value.password_change_required,
+)
+const { count: pendingInvitationCount, refresh: refreshInvitationCount } = useInvitationBadge(
+  () => sidebarVisible.value && user.value?.role === 'OPERATOR' && user.value.status === 'ACTIVE'
+    ? user.value.id
+    : null,
+  (signal) => {
+    const collaboration = platformApi.collaboration
+    return collaboration?.pendingInvitationCount?.(signal) ?? Promise.reject(new Error('邀请数暂不可用'))
+  },
 )
 
 async function loadSession() {
@@ -215,6 +227,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         v-if="sidebarVisible && user"
         :user="user"
         :route-name="route.name"
+        :pending-invitation-count="pendingInvitationCount"
       />
       <main
         class="main-content"
@@ -365,8 +378,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <MySessions
           v-else-if="user && route.name === 'sessions'"
           :initial-lease-id="route.initialLeaseId"
+          :initial-section="route.showInvitations ? 'invitations' : route.showHistory ? 'history' : undefined"
+          :section-navigation-id="route.showInvitations || route.showHistory ? sessionNavigationId : undefined"
           :api="platformApi"
           :user="user"
+          @invitations-changed="refreshInvitationCount"
         />
         <SyncAdmin
           v-else-if="user && route.name === 'sync'"

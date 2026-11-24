@@ -93,6 +93,11 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.get('.request-progress').text()).toContain('取得租约')
     expect(wrapper.get('.request-progress').text()).toContain('连接远程桌面')
     expect(wrapper.get('.request-progress').text()).toContain('完成或恢复')
+    const duration = wrapper.get<HTMLSelectElement>('select')
+    expect(duration.findAll('option').map((option) => option.attributes('value'))).toEqual([
+      '30', '60', '120', '240', '480',
+    ])
+    expect(duration.element.value).toBe('240')
 
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')

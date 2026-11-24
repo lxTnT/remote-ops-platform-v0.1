@@ -14,6 +14,28 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('collaboration invitation count API', () => {
+  it('uses only the pending count and ignores an obsolete unauthorized response', async () => {
+    const expired = vi.fn()
+    const controller = new AbortController()
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { code: 'AUTHENTICATION_REQUIRED' } }),
+    }))
+    setSessionExpiredHandler(expired)
+    vi.stubGlobal('fetch', fetchMock)
+    const count = platformApi.collaboration?.pendingInvitationCount?.(controller.signal)
+    controller.abort()
+    await expect(count).rejects.toMatchObject({ status: 401 })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/me/collaborations/pending-count',
+      expect.objectContaining({ credentials: 'include', cache: 'no-store', signal: controller.signal }),
+    )
+    expect(expired).not.toHaveBeenCalled()
+  })
+})
+
 describe('administrator environment options API', () => {
   it('serializes repeated option ids without collapsing them', async () => {
     const fetchMock = vi.fn().mockResolvedValue({

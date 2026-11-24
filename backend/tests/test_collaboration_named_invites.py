@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from test_workspace_collaboration import GatewayFixture
 from test_workspace_leases import _seed
 from test_workspace_leases import workspace_db as _workspace_db_fixture
@@ -159,6 +160,7 @@ def named_case(workspace_db, monkeypatch):
     prefix = f"/api/v1/leases/{lease_id}/collaboration"
     with TestClient(app, base_url="https://testserver") as client:
         yield SimpleNamespace(
+            app=app,
             client=client,
             gateway=gateway,
             ids=ids,
@@ -183,6 +185,10 @@ def _invite(case, recipient, *, key="named-invite"):
 
 def _overview(case, actor):
     return case.client.get("/api/v1/me/collaborations", headers=_headers(actor)).json()
+
+
+def _pending(case, actor):
+    return case.client.get("/api/v1/me/collaborations/pending-count", headers=_headers(actor))
 
 
 def test_search_only_exposes_bounded_eligible_account_choices(named_case):
@@ -255,6 +261,9 @@ def test_direct_invitation_reuses_account_accept_and_exact_browser_binding(named
     assert _invite(case, case.ids["other"]).json()["error"]["code"] == "COLLABORATION_KEY_REUSED"
     assert [_["id"] for _ in _overview(case, "guest-alt")["invitations"]] == [invite_id]
     assert _overview(case, "other")["invitations"] == []
+    assert _pending(case, "guest-alt").json() == {"pending_count": 1}
+    assert _pending(case, "other").json() == {"pending_count": 0}
+    assert _pending(case, "owner").json() == {"pending_count": 0}
     assert case.gateway.operations == []
     accept_path = f"/api/v1/collaboration/invitations/{invite_id}/accept"
     assert case.client.post(accept_path, headers=_headers("other", key="wrong")).status_code == 404
@@ -264,6 +273,7 @@ def test_direct_invitation_reuses_account_accept_and_exact_browser_binding(named
     view = accepted.json()["collaboration"]
     assert view["input_mode"] == "shared" and view["writer"] is None
     assert view["invitation_expires_at"] is None and view["capabilities"]["connect"]
+    assert _pending(case, "guest").json() == {"pending_count": 0}
     assert [operation.kind for operation in case.gateway.operations] == ["prepare"]
     assert (
         case.client.post(
@@ -303,12 +313,14 @@ def test_guest_leave_preserves_the_owners_shared_desktop(named_case):
 def test_expired_direct_invite_never_creates_transport(named_case):
     case = named_case
     invited = _invite(case, case.ids["guest"]).json()["collaboration"]
+    assert _pending(case, "guest").json() == {"pending_count": 1}
     with case.workspace_db() as session:
         row = session.get(WorkspaceCollaboration, UUID(invited["id"]))
         assert row.guest_auth_session_id is None
         row.invitation_expires_at = utcnow() - timedelta(seconds=1)
         session.commit()
     assert _overview(case, "guest")["invitations"] == []
+    assert _pending(case, "guest").json() == {"pending_count": 0}
     result = case.client.post(
         f"/api/v1/collaboration/invitations/{invited['id']}/accept",
         headers=_headers("guest", key="expired"),
@@ -316,3 +328,114 @@ def test_expired_direct_invite_never_creates_transport(named_case):
     assert result.status_code == 409
     assert result.json()["error"]["code"] == "COLLABORATION_INVITATION_EXPIRED"
     assert case.gateway.operations == []
+
+
+def test_pending_count_drops_owner_ended_invitation(named_case):
+    case = named_case
+    invite = _invite(case, case.ids["guest"]).json()["collaboration"]
+    assert _pending(case, "guest").json() == {"pending_count": 1}
+
+    ended = case.client.post(
+        f"/api/v1/collaborations/{invite['id']}/end",
+        headers=_headers("owner", key="end-invitation"),
+        json={"release": False},
+    )
+    assert ended.status_code == 200
+    assert ended.json()["collaboration"]["state"] == "closed"
+    assert _pending(case, "guest").json() == {"pending_count": 0}
+    assert _overview(case, "guest")["invitations"] == []
+    assert case.gateway.operations == []
+
+
+def test_pending_count_is_select_only_and_does_not_resolve_gateway(named_case, monkeypatch):
+    case = named_case
+    assert _invite(case, case.ids["guest"]).status_code == 200
+    case.app.dependency_overrides[_gateway] = lambda: pytest.fail("Count must not resolve Gateway")
+    statements: list[str] = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement.strip().upper())
+
+    engine = case.workspace_db.kw["bind"]
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        result = _pending(case, "guest")
+        assert result.status_code == 200
+        assert result.headers["Cache-Control"] == "no-store"
+        assert result.json() == {"pending_count": 1}
+        monkeypatch.setattr(get_settings(), "collaboration_enabled", False)
+        assert _pending(case, "guest").json() == {"pending_count": 0}
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert statements and all(sql.startswith("SELECT ") for sql in statements)
+    assert case.gateway.operations == []
+    assert _pending(case, "admin").status_code == 403
+    assert case.client.get("/api/v1/me/collaborations/pending-count").status_code == 401
+
+
+def test_pending_invitations_filter_newer_ineligible_rows_before_any_list_limit(named_case):
+    case = named_case
+    invited = _invite(case, case.ids["guest"]).json()["collaboration"]
+    with case.workspace_db() as session:
+        current = session.get(WorkspaceCollaboration, UUID(invited["id"]))
+        lease = session.get(WorkspaceLease, current.lease_id)
+        now = utcnow()
+        assert now < current.invitation_expires_at
+        for index in range(21):
+            # A previous disconnected parent can still have an invite row pending
+            # cleanup. Its newer row must not push the eligible invite off the list.
+            parent = RemoteSession(
+                lease_id=lease.id,
+                guacamole_session_id=str(uuid4()),
+                connected_at=now - timedelta(seconds=2),
+                disconnected_at=now - timedelta(seconds=1),
+            )
+            session.add(parent)
+            session.flush()
+            session.add(
+                WorkspaceCollaboration(
+                    lease_id=lease.id,
+                    instance_id=lease.workspace_instance_id,
+                    remote_session_id=parent.id,
+                    active_parent_id=parent.id,
+                    launch_reference=f"disconnected-parent-{index}",
+                    original_tunnel_id=parent.guacamole_session_id,
+                    owner_user_id=current.owner_user_id,
+                    owner_auth_session_id=current.owner_auth_session_id,
+                    guest_user_id=current.guest_user_id,
+                    state="invited",
+                    invitation_expires_at=now + timedelta(minutes=1),
+                    created_at=now,
+                )
+            )
+        session.commit()
+
+    assert _pending(case, "guest").json() == {"pending_count": 1}
+    assert [item["id"] for item in _overview(case, "guest")["invitations"]] == [invited["id"]]
+    assert case.gateway.operations == []
+
+
+def test_overview_caps_display_without_capping_pending_count(named_case, monkeypatch):
+    case = named_case
+    eligible_ids = [uuid4() for _ in range(21)]
+    visited = []
+
+    def eligible_rows(_session, user_id):
+        assert user_id == case.ids["guest"]
+        for row_id in eligible_ids:
+            visited.append(row_id)
+            yield (
+                SimpleNamespace(id=row_id, lease_id=uuid4(), invitation_expires_at=utcnow()),
+                "Synthetic sender",
+            )
+
+    monkeypatch.setattr("app.api.collaboration._received_invitations", eligible_rows)
+    assert _pending(case, "guest").json() == {"pending_count": 21}
+    assert visited == eligible_ids
+
+    visited.clear()
+    assert [item["id"] for item in _overview(case, "guest")["invitations"]] == [
+        str(row_id) for row_id in eligible_ids[:20]
+    ]
+    assert visited == eligible_ids[:20]

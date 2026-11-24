@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+
 import type { CurrentUser } from '@/api/platform'
 import { navigate as defaultNavigate, type Route } from '@/router'
 import {
@@ -12,10 +14,28 @@ type SidebarRoute = Extract<Route, { name: SidebarRouteName }>
 const props = defineProps<{
   user: CurrentUser
   routeName: Route['name']
+  pendingInvitationCount?: number | null
   navigate?: (route: SidebarRoute) => void
 }>()
 
-const go = (route: SidebarRoute) => (props.navigate ?? defaultNavigate)(route)
+const invitationCount = computed(() => {
+  const count = props.pendingInvitationCount
+  return props.user.role === 'OPERATOR' &&
+    props.user.status === 'ACTIVE' &&
+    !props.user.password_change_required &&
+    typeof count === 'number' && Number.isSafeInteger(count) && count > 0
+    ? count
+    : null
+})
+
+function go(name: SidebarRouteName) {
+  const navigate = props.navigate ?? defaultNavigate
+  if (name === 'sessions' && invitationCount.value !== null) {
+    navigate({ name: 'sessions', showInvitations: true })
+  } else {
+    navigate({ name } as SidebarRoute)
+  }
+}
 
 const groups = () => sidebarGroupsForRole(props.user.role)
 const selectedRoute = () => activeRouteName(props.routeName)
@@ -40,8 +60,9 @@ const selectedRoute = () => activeRouteName(props.routeName)
           :data-route="item.name"
           :class="['sidebar-link', { active: selectedRoute() === item.name }]"
           :aria-current="selectedRoute() === item.name ? 'page' : undefined"
+          :aria-label="item.name === 'sessions' && invitationCount !== null ? `${item.label}，${invitationCount} 条待处理协作邀请` : undefined"
           type="button"
-          @click="go({ name: item.name } as SidebarRoute)"
+          @click="go(item.name)"
         >
           <svg class="sidebar-icon" viewBox="0 0 20 20" aria-hidden="true">
             <path
@@ -71,8 +92,26 @@ const selectedRoute = () => activeRouteName(props.routeName)
             <path v-else d="M4 3.5h9l3 3v10H4zM7 9h6M7 12h6M7 15h4" />
           </svg>
           <span>{{ item.label }}</span>
+          <span
+            v-if="item.name === 'sessions' && invitationCount !== null"
+            class="invitation-badge"
+            data-testid="collaboration-invite-badge"
+            aria-hidden="true"
+          >{{ invitationCount }}</span>
         </button>
       </section>
     </nav>
   </aside>
 </template>
+
+<style scoped>
+.invitation-badge {
+  margin-inline-start: auto;
+  padding: 0 0.45em;
+  border-radius: 1em;
+  background: var(--fe-brand-strong);
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+</style>

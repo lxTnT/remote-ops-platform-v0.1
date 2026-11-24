@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
+  ApiError,
   type ApiFreshness,
   type CurrentUser,
   type EnvironmentType,
@@ -16,6 +17,7 @@ import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
+import { WORKSPACE_DURATION_OPTIONS } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
@@ -28,6 +30,11 @@ const props = defineProps<{
   id: string
   initialEnvironmentId?: string
 }>()
+
+const canUseOperatorGuidance = computed(
+  () => props.user.role === 'OPERATOR' && props.user.status === 'ACTIVE',
+)
+const workspaceDurationLabels = WORKSPACE_DURATION_OPTIONS.map(({ label }) => label).join('、')
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const freshness = ref<ApiFreshness | null>(null)
@@ -140,26 +147,33 @@ function environmentAvailability(
   return 'unknown'
 }
 
-function isEnvironmentList(value: unknown): value is RemoteEnvironment[] {
+function isEnvironmentList(value: unknown, hospitalId: string): value is RemoteEnvironment[] {
+  const ids = new Set<string>()
   return (
     Array.isArray(value) &&
     value.every((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return false
-      const { id, name, status } = item as Record<string, unknown>
-      return (
-        typeof id === 'string' &&
-        Boolean(id.trim()) &&
-        typeof name === 'string' &&
-        typeof status === 'string' &&
-        Object.hasOwn(statusLabels, status)
-      )
+      const { id, name, status, hospital_id } = item as Record<string, unknown>
+      if (
+        typeof id !== 'string' ||
+        !id.trim() ||
+        ids.has(id) ||
+        typeof name !== 'string' ||
+        typeof status !== 'string' ||
+        !Object.hasOwn(statusLabels, status) ||
+        (hospital_id !== undefined && hospital_id !== hospitalId)
+      ) {
+        return false
+      }
+      ids.add(id)
+      return true
     })
   )
 }
 
 function applyHospitalReadback(result: HospitalDetailsResponse): void {
   const remoteEnvironments: unknown = result.remote_environments
-  if (isEnvironmentList(remoteEnvironments)) {
+  if (isEnvironmentList(remoteEnvironments, result.id)) {
     contractAvailable.value = true
     environments.value = remoteEnvironments
   } else {
@@ -220,7 +234,8 @@ function beginAvailabilityPollAttempt(): boolean {
 
 function canRequest(environment: RemoteEnvironment): boolean {
   return (
-    props.user.role === 'OPERATOR' &&
+    canUseOperatorGuidance.value &&
+    hospital.value?.enabled === true &&
     environment.status === 'ENABLED' &&
     ['available', 'refreshable'].includes(environmentAvailability(environment))
   )
@@ -284,7 +299,7 @@ function updateShortcutNotice(environment?: RemoteEnvironment): void {
 
 function followRequestShortcut(): void {
   const requestedId = pendingShortcutId
-  if (!requestedId || requestedId !== props.initialEnvironmentId || props.user.role !== 'OPERATOR') return
+  if (!requestedId || requestedId !== props.initialEnvironmentId || !canUseOperatorGuidance.value) return
   pendingShortcutId = undefined
   const environment = findShortcutEnvironment(requestedId)
   updateShortcutNotice(environment)
@@ -319,9 +334,11 @@ async function refreshAfterAcquired() {
   const hospitalId = props.id
   const userId = props.user.id
   const role = props.user.role
+  const status = props.user.status
+  const api = props.api
   const initialEnvironmentId = props.initialEnvironmentId
   try {
-    const result = await props.api.getHospital(hospitalId)
+    const result = await api.getHospital(hospitalId)
     if (
       requestId !== requestSequence ||
       mutationRevision !== detailMutationRevision ||
@@ -329,6 +346,8 @@ async function refreshAfterAcquired() {
       props.id !== hospitalId ||
       props.user.id !== userId ||
       props.user.role !== role ||
+      props.user.status !== status ||
+      props.api !== api ||
       props.initialEnvironmentId !== initialEnvironmentId ||
       result.id !== hospitalId
     ) {
@@ -368,6 +387,8 @@ async function load(preserveView = false, requestScope?: number) {
   const hospitalId = props.id
   const userId = props.user.id
   const role = props.user.role
+  const status = props.user.status
+  const api = props.api
   const initialEnvironmentId = props.initialEnvironmentId
   const isCurrent = () =>
     mounted &&
@@ -376,6 +397,8 @@ async function load(preserveView = false, requestScope?: number) {
     props.id === hospitalId &&
     props.user.id === userId &&
     props.user.role === role &&
+    props.user.status === status &&
+    props.api === api &&
     props.initialEnvironmentId === initialEnvironmentId &&
     (requestScope === undefined || requestViewRevision === requestScope)
   const hasVisibleData = hospital.value?.id === hospitalId
@@ -385,7 +408,7 @@ async function load(preserveView = false, requestScope?: number) {
   poolDetailsCurrent.value = false
   if (busyReadbackStatus.value !== null) busyReadbackStatus.value = 'loading'
   try {
-    const result = await props.api.getHospital(hospitalId)
+    const result = await api.getHospital(hospitalId)
     if (!isCurrent()) return false
     if (result.id !== hospitalId) throw new Error('医院身份未读回')
     applyHospitalReadback(result)
@@ -402,12 +425,22 @@ async function load(preserveView = false, requestScope?: number) {
   } catch (error) {
     if (!isCurrent()) return false
     if (busyReadbackStatus.value !== null) busyReadbackStatus.value = 'unknown'
+    const forbidden = isPermissionError(error)
+    const missing = error instanceof ApiError && error.status === 404
+    if (forbidden || missing) {
+      hospital.value = null
+      contractAvailable.value = false
+      environments.value = []
+      applyFreshness(null)
+      if (requestEnvironment.value) closeRequest()
+    }
+    if (canUseOperatorGuidance.value && initialEnvironmentId) {
+      if (forbidden) shortcutNotice.value = '当前账号无权查看原医院，请从目录重新选择。'
+      else if (missing) shortcutNotice.value = '当前可见目录中找不到原医院，请从目录重新选择。'
+      else shortcutNotice.value = '暂时无法核对原环境的申请状态，请刷新后重试。'
+    }
     state.value =
-      preserveView && hasVisibleData
-        ? 'ready'
-        : isPermissionError(error)
-          ? 'forbidden'
-          : 'error'
+      forbidden ? 'forbidden' : preserveView && hasVisibleData && !missing ? 'ready' : 'error'
     errorMessage.value = safeErrorMessage(error, '医院详情加载失败')
     return false
   } finally {
@@ -420,8 +453,7 @@ async function load(preserveView = false, requestScope?: number) {
 
 function resetRequestShortcut(): void {
   requestViewRevision += 1
-  pendingShortcutId =
-    props.user.role === 'OPERATOR' ? props.initialEnvironmentId : undefined
+  pendingShortcutId = canUseOperatorGuidance.value ? props.initialEnvironmentId : undefined
   shortcutNotice.value = ''
   requestNotice.value = ''
   requestEnvironment.value = null
@@ -430,9 +462,9 @@ function resetRequestShortcut(): void {
 }
 
 watch(
-  [() => props.id, () => props.initialEnvironmentId, () => props.user.id, () => props.user.role],
-  ([id, , owner, role], [previousId, , previousOwner, previousRole]) => {
-    if (id !== previousId || owner !== previousOwner || role !== previousRole) {
+  [() => props.id, () => props.initialEnvironmentId, () => props.user.id, () => props.user.role, () => props.user.status, () => props.api],
+  ([id, , owner, role, status, api], [previousId, , previousOwner, previousRole, previousStatus, previousApi]) => {
+    if (id !== previousId || owner !== previousOwner || role !== previousRole || status !== previousStatus || api !== previousApi) {
       hospital.value = null
       environments.value = []
       poolDetailsCurrent.value = false
@@ -497,6 +529,32 @@ onBeforeUnmount(() => {
     >
       ← 返回医院目录
     </button>
+
+    <div
+      v-if="canUseOperatorGuidance && shortcutNotice"
+      class="notice"
+      data-testid="request-shortcut-recovery"
+    >
+      <p role="status">{{ shortcutNotice }}</p>
+      <div class="form-actions">
+        <button
+          class="secondary-button"
+          type="button"
+          data-testid="request-shortcut-directory"
+          @click="navigateToDirectoryPreservingSearch"
+        >
+          回目录重新选择
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          data-testid="request-shortcut-history"
+          @click="navigate({ name: 'sessions', showHistory: true })"
+        >
+          查看本人会话历史
+        </button>
+      </div>
+    </div>
 
     <StatePanel
       v-if="state === 'loading'"
@@ -575,8 +633,6 @@ onBeforeUnmount(() => {
       <p v-if="errorMessage" class="notice error-notice" role="alert">
         {{ errorMessage }}
       </p>
-      <p v-if="shortcutNotice" class="notice" role="status">{{ shortcutNotice }}</p>
-
       <div class="detail-grid">
         <section
           class="panel environment-panel"
@@ -649,7 +705,7 @@ onBeforeUnmount(() => {
               </div>
               <h3>{{ environment.name }}</h3>
               <WorkspaceAssetCapacity
-                v-if="user.role === 'OPERATOR'"
+                v-if="canUseOperatorGuidance"
                 :environment="environment"
                 :current="poolDetailsCurrent"
               />
@@ -722,7 +778,14 @@ onBeforeUnmount(() => {
               <p v-if="environment.instructions" class="instructions">
                 {{ environment.instructions }}
               </p>
-              <div v-if="user.role !== 'ADMIN'" class="workspace-actions">
+              <p
+                v-if="canUseOperatorGuidance"
+                class="muted"
+                data-testid="workspace-request-guidance"
+              >
+                可选时长：{{ workspaceDurationLabels }}。到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
+              </p>
+              <div v-if="canUseOperatorGuidance" class="workspace-actions">
                 <button
                   class="primary-button"
                   type="button"

@@ -86,6 +86,19 @@ describe('router query context', () => {
     })
   })
 
+  it('preserves disjoint invitation, history, and exact lease targets', () => {
+    navigate({ name: 'sessions', showInvitations: true })
+    expect(window.location.search).toBe('?section=invitations')
+    expect(parseRoute()).toEqual({ name: 'sessions', showInvitations: true })
+
+    navigate({ name: 'sessions', showHistory: true })
+    expect(window.location.search).toBe('?section=history')
+    expect(parseRoute()).toEqual({ name: 'sessions', showHistory: true })
+    expect(parseRoute('/sessions?section=invitations&lease_id=lease-exact')).toEqual({
+      name: 'sessions', initialLeaseId: 'lease-exact',
+    })
+  })
+
   it('round trips each system health destination with its own exact context', () => {
     navigate({ name: 'admin-ops-health' })
     expect(window.location.pathname).toBe('/admin/ops-health')

@@ -789,6 +789,7 @@ export interface CollaborationRecipient {
 }
 
 export interface CollaborationApi {
+  pendingInvitationCount?(signal: AbortSignal): Promise<{ pending_count: number }>
   status(): Promise<{
     enabled: boolean
     invitations: CollaborationInvitation[]
@@ -1154,7 +1155,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!response.ok) {
-    if (response.status === 401) sessionExpiredHandler?.()
+    if (response.status === 401 && !init.signal?.aborted) sessionExpiredHandler?.()
     const error = payload as {
       error?: { code?: string; message?: string; details?: unknown }
     } | null
@@ -1369,6 +1370,8 @@ export interface PlatformApi {
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
   collaboration: {
+    pendingInvitationCount: (signal) =>
+      request('/api/v1/me/collaborations/pending-count', { signal, cache: 'no-store' }),
     status: () => request('/api/v1/me/collaborations'),
     pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
     searchRecipients: (leaseId, query) =>

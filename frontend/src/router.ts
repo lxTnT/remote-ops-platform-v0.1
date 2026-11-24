@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 export type Route =
   | { name: 'directory' }
   | { name: 'hospital'; id: string; initialEnvironmentId?: string }
-  | { name: 'sessions'; initialLeaseId?: string }
+  | { name: 'sessions'; initialLeaseId?: string; showInvitations?: boolean; showHistory?: boolean }
   | { name: 'sync'; initialRunId?: string }
   | { name: 'admin-users' }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
@@ -32,10 +32,13 @@ export function parseRoute(
       : { name: 'hospital', id }
   }
   if (normalized === '/sessions') {
-    const initialLeaseId = new URLSearchParams(queryString).get('lease_id')
-    return initialLeaseId
-      ? { name: 'sessions', initialLeaseId }
-      : { name: 'sessions' }
+    const params = new URLSearchParams(queryString)
+    const initialLeaseId = params.get('lease_id')
+    if (initialLeaseId) return { name: 'sessions', initialLeaseId }
+    const section = params.get('section')
+    if (section === 'invitations') return { name: 'sessions', showInvitations: true }
+    if (section === 'history') return { name: 'sessions', showHistory: true }
+    return { name: 'sessions' }
   }
   if (normalized === '/admin/sync') {
     const initialRunId = new URLSearchParams(queryString).get('run_id')
@@ -108,6 +111,14 @@ function dashboardPath(route: Extract<Route, { name: 'admin-dashboard' }>): stri
     : '/admin/workspaces'
 }
 
+function sessionsPath(route: Extract<Route, { name: 'sessions' }>): string {
+  if (route.initialLeaseId) {
+    return `/sessions?lease_id=${encodeURIComponent(route.initialLeaseId)}`
+  }
+  if (route.showInvitations) return '/sessions?section=invitations'
+  return route.showHistory ? '/sessions?section=history' : '/sessions'
+}
+
 export function navigate(route: Route): void {
   const path =
     route.name === 'directory'
@@ -115,7 +126,7 @@ export function navigate(route: Route): void {
       : route.name === 'sync'
         ? `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`
         : route.name === 'sessions'
-          ? `/sessions${route.initialLeaseId ? `?lease_id=${encodeURIComponent(route.initialLeaseId)}` : ''}`
+          ? sessionsPath(route)
           : route.name === 'admin-users'
             ? '/admin/users'
             : route.name === 'admin-dashboard'

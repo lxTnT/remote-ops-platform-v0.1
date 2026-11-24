@@ -61,4 +61,27 @@ describe('AppSidebar', () => {
       'directory',
     )
   })
+
+  it('uses a positive count only for an active operator and opens the invitation area', async () => {
+    const navigate = vi.fn()
+    const wrapper = mount(AppSidebar, {
+      props: { user: operator, routeName: 'directory', pendingInvitationCount: 2, navigate },
+    })
+    const sessionsLink = wrapper.get('[data-route="sessions"]')
+    expect(sessionsLink.attributes('aria-label')).toBe('我的会话，2 条待处理协作邀请')
+    expect(sessionsLink.get('[data-testid="collaboration-invite-badge"]').text()).toBe('2')
+    await sessionsLink.trigger('click')
+    expect(navigate).toHaveBeenLastCalledWith({ name: 'sessions', showInvitations: true })
+
+    await wrapper.setProps({ user: { ...operator, status: 'DISABLED' } })
+    expect(sessionsLink.find('[data-testid="collaboration-invite-badge"]').exists()).toBe(false)
+    expect(sessionsLink.attributes('aria-label')).toBeUndefined()
+    await sessionsLink.trigger('click')
+    expect(navigate).toHaveBeenLastCalledWith({ name: 'sessions' })
+
+    await wrapper.setProps({ user: admin })
+    expect(sessionsLink.find('[data-testid="collaboration-invite-badge"]').exists()).toBe(false)
+    await wrapper.setProps({ user: operator, pendingInvitationCount: null })
+    expect(sessionsLink.find('[data-testid="collaboration-invite-badge"]').exists()).toBe(false)
+  })
 })

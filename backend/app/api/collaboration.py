@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -31,6 +33,7 @@ from app.db.models import (
 router = APIRouter(prefix="/api/v1", tags=["workspace-collaboration"])
 DBSession = Annotated[Session, Depends(get_db)]
 OperationKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+OVERVIEW_LIMIT = 20
 
 
 class Body(BaseModel):
@@ -140,6 +143,10 @@ class OverviewResponse(Body):
     enabled: bool
     invitations: list[InvitationResponse] = Field(default_factory=list)
     collaborations: list[CollaborationResponse] = Field(default_factory=list)
+
+
+class PendingCountResponse(Body):
+    pending_count: int = Field(ge=0)
 
 
 def _operator(request: Request, session: DBSession) -> tuple[AuthSession, User]:
@@ -362,6 +369,41 @@ def accept_invitation(
     )
 
 
+def _received_invitations(
+    session: Session, user_id: UUID
+) -> Iterator[tuple[WorkspaceCollaboration, str]]:
+    rows = (
+        session.execute(
+            select(WorkspaceCollaboration, WorkspaceLease, User.name)
+            .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+            .join(User, User.id == WorkspaceCollaboration.owner_user_id)
+            .where(
+                WorkspaceCollaboration.guest_user_id == user_id,
+                WorkspaceCollaboration.state == "invited",
+                WorkspaceCollaboration.active_parent_id.is_not(None),
+                WorkspaceCollaboration.invitation_expires_at > utcnow(),
+            )
+            .order_by(WorkspaceCollaboration.created_at.desc(), WorkspaceCollaboration.id.desc())
+        )
+        .tuples()
+        .all()
+    )
+    for row, lease, owner_name in rows:
+        if service.collaboration_available_for_invite(session, lease, row):
+            yield row, owner_name
+
+
+@router.get("/me/collaborations/pending-count")
+def pending_collaboration_count(
+    response: Response, session: DBSession, actor: Operator
+) -> PendingCountResponse:
+    _private(response)
+    _, user = actor
+    with session.no_autoflush:
+        count = sum(1 for _ in _received_invitations(session, user.id)) if service.enabled() else 0
+    return PendingCountResponse(pending_count=count)
+
+
 @router.get("/me/collaborations")
 def my_collaborations(
     response: Response,
@@ -371,47 +413,35 @@ def my_collaborations(
 ) -> OverviewResponse:
     _private(response)
     token, user = actor
+    result = OverviewResponse(enabled=service.enabled())
+    if result.enabled:
+        result.invitations = [
+            InvitationResponse(
+                id=row.id,
+                lease_id=row.lease_id,
+                owner_display_name=owner_name,
+                expires_at=row.invitation_expires_at.replace(tzinfo=timezone.utc),
+            )
+            for row, owner_name in islice(_received_invitations(session, user.id), OVERVIEW_LIMIT)
+        ]
     rows = session.scalars(
         select(WorkspaceCollaboration)
         .where(
             WorkspaceCollaboration.active_parent_id.is_not(None),
             or_(
                 WorkspaceCollaboration.owner_auth_session_id == token.id,
-                WorkspaceCollaboration.guest_auth_session_id == token.id,
-                (WorkspaceCollaboration.guest_user_id == user.id)
-                & (WorkspaceCollaboration.state == "invited"),
+                (WorkspaceCollaboration.guest_auth_session_id == token.id)
+                & (WorkspaceCollaboration.state != "invited"),
             ),
         )
         .order_by(WorkspaceCollaboration.created_at.desc())
-        .limit(20)
+        .limit(OVERVIEW_LIMIT)
     ).all()
-    result = OverviewResponse(enabled=service.enabled())
     for row in rows:
         confirmed = True
         member: Member = "owner" if row.owner_user_id == user.id else "guest"
         if row.state == "invited":
-            if row.invitation_expires_at <= utcnow() or not result.enabled:
-                continue
-            if member == "guest":
-                lease = session.get(WorkspaceLease, row.lease_id)
-                owner = session.get(User, row.owner_user_id)
-                if (
-                    lease is not None
-                    and owner is not None
-                    and service.collaboration_available_for_invite(
-                        session,
-                        lease,
-                        row,
-                    )
-                ):
-                    result.invitations.append(
-                        InvitationResponse(
-                            id=row.id,
-                            lease_id=row.lease_id,
-                            owner_display_name=owner.name,
-                            expires_at=row.invitation_expires_at.replace(tzinfo=timezone.utc),
-                        )
-                    )
+            if member == "guest" or row.invitation_expires_at <= utcnow() or not result.enabled:
                 continue
         elif row.guest_left_at is not None and member == "guest":
             continue

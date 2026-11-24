@@ -38,7 +38,14 @@ const props = defineProps<{
   api: PlatformApi
   user: CurrentUser
   initialLeaseId?: string
+  initialSection?: 'invitations' | 'history'
+  sectionNavigationId?: number
 }>()
+const emit = defineEmits<{ invitationsChanged: [] }>()
+const isActiveOperator = computed(
+  () => props.user.role === 'OPERATOR' &&
+    props.user.status === 'ACTIVE' && !props.user.password_change_required,
+)
 
 const leases = ref<WorkspaceLease[]>([])
 const scope = ref<LeaseScope>('current')
@@ -56,6 +63,7 @@ const actionError = ref('')
 const actionNotice = ref('')
 const failedAction = ref<{ leaseId: string; report: WorkspaceSupportReport } | null>(null)
 const sessionSection = ref<HTMLElement | null>(null)
+const invitationHeading = ref<HTMLHeadingElement | null>(null)
 let pendingShortcutLeaseId: string | undefined
 const connectionFailureLeaseId = computed(() => {
   const failure = failedAction.value
@@ -110,9 +118,10 @@ const {
   leave,
   end: endCollaboration,
 } = useSessionCollaboration(
-  () => props.user.role === 'OPERATOR' ? props.api.collaboration : undefined,
+  () => isActiveOperator.value ? props.api.collaboration : undefined,
   () => void load(offset.value, 'auto', true),
   () => scope.value === 'current',
+  () => emit('invitationsChanged'),
 )
 
 const ownedCollaborations = computed(() => new Map(collaborationStatus.value.collaborations
@@ -733,14 +742,29 @@ let mounted = false
 
 function resetSessionShortcut(): void {
   pendingShortcutLeaseId =
-    props.user.role === 'OPERATOR' ? props.initialLeaseId : undefined
+    isActiveOperator.value ? props.initialLeaseId : undefined
+}
+
+function setLinkedSection(): void {
+  scope.value = props.initialSection === 'history' ? 'history' : 'current'
+  if (!isActiveOperator.value || props.initialSection !== 'invitations') return
+  const owner = props.user.id
+  const navigation = props.sectionNavigationId
+  void nextTick(() => {
+    if (mounted && isActiveOperator.value && props.user.id === owner &&
+        props.initialSection === 'invitations' && props.sectionNavigationId === navigation &&
+        scope.value === 'current') {
+      invitationHeading.value?.focus()
+    }
+  })
 }
 
 watch(
-  [() => props.initialLeaseId, () => props.user.id, () => props.user.role],
-  ([, owner, role], [, previousOwner, previousRole]) => {
+  [() => props.initialLeaseId, () => props.initialSection, () => props.sectionNavigationId,
+    () => props.api, () => props.user.id, () => props.user.role, isActiveOperator],
+  ([, , , api, owner, role, operator], [, , , previousApi, previousOwner, previousRole, previousOperator]) => {
     invalidateActionView()
-    if (owner !== previousOwner || role !== previousRole) {
+    if (api !== previousApi || owner !== previousOwner || role !== previousRole || operator !== previousOperator) {
       if (mounted) startCollaboration()
       leases.value = []
       total.value = 0
@@ -749,9 +773,9 @@ watch(
       actionNotice.value = ''
     }
     resetSessionShortcut()
-    scope.value = 'current'
+    setLinkedSection()
     offset.value = 0
-    if (mounted) void load(0, 'manual', true, 'current')
+    if (mounted) void load(0, 'manual', true, scope.value)
   },
 )
 
@@ -759,6 +783,7 @@ onMounted(() => {
   mounted = true
   startCollaboration()
   resetSessionShortcut()
+  setLinkedSection()
   void load().finally(() => {
     if (mounted) polling.start()
   })
@@ -820,19 +845,22 @@ onBeforeUnmount(() => {
     </div>
 
     <section
-      v-if="scope === 'current' && collaborationStatus.enabled"
+      v-if="scope === 'current' && isActiveOperator && (collaborationStatus.enabled || initialSection === 'invitations')"
       class="session-card collaboration-panel"
       aria-labelledby="collaboration-invitations-title"
+      data-testid="collaboration-invitations"
     >
-      <h2 id="collaboration-invitations-title">协作邀请</h2>
+      <h2 id="collaboration-invitations-title" ref="invitationHeading" tabindex="-1">协作邀请</h2>
       <div class="session-actions">
-        <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
+        <button v-if="collaborationStatus.enabled" class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
           生成配对码
         </button>
         <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="refreshCollaboration">
           刷新协作状态
         </button>
       </div>
+      <p v-if="!collaborationStatus.enabled" class="muted" role="status">协作邀请暂不可用，请刷新协作状态。</p>
+      <p v-else-if="initialSection === 'invitations' && !collaborationStatus.invitations.length && !collaborationStale" class="muted" role="status">暂无待处理邀请。</p>
       <p v-if="pairing" role="status">
         配对码 <strong>{{ pairing.code }}</strong>，有效至 {{ formatDate(pairing.expires_at) }}。请发给当前桌面的持有人。
       </p>
