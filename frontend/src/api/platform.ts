@@ -553,6 +553,9 @@ export interface RegistrationRdpOptions {
   availability: string
   reason: string | null
   source_version_marker: string | null
+  asset_resolution?: 'REGISTERED' | 'USE_APPROVED' | 'NEW_CONNECTION' | 'BLOCKED'
+  asset_resolution_reason?: string | null
+  registered_instance_id?: string | null
   items: RegistrationRdpOption[]
 }
 

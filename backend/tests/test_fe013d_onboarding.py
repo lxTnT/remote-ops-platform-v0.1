@@ -42,8 +42,8 @@ from app.db.models import (
     TransferStatus,
     utcnow,
 )
-from app.onboarding_contract import OnboardingMode
-from app.registration_source import RegistrationSource
+from app.onboarding_contract import OnboardingMode, certificate_exception_approval
+from app.registration_source import RegistrationSource, configuration_identity
 from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     begin_maintenance,
@@ -1239,8 +1239,18 @@ def test_api_get_reconciles_root_attention_and_preserves_state_on_bad_poll(
     assert invalid.json()["last_host_sequence"] == 1
 
 
+def _registration_json(source: RegistrationSource) -> str:
+    return json.dumps({
+        "version": 1,
+        "state": source.state,
+        "source_version_marker": source.marker,
+        "declarations": list(source.declared),
+    })
+
+
+@pytest.mark.parametrize("with_acceptance", [False, True])
 def test_cli_authorize_rejects_existing_unbound_declaration_without_changing_cid(
-    onboarding_db, monkeypatch, capsys
+    onboarding_db, monkeypatch, capsys, with_acceptance
 ):
     engine, user_id, pool_id = onboarding_db
     source_marker = str(uuid.uuid4())
@@ -1272,7 +1282,24 @@ def test_cli_authorize_rejects_existing_unbound_declaration_without_changing_cid
             "pve_selection_marker": "a" * 64,
         },
     )
-    monkeypatch.setattr("app.cli._read_onboarding_stdin", lambda: {})
+    payload = {}
+    if with_acceptance:
+        policy = "COMPANY_TEST_VM_EXCEPTION"
+        payload["acceptance"] = {
+            "certificate_policy": policy,
+            "certificate_exception_approval": certificate_exception_approval(policy),
+            "company_test_rdp_certificate_exception_enabled": True,
+            "source_version_marker": source.marker,
+            "configuration_identity": configuration_identity(source.marker, True),
+        }
+        settings = Settings(
+            database_url=SecretStr("sqlite://"),
+            registration_enabled=True,
+            registration_source_json=_registration_json(source),
+            company_test_rdp_certificate_exception_enabled=True,
+        )
+        monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli._read_onboarding_stdin", lambda: payload)
     monkeypatch.setattr("app.workspaces.registration.current_source", lambda: source)
     exit_code = resource_onboarding_command("authorize", str(operation.id))
     response = json.loads(capsys.readouterr().out)
@@ -1285,6 +1312,8 @@ def test_cli_authorize_rejects_existing_unbound_declaration_without_changing_cid
         assert stored.connection_id == reserved_cid
         assert stored.connection_id != "legacy-unbound-cid"
         assert stored.source_version_marker is None
+        fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+        assert fence is None or (fence.phase == "IDLE" and fence.holder_operation_id is None)
 
 
 def test_cli_authorize_new_vm_publishes_only_reserved_cid(
@@ -1417,6 +1446,66 @@ def test_cli_authorize_does_not_regress_in_progress_operation_or_reread_source(
     assert response["operation"]["last_host_sequence"] == 1
 
 
+def test_api_create_rejects_an_existing_approved_vm_before_reservation(local_context, monkeypatch):
+    client, session, _admin = local_context
+    source = RegistrationSource(
+        state="ACTIVE",
+        marker=str(uuid.uuid4()),
+        declared=({
+            "provider": "primary",
+            "proxmox_node": "api-node",
+            "proxmox_vm_id": 6789,
+            "connection_id": "existing-approved-cid",
+            "certificate_policy": "COMPANY_TEST_VM_EXCEPTION",
+        },),
+    )
+    settings = Settings(
+        database_url=SecretStr("sqlite://"),
+        resource_onboarding_enabled=True,
+        resource_onboarding_socket_path="/run/fe013d/onboarding.sock",
+        registration_enabled=True,
+        registration_source_json=_registration_json(source),
+        company_test_rdp_certificate_exception_enabled=True,
+    )
+    client.app.dependency_overrides[get_settings] = lambda: settings
+    login = client.post("/api/v1/auth/local/login", json={
+        "username": "admin", "password": "Admin-Password-123!",
+    })
+    assert login.status_code == 200
+    pool = WorkspacePool(name="API duplicate test pool", compatibility_key="rdp-default")
+    session.add(pool)
+    session.commit()
+    original_fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+    original_generation = original_fence.generation if original_fence is not None else None
+    monkeypatch.setattr(
+        "app.api.resource_onboarding.OnboardingRpcClient",
+        lambda _settings: pytest.fail("duplicate CREATE must not reach the host worker"),
+    )
+    result = client.post("/api/v1/admin/resource-onboarding/operations", json={
+        "operation_key": str(uuid.uuid4()),
+        "mode": "CREATE",
+        "proxmox_node": "api-node",
+        "proxmox_vm_id": 6789,
+        "pve_selection_marker": "b" * 64,
+        "pool_id": str(pool.id),
+        "credentials": {"hostname": "synthetic-host", "port": 3389,
+                        "username": "synthetic-user", "password": "synthetic-password",
+                        "domain": None},
+    })
+    assert result.status_code == 409, result.text
+    assert result.json()["error"]["code"] == "REGISTRATION_CONFLICT"
+    assert "synthetic-password" not in result.text
+    session.expire_all()
+    assert session.scalars(select(ResourceOnboardingOperation)).all() == []
+    assert session.scalars(select(WorkspaceInstance)).all() == []
+    fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
+    if original_generation is None:
+        assert fence is None
+    else:
+        assert fence is not None and fence.phase == "IDLE" and fence.holder_operation_id is None
+        assert fence.generation == original_generation
+
+
 def test_api_auth_csrf_secret_redaction_and_rpc_lost_return_recovery(local_context, monkeypatch):
     client, session, _admin = local_context
     application = client.app
@@ -1505,6 +1594,12 @@ def test_api_auth_csrf_secret_redaction_and_rpc_lost_return_recovery(local_conte
     assert first_body["reason_code"] == "HOST_UNAVAILABLE"
     assert "api-secret-value" not in first.text
 
+    settings.registration_source_json = _registration_json(RegistrationSource(
+        state="ACTIVE", marker=str(uuid.uuid4()), declared=({
+            "provider": "primary", "proxmox_node": "api-node", "proxmox_vm_id": 6789,
+            "connection_id": "approved-after-first-request", "certificate_policy": "STRICT",
+        },),
+    ))
     second = client.post("/api/v1/admin/resource-onboarding/operations", json=payload)
     assert second.status_code == 202
     assert second.json()["id"] == operation_id

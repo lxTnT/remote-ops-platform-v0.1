@@ -309,6 +309,7 @@ const refreshingInstanceId = ref<string | null>(null)
 const environmentPageSize = 10
 let mutationRevision = 0
 let loadRevision = 0
+let inventoryFocusRevision = 0
 let activeLoadCount = 0
 let environmentOptionDialogGeneration = 0
 let activeEnvironmentOptionDialogGeneration = 0
@@ -525,6 +526,14 @@ async function selectRegistrationVm(): Promise<void> {
 const isAdmin = computed(() => props.user.role === 'ADMIN')
 const assetInventoryEnabled = computed(() => Boolean(props.api.listWindowsAssets))
 const inventoryPage = computed(() => assetInventoryEnabled.value && !hospitalResourceAction.value)
+const unifiedAssetRegistration = computed(() =>
+  Boolean(
+    inventoryPage.value &&
+      props.api.prepareWindowsAssetInventory &&
+      props.api.listRegistrationRdpOptions &&
+      props.api.createWorkspaceInstance,
+  ),
+)
 const showLegacyResources = computed(() => !inventoryPage.value)
 watch(
   () => props.user.role,
@@ -1701,6 +1710,53 @@ function currentResourceModal(): () => boolean {
   return () => scopeStillCurrent() && modalLifecycleGeneration === generation
 }
 
+async function focusInventoryAsset(
+  asset: Pick<WorkspaceInstanceAdmin, 'id' | 'proxmox_node' | 'proxmox_vm_id'>,
+  outcome: 'existing' | 'registered',
+): Promise<void> {
+  if (!asset.id || !unifiedAssetRegistration.value || hospitalAccessOpen.value)
+    return
+  const modalStillCurrent = currentResourceModal()
+  const userId = props.user.id
+  const api = props.api
+  const revision = ++inventoryFocusRevision
+  const stillCurrent = () =>
+    modalStillCurrent() &&
+    revision === inventoryFocusRevision &&
+    api === props.api &&
+    userId === props.user.id &&
+    unifiedAssetRegistration.value &&
+    !hospitalAccessOpen.value
+
+  await nextTick()
+  if (!stillCurrent()) return
+  const focusBeforeReload = document.activeElement
+  noticeMessage.value = ''
+  const loaded = await load(true)
+  await nextTick()
+  if (!stillCurrent()) return
+  if (loaded) polling.markFresh()
+  const matchingAsset = loaded && instances.value.some((instance) =>
+    instance.id === asset.id &&
+    instance.proxmox_node === asset.proxmox_node &&
+    instance.proxmox_vm_id === asset.proxmox_vm_id,
+  )
+  const rows = resourceSection.value?.querySelectorAll<HTMLElement>(
+    '[data-windows-asset-id]',
+  )
+  const row = matchingAsset && Array.from(rows ?? []).find((item) => item.dataset.windowsAssetId === asset.id)
+  if (!row) {
+    noticeMessage.value = '暂未能在资产库确认该资产，请刷新列表后核对。'
+    return
+  }
+  noticeMessage.value =
+    outcome === 'existing'
+      ? '已定位现有 Windows 资产。'
+      : 'Windows 资产已登记，可在医院远程配置中选择。'
+  if (document.activeElement === focusBeforeReload || document.activeElement === document.body)
+    row.focus()
+}
+
 function writeOutcomeUnknown(error: unknown): boolean {
   return (
     !(error instanceof ApiError) ||
@@ -1967,7 +2023,12 @@ function openInstanceDialog(
 }
 
 async function openApprovedRegistration(event: MouseEvent): Promise<void> {
-  if (!isAdmin.value || requestInFlight.value || preparingApprovedRegistration.value) return
+  if (
+    !isAdmin.value ||
+    requestInFlight.value ||
+    preparingApprovedRegistration.value ||
+    unifiedAssetRegistration.value
+  ) return
   if (!inventoryPage.value) {
     openInstanceDialog(undefined, event)
     return
@@ -2654,6 +2715,8 @@ onBeforeUnmount(() => {
             assetInventoryEnabled && Boolean(hospitalResourceAction)
           "
           @completed="load(true)"
+          @open-existing="focusInventoryAsset($event, 'existing')"
+          @asset-registered="focusInventoryAsset($event, 'registered')"
         />
         <button
           v-if="isAdmin && !hospitalResourceAction"
@@ -2693,7 +2756,11 @@ onBeforeUnmount(() => {
           新建共享池
         </button>
         <button
-          v-if="!hospitalResourceAction && (showLegacyResources || api.prepareWindowsAssetInventory)"
+          v-if="
+            !hospitalResourceAction &&
+            !unifiedAssetRegistration &&
+            (showLegacyResources || api.prepareWindowsAssetInventory)
+          "
           class="secondary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin || preparingApprovedRegistration"
@@ -3390,13 +3457,14 @@ onBeforeUnmount(() => {
               <tr
                 v-for="instance in displayedInstances"
                 :key="instance.id"
+                :data-windows-asset-id="inventoryPage ? instance.id : undefined"
                 :data-context-resource-id="
                   hospitalResourceAction?.kind === 'instance'
                     ? instance.id
                     : undefined
                 "
                 :tabindex="
-                  hospitalResourceAction?.kind === 'instance' ? -1 : undefined
+                  inventoryPage || hospitalResourceAction?.kind === 'instance' ? -1 : undefined
                 "
               >
                 <td>{{ instance.vm_name }}</td>
@@ -4332,6 +4400,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .has-hospital-resource-action :deep(.onboarding-entry) {
   display: none;
+}
+[data-windows-asset-id]:focus {
+  outline: 2px solid var(--fe-brand);
+  outline-offset: -2px;
 }
 .asset-row-more {
   display: inline-block;

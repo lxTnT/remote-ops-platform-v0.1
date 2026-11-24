@@ -397,6 +397,9 @@ class RegistrationRdpOptionsResponse(ApiModel):
     reason: str | None
     source_version_marker: str | None
     items: list[RegistrationRdpOptionResponse]
+    asset_resolution: Literal["REGISTERED", "USE_APPROVED", "NEW_CONNECTION", "BLOCKED"]
+    asset_resolution_reason: str | None
+    registered_instance_id: UUID | None
 
 
 class WorkspaceInstancePatch(ApiModel):
@@ -1626,9 +1629,16 @@ def registration_rdp_options(
     proxmox_node: str = Query(min_length=1, max_length=128),
     proxmox_vm_id: int = Query(ge=0, le=2**31 - 1),
 ) -> RegistrationRdpOptionsResponse:
+    from app.core.config import get_settings
     from app.workspaces.registration import bound_connection_ids, current_source
 
     response.headers["Cache-Control"] = "no-store"
+    registered_instance_id = session.scalar(
+        select(WorkspaceInstance.id).where(
+            WorkspaceInstance.proxmox_node == proxmox_node,
+            WorkspaceInstance.proxmox_vm_id == proxmox_vm_id,
+        )
+    )
 
     try:
         source = current_source()
@@ -1638,20 +1648,55 @@ def registration_rdp_options(
             reason="CATALOG_OPTION_SOURCE_UNAVAILABLE",
             source_version_marker=None,
             items=[],
+            asset_resolution="REGISTERED" if registered_instance_id is not None else "BLOCKED",
+            asset_resolution_reason=(
+                None if registered_instance_id is not None else "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+            ),
+            registered_instance_id=registered_instance_id,
         )
-    bound = bound_connection_ids(session)
-    items = [
-        source.option(x)
-        for x in source.declared
-        if x["proxmox_node"] == proxmox_node
-        and x["proxmox_vm_id"] == proxmox_vm_id
-        and x["connection_id"] not in bound
-    ]
+    # The source parser requires each PVE pair and each connection ID to be unique.
+    declaration = next(
+        (
+            item
+            for item in source.declared
+            if item["proxmox_node"] == proxmox_node and item["proxmox_vm_id"] == proxmox_vm_id
+        ),
+        None,
+    )
+    option = (
+        RegistrationRdpOptionResponse(**source.option(declaration))
+        if declaration is not None
+        and declaration["connection_id"] not in bound_connection_ids(session)
+        else None
+    )
+    asset_resolution: Literal["REGISTERED", "USE_APPROVED", "NEW_CONNECTION", "BLOCKED"]
+    asset_resolution_reason = None
+    if registered_instance_id is not None:
+        asset_resolution = "REGISTERED"
+    elif declaration is None:
+        asset_resolution = "NEW_CONNECTION"
+    elif option is None:
+        asset_resolution = "BLOCKED"
+        asset_resolution_reason = "APPROVED_RDP_CONNECTION_ALREADY_BOUND"
+    elif option.compatibility_marker == "TEST_DEDICATED_EXCEPTION":
+        asset_resolution = "BLOCKED"
+        asset_resolution_reason = "APPROVED_RDP_POLICY_INCOMPATIBLE_WITH_INVENTORY"
+    elif (
+        option.compatibility_marker == "COMPANY_TEST_VM_EXCEPTION"
+        and not get_settings().company_test_rdp_certificate_exception_enabled
+    ):
+        asset_resolution = "BLOCKED"
+        asset_resolution_reason = "COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_DISABLED"
+    else:
+        asset_resolution = "USE_APPROVED"
     return RegistrationRdpOptionsResponse(
         availability="AVAILABLE",
-        reason=None if items else "NO_APPROVED_UNBOUND_TARGETS",
+        reason=None if option is not None else "NO_APPROVED_UNBOUND_TARGETS",
         source_version_marker=source.marker,
-        items=[RegistrationRdpOptionResponse(**x) for x in items],
+        items=[option] if option is not None else [],
+        asset_resolution=asset_resolution,
+        asset_resolution_reason=asset_resolution_reason,
+        registered_instance_id=registered_instance_id,
     )
 
 

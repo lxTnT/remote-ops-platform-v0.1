@@ -664,6 +664,17 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                         except SourceError:
                             source = None
                         declarations = list(source.declared) if source is not None else []
+                        if mode == ResourceOnboardingMode.CREATE.value and any(
+                            item["proxmox_node"] == operation.proxmox_node
+                            and item["proxmox_vm_id"] == operation.proxmox_vm_id
+                            and item["connection_id"] != operation.connection_id
+                            for item in declarations
+                        ):
+                            raise AppError(
+                                "REGISTRATION_CONFLICT",
+                                "Approved resource is already mapped to this VM",
+                                409,
+                            )
                         declaration = next(
                             (
                                 dict(item)
@@ -672,6 +683,15 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                             ),
                             None,
                         )
+                        if (
+                            mode == ResourceOnboardingMode.CREATE.value
+                            and declaration is not None
+                            and (declaration["proxmox_node"], declaration["proxmox_vm_id"])
+                            != (operation.proxmox_node, operation.proxmox_vm_id)
+                        ):
+                            raise AppError(
+                                "TARGET_CHANGED", "Approved resource mapping changed", 409
+                            )
                         if declaration is None:
                             declaration = {
                                 "provider": "primary",

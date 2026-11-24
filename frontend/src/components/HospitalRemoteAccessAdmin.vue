@@ -184,27 +184,24 @@ const hospitalStatuses: Record<string, string> = {
   ENABLED: '已接入',
   PAUSED: '已暂停',
 }
+const errorMessages: Record<string, string> = {
+  REMOTE_ENVIRONMENT_CONFLICT:
+    '远程环境保存发生冲突。请检查该医院是否已有同名环境。如有重名，请编辑已有环境或换一个名称。',
+  REMOTE_ENVIRONMENT_NOT_READY: '环境还不能启用，请检查所选资产的运行状态和复用条件。',
+  CATALOG_OPTION_SOURCE_UNAVAILABLE:
+    '所选资产的受控连接来源不可用，或授权范围不适用于此环境。请核对资产的登记来源和获准用途后再保存。',
+  WORKSPACE_CONFIGURATION_MAINTENANCE: '远程配置正在维护。请在维护结束后重新保存。',
+  RESOURCE_ONBOARDING_IN_PROGRESS: '所选资产正在办理接入。请等接入操作完成后再保存。',
+  WORKSPACE_POOL_INVALID: '共享池当前不可用，请先完成共享池和成员配置。',
+  WORKSPACE_POOL_NOT_READY: '共享池还没有可复用成员，完成复用复核后再启用。',
+  WORKSPACE_IN_USE: '相关资产仍有活动会话。请在会话结束后再调整分配。',
+  WINDOWS_ASSET_ASSIGNMENT_CONFLICT: '资产配置已变化，请重新读取资产清单后保存。',
+  WORKSPACE_COMPATIBILITY_INVALID: '所选资产的兼容性配置不一致，请检查资产或调整选择。',
+}
 
 function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) {
-    if (error.code === 'REMOTE_ENVIRONMENT_NOT_READY') {
-      return '环境还不能启用，请检查所选资产的运行状态和复用条件。'
-    }
-    if (error.code === 'WORKSPACE_POOL_INVALID') {
-      return '共享池当前不可用，请先完成共享池和成员配置。'
-    }
-    if (error.code === 'WORKSPACE_POOL_NOT_READY') {
-      return '共享池还没有可复用成员，完成复用复核后再启用。'
-    }
-    if (error.code === 'WORKSPACE_IN_USE') {
-      return '相关资产仍有活动会话。请在会话结束后再调整分配。'
-    }
-    if (error.code === 'WINDOWS_ASSET_ASSIGNMENT_CONFLICT') {
-      return '资产配置已变化，请重新读取资产清单后保存。'
-    }
-    if (error.code === 'WORKSPACE_COMPATIBILITY_INVALID') {
-      return '所选资产的兼容性配置不一致，请检查资产或调整选择。'
-    }
+  if (error instanceof ApiError && Object.hasOwn(errorMessages, error.code)) {
+    return errorMessages[error.code]
   }
   return safeErrorMessage(error, fallback)
 }

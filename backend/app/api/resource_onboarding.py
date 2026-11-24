@@ -42,7 +42,7 @@ from app.workspaces.onboarding import (
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
-from app.registration_source import SourceError, active_source, configuration_identity
+from app.registration_source import SourceError, active_source, configuration_identity, parse_source
 
 router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -464,6 +464,32 @@ def create_onboarding_operation(
     _ensure_feature(settings)
     actor_user_id = admin.id
     pve_selection_marker = payload.pve_selection_marker
+    if payload.mode == OnboardingMode.CREATE and settings.registration_source_json:
+        existing_id = session.scalar(
+            select(ResourceOnboardingOperation.id).where(
+                ResourceOnboardingOperation.actor_user_id == actor_user_id,
+                ResourceOnboardingOperation.operation_key == str(payload.operation_key),
+            )
+        )
+        if existing_id is None:
+            try:
+                source = parse_source(settings.registration_source_json)
+            except SourceError:
+                raise AppError(
+                    "CATALOG_OPTION_SOURCE_UNAVAILABLE",
+                    "Approved resource source is unavailable",
+                    409,
+                ) from None
+            if any(
+                item["proxmox_node"] == payload.proxmox_node
+                and item["proxmox_vm_id"] == payload.proxmox_vm_id
+                for item in source.declared
+            ):
+                raise AppError(
+                    "REGISTRATION_CONFLICT",
+                    "Use the existing approved RDP connection for this VM",
+                    409,
+                )
     if payload.mode == OnboardingMode.CREDENTIAL_UPDATE and pve_selection_marker is None:
         existing = session.scalar(
             select(ResourceOnboardingOperation)

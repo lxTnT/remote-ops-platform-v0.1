@@ -14,6 +14,7 @@ import {
   ApiError,
   type CurrentUser,
   type PlatformApi,
+  type RegistrationRdpOption,
   type RegistrationVm,
   type ResourceOnboardingCapabilities,
   type ResourceOnboardingCreateInput,
@@ -43,13 +44,45 @@ type RegistrationContext = {
   dedicatedEnvironmentId?: string
 }
 
+type SelectedInventoryAsset = {
+  id: string
+  proxmox_node: string
+  proxmox_vm_id: number
+}
+
 const emit = defineEmits<{
   completed: [operation: ResourceOnboardingOperation]
+  'open-existing': [asset: SelectedInventoryAsset]
+  'asset-registered': [asset: SelectedInventoryAsset]
 }>()
 
 type WizardMode = 'CREATE' | 'CREDENTIAL_UPDATE'
 type WizardStep = 'FORM' | 'REVIEW' | 'RESULT'
 type CapabilityState = 'LOADING' | 'AVAILABLE' | 'UNAVAILABLE' | 'ERROR'
+type AssetResolution =
+  | { kind: 'REGISTERED'; assetId: string }
+  | { kind: 'USE_APPROVED'; option: RegistrationRdpOption }
+  | { kind: 'NEW_CONNECTION' }
+  | { kind: 'CHECKING' }
+  | { kind: 'BLOCKED'; message: string }
+type ApprovedRegistration = {
+  vm: RegistrationVm
+  connectionId: string
+  poolId: string
+}
+
+const registrationBlockedMessages: Record<string, string> = {
+  APPROVED_RDP_CONNECTION_ALREADY_BOUND:
+    '这台虚拟机对应的获准连接已绑定。请在资产列表核对，或刷新来源。',
+  APPROVED_RDP_POLICY_INCOMPATIBLE_WITH_INVENTORY:
+    '获准连接的策略与 Windows 资产库不兼容。请先核对连接配置。',
+  COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_DISABLED:
+    '获准连接所需的证书例外未启用。请先核对站点策略。',
+}
+const registrationSourceUnavailable =
+  '无法确认这台虚拟机的登记状态和连接来源，请刷新来源。'
+const approvedResultUnconfirmed =
+  '登记结果待确认。请核对原登记结果，避免重复提交。'
 
 const terminalStatuses = new Set<ResourceOnboardingStatus>([
   'COMPLETED',
@@ -131,15 +164,23 @@ const operationKey = ref<string | null>(null)
 const unknownSubmitAvailable = ref(false)
 const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
 const registrationVms = ref<RegistrationVm[]>([])
+const nextVmPageOffset = ref<number | null>(null)
 const availablePools = ref<WorkspacePool[]>([])
 const availableEnvironments = ref<RemoteEnvironmentOption[]>([])
 const inventoryRegistration = ref(false)
 const inventoryPool = ref<WorkspacePool | null>(null)
+const assetResolution = ref<AssetResolution | null>(null)
+const pendingApprovedRegistrations = reactive(
+  new Map<string, ApprovedRegistration>(),
+)
 const completedOperations = ref<ResourceOnboardingOperation[]>([])
+const reportedCompletions = new Set<string>()
 const selectedInstanceId = ref('')
 const dialog = ref<HTMLElement | null>(null)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let formOptionsRevision = 0
+let assetResolutionRevision = 0
+let operationRevision = 0
 
 const form = reactive({
   vmMarker: '',
@@ -177,8 +218,47 @@ const supportsUpdate = computed(
 const capabilityReady = computed(
   () => isAdmin.value && capabilityState.value === 'AVAILABLE',
 )
+const supportsUnifiedRegistration = computed(() =>
+  Boolean(
+    props.api.prepareWindowsAssetInventory &&
+    props.api.listRegistrationRdpOptions &&
+    props.api.createWorkspaceInstance,
+  ),
+)
+const unifiedRegistration = computed(
+  () => inventoryRegistration.value && supportsUnifiedRegistration.value,
+)
+const showCredentialForm = computed(
+  () =>
+    !unifiedRegistration.value ||
+    (assetResolution.value?.kind === 'NEW_CONNECTION' && supportsCreate.value),
+)
 const selectedVm = computed(() =>
   registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
+)
+function approvedRegistrationKey(vm: RegistrationVm): string {
+  return JSON.stringify([props.user.id, vm.node, vm.vm_id])
+}
+
+const pendingApprovedRegistration = computed(() => {
+  const vm = selectedVm.value
+  return vm && pendingApprovedRegistrations.get(approvedRegistrationKey(vm))
+})
+
+watch(
+  () => form.vmMarker,
+  () => {
+    if (!unifiedRegistration.value) return
+    clearCredentialFields()
+    form.hostname = ''
+    form.port = '3389'
+    inventoryPool.value = null
+    form.poolId = ''
+    operationKey.value = null
+    clearFormErrors()
+    void resolveSelectedAsset()
+  },
+  { flush: 'sync' },
 )
 const selectedPool = computed(() =>
   inventoryRegistration.value
@@ -284,6 +364,8 @@ function clearPoll(): void {
 
 function closeWizard(): void {
   formOptionsRevision += 1
+  assetResolutionRevision += 1
+  operationRevision += 1
   clearPoll()
   clearCredentialFields()
   wizardOpen.value = false
@@ -294,15 +376,20 @@ function closeWizard(): void {
   selectedInstance.value = null
   selectedInstanceId.value = ''
   registrationVms.value = []
+  nextVmPageOffset.value = null
   availablePools.value = []
   availableEnvironments.value = []
   inventoryRegistration.value = false
   inventoryPool.value = null
+  assetResolution.value = null
+  loadingFormOptions.value = false
   clearFormErrors()
 }
 
 function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   formOptionsRevision += 1
+  assetResolutionRevision += 1
+  operationRevision += 1
   clearFormErrors()
   clearPoll()
   wizardMode.value = mode
@@ -314,6 +401,7 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   selectedInstanceId.value = instance?.id ?? ''
   inventoryRegistration.value = false
   inventoryPool.value = null
+  assetResolution.value = null
   form.vmMarker = ''
   form.assignmentType =
     mode === 'CREATE' ? 'POOL' : instance?.pool_id ? 'POOL' : 'DEDICATED'
@@ -367,11 +455,15 @@ function setFieldError(field: string, message: string): void {
   fieldErrors[field] = message
 }
 
-function validateForm(): boolean {
+function validateForm(requireInventory = true): boolean {
   clearFormErrors()
   let valid = true
   if (wizardMode.value === 'CREATE') {
-    if (inventoryRegistration.value && !inventoryPool.value) {
+    if (
+      inventoryRegistration.value &&
+      requireInventory &&
+      !inventoryPool.value
+    ) {
       formError.value = '资产库尚未确认，请刷新来源后再登记。'
       return false
     }
@@ -379,7 +471,7 @@ function validateForm(): boolean {
       setFieldError('vmMarker', '请选择受控来源中的虚拟机。')
       valid = false
     }
-    if (form.assignmentType === 'POOL' && !form.poolId) {
+    if (form.assignmentType === 'POOL' && !form.poolId && requireInventory) {
       setFieldError('poolId', '请选择共享池。')
       valid = false
     }
@@ -533,7 +625,11 @@ function currentPayload(): ResourceOnboardingOperationInput {
 }
 
 function openCreateWizard(): void {
-  if (!supportsCreate.value || !isAdmin.value) return
+  if (
+    (!supportsCreate.value && !supportsUnifiedRegistration.value) ||
+    !isAdmin.value
+  )
+    return
   resetForm('CREATE')
   inventoryRegistration.value = Boolean(props.api.prepareWindowsAssetInventory)
   wizardOpen.value = true
@@ -626,7 +722,18 @@ async function loadCapabilities(): Promise<void> {
   }
 }
 
-async function loadFormOptions(): Promise<void> {
+function inventoryPoolIsConfirmed(
+  pool: WorkspacePool | undefined,
+): pool is WorkspacePool {
+  return Boolean(
+    pool?.id &&
+    pool.enabled === false &&
+    pool.pool_config_version &&
+    (!props.inventoryPoolId || pool.id === props.inventoryPoolId),
+  )
+}
+
+async function loadFormOptions(offset = 0): Promise<void> {
   if (wizardMode.value !== 'CREATE') return
   const revision = ++formOptionsRevision
   const inventory = inventoryRegistration.value
@@ -638,11 +745,34 @@ async function loadFormOptions(): Promise<void> {
     props.user.id === userId
   loadingFormOptions.value = true
   formOptionsError.value = ''
+  if (unifiedRegistration.value && offset === 0) {
+    form.vmMarker = ''
+    registrationVms.value = []
+    nextVmPageOffset.value = null
+  }
   const listVms = props.api.listRegistrationVms
   const listPools = props.api.listWorkspacePools
   const listEnvironments = props.api.listRemoteEnvironmentOptions
   try {
     if (!listVms) throw new Error('vm source unavailable')
+    if (unifiedRegistration.value) {
+      const vmPage = await listVms(offset)
+      if (!isCurrent()) return
+      if (vmPage.availability !== 'AVAILABLE')
+        throw new Error('vm source unavailable')
+      const existing = new Set(
+        registrationVms.value.map(approvedRegistrationKey),
+      )
+      registrationVms.value.push(
+        ...vmPage.items.filter(
+          (vm) => !existing.has(approvedRegistrationKey(vm)),
+        ),
+      )
+      const nextOffset = vmPage.offset + vmPage.limit
+      nextVmPageOffset.value =
+        nextOffset > offset && nextOffset < vmPage.total ? nextOffset : null
+      return
+    }
     if (inventory) {
       inventoryPool.value = null
       const [vmPage, preparedPool] = await Promise.all([
@@ -652,10 +782,7 @@ async function loadFormOptions(): Promise<void> {
       if (!isCurrent()) return
       if (
         vmPage.availability !== 'AVAILABLE' ||
-        !preparedPool?.id ||
-        preparedPool.enabled !== false ||
-        !preparedPool.pool_config_version ||
-        (props.inventoryPoolId && preparedPool.id !== props.inventoryPoolId)
+        !inventoryPoolIsConfirmed(preparedPool)
       ) {
         throw new Error('asset inventory unavailable')
       }
@@ -684,12 +811,293 @@ async function loadFormOptions(): Promise<void> {
     }
   } catch {
     if (isCurrent()) {
-      formOptionsError.value = inventory
-        ? '无法确认资产库或虚拟机来源，请刷新后重试。'
-        : '无法读取受控虚拟机或归属选项，请重试；未观察到不代表资源已删除。'
+      formOptionsError.value =
+        inventory && !unifiedRegistration.value
+          ? '无法确认资产库或虚拟机来源，请刷新后重试。'
+          : '无法读取受控虚拟机或归属选项，请重试；未观察到不代表资源已删除。'
     }
   } finally {
     if (isCurrent()) loadingFormOptions.value = false
+  }
+}
+
+function currentAssetSelection(): () => boolean {
+  const revision = assetResolutionRevision
+  const userId = props.user.id
+  return () =>
+    revision === assetResolutionRevision &&
+    wizardOpen.value &&
+    isAdmin.value &&
+    props.user.id === userId
+}
+
+async function resolveSelectedAsset(): Promise<void> {
+  assetResolutionRevision += 1
+  const vm = selectedVm.value
+  const listOptions = props.api.listRegistrationRdpOptions
+  assetResolution.value = null
+  if (
+    !vm ||
+    !isAdmin.value ||
+    !listOptions ||
+    pendingApprovedRegistration.value
+  )
+    return
+  const isCurrent = currentAssetSelection()
+  assetResolution.value = { kind: 'CHECKING' }
+  try {
+    const options = await listOptions(vm.node, vm.vm_id)
+    if (!isCurrent()) return
+    if (
+      options.asset_resolution === 'REGISTERED' &&
+      options.registered_instance_id
+    ) {
+      assetResolution.value = {
+        kind: 'REGISTERED',
+        assetId: options.registered_instance_id,
+      }
+      return
+    }
+    const available =
+      options.availability === 'AVAILABLE' &&
+      options.source_version_marker &&
+      !options.registered_instance_id
+    if (
+      available &&
+      options.asset_resolution === 'USE_APPROVED' &&
+      options.items.length === 1
+    ) {
+      const option = options.items[0]
+      if (
+        option.connection_id &&
+        option.protocol === 'rdp' &&
+        option.source_version_marker === options.source_version_marker
+      ) {
+        assetResolution.value = { kind: 'USE_APPROVED', option }
+        return
+      }
+    }
+    if (
+      available &&
+      options.asset_resolution === 'NEW_CONNECTION' &&
+      options.items.length === 0
+    ) {
+      assetResolution.value = { kind: 'NEW_CONNECTION' }
+      return
+    }
+    const reason = options.asset_resolution_reason
+    assetResolution.value = {
+      kind: 'BLOCKED',
+      message:
+        (reason && registrationBlockedMessages[reason]) ||
+        registrationSourceUnavailable,
+    }
+  } catch {
+    if (isCurrent()) {
+      assetResolution.value = {
+        kind: 'BLOCKED',
+        message: registrationSourceUnavailable,
+      }
+    }
+  }
+}
+
+function selectedAssetReference(
+  id: string,
+  vm: RegistrationVm,
+): SelectedInventoryAsset {
+  return { id, proxmox_node: vm.node, proxmox_vm_id: vm.vm_id }
+}
+
+function openExistingAsset(): void {
+  const resolution = assetResolution.value
+  const vm = selectedVm.value
+  if (!isAdmin.value || !vm || resolution?.kind !== 'REGISTERED') return
+  closeWizard()
+  emit('open-existing', selectedAssetReference(resolution.assetId, vm))
+}
+
+function matchingApprovedAsset(
+  instance: WorkspaceInstanceAdmin,
+  expected: ApprovedRegistration,
+): boolean {
+  return (
+    existingAssetAtVm(instance, expected.vm) &&
+    instance.guacamole_connection_id === expected.connectionId &&
+    instance.assignment_type === 'POOL' &&
+    instance.pool_id === expected.poolId &&
+    instance.dedicated_environment_id === null
+  )
+}
+
+function existingAssetAtVm(
+  instance: WorkspaceInstanceAdmin,
+  vm: RegistrationVm,
+): boolean {
+  return Boolean(
+    instance.id &&
+    instance.workspace_instance_id === instance.id &&
+    instance.proxmox_node === vm.node &&
+    instance.proxmox_vm_id === vm.vm_id,
+  )
+}
+
+function finishApprovedRegistration(
+  instance: WorkspaceInstanceAdmin,
+  vm: RegistrationVm,
+): void {
+  pendingApprovedRegistrations.delete(approvedRegistrationKey(vm))
+  closeWizard()
+  emit('asset-registered', selectedAssetReference(instance.id, vm))
+}
+
+const completedInventoryAssetId = computed(() => {
+  const result = operation.value
+  const vm = selectedVm.value
+  if (
+    unifiedRegistration.value &&
+    vm &&
+    result?.mode === 'CREATE' &&
+    result.status === 'COMPLETED' &&
+    result.proxmox_node === vm.node &&
+    result.proxmox_vm_id === vm.vm_id &&
+    result.pool_id === inventoryPool.value?.id
+  ) {
+    return result.result_instance_id
+  }
+  return null
+})
+
+function openCompletedInventoryAsset(): void {
+  const id = completedInventoryAssetId.value
+  const vm = selectedVm.value
+  if (!id || !vm || !isAdmin.value) return
+  closeWizard()
+  emit('asset-registered', selectedAssetReference(id, vm))
+}
+
+async function confirmApprovedRegistration(
+  expected: ApprovedRegistration,
+): Promise<void> {
+  const listAssets = props.api.listWindowsAssets
+  const isCurrent = currentAssetSelection()
+  try {
+    const response = await listAssets?.()
+    if (!isCurrent() || !response) return
+    const observed = response.items.filter((instance) =>
+      existingAssetAtVm(instance, expected.vm),
+    )
+    if (observed.length === 1) {
+      const existing = observed[0]
+      if (
+        matchingApprovedAsset(existing, expected) &&
+        response.inventory_pool_id === expected.poolId
+      ) {
+        finishApprovedRegistration(existing, expected.vm)
+      } else {
+        pendingApprovedRegistrations.delete(
+          approvedRegistrationKey(expected.vm),
+        )
+        assetResolution.value = { kind: 'REGISTERED', assetId: existing.id }
+      }
+      return
+    }
+    if (
+      response.items.some(
+        (instance) =>
+          instance.guacamole_connection_id === expected.connectionId,
+      )
+    ) {
+      assetResolution.value = {
+        kind: 'BLOCKED',
+        message:
+          '核对发现这条已获准的 RDP 连接已被其他资产占用。请在资产列表核对。',
+      }
+    }
+  } catch {
+    // Preserve the original identity so the next action remains a readback.
+  }
+}
+
+async function refreshApprovedRegistration(): Promise<void> {
+  const pending = pendingApprovedRegistration.value
+  if (!pending || submitting.value || !isAdmin.value) return
+  submitting.value = true
+  try {
+    await confirmApprovedRegistration(pending)
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function registerApprovedAsset(): Promise<void> {
+  const vm = selectedVm.value
+  const resolution = assetResolution.value
+  const create = props.api.createWorkspaceInstance
+  if (
+    !vm ||
+    resolution?.kind !== 'USE_APPROVED' ||
+    !create ||
+    !isAdmin.value ||
+    submitting.value ||
+    pendingApprovedRegistration.value
+  )
+    return
+
+  const key = approvedRegistrationKey(vm)
+  const isCurrent = currentAssetSelection()
+  submitting.value = true
+  formError.value = ''
+  let expected: ApprovedRegistration | undefined
+  try {
+    const prepared = await props.api.prepareWindowsAssetInventory?.()
+    if (!isCurrent()) return
+    if (!inventoryPoolIsConfirmed(prepared)) {
+      formError.value = '无法确认资产库，请刷新来源后重试。'
+      return
+    }
+    expected = {
+      vm,
+      connectionId: resolution.option.connection_id,
+      poolId: prepared.id,
+    }
+    const result = await create({
+      pve_selection_marker: vm.selection_marker,
+      rdp_source_version_marker: resolution.option.source_version_marker,
+      pool_id: prepared.id,
+      pool_config_version: prepared.pool_config_version,
+      proxmox_node: vm.node,
+      proxmox_vm_id: vm.vm_id,
+      vm_name: vm.name,
+      guacamole_connection_id: expected.connectionId,
+      status: 'MAINTENANCE',
+    })
+    if (!result || !matchingApprovedAsset(result, expected))
+      throw new Error('unexpected registration response')
+    if (isCurrent()) finishApprovedRegistration(result, vm)
+  } catch (error) {
+    if (
+      expected &&
+      (!(error instanceof ApiError) ||
+        error.status >= 500 ||
+        error.status === 408)
+    ) {
+      pendingApprovedRegistrations.set(key, expected)
+      if (isCurrent()) await confirmApprovedRegistration(expected)
+    } else if (isCurrent()) {
+      if (expected && error instanceof ApiError && error.status === 409) {
+        assetResolution.value = {
+          kind: 'BLOCKED',
+          message: '虚拟机、连接或资产库状态已变化，请刷新来源。',
+        }
+      } else {
+        formError.value = expected
+          ? fixedErrorMessage(error)
+          : '无法确认资产库，请刷新来源后重试。'
+      }
+    }
+  } finally {
+    submitting.value = false
   }
 }
 
@@ -704,10 +1112,32 @@ async function loadCompletedOperations(): Promise<void> {
   }
 }
 
-function advanceToReview(): void {
-  if (!validateForm()) return
-  wizardStep.value = 'REVIEW'
-  clearFormErrors()
+async function advanceToReview(): Promise<void> {
+  if (submitting.value) return
+  if (unifiedRegistration.value) {
+    if (!showCredentialForm.value || !validateForm(false)) return
+    if (!inventoryPool.value) {
+      const isCurrent = currentAssetSelection()
+      submitting.value = true
+      try {
+        const prepared = await props.api.prepareWindowsAssetInventory?.()
+        if (!isCurrent()) return
+        if (!inventoryPoolIsConfirmed(prepared))
+          throw new Error('asset inventory unavailable')
+        inventoryPool.value = prepared
+        form.poolId = prepared.id
+      } catch {
+        if (isCurrent()) formError.value = '无法确认资产库，请刷新来源后重试。'
+        return
+      } finally {
+        submitting.value = false
+      }
+    }
+  }
+  if (validateForm()) {
+    wizardStep.value = 'REVIEW'
+    clearFormErrors()
+  }
 }
 
 function backToForm(): void {
@@ -737,7 +1167,8 @@ function schedulePoll(next: ResourceOnboardingOperation): void {
     terminalStatuses.has(next.status) ||
     next.status === 'NEEDS_ATTENTION'
   ) {
-    if (next.status === 'COMPLETED') {
+    if (next.status === 'COMPLETED' && !reportedCompletions.has(next.id)) {
+      reportedCompletions.add(next.id)
       rememberCompletedOperation(next)
       emit('completed', next)
     }
@@ -749,23 +1180,39 @@ function schedulePoll(next: ResourceOnboardingOperation): void {
   }, 1500)
 }
 
+function currentOperationRequest(id?: string): () => boolean {
+  const revision = operationRevision
+  const userId = props.user.id
+  return () =>
+    revision === operationRevision &&
+    wizardOpen.value &&
+    isAdmin.value &&
+    props.user.id === userId &&
+    (!id || operation.value?.id === id)
+}
+
 async function refreshOperation(): Promise<void> {
   const current = operation.value
   const getOperation = props.api.getResourceOnboardingOperation
   if (!current || !getOperation) return
+  const isCurrent = currentOperationRequest(current.id)
   try {
     const next = await getOperation(current.id)
+    if (!isCurrent()) return
+    if (next.id !== current.id) throw new Error('unexpected operation response')
     operation.value = next
     operationError.value = ''
     schedulePoll(next)
   } catch (error) {
+    if (!isCurrent()) return
     polling.value = false
     operationError.value = fixedErrorMessage(error, '操作状态暂时无法确认')
   }
 }
 
 async function submitOperation(): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || !isAdmin.value) return
+  if (unifiedRegistration.value && !showCredentialForm.value) return
   if (operation.value?.status === 'NEEDS_ATTENTION') {
     await confirmOperation()
     return
@@ -779,14 +1226,20 @@ async function submitOperation(): Promise<void> {
   }
   submitting.value = true
   operationError.value = ''
+  const currentId = operation.value?.id
+  const isCurrent = currentOperationRequest(currentId)
   try {
     const result = await createOperation(currentPayload())
+    if (!isCurrent()) return
+    if (currentId && result.id !== currentId)
+      throw new Error('unexpected operation response')
     operation.value = result
     unknownSubmitAvailable.value = false
     wizardStep.value = 'RESULT'
     if (result.credentials_received) clearCredentialFields()
     schedulePoll(result)
   } catch (error) {
+    if (!isCurrent()) return
     operationError.value = fixedErrorMessage(error)
     if (isUnknownSubmitError(error)) {
       unknownSubmitAvailable.value = true
@@ -803,13 +1256,17 @@ async function confirmOperation(): Promise<void> {
   const current = operation.value
   const confirm = props.api.confirmResourceOnboardingOperation
   if (!current || !confirm || submitting.value) return
+  const isCurrent = currentOperationRequest(current.id)
   submitting.value = true
   operationError.value = ''
   try {
     const next = await confirm(current.id)
+    if (!isCurrent()) return
+    if (next.id !== current.id) throw new Error('unexpected operation response')
     operation.value = next
     schedulePoll(next)
   } catch (error) {
+    if (!isCurrent()) return
     operationError.value = fixedErrorMessage(error, '原操作暂时无法确认')
   } finally {
     submitting.value = false
@@ -823,8 +1280,14 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   formOptionsRevision += 1
+  assetResolutionRevision += 1
+  operationRevision += 1
   clearPoll()
   clearCredentialFields()
+})
+
+watch([() => props.user.id, isAdmin], () => {
+  if (wizardOpen.value) closeWizard()
 })
 </script>
 
@@ -839,7 +1302,9 @@ onBeforeUnmount(() => {
       class="primary-button"
       type="button"
       data-testid="open-resource-onboarding"
-      :disabled="!capabilityReady || !supportsCreate"
+      :disabled="
+        !supportsUnifiedRegistration && (!capabilityReady || !supportsCreate)
+      "
       @click="openCreateWizard"
     >
       {{
@@ -931,7 +1396,11 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <ol class="onboarding-progress" aria-label="接入向导步骤">
+      <ol
+        v-if="showCredentialForm"
+        class="onboarding-progress"
+        aria-label="接入向导步骤"
+      >
         <li :class="{ active: wizardStep === 'FORM' }">1. 填写业务字段</li>
         <li :class="{ active: wizardStep === 'REVIEW' }">2. 审阅</li>
         <li :class="{ active: wizardStep === 'RESULT' }">3. 查看操作状态</li>
@@ -949,7 +1418,7 @@ onBeforeUnmount(() => {
               id="onboarding-vm"
               v-model="form.vmMarker"
               data-testid="onboarding-vm"
-              :disabled="loadingFormOptions"
+              :disabled="loadingFormOptions || submitting"
             >
               <option value="">请选择受控来源中的虚拟机</option>
               <option
@@ -967,15 +1436,82 @@ onBeforeUnmount(() => {
           <button
             class="secondary-button compact-button"
             type="button"
-            :disabled="loadingFormOptions"
+            :disabled="loadingFormOptions || submitting"
             data-testid="reload-onboarding-options"
-            @click="loadFormOptions"
+            @click="loadFormOptions()"
           >
             {{ loadingFormOptions ? '读取中…' : '刷新来源' }}
+          </button>
+          <button
+            v-if="unifiedRegistration && nextVmPageOffset !== null"
+            class="secondary-button compact-button"
+            type="button"
+            :disabled="loadingFormOptions || submitting"
+            data-testid="load-more-onboarding-vms"
+            @click="loadFormOptions(nextVmPageOffset)"
+          >
+            加载更多虚拟机
           </button>
           <p v-if="formOptionsError" class="form-error" role="alert">
             {{ formOptionsError }}
           </p>
+
+          <template v-if="unifiedRegistration">
+            <p
+              v-if="
+                pendingApprovedRegistration &&
+                assetResolution?.kind !== 'BLOCKED'
+              "
+              class="notice"
+              role="status"
+            >
+              {{ approvedResultUnconfirmed }}
+            </p>
+            <p
+              v-else-if="assetResolution?.kind === 'CHECKING'"
+              class="muted"
+              role="status"
+            >
+              正在核对登记状态和 RDP 连接…
+            </p>
+            <p
+              v-else-if="assetResolution?.kind === 'REGISTERED'"
+              class="notice"
+              role="status"
+            >
+              这台虚拟机已登记为 Windows 资产。
+            </p>
+            <p
+              v-else-if="assetResolution?.kind === 'USE_APPROVED'"
+              class="notice"
+              role="status"
+              data-testid="onboarding-approved-connection"
+            >
+              将使用已获准的 RDP 连接「{{
+                assetResolution.option.display_label
+              }}」，登记为未分配资产。
+            </p>
+            <p
+              v-else-if="assetResolution?.kind === 'BLOCKED'"
+              class="form-error"
+              role="alert"
+            >
+              {{ assetResolution.message }}
+            </p>
+            <p
+              v-else-if="
+                assetResolution?.kind === 'NEW_CONNECTION' && !supportsCreate
+              "
+              class="form-error"
+              role="status"
+            >
+              {{
+                capabilityState === 'LOADING'
+                  ? '正在读取新连接接入能力…'
+                  : '这台虚拟机需要配置新连接，接入能力暂不可用。'
+              }}
+            </p>
+          </template>
 
           <label v-if="!inventoryRegistration" for="onboarding-assignment"
             >归属类型
@@ -1064,69 +1600,71 @@ onBeforeUnmount(() => {
             {{ fieldErrors.poolReadyConfirmed }}
           </p>
 
-          <label for="onboarding-hostname"
-            >主机地址
-            <input
-              id="onboarding-hostname"
-              v-model="form.hostname"
-              data-testid="onboarding-hostname"
-              autocomplete="off"
-              placeholder="例如 192.0.2.10"
-            />
-            <span v-if="fieldErrors.hostname" class="field-error">{{
-              fieldErrors.hostname
-            }}</span>
-          </label>
-          <label for="onboarding-port"
-            >端口
-            <input
-              id="onboarding-port"
-              v-model="form.port"
-              data-testid="onboarding-port"
-              inputmode="numeric"
-              autocomplete="off"
-            />
-            <span v-if="fieldErrors.port" class="field-error">{{
-              fieldErrors.port
-            }}</span>
-          </label>
-          <label for="onboarding-username"
-            >Windows 用户名
-            <input
-              id="onboarding-username"
-              v-model="form.username"
-              data-testid="onboarding-username"
-              autocomplete="username"
-            />
-            <span v-if="fieldErrors.username" class="field-error">{{
-              fieldErrors.username
-            }}</span>
-          </label>
-          <label for="onboarding-password"
-            >Windows 密码
-            <input
-              id="onboarding-password"
-              v-model="form.password"
-              data-testid="onboarding-password"
-              type="password"
-              autocomplete="new-password"
-            />
-            <span v-if="fieldErrors.password" class="field-error">{{
-              fieldErrors.password
-            }}</span>
-          </label>
-          <label for="onboarding-domain"
-            >域（可选）
-            <input
-              id="onboarding-domain"
-              v-model="form.domain"
-              data-testid="onboarding-domain"
-              autocomplete="off"
-            />
-            <span v-if="fieldErrors.domain" class="field-error">{{
-              fieldErrors.domain
-            }}</span>
-          </label>
+          <template v-if="showCredentialForm">
+            <label for="onboarding-hostname"
+              >主机地址
+              <input
+                id="onboarding-hostname"
+                v-model="form.hostname"
+                data-testid="onboarding-hostname"
+                autocomplete="off"
+                placeholder="例如 192.0.2.10"
+              />
+              <span v-if="fieldErrors.hostname" class="field-error">{{
+                fieldErrors.hostname
+              }}</span>
+            </label>
+            <label for="onboarding-port"
+              >端口
+              <input
+                id="onboarding-port"
+                v-model="form.port"
+                data-testid="onboarding-port"
+                inputmode="numeric"
+                autocomplete="off"
+              />
+              <span v-if="fieldErrors.port" class="field-error">{{
+                fieldErrors.port
+              }}</span>
+            </label>
+            <label for="onboarding-username"
+              >Windows 用户名
+              <input
+                id="onboarding-username"
+                v-model="form.username"
+                data-testid="onboarding-username"
+                autocomplete="username"
+              />
+              <span v-if="fieldErrors.username" class="field-error">{{
+                fieldErrors.username
+              }}</span>
+            </label>
+            <label for="onboarding-password"
+              >Windows 密码
+              <input
+                id="onboarding-password"
+                v-model="form.password"
+                data-testid="onboarding-password"
+                type="password"
+                autocomplete="new-password"
+              />
+              <span v-if="fieldErrors.password" class="field-error">{{
+                fieldErrors.password
+              }}</span>
+            </label>
+            <label for="onboarding-domain"
+              >域（可选）
+              <input
+                id="onboarding-domain"
+                v-model="form.domain"
+                data-testid="onboarding-domain"
+                autocomplete="off"
+              />
+              <span v-if="fieldErrors.domain" class="field-error">{{
+                fieldErrors.domain
+              }}</span>
+            </label>
+          </template>
         </template>
 
         <template v-else>
@@ -1224,21 +1762,58 @@ onBeforeUnmount(() => {
           </label>
         </template>
 
-        <p class="muted onboarding-security-note">
+        <p v-if="showCredentialForm" class="muted onboarding-security-note">
           密码只在本页内存中使用；接受后立即清除，不写入 URL、localStorage 或
           sessionStorage。配置完成不等于 Windows 登录验证。
         </p>
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
         <div class="form-actions">
-          <button class="secondary-button" type="button" @click="closeWizard">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="submitting"
+            @click="closeWizard"
+          >
             取消
           </button>
           <button
+            v-if="pendingApprovedRegistration"
+            class="primary-button"
+            type="button"
+            data-testid="confirm-approved-registration"
+            :disabled="submitting"
+            @click="refreshApprovedRegistration"
+          >
+            核对原登记结果
+          </button>
+          <button
+            v-else-if="assetResolution?.kind === 'REGISTERED'"
+            class="primary-button"
+            type="button"
+            data-testid="onboarding-open-existing"
+            @click="openExistingAsset"
+          >
+            查看现有资产
+          </button>
+          <button
+            v-else-if="assetResolution?.kind === 'USE_APPROVED'"
+            class="primary-button"
+            type="button"
+            data-testid="onboarding-register-approved"
+            :disabled="submitting"
+            @click="registerApprovedAsset"
+          >
+            {{ submitting ? '登记中…' : '登记资产' }}
+          </button>
+          <button
+            v-else-if="showCredentialForm"
             class="primary-button"
             type="submit"
             data-testid="review-onboarding"
             :disabled="
-              loadingFormOptions || (inventoryRegistration && !inventoryPool)
+              submitting ||
+              loadingFormOptions ||
+              (inventoryRegistration && !unifiedRegistration && !inventoryPool)
             "
           >
             审阅并继续
@@ -1382,7 +1957,9 @@ onBeforeUnmount(() => {
             当前有活动会话，后台会等待空闲后继续；不会强制断开。
           </p>
           <p
-            v-else-if="inventoryRegistration && operation.status === 'COMPLETED'"
+            v-else-if="
+              inventoryRegistration && operation.status === 'COMPLETED'
+            "
             class="notice"
           >
             资产已登记，尚未分配。可在医院远程配置中选择这台资产。
@@ -1403,6 +1980,15 @@ onBeforeUnmount(() => {
             {{ operationError }}
           </p>
           <div class="form-actions">
+            <button
+              v-if="completedInventoryAssetId"
+              class="primary-button"
+              type="button"
+              data-testid="view-onboarded-asset"
+              @click="openCompletedInventoryAsset"
+            >
+              查看已登记资产
+            </button>
             <button
               v-if="operationCanConfirm"
               class="primary-button"

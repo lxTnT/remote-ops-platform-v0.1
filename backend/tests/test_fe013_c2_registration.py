@@ -4,13 +4,14 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
+from test_workspace_leases import _client, _seed
+from test_workspace_leases import workspace_db as workspace_db
 
 from app.core.config import get_settings
-from app.db.models import WorkspaceInstance, ProxmoxStatus, AuditLog
+from app.db.models import AuditLog, ProxmoxStatus, WorkspaceInstance
 from app.proxmox.provider import FakeProxmoxProvider, ProxmoxVmSnapshot
-from app.registration_source import parse_source, SourceError, selection_marker
+from app.registration_source import SourceError, parse_source, selection_marker
 from app.workspaces.registration import admission_reason
-from test_workspace_leases import workspace_db, _seed, _client
 
 
 @pytest.fixture
@@ -77,8 +78,18 @@ def test_sources_post_readback_and_consumed_declaration(c2):
         }
         path = "/api/v1/admin/workspace-registration/rdp-options"
         params = {"proxmox_node": "synthetic-node", "proxmox_vm_id": 901}
-        options = client.get(path, params=params).json()
+        result = client.get(path, params=params)
+        assert result.headers["Cache-Control"] == "no-store"
+        options = result.json()
+        assert options["asset_resolution"] == "USE_APPROVED"
+        assert options["asset_resolution_reason"] is None
+        assert options["registered_instance_id"] is None
         assert options["items"][0]["connection_id"] == "synthetic-new-cid"
+        other_node = client.get(path, params={**params, "proxmox_node": "other-node"}).json()
+        assert other_node["asset_resolution"] == "NEW_CONNECTION"
+        assert other_node["asset_resolution_reason"] is None
+        assert other_node["registered_instance_id"] is None
+        assert other_node["items"] == []
         response = client.post(
             "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
         )
@@ -89,7 +100,11 @@ def test_sources_post_readback_and_consumed_declaration(c2):
             and body["vm_ip"] is None
             and body["status"] == "MAINTENANCE"
         )
-        assert client.get(path, params=params).json()["reason"] == "NO_APPROVED_UNBOUND_TARGETS"
+        registered = client.get(path, params=params).json()
+        assert registered["reason"] == "NO_APPROVED_UNBOUND_TARGETS"
+        assert registered["asset_resolution"] == "REGISTERED"
+        assert registered["asset_resolution_reason"] is None
+        assert registered["registered_instance_id"] == body["id"]
         duplicate = client.post(
             "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
         )
@@ -121,6 +136,101 @@ def test_sources_post_readback_and_consumed_declaration(c2):
         )
         assert audit.change_summary["registration_sources"]["rdp_source_version_marker"] == marker
         assert admission_reason(session.get(WorkspaceInstance, legacy.id)) is None
+
+
+@pytest.mark.parametrize("state", ["missing", "staged", "duplicate", "disabled"])
+def test_asset_resolution_keeps_existing_asset_visible_when_approval_source_is_unavailable(
+    c2, monkeypatch, state
+):
+    factory, user, admin, _, legacy, _, provider = c2
+    source = json.loads(get_settings().registration_source_json)
+    if state == "missing":
+        monkeypatch.delenv("APP_REGISTRATION_SOURCE_JSON")
+    elif state == "staged":
+        source["state"] = "STAGED"
+        monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", json.dumps(source))
+    elif state == "duplicate":
+        source["declarations"].append(
+            {**source["declarations"][0], "connection_id": "duplicate-mapping"}
+        )
+        monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", json.dumps(source))
+    else:
+        monkeypatch.setenv("APP_REGISTRATION_ENABLED", "false")
+    get_settings.cache_clear()
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        path = "/api/v1/admin/workspace-registration/rdp-options"
+        registered = client.get(
+            path,
+            params={"proxmox_node": legacy.proxmox_node, "proxmox_vm_id": legacy.proxmox_vm_id},
+        ).json()
+        unregistered = client.get(
+            path, params={"proxmox_node": "synthetic-node", "proxmox_vm_id": 901}
+        ).json()
+        assert registered["availability"] == unregistered["availability"] == "UNAVAILABLE"
+        assert registered["reason"] == "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+        assert unregistered["reason"] == registered["reason"]
+        assert registered["asset_resolution"] == "REGISTERED"
+        assert registered["asset_resolution_reason"] is None
+        assert registered["registered_instance_id"] == str(legacy.id)
+        assert unregistered["asset_resolution"] == "BLOCKED"
+        assert unregistered["asset_resolution_reason"] == "CATALOG_OPTION_SOURCE_UNAVAILABLE"
+        assert unregistered["registered_instance_id"] is None
+        assert unregistered["items"] == []
+
+
+@pytest.mark.parametrize(
+    "policy,site_enabled,already_bound,decision,blocker",
+    [
+        ("STRICT", False, True, "BLOCKED", "APPROVED_RDP_CONNECTION_ALREADY_BOUND"),
+        (
+            "TEST_DEDICATED_EXCEPTION",
+            True,
+            False,
+            "BLOCKED",
+            "APPROVED_RDP_POLICY_INCOMPATIBLE_WITH_INVENTORY",
+        ),
+        (
+            "COMPANY_TEST_VM_EXCEPTION",
+            False,
+            False,
+            "BLOCKED",
+            "COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_DISABLED",
+        ),
+        ("COMPANY_TEST_VM_EXCEPTION", True, False, "USE_APPROVED", None),
+    ],
+)
+def test_asset_resolution_blocks_incompatible_inventory_routes_without_changing_legacy_options(
+    c2, monkeypatch, policy, site_enabled, already_bound, decision, blocker
+):
+    factory, user, admin, _, legacy, marker, provider = c2
+    source = json.loads(get_settings().registration_source_json)
+    declaration = source["declarations"][0]
+    declaration["certificate_policy"] = policy
+    if already_bound:
+        declaration["connection_id"] = legacy.guacamole_connection_id
+    monkeypatch.setenv("APP_REGISTRATION_SOURCE_JSON", json.dumps(source))
+    monkeypatch.setenv(
+        "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED", str(site_enabled).lower()
+    )
+    get_settings.cache_clear()
+    with _client(factory, user=user, admin=admin, proxmox_provider=provider) as client:
+        result = client.get(
+            "/api/v1/admin/workspace-registration/rdp-options",
+            params={"proxmox_node": "synthetic-node", "proxmox_vm_id": 901},
+        )
+        assert result.status_code == 200, result.text
+        options = result.json()
+        assert options["availability"] == "AVAILABLE"
+        assert options["source_version_marker"] == marker
+        assert options["asset_resolution"] == decision
+        assert options["asset_resolution_reason"] == blocker
+        assert options["registered_instance_id"] is None
+        if already_bound:
+            assert options["items"] == []
+            assert options["reason"] == "NO_APPROVED_UNBOUND_TARGETS"
+        else:
+            assert options["reason"] is None
+            assert options["items"][0]["compatibility_marker"] == policy
 
 
 def test_registration_inherits_confirmed_pool_version_before_pool_is_enabled(c2):

@@ -191,6 +191,45 @@ describe('HospitalRemoteAccessAdmin', () => {
     },
   )
 
+  it.each([
+    ['REMOTE_ENVIRONMENT_CONFLICT', '请检查该医院是否已有同名环境'],
+    ['CATALOG_OPTION_SOURCE_UNAVAILABLE', '请核对资产的登记来源和获准用途'],
+    ['WORKSPACE_CONFIGURATION_MAINTENANCE', '请在维护结束后重新保存'],
+    ['RESOURCE_ONBOARDING_IN_PROGRESS', '请等接入操作完成后再保存'],
+    ['WORKSPACE_IN_USE', '请在会话结束后再调整分配'],
+  ])('explains a rejected asset-list activation for %s', async (code, guidance) => {
+    const privateDetail = 'private error detail'
+    const createRemoteEnvironment = vi.fn().mockRejectedValue(new ApiError(409, code, privateDetail))
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: {
+        api: apiWith({
+          createRemoteEnvironment,
+          listWindowsAssets: vi.fn().mockResolvedValue(inventory),
+        }),
+        initialHospitalId: 'one',
+        pools: [],
+      },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '新建远程环境')!.trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.get('#hospital-environment-name').setValue(dedicated.name)
+    await dialog.get('input[value="one"]').setValue(true)
+    await dialog.findAll('button').find((button) => button.text() === '保存并启用')!.trigger('click')
+    await flushPromises()
+
+    expect(createRemoteEnvironment).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      asset_ids: ['one'],
+      status: 'ENABLED',
+    }))
+    expect(dialog.get('[role="alert"]').text()).toContain(guidance)
+    expect(dialog.text()).not.toContain(privateDetail)
+    expect(dialog.get('input[value="one"]').element).toHaveProperty('checked', true)
+    expect(wrapper.emitted('changed')).toBeUndefined()
+  })
+
   it('does not record cleanup confirmation after the selection changes', async () => {
     const save = vi.fn().mockResolvedValue({
       ...dedicated,

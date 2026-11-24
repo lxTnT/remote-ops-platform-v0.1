@@ -22,6 +22,7 @@ import {
 
 import WorkspaceResources from './WorkspaceResources.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
+import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 
 const admin: CurrentUser = {
   id: 'admin-redacted',
@@ -334,35 +335,71 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
-  it('registers an approved connection directly into the asset inventory', async () => {
-    const inventory = { ...pool, id: 'inventory-redacted', pool_config_version: 'synthetic-version' }
-    const createWorkspaceInstance = vi.fn().mockResolvedValue(instance)
-    const prepareWindowsAssetInventory = vi.fn().mockResolvedValue(inventory)
+  it.each([
+    ['open-existing', '已定位现有 Windows 资产。'],
+    ['asset-registered', 'Windows 资产已登记，可在医院远程配置中选择。'],
+  ] as const)('shows one inventory entry and focuses the asset after %s readback', async (event, message) => {
+    const inventory = { ...pool, id: 'inventory-redacted' }
+    const asset = { ...secondInstance, pool_id: inventory.id }
+    const sameNameAsset = { ...instance, vm_name: asset.vm_name, pool_id: inventory.id }
+    const listWindowsAssets = vi.fn()
+      .mockResolvedValueOnce({ items: [sameNameAsset], inventory_pool_id: inventory.id })
+      .mockResolvedValueOnce({ items: [sameNameAsset, asset], inventory_pool_id: inventory.id })
     const api = apiWith({
-      createWorkspaceInstance,
-      prepareWindowsAssetInventory,
-      listWindowsAssets: vi.fn().mockResolvedValue({ items: [], inventory_pool_id: inventory.id }),
+      listWindowsAssets,
+      prepareWindowsAssetInventory: vi.fn(),
     })
-    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
     await flushPromises()
 
-    await wrapper.findAll('button').find((button) => button.text() === '使用已批准的 RDP 连接')!.trigger('click')
+    const buttons = wrapper.findAll('.page-actions button').map((button) => button.text())
+    expect(buttons.filter((label) => label === '新增 Windows 资产')).toHaveLength(1)
+    expect(buttons).not.toContain('使用已批准的 RDP 连接')
+    expect(wrapper.find(`[data-windows-asset-id="${asset.id}"]`).exists()).toBe(false)
+
+    wrapper.getComponent(ResourceOnboardingWizard).vm.$emit(event, asset)
     await flushPromises()
-    expect(prepareWindowsAssetInventory).toHaveBeenCalledTimes(1)
-    const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.find('#instance-assignment-type').exists()).toBe(false)
-    expect(dialog.find('#instance-pool-ready').exists()).toBe(false)
-    await dialog.get('#registration-vm').setValue('a'.repeat(64))
+
+    const row = wrapper.get(`[data-windows-asset-id="${asset.id}"]`)
+    expect(listWindowsAssets).toHaveBeenCalledTimes(2)
+    expect(row.text()).toContain(asset.vm_name)
+    expect(document.activeElement).toBe(row.element)
+    expect(wrapper.text()).toContain(message)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(api.getAdminWorkspaceInstance).not.toHaveBeenCalled()
+    expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { ...instance },
+    { ...secondInstance, proxmox_vm_id: secondInstance.proxmox_vm_id + 1 },
+  ])('leaves the result unconfirmed if readback returns a different physical asset', async (observedAsset) => {
+    const inventory = { ...pool, id: 'inventory-redacted' }
+    const api = apiWith({
+      prepareWindowsAssetInventory: vi.fn(),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [observedAsset], inventory_pool_id: inventory.id }),
+    })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
     await flushPromises()
-    await dialog.get('#registration-rdp').setValue('synthetic-new-cid')
-    await dialog.get('form').trigger('submit.prevent')
+    const trigger = wrapper.get<HTMLButtonElement>('[data-testid="refresh-resources"]')
+    trigger.element.focus()
+
+    wrapper.getComponent(ResourceOnboardingWizard).vm.$emit('asset-registered', secondInstance)
     await flushPromises()
-    expect(createWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      pool_id: inventory.id,
-      pool_config_version: inventory.pool_config_version,
-      dedicated_environment_id: null,
-      guacamole_connection_id: 'synthetic-new-cid',
-    }))
+
+    expect(api.listWindowsAssets).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('暂未能在资产库确认该资产')
+    expect(wrapper.text()).not.toContain('Windows 资产已登记')
+    expect(document.activeElement).not.toBe(wrapper.get(`[data-windows-asset-id="${observedAsset.id}"]`).element)
+    expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('renders the effective site-wide certificate exception through the onboarding entry', async () => {
@@ -628,6 +665,11 @@ describe('WorkspaceResources', () => {
     }
     const api = apiWith({
       getHospital: vi.fn().mockResolvedValue(hospital),
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [instance],
+        inventory_pool_id: 'inventory-redacted',
+      }),
+      prepareWindowsAssetInventory: vi.fn(),
     })
     const wrapper = mount(WorkspaceResources, {
       props: {
@@ -654,6 +696,13 @@ describe('WorkspaceResources', () => {
     expect(wrapper.find('[data-testid="context-approved-rdp"]').exists()).toBe(
       true,
     )
+    await wrapper.get('[data-testid="context-approved-rdp"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLSelectElement>('#instance-pool').element.value).toBe(pool.id)
+    expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    await wrapper
+      .get('[aria-labelledby="resource-dialog-title"] [aria-label="关闭"]')
+      .trigger('click')
     const readsBeforeReturn = vi.mocked(api.getHospital).mock.calls.length
     await wrapper
       .findAll('button')
@@ -670,6 +719,7 @@ describe('WorkspaceResources', () => {
     expect(
       wrapper.find('[data-testid="registration-context-panel"]').exists(),
     ).toBe(false)
+    wrapper.unmount()
   })
 
   it('manages the exact newly created pool through review and enable, then returns its identity', async () => {

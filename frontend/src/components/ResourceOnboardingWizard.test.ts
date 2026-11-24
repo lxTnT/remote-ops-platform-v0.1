@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   CurrentUser,
   PlatformApi,
+  RegistrationRdpOptions,
   ResourceOnboardingOperation,
   WorkspaceInstanceAdmin,
 } from '@/api/platform'
@@ -165,6 +166,376 @@ async function fillCreateForm(
 
 afterEach(() => {
   vi.useRealTimers()
+})
+
+describe('Unified Windows asset registration', () => {
+  const inventory = {
+    ...pool,
+    id: 'inventory-redacted',
+    enabled: false,
+    pool_config_version: 'inventory-version-redacted',
+  }
+  const asset = { ...instance, pool_id: inventory.id }
+  const assetReference = {
+    id: asset.id,
+    proxmox_node: vm.node,
+    proxmox_vm_id: vm.vm_id,
+  }
+  const marker = 'b'.repeat(64)
+  const options: RegistrationRdpOptions = {
+    availability: 'AVAILABLE',
+    reason: null,
+    asset_resolution: 'USE_APPROVED',
+    asset_resolution_reason: null,
+    registered_instance_id: null,
+    source_version_marker: marker,
+    items: [
+      {
+        connection_id: instance.guacamole_connection_id!,
+        display_label: '合成已获准连接',
+        protocol: 'rdp',
+        compatibility_marker: 'STRICT_NLA',
+        source_version_marker: marker,
+      },
+    ],
+  }
+
+  function mountInventory(
+    response: RegistrationRdpOptions,
+    overrides: Partial<PlatformApi> = {},
+  ) {
+    const api = apiWith({
+      prepareWindowsAssetInventory: vi.fn().mockResolvedValue(inventory),
+      listRegistrationRdpOptions: vi.fn().mockResolvedValue(response),
+      createWorkspaceInstance: vi.fn().mockResolvedValue(asset),
+      createResourceOnboardingOperation: vi.fn().mockResolvedValue(
+        operation({
+          pool_id: inventory.id,
+          status: 'COMPLETED',
+          stage: 'COMPLETED',
+          result_instance_id: asset.id,
+        }),
+      ),
+      ...overrides,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, {
+      props: { api, user: admin, instances: [], inventoryPoolId: inventory.id },
+    })
+    return { api, wrapper }
+  }
+
+  async function selectVm(
+    wrapper: ReturnType<typeof mount>,
+    selectionMarker = vm.selection_marker,
+  ) {
+    await wrapper.get('[data-testid="onboarding-vm"]').setValue(selectionMarker)
+    await flushPromises()
+  }
+
+  it('opens the exact existing asset even if the connection source is unavailable', async () => {
+    const { api, wrapper } = mountInventory({
+      ...options,
+      asset_resolution: 'REGISTERED',
+      availability: 'UNAVAILABLE',
+      registered_instance_id: asset.id,
+      source_version_marker: null,
+      items: [],
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    expect(api.listRegistrationRdpOptions).toHaveBeenCalledWith(
+      vm.node,
+      vm.vm_id,
+    )
+    expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
+      false,
+    )
+    await wrapper
+      .get('[data-testid="onboarding-open-existing"]')
+      .trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.emitted('open-existing')).toEqual([[assetReference]])
+    expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
+    expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('registers the single eligible approved connection without collecting credentials', async () => {
+    const { api, wrapper } = mountInventory(options, {
+      getResourceOnboardingCapabilities: vi
+        .fn()
+        .mockResolvedValue({ available: false }),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    expect(
+      wrapper.get('[data-testid="onboarding-approved-connection"]').text(),
+    ).toContain(options.items[0].display_label)
+    expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
+      false,
+    )
+    expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    await wrapper
+      .get('[data-testid="onboarding-register-approved"]')
+      .trigger('click')
+    await flushPromises()
+    expect(api.prepareWindowsAssetInventory).toHaveBeenCalledOnce()
+    expect(api.createWorkspaceInstance).toHaveBeenCalledExactlyOnceWith({
+      pve_selection_marker: vm.selection_marker,
+      rdp_source_version_marker: marker,
+      pool_id: inventory.id,
+      pool_config_version: inventory.pool_config_version,
+      proxmox_node: vm.node,
+      proxmox_vm_id: vm.vm_id,
+      vm_name: vm.name,
+      guacamole_connection_id: options.items[0].connection_id,
+      status: 'MAINTENANCE',
+    })
+    expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    expect(wrapper.emitted('asset-registered')).toEqual([[assetReference]])
+    wrapper.unmount()
+  })
+
+  it('uses the credential wizard only when no approved connection is declared', async () => {
+    const { api, wrapper } = mountInventory({
+      ...options,
+      asset_resolution: 'NEW_CONNECTION',
+      items: [],
+    })
+    await openCreate(wrapper)
+    expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
+      false,
+    )
+    await selectVm(wrapper)
+    await fillCreateForm(wrapper, false)
+    expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.prepareWindowsAssetInventory).toHaveBeenCalledOnce()
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
+    expect(
+      api.createResourceOnboardingOperation,
+    ).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        pool_id: inventory.id,
+        pve_selection_marker: vm.selection_marker,
+      }),
+    )
+    await wrapper.get('[data-testid="view-onboarded-asset"]').trigger('click')
+    expect(wrapper.emitted('asset-registered')).toEqual([[assetReference]])
+    wrapper.unmount()
+  })
+
+  it('ignores an onboarding completion from a previous administrator context', async () => {
+    let complete!: (result: ResourceOnboardingOperation) => void
+    const { wrapper } = mountInventory(
+      { ...options, asset_resolution: 'NEW_CONNECTION', items: [] },
+      {
+        createResourceOnboardingOperation: vi.fn(
+          () =>
+            new Promise<ResourceOnboardingOperation>((resolve) => {
+              complete = resolve
+            }),
+        ),
+      },
+    )
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await fillCreateForm(wrapper, false)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await wrapper.setProps({ user: { ...admin, id: 'other-synthetic-admin' } })
+    await openCreate(wrapper)
+    complete(
+      operation({
+        pool_id: inventory.id,
+        status: 'COMPLETED',
+        stage: 'COMPLETED',
+        result_instance_id: asset.id,
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.find('[data-testid="view-onboarded-asset"]').exists()).toBe(
+      false,
+    )
+    expect(wrapper.find('[data-testid="onboarding-vm"]').exists()).toBe(true)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['BLOCKED', undefined, 'NEW_CONNECTION'] as const)(
+    'withholds credentials when the source is unavailable (%s)',
+    async (assetResolution) => {
+      const { api, wrapper } = mountInventory({
+        ...options,
+        availability: 'UNAVAILABLE',
+        source_version_marker: null,
+        asset_resolution: assetResolution,
+        items: [],
+      })
+      await openCreate(wrapper)
+      await selectVm(wrapper)
+      expect(wrapper.text()).toContain('无法确认这台虚拟机的登记状态和连接来源')
+      expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
+        false,
+      )
+      expect(
+        wrapper.find('[data-testid="onboarding-register-approved"]').exists(),
+      ).toBe(false)
+      await wrapper.get('form').trigger('submit')
+      expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
+  it('ignores the earlier VM response when a subsequent selection completes first', async () => {
+    const other = { ...vm, vm_id: 902, selection_marker: 'c'.repeat(64) }
+    let sendFirst!: (response: RegistrationRdpOptions) => void
+    const { wrapper } = mountInventory(options, {
+      listRegistrationVms: vi
+        .fn()
+        .mockResolvedValue({ availability: 'AVAILABLE', items: [vm, other] }),
+      listRegistrationRdpOptions: vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              sendFirst = resolve
+            }),
+        )
+        .mockResolvedValueOnce({
+          ...options,
+          asset_resolution: 'REGISTERED',
+          registered_instance_id: asset.id,
+          items: [],
+        }),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await selectVm(wrapper, other.selection_marker)
+    sendFirst({ ...options, asset_resolution: 'NEW_CONNECTION', items: [] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
+      false,
+    )
+    expect(wrapper.get('[data-testid="onboarding-open-existing"]').text()).toBe(
+      '查看现有资产',
+    )
+    wrapper.unmount()
+  })
+
+  it('reads back a mismatched write response by exact identity without issuing a second write', async () => {
+    const otherAsset = { ...asset, guacamole_connection_id: 'different-cid' }
+    const listWindowsAssets = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [], inventory_pool_id: inventory.id })
+      .mockResolvedValueOnce({
+        items: [asset],
+        inventory_pool_id: inventory.id,
+      })
+    const { api, wrapper } = mountInventory(options, {
+      createWorkspaceInstance: vi.fn().mockResolvedValue(otherAsset),
+      listWindowsAssets,
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await wrapper
+      .get('[data-testid="onboarding-register-approved"]')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('asset-registered')).toBeUndefined()
+    expect(wrapper.text()).toContain('登记结果待确认')
+    await wrapper.get('button[aria-label="关闭"]').trigger('click')
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    expect(
+      wrapper.find('[data-testid="onboarding-register-approved"]').exists(),
+    ).toBe(false)
+    await wrapper
+      .get('[data-testid="confirm-approved-registration"]')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('asset-registered')).toEqual([[assetReference]])
+    expect(api.createWorkspaceInstance).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('opens a conflicting existing asset at the same VM without claiming the write succeeded', async () => {
+    const observed = { ...asset, guacamole_connection_id: 'different-cid' }
+    const { api, wrapper } = mountInventory(options, {
+      createWorkspaceInstance: vi
+        .fn()
+        .mockRejectedValue(new Error('network timeout')),
+      listWindowsAssets: vi
+        .fn()
+        .mockResolvedValue({
+          items: [observed],
+          inventory_pool_id: inventory.id,
+        }),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await wrapper
+      .get('[data-testid="onboarding-register-approved"]')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('asset-registered')).toBeUndefined()
+    await wrapper
+      .get('[data-testid="onboarding-open-existing"]')
+      .trigger('click')
+    expect(wrapper.emitted('open-existing')).toEqual([[assetReference]])
+    expect(api.createWorkspaceInstance).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('refreshes selection after a definitive conflict and opens the now-registered asset', async () => {
+    const listRegistrationRdpOptions = vi
+      .fn()
+      .mockResolvedValueOnce(options)
+      .mockResolvedValueOnce({
+        ...options,
+        asset_resolution: 'REGISTERED',
+        registered_instance_id: asset.id,
+        items: [],
+      })
+    const { api, wrapper } = mountInventory(options, {
+      listRegistrationRdpOptions,
+      createWorkspaceInstance: vi
+        .fn()
+        .mockRejectedValue(
+          new ApiError(
+            409,
+            'WORKSPACE_INSTANCE_REGISTRATION_CONFLICT',
+            'conflict',
+          ),
+        ),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await wrapper
+      .get('[data-testid="onboarding-register-approved"]')
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.find('[data-testid="onboarding-register-approved"]').exists(),
+    ).toBe(false)
+    expect(wrapper.text()).toContain('状态已变化，请刷新来源')
+    await wrapper
+      .get('[data-testid="reload-onboarding-options"]')
+      .trigger('click')
+    await flushPromises()
+    await selectVm(wrapper)
+    await wrapper
+      .get('[data-testid="onboarding-open-existing"]')
+      .trigger('click')
+    expect(wrapper.emitted('open-existing')).toEqual([[assetReference]])
+    expect(api.createWorkspaceInstance).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
 })
 
 describe('ResourceOnboardingWizard', () => {
