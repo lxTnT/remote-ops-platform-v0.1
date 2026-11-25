@@ -17,11 +17,16 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.remote_environments import build_occupancy_summaries
+from app.auth.hospital_access import access_group_name_key
+from app.core.config import get_settings
 from app.db.base import Base
 from app.db.models import (
+    AccessGroup,
+    AccessGroupMember,
     AuditLog,
     EnvironmentType,
     Hospital,
+    HospitalAccessGrant,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentAsset,
@@ -436,6 +441,108 @@ def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = 
     return TestClient(application)
 
 
+def test_hospital_scope_applies_before_catalog_totals_and_environment_evaluation(
+    remote_context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import remote_environments, sync
+
+    factory, allowed, operator, admin = remote_context
+    with factory() as session:
+        denied = Hospital(
+            id=uuid.uuid4(),
+            external_hospital_id="fixture-denied-hospital",
+            feishu_record_id="fixture-denied-record",
+            name="A-Scoped hidden hospital",
+            enabled=True,
+        )
+        empty = Hospital(
+            id=uuid.uuid4(),
+            external_hospital_id="fixture-retired-hospital",
+            feishu_record_id="fixture-retired-record",
+            name="B-Scoped retired hospital",
+            enabled=False,
+        )
+        session.add_all([denied, empty])
+        for hospital, name in (
+            (denied, "A-Hidden env"),
+            (allowed, "B-Allowed env"),
+            (empty, "C-Retired env"),
+        ):
+            session.add(
+                RemoteEnvironment(
+                    id=uuid.uuid4(),
+                    hospital_id=hospital.id,
+                    name=name,
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.ENABLED,
+                )
+            )
+        group_name = "Synthetic scoped viewer group"
+        group = AccessGroup(name=group_name, name_key=access_group_name_key(group_name))
+        session.add(group)
+        session.flush()
+        session.add_all(
+            [
+                AccessGroupMember(group_id=group.id, user_id=operator.id),
+                HospitalAccessGrant(hospital_id=allowed.id, group_id=group.id),
+                HospitalAccessGrant(hospital_id=empty.id, user_id=operator.id),
+            ]
+        )
+        session.commit()
+
+    evaluate = Mock(wraps=remote_environments.evaluate_remote_environments)
+    detail_evaluate = Mock(wraps=sync.evaluate_remote_environments)
+    monkeypatch.setattr(remote_environments, "evaluate_remote_environments", evaluate)
+    monkeypatch.setattr(sync, "evaluate_remote_environments", detail_evaluate)
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    unknown_id = uuid.uuid4()
+    with _client(factory, user=operator) as client:
+        directory = client.get(
+            "/api/v1/hospitals",
+            params=[
+                ("hospital_id", str(denied.id)),
+                ("hospital_id", str(allowed.id)),
+                ("hospital_id", str(empty.id)),
+                ("limit", "1"),
+            ],
+        )
+        assert directory.status_code == 200
+        assert directory.headers["cache-control"] == "no-store"
+        assert directory.json()["total"] == 1
+        assert [row["id"] for row in directory.json()["items"]] == [str(allowed.id)]
+
+        assert client.get(f"/api/v1/hospitals/{denied.id}").json() == client.get(
+            f"/api/v1/hospitals/{unknown_id}"
+        ).json()
+        assert detail_evaluate.call_count == 0
+        visible = client.get(f"/api/v1/hospitals/{allowed.id}")
+        assert visible.status_code == 200
+        assert [item["name"] for item in visible.json()["remote_environments"]] == ["B-Allowed env"]
+
+        empty_scope = client.get("/api/v1/remote-environments", params={"hospital_id": unknown_id})
+        forbidden = client.get("/api/v1/remote-environments", params={"hospital_id": denied.id})
+        assert forbidden.status_code == empty_scope.status_code == 404
+        assert forbidden.json() == empty_scope.json()
+        assert evaluate.call_count == 0
+
+        for params in (
+            {"limit": 1, "include_freshness": True},
+            {"limit": 1, "include_freshness": True, "summary_sort": "CAPACITY"},
+        ):
+            listing = client.get("/api/v1/remote-environments", params=params)
+            assert listing.status_code == 200
+            assert listing.json()["total"] == 1
+            assert [row["name"] for row in listing.json()["items"]] == ["B-Allowed env"]
+            assert evaluate.call_args.args[1] == [uuid.UUID(listing.json()["items"][0]["id"])]
+        assert evaluate.call_count == 2
+
+    with _client(factory, user=admin, admin=admin) as client:
+        directory = client.get("/api/v1/hospitals")
+        assert directory.json()["total"] == 3
+        assert client.get(f"/api/v1/hospitals/{denied.id}").status_code == 200
+
+
 def _payload(hospital_id: uuid.UUID, **overrides: object) -> dict[str, object]:
     result: dict[str, object] = {
         "hospital_id": str(hospital_id),
@@ -710,8 +817,12 @@ def _pool_lease(
     return lease
 
 
-def test_blocked_pool_details_use_shared_members_and_redact_source(remote_context) -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+def test_blocked_pool_details_use_shared_members_and_redact_source(
+    remote_context, monkeypatch: pytest.MonkeyPatch, scoped: bool
+) -> None:
     factory, hospital, operator, admin = remote_context
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", scoped)
     with factory() as session:
         other = User(name="跨院运维甲", role=UserRole.OPERATOR)
         behind = User(name="仅其他池可见", role=UserRole.OPERATOR)
@@ -742,6 +853,8 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(remote_contex
             status=WorkspaceLeaseStatus.DISCONNECTED,
         )
         foreign = _pool_lease(session, _pool_member(unrelated_pool, 3503), unrelated, behind)
+        if scoped:
+            session.add(HospitalAccessGrant(hospital_id=hospital.id, user_id=operator.id))
         session.commit()
 
     detail_url = f"/api/v1/hospitals/{hospital.id}"
@@ -765,15 +878,21 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(remote_contex
         assert occupancy["state"] == "CAPACITY"
         assert occupancy["capacity_available"] == 0
         details = occupancy["pool_details"]
-        assert details["unavailable"] == []
-        assert sorted(details["occupants"], key=lambda occupant: occupant["status"]) == [
-            {"display_name": "你", "is_self": True, "status": "DISCONNECTED"},
-            {"display_name": "跨院运维甲", "is_self": False, "status": "IN_USE"},
-        ]
+        expected_occupants = [{"display_name": "你", "is_self": True, "status": "DISCONNECTED"}]
+        if not scoped:
+            expected_occupants.append(
+                {"display_name": "跨院运维甲", "is_self": False, "status": "IN_USE"}
+            )
+        assert details["unavailable"] == ([{"reason": "OCCUPIED", "count": 1}] if scoped else [])
+        assert sorted(details["occupants"], key=lambda occupant: occupant["status"]) == (
+            expected_occupants
+        )
     for hidden in (first.id, second.id, foreign.id, other.id, first.workspace_instance_id):
         assert str(hidden) not in response.text
     for hidden_value in (source.name, holding.name, behind.name, "合成夹具事由"):
         assert hidden_value not in response.text
+    if scoped:
+        assert other.name not in response.text
 
     with factory() as session:
         session.get(Hospital, source.id).enabled = False
@@ -787,11 +906,17 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(remote_contex
             "/api/v1/remote-environments", params={"hospital_id": str(hospital.id)}
         )
     assert "跨院运维甲" not in hidden.text
-    assert all(
-        {"display_name": None, "is_self": False, "status": "RELEASING"}
-        in item["occupancy"]["pool_details"]["occupants"]
-        for item in hidden.json()["remote_environments"]
-    )
+    for item in hidden.json()["remote_environments"]:
+        details = item["occupancy"]["pool_details"]
+        if scoped:
+            assert details["unavailable"] == [{"reason": "OCCUPIED", "count": 1}]
+            assert details["occupants"] == [
+                {"display_name": "你", "is_self": True, "status": "DISCONNECTED"}
+            ]
+        else:
+            assert {"display_name": None, "is_self": False, "status": "RELEASING"} in (
+                details["occupants"]
+            )
     assert all(item["occupancy"].get("pool_details") is None for item in listing.json())
     with _client(factory, user=admin, admin=admin) as client:
         admin_detail = client.get(detail_url)

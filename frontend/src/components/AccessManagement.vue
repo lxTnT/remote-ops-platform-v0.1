@@ -60,6 +60,7 @@ const saving = ref(false)
 const writeError = ref('')
 const notice = ref('')
 const groups = ref<AccessGroup[]>([])
+const scopeEnforced = ref<boolean | null>(null)
 const users = ref<LocalUser[]>([])
 const operators = computed(() =>
   users.value.filter((user) => user.role === 'OPERATOR'),
@@ -159,6 +160,7 @@ function selectGroup(group: AccessGroup): void {
 
 function clearSelections(): void {
   groups.value = []
+  scopeEnforced.value = null
   users.value = []
   groupOffset.value = 0
   memberOffset.value = 0
@@ -204,14 +206,19 @@ function denyAccess(error: unknown): boolean {
   return true
 }
 
-async function readGroups(signal: AbortSignal): Promise<AccessGroup[]> {
+async function readGroups(signal: AbortSignal): Promise<{
+  items: AccessGroup[]
+  enforced: boolean
+}> {
   const result: AccessGroup[] = []
+  let enforced = false
   for (let offset = 0; offset <= 100_000;) {
     const page = await props.api.listAccessGroups(
       { offset, limit: 100 },
       signal,
     )
     result.push(...page.items)
+    enforced = page.enforced === true
     const next = page.offset + page.limit
     if (
       signal.aborted ||
@@ -222,7 +229,7 @@ async function readGroups(signal: AbortSignal): Promise<AccessGroup[]> {
       break
     offset = next
   }
-  return result
+  return { items: result, enforced }
 }
 
 async function loadOptions(owner: AbortController): Promise<void> {
@@ -234,7 +241,8 @@ async function loadOptions(owner: AbortController): Promise<void> {
       props.api.listLocalUsers(owner.signal),
     ])
     if (owner !== session.value) return
-    groups.value = groupList
+    groups.value = groupList.items
+    scopeEnforced.value = groupList.enforced
     users.value = userList
   } catch (error) {
     if (owner !== session.value || denyAccess(error)) return
@@ -545,7 +553,9 @@ onBeforeUnmount(() => session.value?.abort())
         刷新
       </button>
     </div>
-    <p class="notice">当前配置用于预览，尚未应用到实际访问。</p>
+    <p v-if="scopeEnforced !== null" class="notice">
+      {{ scopeEnforced ? '医院访问授权已生效。' : '当前配置用于预览，尚未应用到实际访问。' }}
+    </p>
     <div class="access-actions" role="group" aria-label="访问授权栏目">
       <button
         v-for="(label, key) in sections"

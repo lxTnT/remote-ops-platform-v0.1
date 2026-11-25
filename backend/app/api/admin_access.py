@@ -20,6 +20,7 @@ from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
+    hospital_access_enforced,
     hospital_grant_predicate,
 )
 from app.db.models import (
@@ -63,6 +64,10 @@ class AccessGroupResult(ApiModel):
     description: str | None
     enabled: bool
     member_count: int
+
+
+class AccessGroupPage(AccessPage[AccessGroupResult]):
+    enforced: bool
 
 
 class AccessMemberResult(ApiModel):
@@ -282,10 +287,10 @@ def _duplicate_flush(session: Session, code: str, message: str) -> None:
         raise
 
 
-@router.get("/access-groups", response_model=AccessPage[AccessGroupResult])
+@router.get("/access-groups", response_model=AccessGroupPage)
 def list_groups(
     session: DBSession, _admin: AdminUser, offset: Offset = 0, limit: Limit = 50
-) -> AccessPage[AccessGroupResult]:
+) -> AccessGroupPage:
     counts = (
         select(func.count())
         .select_from(AccessGroupMember)
@@ -299,11 +304,12 @@ def list_groups(
         .limit(limit)
     ).all()
     total = session.scalar(select(func.count()).select_from(AccessGroup))
-    return AccessPage(
+    return AccessGroupPage(
         items=[_group_response(group, count) for group, count in groups],
         total=total or 0,
         offset=offset,
         limit=limit,
+        enforced=hospital_access_enforced(),
     )
 
 

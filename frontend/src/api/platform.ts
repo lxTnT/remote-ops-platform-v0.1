@@ -316,7 +316,7 @@ export interface WorkspacePoolOccupancyDetails {
     status: 'LEASED' | 'IN_USE' | 'DISCONNECTED' | 'RELEASING'
   }>
   unavailable: Array<{
-    reason: 'OFFLINE' | 'MAINTENANCE' | 'REUSE_PENDING' | 'UNKNOWN' | 'UNAVAILABLE'
+    reason: 'OFFLINE' | 'MAINTENANCE' | 'REUSE_PENDING' | 'OCCUPIED' | 'UNKNOWN' | 'UNAVAILABLE'
     count: number
   }>
 }
@@ -720,9 +720,10 @@ export type ResourceOnboardingOperationInput =
 
 export interface WorkspaceLease {
   id: string
-  workspace_instance_id: string
-  remote_environment_id: string
+  workspace_instance_id: string | null
+  remote_environment_id: string | null
   user_id: string
+  hospital_access_revoked?: boolean
   status: WorkspaceLeaseDisplayStatus
   reason: string | null
   ticket_no: string | null

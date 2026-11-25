@@ -23,6 +23,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
+from app.auth.hospital_access import (
+    hospital_access_enforced,
+    lock_hospital_access,
+    require_hospital_access,
+    require_lease_hospital_access,
+)
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
@@ -399,6 +405,18 @@ def _normalize_end(value: datetime) -> datetime:
     return value
 
 
+def _require_environment_hospital_access(
+    session: Session, user_id: UUID, environment_id: UUID, *, locked: bool = False
+) -> None:
+    if not hospital_access_enforced():
+        return
+    query = select(RemoteEnvironment.hospital_id).where(RemoteEnvironment.id == environment_id)
+    hospital_id = session.scalar(query.with_for_update(read=True) if locked else query)
+    if hospital_id is None:
+        raise AppError("HOSPITAL_ACCESS_DENIED", "Hospital or environment unavailable", 404)
+    require_hospital_access(session, user_id, hospital_id, locked=locked)
+
+
 def _environment_for_acquisition(
     session: Session,
     environment_id: UUID,
@@ -473,6 +491,14 @@ def acquire_lease_with_on_demand_refresh(
     retry_acquisition_id: UUID | None = None
 
     def persist_preflight_error(error: AppError) -> WorkspaceLease:
+        if error.code == "HOSPITAL_ACCESS_DENIED":
+            # Lost access is current authorization state, not the outcome of
+            # an acquisition that can be permanently replayed.
+            if retry_acquisition_id is not None:
+                _restore_retryable_acquisition(session, retry_acquisition_id)
+            else:
+                session.rollback()
+            raise error
         return acquire_lease(
             session,
             environment_id=environment_id,
@@ -487,6 +513,12 @@ def acquire_lease_with_on_demand_refresh(
         )
 
     if normalized_key:
+        lock_hospital_access(session)
+        try:
+            _require_environment_hospital_access(session, user_id, environment_id, locked=True)
+        except AppError:
+            session.rollback()
+            raise
         existing = session.scalar(
             select(WorkspaceLeaseAcquisition)
             .where(
@@ -537,6 +569,7 @@ def acquire_lease_with_on_demand_refresh(
                 )
 
     try:
+        _require_environment_hospital_access(session, user_id, environment_id)
         environment, evaluation = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(
             session,
@@ -578,6 +611,7 @@ def acquire_lease_with_on_demand_refresh(
     session.rollback()
     try:
         for instance_id, _node, _vm_id in refresh_targets:
+            _require_environment_hospital_access(session, user_id, environment_id)
             if _has_safe_candidate(
                 session,
                 environment_id,
@@ -998,7 +1032,9 @@ def acquire_lease(
         # instance/slot locks.  The held-fence check intentionally happens
         # after the acquisition row is read/created so a first maintenance
         # rejection is a durable idempotent outcome.
+        lock_hospital_access(session)
         maintenance_fence = lock_maintenance_fence(session)
+        _require_environment_hospital_access(session, user_id, environment_id, locked=True)
         key_hash = _hash_idempotency_key(idempotency_key)
         request_fingerprint = _acquisition_fingerprint(
             environment_id=environment_id,
@@ -1041,6 +1077,8 @@ def acquire_lease(
                 if not _is_acquisition_idempotency_conflict(exc):
                     raise
                 session.rollback()
+                lock_hospital_access(session)
+                _require_environment_hospital_access(session, user_id, environment_id, locked=True)
                 existing = session.scalar(
                     select(WorkspaceLeaseAcquisition)
                     .where(
@@ -1121,6 +1159,7 @@ def acquire_lease(
             )
             raise AppError(code, message, status_code=409)
 
+        require_hospital_access(session, user_id, environment.hospital_id, locked=True)
         lease = WorkspaceLease(
             workspace_instance_id=selected.id,
             remote_environment_id=environment.id,
@@ -1227,7 +1266,13 @@ def acquire_lease(
         remove_prepared_transfer_directory()
         if acquisition_outcome_committed:
             raise
-        if acquisition_record_new and acquisition_record is not None:
+        if error.code == "HOSPITAL_ACCESS_DENIED" and _retry_acquisition_id is not None:
+            _restore_retryable_acquisition(session, _retry_acquisition_id)
+        if (
+            acquisition_record_new
+            and acquisition_record is not None
+            and error.code != "HOSPITAL_ACCESS_DENIED"
+        ):
             for instance_id, summary in pending_inconsistency_audits:
                 _audit(
                     session,
@@ -1298,7 +1343,10 @@ def acquire_lease(
 
 def _locked_lease(session: Session, lease_id: UUID) -> WorkspaceLease:
     lease = session.scalar(
-        select(WorkspaceLease).where(WorkspaceLease.id == lease_id).with_for_update()
+        select(WorkspaceLease)
+        .where(WorkspaceLease.id == lease_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if lease is None:
         raise AppError("LEASE_NOT_FOUND", "Lease not found", status_code=404)
@@ -1307,6 +1355,7 @@ def _locked_lease(session: Session, lease_id: UUID) -> WorkspaceLease:
         select(WorkspaceInstance)
         .where(WorkspaceInstance.id == lease.workspace_instance_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", status_code=404)
@@ -1324,9 +1373,11 @@ def renew_lease(
     source_ip: str | None = None,
 ) -> WorkspaceLease:
     try:
+        lock_hospital_access(session)
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", status_code=403)
+        require_lease_hospital_access(session, lease, locked=True)
         idempotency_key = idempotency_key.strip()
         if not idempotency_key:
             raise AppError(
@@ -1617,6 +1668,74 @@ def release_lease(
         raise AssertionError("unreachable") from error
 
 
+def revoke_unauthorized_lease(session: Session, lease_id: UUID) -> bool:
+    """Fence one active lease after its last effective hospital grant is lost."""
+
+    if not hospital_access_enforced():
+        return False
+
+    try:
+        lock_hospital_access(session)
+        lease = _locked_lease(session, lease_id)
+        if lease.status not in RENEWABLE_LEASE_STATUSES:
+            session.rollback()
+            return False
+        try:
+            require_lease_hospital_access(session, lease, locked=True)
+        except AppError as error:
+            if error.code != "HOSPITAL_ACCESS_DENIED":
+                raise
+        else:
+            session.rollback()
+            return False
+
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        assert instance is not None
+        external_session = _active_session_exists(session, lease.id) or _external_session_may_exist(
+            session, lease.id
+        )
+        previous_status = _begin_release_fence(
+            session,
+            lease=lease,
+            instance=instance,
+            release_reason="hospital_access_revoked",
+            force_release_requested=True,
+            now=_now(),
+        )
+        from app.guacamole.service import cancel_guacamole_facts
+
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason="FORCE_RELEASED",
+            cancel_connected=True,
+            preserve_committed_handoff=external_session,
+            required_for_release=True,
+            release_generation=lease.release_generation,
+        )
+        cancel_lease_transfers(session, lease.id, reason_code="TRANSFER_FORCE_CANCELLED")
+        _audit(
+            session,
+            actor_user_id=None,
+            action="LEASE_HOSPITAL_ACCESS_RELEASE_REQUESTED",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease.id,
+            summary={
+                "from_status": previous_status.value,
+                "reason": "hospital_access_revoked",
+                "workspace_instance_id": str(instance.id),
+                "remote_environment_id": str(lease.remote_environment_id),
+                "owner_user_id": str(lease.user_id),
+                "external_session": external_session,
+            },
+        )
+        session.commit()
+        return True
+    except Exception:
+        session.rollback()
+        raise
+
+
 def disconnect_lease(
     session: Session,
     *,
@@ -1847,6 +1966,7 @@ def _release_origin_status(
                     "LEASE_RELEASE_REQUESTED",
                     "LEASE_FORCE_RELEASE_REQUESTED",
                     "LEASE_EXPIRY_RELEASE_REQUESTED",
+                    "LEASE_HOSPITAL_ACCESS_RELEASE_REQUESTED",
                 )
             ),
         )
@@ -2399,7 +2519,9 @@ def retry_release_revokes(
 
 
 def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> WorkspaceLease:
+    lock_hospital_access(session)
     lease = _locked_lease(session, lease_id)
+    require_lease_hospital_access(session, lease, locked=True)
     if lease.status in TERMINAL_LEASE_STATUSES:
         raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", status_code=409)
     if (
@@ -2673,4 +2795,5 @@ __all__ = [
     "mark_in_use",
     "release_lease",
     "renew_lease",
+    "revoke_unauthorized_lease",
 ]

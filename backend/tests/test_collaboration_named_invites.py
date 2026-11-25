@@ -7,22 +7,30 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import Response
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, select
 from test_workspace_collaboration import GatewayFixture
 from test_workspace_leases import _seed
 from test_workspace_leases import workspace_db as _workspace_db_fixture
 
 from app.api.auth import _hash_secret
-from app.api.collaboration import _gateway
+from app.api.collaboration import AuthorizationRequest, _gateway, gateway_authorization
 from app.api.dependencies import get_db
+from app.auth.hospital_access import access_group_name_key
+from app.collaboration import service
 from app.core.config import get_settings
 from app.db.models import (
+    AccessGroup,
+    AccessGroupMember,
     AuthSession,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
+    HospitalAccessGrant,
     LdapIdentityState,
     LocalCredential,
+    RemoteEnvironment,
     RemoteSession,
     User,
     UserIdentity,
@@ -164,6 +172,7 @@ def named_case(workspace_db, monkeypatch):
             client=client,
             gateway=gateway,
             ids=ids,
+            lease_id=lease_id,
             prefix=prefix,
             workspace_db=workspace_db,
         )
@@ -439,3 +448,139 @@ def test_overview_caps_display_without_capping_pending_count(named_case, monkeyp
         str(row_id) for row_id in eligible_ids[:20]
     ]
     assert visited == eligible_ids[:20]
+
+
+def _scope_collaboration(case, monkeypatch):
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    with case.workspace_db() as session:
+        lease = session.get(WorkspaceLease, case.lease_id)
+        environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+        group = AccessGroup(name="Peer operators", name_key=access_group_name_key("Peer operators"))
+        session.add(group)
+        session.flush()
+        session.add_all(
+            (
+                AccessGroupMember(group_id=group.id, user_id=case.ids["guest"]),
+                HospitalAccessGrant(hospital_id=environment.hospital_id, group_id=group.id),
+                HospitalAccessGrant(hospital_id=environment.hospital_id, user_id=case.ids["owner"]),
+            )
+        )
+        session.commit()
+        return group.id
+
+
+def test_scoped_recipients_and_invitation_disappear_when_group_is_paused(named_case, monkeypatch):
+    case = named_case
+    group_id = _scope_collaboration(case, monkeypatch)
+    assert [row["user_id"] for row in _find(case, "Pilot Help").json()["recipients"]] == [
+        str(case.ids["guest"])
+    ]
+    assert _invite(case, case.ids["other"]).status_code == 409
+    pairs = case.client.post("/api/v1/collaboration/pairing-codes", headers=_headers("other"))
+    assert pairs.status_code == 200
+    confirm = case.client.post(
+        f"{case.prefix}/recipient-confirmations",
+        headers=_headers("owner"),
+        json={"code": pairs.json()["code"]},
+    )
+    assert confirm.status_code == 409
+    assert confirm.json()["error"]["code"] == "COLLABORATION_CODE_INVALID"
+    assert "Pilot Help Peer" not in confirm.text
+
+    invitation = _invite(case, case.ids["guest"])
+    assert invitation.status_code == 200
+    collaboration_id = invitation.json()["collaboration"]["id"]
+    assert _pending(case, "guest").json() == {"pending_count": 1}
+    with case.workspace_db() as session:
+        session.get(AccessGroup, group_id).enabled = False
+        session.commit()
+
+    assert _pending(case, "guest").json() == {"pending_count": 0}
+    assert _overview(case, "guest")["invitations"] == []
+    assert _overview(case, "owner")["collaborations"] == []
+    assert _invite(case, case.ids["guest"]).status_code == 404
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{collaboration_id}/accept",
+        headers=_headers("guest", key="revoked-invitation"),
+    )
+    assert accepted.status_code == 404
+    assert case.gateway.operations == []
+
+    ended = case.client.post(
+        f"/api/v1/collaborations/{collaboration_id}/end",
+        headers=_headers("owner", key="end-revoked-invitation"),
+        json={"release": False},
+    )
+    assert ended.status_code == 200
+    assert ended.json()["collaboration"]["guest_display_name"] == ""
+    assert _find(case, "Pilot Help").json()["recipients"] == []
+
+
+def test_scoped_active_guest_revocation_blocks_transport_and_keeps_cleanup(named_case, monkeypatch):
+    case = named_case
+    group_id = _scope_collaboration(case, monkeypatch)
+    invited = _invite(case, case.ids["guest"])
+    assert invited.status_code == 200
+    collaboration_id = invited.json()["collaboration"]["id"]
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{collaboration_id}/accept",
+        headers=_headers("guest", key="accept-scoped"),
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["collaboration"]["state"] == "active"
+    assert accepted.json()["collaboration"]["capabilities"]["connect"]
+    with case.workspace_db() as session:
+        group_grant = session.scalars(
+            select(HospitalAccessGrant).where(HospitalAccessGrant.group_id == group_id)
+        ).one()
+        group_grant.expires_at = utcnow()
+        session.commit()
+        row = session.get(WorkspaceCollaboration, UUID(collaboration_id))
+        lease = session.get(WorkspaceLease, case.lease_id)
+        owner_ms, guest_ms = service.authorization(session, row, lease)
+        assert owner_ms > 0 and guest_ms == 0
+
+    endpoint = f"/api/v1/collaborations/{collaboration_id}"
+    assert _overview(case, "guest")["collaborations"] == []
+    (cleanup,) = _overview(case, "owner")["collaborations"]
+    assert cleanup["id"] == collaboration_id
+    assert cleanup["guest_display_name"] == ""
+    assert cleanup["capabilities"]["end"] and not cleanup["capabilities"]["connect"]
+    reconnect = case.client.post(
+        f"{endpoint}/connections",
+        headers=_headers("guest", key="revoked-connection"),
+        json={"expected_epoch": 1},
+    )
+    assert reconnect.status_code == 404
+    assert [operation.kind for operation in case.gateway.operations] == ["prepare"]
+    left = case.client.post(f"{endpoint}/leave", headers=_headers("guest", key="revoked-leave"))
+    assert left.status_code == 200
+    view = left.json()["collaboration"]
+    assert not view["capabilities"]["connect"]
+    assert view["owner_display_name"] == view["guest_display_name"] == ""
+    assert [operation.kind for operation in case.gateway.operations] == ["prepare", "leave"]
+    with case.workspace_db() as session:
+        owner_grant = session.scalars(
+            select(HospitalAccessGrant).where(HospitalAccessGrant.user_id == case.ids["owner"])
+        ).one()
+        session.delete(owner_grant)
+        session.commit()
+        row = session.get(WorkspaceCollaboration, UUID(collaboration_id))
+        binding = AuthorizationRequest(
+            collaboration_id=row.id, lease_id=row.lease_id, launch_reference=row.launch_reference
+        )
+        result = gateway_authorization(binding, Response(), session)
+        assert result == {
+            "owner_valid": False,
+            "guest_valid": False,
+            "owner_max_age_ms": 0,
+            "guest_max_age_ms": 0,
+        }
+        assert row.state == "stopping"
+        revoke = session.scalars(
+            select(GuacamoleRevokeOutbox).where(
+                GuacamoleRevokeOutbox.lease_id == case.lease_id,
+                GuacamoleRevokeOutbox.launch_reference == row.launch_reference,
+            )
+        ).one()
+        assert revoke.status == "READY"

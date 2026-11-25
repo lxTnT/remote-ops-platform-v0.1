@@ -10,7 +10,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -19,6 +19,11 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.api.sync import hospital_detail_visibility
+from app.auth.hospital_access import (
+    hospital_access_enforced,
+    hospital_scope_filter,
+    require_lease_hospital_access,
+)
 from app.collaboration.service import open_collaboration
 from app.db.models import (
     AuditLog,
@@ -600,9 +605,10 @@ class WorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    workspace_instance_id: UUID
-    remote_environment_id: UUID
+    workspace_instance_id: UUID | None
+    remote_environment_id: UUID | None
     user_id: UUID
+    hospital_access_revoked: bool = False
     collaboration_available: bool = False
     # Read-only status projection. Persistence remains constrained to the
     # WorkspaceLeaseStatus enum, but a legacy/imported value must still be
@@ -1027,7 +1033,28 @@ def _lease_response(
     can_collaborate: bool = False,
     historical_binding: dict[str, Any] | None = None,
     navigation_hospital_ids: set[UUID] | None = None,
+    hospital_access_revoked: bool = False,
 ) -> WorkspaceLeaseResponse:
+    if hospital_access_revoked:
+        # Retain the caller's lifecycle receipt and identifiers needed for
+        # cleanup without disclosing the former hospital or workspace.
+        return WorkspaceLeaseResponse(
+            id=lease.id,
+            user_id=lease.user_id,
+            hospital_access_revoked=True,
+            workspace_instance_id=None,
+            remote_environment_id=None,
+            status=_safe_lease_status(lease.status),
+            reason=None,
+            ticket_no=None,
+            started_at=lease.started_at,
+            expected_end_at=lease.expected_end_at,
+            last_activity_at=lease.last_activity_at,
+            released_at=lease.released_at,
+            release_reason=None,
+            disconnect_requested_at=lease.disconnect_requested_at,
+            version=lease.version,
+        )
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     label = derive_policy_label(upload, download)
@@ -1081,6 +1108,30 @@ def _lease_response(
         file_transfer_drive_path=(
             str(policy_path_for_lease(lease)) if label != "NO_FILE" else None
         ),
+    )
+
+
+def _lease_hospital_access_allowed(
+    session: Session, lease: WorkspaceLease, user_id: UUID | None = None
+) -> bool:
+    if not hospital_access_enforced():
+        return True
+    return session.scalar(
+        select(RemoteEnvironment.id).where(
+            RemoteEnvironment.id == lease.remote_environment_id,
+            hospital_scope_filter(
+                lease.user_id if user_id is None else user_id, RemoteEnvironment.hospital_id
+            ),
+        )
+    ) is not None
+
+
+def _owner_lease_response(
+    session: Session, lease: WorkspaceLease, user_id: UUID
+) -> WorkspaceLeaseResponse:
+    return _lease_response(
+        lease,
+        hospital_access_revoked=not _lease_hospital_access_allowed(session, lease, user_id),
     )
 
 
@@ -1706,7 +1757,7 @@ def registration_rdp_options(
 )
 def list_workspace_instances(
     session: DBSession,
-    _user: CurrentUser,
+    user: CurrentUser,
     status: WorkspaceInstanceStatus | None = None,
     pool_id: UUID | None = None,
     dedicated_environment_id: UUID | None = None,
@@ -1714,6 +1765,8 @@ def list_workspace_instances(
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
 ) -> list[WorkspaceInstanceResponse] | WorkspaceInstanceListResponse:
+    if hospital_access_enforced() and user.role != UserRole.ADMIN:
+        raise AppError("FORBIDDEN", "Administrator access required", 403)
     query = select(WorkspaceInstance).where(
         or_(
             WorkspaceInstance.pool_id.is_(None),
@@ -1834,8 +1887,10 @@ def get_admin_workspace_instance(
 
 @router.get("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)
 def get_workspace_instance(
-    instance_id: Annotated[UUID, Path()], session: DBSession, _user: CurrentUser
+    instance_id: Annotated[UUID, Path()], session: DBSession, user: CurrentUser
 ) -> WorkspaceInstanceResponse:
+    if hospital_access_enforced() and user.role != UserRole.ADMIN:
+        raise AppError("FORBIDDEN", "Administrator access required", 403)
     instance = session.get(WorkspaceInstance, instance_id)
     if instance is None or instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -2228,13 +2283,14 @@ def create_lease(
         source_ip=_source_ip(request),
         provider=provider,
     )
-    return _lease_response(lease)
+    return _owner_lease_response(session, lease, user.id)
 
 
 @router.get("/leases/mine", response_model=WorkspaceLeaseListResponse)
 def list_my_leases(
     session: DBSession,
     user: CurrentUser,
+    response: Response,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     scope: Literal["current", "history", "all"] | None = Query(default=None),
@@ -2255,6 +2311,7 @@ def list_my_leases(
     as diagnostic rows; history contains only known terminal states.
     """
 
+    _no_store(response)
     if ended_from is not None and ended_to is not None and ended_from > ended_to:
         raise AppError(
             "INVALID_LEASE_FILTER",
@@ -2345,22 +2402,35 @@ def list_my_leases(
             offset=offset,
             limit=limit,
         )
-    historical_bindings = bindings.lease_binding_snapshots(session, leases)
     hospital_ids = {
         lease.remote_environment.hospital_id
         for lease in leases
         if lease.remote_environment is not None
     }
-    navigation_hospital_ids = (
-        set(
-            session.scalars(
-                select(Hospital.id).where(
-                    Hospital.id.in_(hospital_ids), *hospital_detail_visibility(user.role)
-                )
+    now = datetime.now(timezone.utc)
+    scope_enforced = hospital_access_enforced()
+    hospital_rows = (
+        session.execute(
+            select(Hospital.id, and_(*hospital_detail_visibility(user.role))).where(
+                Hospital.id.in_(hospital_ids), hospital_scope_filter(user.id, Hospital.id, at=now)
             )
-        )
+        ).all()
         if hospital_ids
-        else set()
+        else []
+    )
+    accessible_hospital_ids = {identifier for identifier, _visible in hospital_rows}
+    navigation_hospital_ids = {identifier for identifier, visible in hospital_rows if visible}
+    redacted_lease_ids = {
+        lease.id
+        for lease in leases
+        if scope_enforced
+        and (
+            lease.remote_environment is None
+            or lease.remote_environment.hospital_id not in accessible_hospital_ids
+        )
+    }
+    historical_bindings = bindings.lease_binding_snapshots(
+        session, [lease for lease in leases if lease.id not in redacted_lease_ids]
     )
     from app.collaboration.service import collaboration_available
 
@@ -2370,8 +2440,10 @@ def list_my_leases(
                 lease,
                 historical_binding=historical_bindings.get(lease.id),
                 navigation_hospital_ids=navigation_hospital_ids,
+                hospital_access_revoked=lease.id in redacted_lease_ids,
                 can_collaborate=(
-                    isinstance(lease, WorkspaceLease)
+                    lease.id not in redacted_lease_ids
+                    and isinstance(lease, WorkspaceLease)
                     and user.role == UserRole.OPERATOR
                     and lease.user_id == user.id
                     and collaboration_available(session, lease)
@@ -2458,6 +2530,8 @@ def desktop_exit_status(
         return DesktopExitResponse(state=terminal)
     if guest_collaboration is not None and guest_collaboration.guest_left_at is not None:
         return DesktopExitResponse(state="collaboration_ended")
+    if not _lease_hospital_access_allowed(session, lease, user.id):
+        return DesktopExitResponse(state="ending")
     if lease.status == WorkspaceLeaseStatus.RELEASING or lease.disconnect_requested_at is not None:
         return DesktopExitResponse(state="ending")
     if guest_collaboration is not None:
@@ -2483,17 +2557,16 @@ def renew(
     session: DBSession,
     user: CurrentUser,
 ) -> WorkspaceLeaseResponse:
-    return _lease_response(
-        renew_lease(
-            session,
-            lease_id=lease_id,
-            user_id=user.id,
-            duration_minutes=payload.duration_minutes,
-            idempotency_key=payload.idempotency_key,
-            expected_end_at=payload.expected_end_at,
-            source_ip=_source_ip(request),
-        )
+    lease = renew_lease(
+        session,
+        lease_id=lease_id,
+        user_id=user.id,
+        duration_minutes=payload.duration_minutes,
+        idempotency_key=payload.idempotency_key,
+        expected_end_at=payload.expected_end_at,
+        source_ip=_source_ip(request),
     )
+    return _owner_lease_response(session, lease, user.id)
 
 
 @router.post("/leases/{lease_id}/release", response_model=WorkspaceLeaseResponse)
@@ -2504,15 +2577,14 @@ def release(
     user: CurrentUser,
     provider: ProxmoxProviderDependency,
 ) -> WorkspaceLeaseResponse:
-    return _lease_response(
-        release_lease(
-            session,
-            lease_id=lease_id,
-            user_id=user.id,
-            source_ip=_source_ip(request),
-            proxmox_provider=provider,
-        )
+    lease = release_lease(
+        session,
+        lease_id=lease_id,
+        user_id=user.id,
+        source_ip=_source_ip(request),
+        proxmox_provider=provider,
     )
+    return _owner_lease_response(session, lease, user.id)
 
 
 @router.post("/leases/{lease_id}/disconnect", response_model=WorkspaceLeaseResponse)
@@ -2532,7 +2604,7 @@ def disconnect(
         source_ip=_source_ip(request),
     )
     _no_store(response)
-    return _lease_response(result)
+    return _owner_lease_response(session, result, user.id)
 
 
 @router.post("/leases/{lease_id}/launch", response_model=GuacamoleLaunchResponse)
@@ -2672,6 +2744,7 @@ def guacamole_transfer_policy(
         launch_reference=payload.launch_reference,
     )
     lease = context.lease
+    require_lease_hospital_access(session, lease)
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
@@ -2739,6 +2812,10 @@ def guacamole_transfer_status(
                 allowed = False
                 reason_code = "GLOBAL_TRANSFER_DISABLED"
                 scope = "GLOBAL"
+            elif not _lease_hospital_access_allowed(session, lease):
+                allowed = False
+                reason_code = "HOSPITAL_ACCESS_REVOKED"
+                scope = "LEASE"
             elif not (lease.file_upload_enabled or lease.file_download_enabled):
                 allowed = False
                 reason_code = "FILE_TRANSFER_NOT_ENABLED"

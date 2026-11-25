@@ -18,6 +18,7 @@ from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
     hospital_grant_predicate,
+    hospital_scope_filter,
 )
 from app.core.config import get_settings
 from app.db.base import Base
@@ -27,6 +28,7 @@ from app.db.models import (
     Hospital,
     HospitalAccessGrant,
     User,
+    UserRole,
     UserStatus,
 )
 
@@ -62,6 +64,44 @@ def _visible(session: Session, user_id: UUID, at: datetime = AT) -> set[UUID]:
             select(Hospital.id).where(hospital_grant_predicate(user_id, Hospital.id, at))
         )
     )
+
+
+def test_scope_can_correlate_user_and_hospital_in_the_same_query(db, monkeypatch):
+    monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "true")
+    get_settings.cache_clear()
+    try:
+        east, west = _hospital("east"), _hospital("west")
+        grouped, direct, neither = (User(name=label) for label in ("grouped", "direct", "neither"))
+        admin = User(name="admin", role=UserRole.ADMIN)
+        group = _group("east")
+        db.add_all([east, west, grouped, direct, neither, admin, group])
+        db.flush()
+        db.add_all(
+            [
+                AccessGroupMember(user_id=grouped.id, group_id=group.id),
+                HospitalAccessGrant(hospital_id=east.id, group_id=group.id),
+                HospitalAccessGrant(hospital_id=west.id, user_id=direct.id),
+            ]
+        )
+        db.flush()
+        statement = select(User.id, Hospital.id).join(
+            Hospital, hospital_scope_filter(User.id, Hospital.id, at=AT)
+        )
+        assert set(db.execute(statement)) == {
+            (grouped.id, east.id),
+            (direct.id, west.id),
+            (admin.id, east.id),
+            (admin.id, west.id),
+        }
+        group.enabled = False
+        db.flush()
+        assert set(db.execute(statement)) == {
+            (direct.id, west.id),
+            (admin.id, east.id),
+            (admin.id, west.id),
+        }
+    finally:
+        get_settings.cache_clear()
 
 
 def test_candidate_grants_merge_by_hospital_and_show_each_active_source(db: Session) -> None:

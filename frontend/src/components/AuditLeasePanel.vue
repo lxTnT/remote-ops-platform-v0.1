@@ -81,6 +81,7 @@ const eventActions: Record<string, string> = {
   LEASE_RELEASE_REQUESTED: '请求释放租约',
   LEASE_FORCE_RELEASE_REQUESTED: '管理员请求释放',
   LEASE_EXPIRY_RELEASE_REQUESTED: '到期释放请求',
+  LEASE_HOSPITAL_ACCESS_RELEASE_REQUESTED: '医院访问授权失效，已请求释放',
   LEASE_RELEASE_RETRY_REQUESTED: '请求重试释放',
   LEASE_RELEASE_FAILED: '释放失败',
   LEASE_NO_SESSION_RELEASED: '释放未连接的租约',

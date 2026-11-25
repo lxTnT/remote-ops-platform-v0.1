@@ -10,19 +10,21 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.auth import _current_user
+from app.api.auth import get_current_auth
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.workspaces import require_guacamole_control
+from app.auth.hospital_access import hospital_access_enforced, hospital_scope_filter
 from app.collaboration import service
 from app.collaboration.gateway import CollaborationGateway, Command, Member, Snapshot
 from app.core.config import get_settings
 from app.db.models import (
     AuthSession,
     CollaborationOperation,
+    RemoteEnvironment,
     User,
     UserRole,
     WorkspaceCollaboration,
@@ -150,11 +152,9 @@ class PendingCountResponse(Body):
 
 
 def _operator(request: Request, session: DBSession) -> tuple[AuthSession, User]:
-    token, user = _current_user(session, request)
+    token, user = get_current_auth(request, session)
     if user.role != UserRole.OPERATOR:
         raise service.reject("OPERATOR_REQUIRED", "An operator account is required", 403)
-    if user.local_credentials is not None and user.local_credentials.password_must_change:
-        raise AppError("PASSWORD_CHANGE_REQUIRED", "Password change is required", 403)
     return token, user
 
 
@@ -257,6 +257,18 @@ def recipient_search(
     )
 
 
+def _member_scope_filters() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    at = utcnow()
+    return (
+        hospital_scope_filter(
+            WorkspaceCollaboration.owner_user_id, RemoteEnvironment.hospital_id, at=at
+        ),
+        hospital_scope_filter(
+            WorkspaceCollaboration.guest_user_id, RemoteEnvironment.hospital_id, at=at
+        ),
+    )
+
+
 def _observe(
     session: Session,
     gateway: CollaborationGateway,
@@ -266,6 +278,16 @@ def _observe(
     observed_operation_id = row.last_operation_id
     row_id = row.id
     session.commit()  # The Gateway independently requests app-side authorization.
+    if payload.kind == "inspect" and hospital_access_enforced():
+        visible = session.scalar(
+            select(WorkspaceCollaboration.id)
+            .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+            .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
+            .where(WorkspaceCollaboration.id == row_id, *_member_scope_filters())
+        )
+        session.commit()
+        if visible is None:
+            return row, None
     try:
         snapshot = gateway.operation(payload)
     except AppError as error:
@@ -376,12 +398,14 @@ def _received_invitations(
         session.execute(
             select(WorkspaceCollaboration, WorkspaceLease, User.name)
             .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+            .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
             .join(User, User.id == WorkspaceCollaboration.owner_user_id)
             .where(
                 WorkspaceCollaboration.guest_user_id == user_id,
                 WorkspaceCollaboration.state == "invited",
                 WorkspaceCollaboration.active_parent_id.is_not(None),
                 WorkspaceCollaboration.invitation_expires_at > utcnow(),
+                *_member_scope_filters(),
             )
             .order_by(WorkspaceCollaboration.created_at.desc(), WorkspaceCollaboration.id.desc())
         )
@@ -424,10 +448,19 @@ def my_collaborations(
             )
             for row, owner_name in islice(_received_invitations(session, user.id), OVERVIEW_LIMIT)
         ]
+    owner_scope, guest_scope = _member_scope_filters()
     rows = session.scalars(
         select(WorkspaceCollaboration)
+        .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+        .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
         .where(
             WorkspaceCollaboration.active_parent_id.is_not(None),
+            owner_scope,
+            or_(
+                guest_scope,
+                (WorkspaceCollaboration.owner_user_id == user.id)
+                & (WorkspaceCollaboration.state != "invited"),
+            ),
             or_(
                 WorkspaceCollaboration.owner_auth_session_id == token.id,
                 (WorkspaceCollaboration.guest_auth_session_id == token.id)
@@ -498,8 +531,10 @@ def collaboration_connection(
         or snapshot.epoch != payload.expected_epoch
     ):
         return _operation_response(session, row, op, user_id, confirmed=snapshot is not None)
-    lease, row, member = service.lock_for_member(session, collaboration_id, token, user_id)
-    owner_ms, guest_ms = service.authorization(session, row, lease)
+    lease, row, member = service.lock_for_member(
+        session, collaboration_id, token, user_id, require_scope=True
+    )
+    owner_ms, guest_ms = service.authorization(session, row, lease, scope_locked=True)
     if not owner_ms or (member == "guest" and not guest_ms) or row.epoch != payload.expected_epoch:
         raise service.reject("CONTROL_CONFLICT", "Collaboration permission has changed")
     settings = get_settings()
@@ -508,8 +543,10 @@ def collaboration_connection(
         snapshot.grant_reference,
         request.cookies.get(settings.collaboration_browser_cookie_name),
     )
-    lease, row, member = service.lock_for_member(session, collaboration_id, token, user_id)
-    owner_ms, guest_ms = service.authorization(session, row, lease)
+    lease, row, member = service.lock_for_member(
+        session, collaboration_id, token, user_id, require_scope=True
+    )
+    owner_ms, guest_ms = service.authorization(session, row, lease, scope_locked=True)
     if not owner_ms or (member == "guest" and not guest_ms) or row.epoch != payload.expected_epoch:
         raise service.reject("CONTROL_CONFLICT", "Collaboration permission has changed")
     for name, value in (

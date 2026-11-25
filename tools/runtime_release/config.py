@@ -33,6 +33,7 @@ from .core import (
 
 CONTROLLED_CAPABILITY_KEY = "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED"
 COLLABORATION_ENABLED_KEY = "REMOTE_OPS_COLLABORATION_ENABLED"
+HOSPITAL_ACCESS_KEY = "REMOTE_OPS_HOSPITAL_ACCESS_ENFORCED"
 COLLABORATION_FILES_KEY = "REMOTE_OPS_COLLABORATION_FILE_TRANSFER_ENABLED"
 COLLABORATION_FILES_ROLE_KEY = "APP_COLLABORATION_FILE_TRANSFER_ENABLED"
 GUACD_IMAGE_KEY = "REMOTE_OPS_GUACD_IMAGE"
@@ -43,6 +44,12 @@ COLLABORATION_ROLE_KEYS = {
     "revoke-worker": "APP_COLLABORATION_ENABLED",
     "gateway": "GATEWAY_COLLABORATION_ENABLED",
     "guacamole": COLLABORATION_ENABLED_KEY,
+}
+HOSPITAL_ACCESS_ROLE_KEYS = {
+    "api": "APP_HOSPITAL_ACCESS_ENFORCED",
+    "revoke-worker": "APP_HOSPITAL_ACCESS_ENFORCED",
+    "gateway": "GATEWAY_HOSPITAL_ACCESS_ENFORCED",
+    "guacamole": HOSPITAL_ACCESS_KEY,
 }
 CONFIG_SCHEMA_VERSION = 2
 CURRENT_CONFIG_FILE = "current-config.json"
@@ -175,6 +182,7 @@ TEMPLATE_KEYS: tuple[str, ...] = (
 # silently generated from a shell scan at runtime.
 CONSUMER_ONLY_KEYS: tuple[str, ...] = (
     COLLABORATION_ENABLED_KEY,
+    HOSPITAL_ACCESS_KEY,
     COLLABORATION_FILES_KEY,
     GUACD_IMAGE_KEY,
     "APP_RESOURCE_ONBOARDING_ENABLED",
@@ -300,6 +308,7 @@ BOOL_KEYS = frozenset(
         'APP_LDAP_ENABLED',
         "APP_RESOURCE_ONBOARDING_ENABLED",
         COLLABORATION_ENABLED_KEY,
+        HOSPITAL_ACCESS_KEY,
         COLLABORATION_FILES_KEY,
         "APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED",
         CONTROLLED_CAPABILITY_KEY,
@@ -444,7 +453,7 @@ class ConfigSchema:
                         'RESOURCE_ONBOARDING_SOCKET_HOST_DIRECTORY','RESOURCE_ONBOARDING_SOCKET_GID',
                         'APP_REGISTRATION_SOURCE_JSON','APP_REGISTRATION_ENABLED',
                         'REGISTRATION_SOURCE_PROOF_FILE','REGISTRATION_SOURCE_PROOF_SHA256',
-                        COLLABORATION_FILES_KEY, GUACD_IMAGE_KEY}:
+                        HOSPITAL_ACCESS_KEY, COLLABORATION_FILES_KEY, GUACD_IMAGE_KEY}:
                 continue  # Optional extension is absent in historical examples/revisions.
             if spec.value_type == "bool":
                 value: Any = False
@@ -903,6 +912,8 @@ ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_REGISTRATION
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_RESOURCE_ONBOARDING_ENABLED', 'APP_RESOURCE_ONBOARDING_SOCKET_PATH'}
 ROLE_ENVIRONMENT_KEYS['api'] = ROLE_ENVIRONMENT_KEYS['api'] | {'APP_COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_ENABLED'}
 for _role, _key in COLLABORATION_ROLE_KEYS.items():
+    ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {_key}
+for _role, _key in HOSPITAL_ACCESS_ROLE_KEYS.items():
     ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {_key}
 for _role in COLLABORATION_FILES_ROLES:
     ROLE_ENVIRONMENT_KEYS[_role] = ROLE_ENVIRONMENT_KEYS[_role] | {COLLABORATION_FILES_ROLE_KEY}
@@ -4019,31 +4030,45 @@ def _validate_ldap_render(rendered, values, *, worker_policy=False):
                 raise _error("CONFIG_LDAP_INVALID")
 
 
-def _collaboration_roles(roles, rendered, compose_text, values):
-    value = values.get(COLLABORATION_ENABLED_KEY, "false")
+def _shared_https_flag_roles(roles, rendered, compose_text, values, *, flag, role_keys, error):
+    value = values.get(flag, "false")
     if value not in {"false", "true"}:
-        raise _error("CONFIG_COLLABORATION_INVALID")
-    declared = "${" + COLLABORATION_ENABLED_KEY + ":-false}" in compose_text
+        raise _error(error)
+    declared = "${" + flag + ":-false}" in compose_text
     if value == "true" and (not declared or values.get("BROWSER_TRANSPORT_MODE") != "https"):
-        raise _error("CONFIG_COLLABORATION_INVALID")
+        raise _error(error)
     services = rendered.get("services", {})
-    if declared and not COLLABORATION_ROLE_KEYS.keys() <= services.keys():
-        raise _error("CONFIG_COLLABORATION_INVALID")
+    if declared and not role_keys.keys() <= services.keys():
+        raise _error(error)
     result = dict(roles)
-    all_role_keys = set(COLLABORATION_ROLE_KEYS.values())
+    all_role_keys = set(role_keys.values())
     for role, service in services.items():
-        key = COLLABORATION_ROLE_KEYS.get(role)
+        key = role_keys.get(role)
         expected = {key: value} if declared and key else {}
         actual = {name: val for name, val in (service.get("environment") or {}).items()
                   if name in all_role_keys}
         if actual != expected:
-            raise _error("CONFIG_COLLABORATION_INVALID")
+            raise _error(error)
         if role in result:
             snapshot = result[role]
             environment = {name: val for name, val in snapshot.environment.items()
                            if name not in all_role_keys}
             result[role] = replace(snapshot, environment={**environment, **expected})
     return result
+
+
+def _collaboration_roles(roles, rendered, compose_text, values):
+    return _shared_https_flag_roles(
+        roles, rendered, compose_text, values, flag=COLLABORATION_ENABLED_KEY,
+        role_keys=COLLABORATION_ROLE_KEYS, error="CONFIG_COLLABORATION_INVALID",
+    )
+
+
+def _hospital_access_roles(roles, rendered, compose_text, values):
+    return _shared_https_flag_roles(
+        roles, rendered, compose_text, values, flag=HOSPITAL_ACCESS_KEY,
+        role_keys=HOSPITAL_ACCESS_ROLE_KEYS, error="CONFIG_HOSPITAL_ACCESS_INVALID",
+    )
 
 
 def _collaboration_file_roles(roles, rendered, compose_text, values):
@@ -4148,6 +4173,7 @@ def build_compose_render(
     render_role_values = _ldap_roles(render_role_values, mapping_values, worker_policy=ldap_worker_policy)
     env_values = parse_env(env_text, schema=schema)
     render_role_values = _collaboration_roles(render_role_values, rendered, compose_text, env_values)
+    render_role_values = _hospital_access_roles(render_role_values, rendered, compose_text, env_values)
     render_role_values = _collaboration_file_roles(
         render_role_values, rendered, compose_text, env_values
     )

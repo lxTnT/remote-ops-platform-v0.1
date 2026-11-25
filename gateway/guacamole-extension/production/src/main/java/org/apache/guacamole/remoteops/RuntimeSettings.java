@@ -27,6 +27,7 @@ final class RuntimeSettings {
     private final int sessionStatusPollMillis;
     private final int transferStatusPollMillis;
     private final boolean collaborationEnabled;
+    private final boolean hospitalAccessEnforced;
 
     private RuntimeSettings(
             String ticketCookieName,
@@ -35,7 +36,8 @@ final class RuntimeSettings {
             ConnectionCatalog catalog,
             int sessionStatusPollMillis,
             int transferStatusPollMillis,
-            boolean collaborationEnabled) {
+            boolean collaborationEnabled,
+            boolean hospitalAccessEnforced) {
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.gateway = gateway;
@@ -43,6 +45,7 @@ final class RuntimeSettings {
         this.sessionStatusPollMillis = sessionStatusPollMillis;
         this.transferStatusPollMillis = transferStatusPollMillis;
         this.collaborationEnabled = collaborationEnabled;
+        this.hospitalAccessEnforced = hospitalAccessEnforced;
     }
 
     static RuntimeSettings load() throws Exception {
@@ -63,7 +66,8 @@ final class RuntimeSettings {
                 catalog,
                 integerEnv("REMOTE_OPS_SESSION_STATUS_POLL_MILLIS", 2000),
                 integerEnv("REMOTE_OPS_TRANSFER_STATUS_POLL_MILLIS", 2000),
-                "true".equalsIgnoreCase(optionalEnv("REMOTE_OPS_COLLABORATION_ENABLED", "false")));
+                "true".equalsIgnoreCase(optionalEnv("REMOTE_OPS_COLLABORATION_ENABLED", "false")),
+                hospitalAccessEnforced());
     }
 
     String getTicketCookieName() {
@@ -92,6 +96,17 @@ final class RuntimeSettings {
 
     boolean isCollaborationEnabled() {
         return collaborationEnabled;
+    }
+
+    boolean isHospitalAccessEnforced() {
+        return hospitalAccessEnforced;
+    }
+
+    private static boolean hospitalAccessEnforced() {
+        String value = optionalEnv("REMOTE_OPS_HOSPITAL_ACCESS_ENFORCED", "false");
+        if (!"true".equals(value) && !"false".equals(value))
+            throw new IllegalArgumentException("hospital access runtime setting must be true or false");
+        return "true".equals(value);
     }
 
     private static String requiredEnv(String name) {

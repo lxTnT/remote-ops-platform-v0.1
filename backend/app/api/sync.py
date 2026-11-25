@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import ConfigDict, Field
 from sqlalchemy import case, exists, func, select
 from sqlalchemy.orm import Session
@@ -23,6 +23,7 @@ from app.api.remote_environments import (
     visible_environments,
 )
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.auth.hospital_access import hospital_scope_filter
 from app.db.models import (
     Hospital,
     RemoteEnvironment,
@@ -174,6 +175,7 @@ def _hospital_response(
 def list_hospitals(
     session: DBSession,
     user: CurrentUser,
+    response: Response,
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
     remote_status: DirectoryRemoteStatus | None = None,
@@ -181,10 +183,11 @@ def list_hospitals(
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> HospitalListResponse:
+    response.headers["Cache-Control"] = "no-store"
     status_expression = _remote_status_expression()
     query = (
         select(Hospital, status_expression.label("remote_status"))
-        .where(*hospital_detail_visibility(user.role))
+        .where(*hospital_detail_visibility(user.role), hospital_scope_filter(user.id, Hospital.id))
         .order_by(Hospital.name, Hospital.external_hospital_id)
     )
     if hospital_id is not None:
@@ -215,18 +218,22 @@ def list_hospitals(
     summary="Get cached hospital",
 )
 def get_hospital(
-    hospital_id: UUID, session: DBSession, user: CurrentUser
+    hospital_id: UUID, session: DBSession, user: CurrentUser, response: Response
 ) -> HospitalDetailResponse:
+    now = datetime.now(timezone.utc)
     query = select(Hospital, _remote_status_expression().label("remote_status")).where(
-        Hospital.id == hospital_id, *hospital_detail_visibility(user.role)
+        Hospital.id == hospital_id,
+        *hospital_detail_visibility(user.role),
+        hospital_scope_filter(user.id, Hospital.id, at=now),
     )
     row = session.execute(query).one_or_none()
     if row is None:
         raise AppError(
             "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
         )
+    response.headers["Cache-Control"] = "no-store"
     hospital, remote_status = row
-    environments = visible_environments(session, hospital_id=hospital.id, user=user)
+    environments = visible_environments(session, hospital_id=hospital.id, user=user, at=now)
     evaluations = evaluate_remote_environments(
         session, [environment.id for environment in environments]
     )
@@ -236,6 +243,7 @@ def get_hospital(
         evaluations,
         viewer_user_id=user.id,
         include_pool_details=user.role == UserRole.OPERATOR,
+        observed_at=now,
     )
     base = _hospital_response(hospital, remote_status)
     return HospitalDetailResponse(

@@ -32,6 +32,7 @@ LEASE_SCOPED_CONTROL_ERRORS = frozenset(
         "LEASE_TRANSFER_NOT_ACTIVE",
         "GUACAMOLE_LAUNCH_NOT_ACTIVE",
         "GUACAMOLE_BROWSER_SESSION_REVOKED",
+        "HOSPITAL_ACCESS_REVOKED",
     }
 )
 
@@ -108,7 +109,11 @@ class ControlClient:
                 error_body = None
             error = error_body.get("error") if isinstance(error_body, dict) else None
             error_code = error.get("code") if isinstance(error, dict) else None
-            if error_code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
+            if error_code in {
+                "EVENT_STATE_UNKNOWN",
+                "COMMIT_RESULT_UNKNOWN",
+                "HOSPITAL_ACCESS_RELEASE_PENDING",
+            }:
                 raise GatewayError(
                     str(error_code), "Control API event state is unknown", 503
                 ) from exc
@@ -174,6 +179,27 @@ class ControlClient:
             raise GatewayError(
                 "COLLABORATION_CONTROL_INVALID", "Collaboration authorization was rejected", 503
             ) from error
+
+    def hospital_access_permitted(
+        self, *, lease_id: UUID, launch_reference: str, browser_session_digest: str,
+        authorization_id: UUID, ticket_digest: str,
+    ) -> bool:
+        body = self._json(
+            "/api/v1/guacamole/hospital-access-status",
+            {
+                "lease_id": str(lease_id),
+                "launch_reference": launch_reference,
+                "browser_session_digest": browser_session_digest,
+                "authorization_id": str(authorization_id),
+                "ticket_digest": ticket_digest,
+            },
+            key="X-Guacamole-Control-Key",
+        )
+        if body.get("enforced") is not True or type(body.get("permitted")) is not bool:
+            raise GatewayError(
+                "HOSPITAL_ACCESS_POLICY_UNAVAILABLE", "Hospital access policy is unavailable", 503
+            )
+        return body["permitted"] is True
 
     def collaboration_closed(self, payload: CollaborationClosed) -> None:
         body = self._json(

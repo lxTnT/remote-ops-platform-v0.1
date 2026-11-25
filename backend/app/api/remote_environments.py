@@ -17,7 +17,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import String, and_, case, cast, exists, func, or_, select
+from sqlalchemy import Select, String, and_, case, cast, exists, func, or_, select
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -27,6 +27,7 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.auth.hospital_access import hospital_access_enforced, hospital_scope_filter
 from app.db.models import (
     AuditLog,
     EnvironmentType,
@@ -40,6 +41,7 @@ from app.db.models import (
     RemoteEnvironmentStatus,
     RemoteSession,
     User,
+    UserRole,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -133,7 +135,9 @@ class AvailabilitySummaryResponse(BaseModel):
 
 
 PoolOccupantStatus = Literal["LEASED", "IN_USE", "DISCONNECTED", "RELEASING"]
-PoolUnavailableReason = Literal["OFFLINE", "MAINTENANCE", "REUSE_PENDING", "UNKNOWN", "UNAVAILABLE"]
+PoolUnavailableReason = Literal[
+    "OFFLINE", "MAINTENANCE", "REUSE_PENDING", "OCCUPIED", "UNKNOWN", "UNAVAILABLE"
+]
 
 
 class PoolOccupantResponse(ApiModel):
@@ -550,13 +554,18 @@ def _blocked_pool_details(
             GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
         )
     )
-    visible_name = case(
-        (
-            and_(Hospital.feishu_record_id.is_not(None), *_operator_environment_visibility()),
-            User.name,
-        ),
-        else_=None,
-    )
+    scope_enforced = hospital_access_enforced()
+    visible_name_conditions = [
+        Hospital.feishu_record_id.is_not(None),
+        *_operator_environment_visibility(),
+    ]
+    if scope_enforced:
+        visible_name_conditions.append(
+            RemoteEnvironment.hospital_id.in_(
+                {environment.hospital_id for environment, _members in memberships.values()}
+            )
+        )
+    visible_name = case((and_(*visible_name_conditions), User.name), else_=None)
     lease_had_asset_membership = case(
         (
             RemoteEnvironment.asset_list_enabled.is_(True),
@@ -643,7 +652,13 @@ def _blocked_pool_details(
                 hospital_id=environment.hospital_id if environment.asset_list_enabled else None,
             )
             if occupant is not None:
-                occupants.append(occupant)
+                if (
+                    scope_enforced
+                    and member_rows[0]["lease_hospital_id"] != environment.hospital_id
+                ):
+                    unavailable["OCCUPIED"] += 1
+                else:
+                    occupants.append(occupant)
             else:
                 unavailable[_pool_unavailable_reason(member, member_rows, pool_id)] += 1
         result[environment_id] = PoolDetailsResponse(
@@ -1070,22 +1085,29 @@ def visible_environments(
     hospital_id: UUID,
     user: User,
     status: RemoteEnvironmentStatus | None = None,
+    at: datetime | None = None,
 ) -> list[RemoteEnvironment]:
     """Return environments under the same visibility rule as INT-002."""
 
-    query = (
-        select(RemoteEnvironment)
-        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
-        .where(
-            Hospital.feishu_record_id.is_not(None),
-            RemoteEnvironment.hospital_id == hospital_id,
-        )
+    query = _visible_environment_query(user, at=at).where(
+        RemoteEnvironment.hospital_id == hospital_id
     )
-    if user.role.value != "ADMIN":
-        query = query.where(*_operator_environment_visibility())
     if status is not None:
         query = query.where(RemoteEnvironment.status == status)
     return list(session.scalars(query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)).all())
+
+
+def _visible_environment_query(
+    user: User, *, at: datetime | None = None
+) -> Select[tuple[RemoteEnvironment]]:
+    query = (
+        select(RemoteEnvironment)
+        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+        .where(Hospital.feishu_record_id.is_not(None))
+    )
+    if user.role != UserRole.ADMIN:
+        query = query.where(*_operator_environment_visibility())
+    return query.where(hospital_scope_filter(user.id, RemoteEnvironment.hospital_id, at=at))
 
 
 @router.get(
@@ -1096,6 +1118,7 @@ def visible_environments(
 def list_remote_environments(
     session: DBSession,
     user: CurrentUser,
+    response: Response,
     hospital_id: UUID | None = None,
     status: RemoteEnvironmentStatus | None = None,
     name: str | None = Query(default=None, max_length=255),
@@ -1105,37 +1128,30 @@ def list_remote_environments(
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
 ) -> list[RemoteEnvironmentResponse] | RemoteEnvironmentListResponse:
-    query = (
-        select(RemoteEnvironment)
-        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
-        .where(Hospital.feishu_record_id.is_not(None))
-    )
+    response.headers["Cache-Control"] = "no-store"
+    now = datetime.now(timezone.utc)
+    query = _visible_environment_query(user, at=now)
     if hospital_id is not None:
-        hospital = session.get(Hospital, hospital_id)
-        if hospital is None or hospital.feishu_record_id is None:
+        if user.role == UserRole.ADMIN:
+            visible = session.scalar(
+                select(Hospital.id).where(
+                    Hospital.id == hospital_id,
+                    Hospital.feishu_record_id.is_not(None),
+                    hospital_scope_filter(user.id, Hospital.id, at=now),
+                )
+            )
+        else:
+            visible = session.scalar(
+                query.with_only_columns(RemoteEnvironment.id)
+                .where(RemoteEnvironment.hospital_id == hospital_id)
+                .limit(1)
+            )
+        if visible is None:
             raise AppError(
                 "REMOTE_ENVIRONMENT_NOT_FOUND",
                 "Remote environment not found",
                 status_code=404,
             )
-        if user.role.value != "ADMIN":
-            visible = session.scalar(
-                select(RemoteEnvironment.id).where(
-                    RemoteEnvironment.hospital_id == hospital_id,
-                    RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
-                )
-            )
-            if not hospital.enabled or visible is None:
-                raise AppError(
-                    "REMOTE_ENVIRONMENT_NOT_FOUND",
-                    "Remote environment not found",
-                    status_code=404,
-                )
-    if user.role.value != "ADMIN":
-        query = query.where(
-            Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
-        )
-    if hospital_id is not None:
         query = query.where(RemoteEnvironment.hospital_id == hospital_id)
     if status is not None:
         query = query.where(RemoteEnvironment.status == status)
@@ -1186,6 +1202,7 @@ def list_remote_environments(
         environments,
         evaluations,
         viewer_user_id=user.id,
+        observed_at=now,
     )
     workspace_names = _workspace_names_for_evaluations(session, evaluations)
     items = [

@@ -371,7 +371,7 @@ export interface AccessManagementApi {
   listAccessGroups(
     query?: AccessPageQuery,
     signal?: AbortSignal,
-  ): Promise<AccessPage<AccessGroup>>
+  ): Promise<AccessPage<AccessGroup> & { enforced?: boolean }>
   createAccessGroup(
     input: { name: string; description?: string | null },
     signal?: AbortSignal,

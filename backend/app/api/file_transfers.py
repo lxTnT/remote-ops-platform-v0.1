@@ -16,6 +16,11 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.api.workspaces import require_guacamole_event
+from app.auth.hospital_access import (
+    hospital_access_enforced,
+    lock_hospital_access,
+    require_lease_hospital_access,
+)
 from app.collaboration import service as collaboration_service
 from app.core.config import get_settings
 from app.db.models import (
@@ -202,7 +207,7 @@ def _unauthorized_remote_event(cause: Exception | None = None) -> AppError:
 
 
 def _locked_start_lease(session: Session, payload: FileTransferEventRequest) -> WorkspaceLease:
-    """Re-read the START facts while holding lease→instance locks.
+    """Re-read START facts under the access, lease and instance locks.
 
     ``resolve_transfer_launch_context`` remains the initial protocol
     authorization lookup.  Its ORM objects are intentionally not trusted for
@@ -212,9 +217,16 @@ def _locked_start_lease(session: Session, payload: FileTransferEventRequest) -> 
     window.
     """
 
+    lock_hospital_access(session)
     try:
         lease, _instance = lock_transfer_start_resources(session, payload.lease_id)
     except ValueError as error:
+        raise _unauthorized_remote_event(error) from error
+    try:
+        require_lease_hospital_access(session, lease, locked=True)
+    except AppError as error:
+        if error.code != "HOSPITAL_ACCESS_DENIED":
+            raise
         raise _unauthorized_remote_event(error) from error
     if (
         lease.status
@@ -299,43 +311,53 @@ def _collaboration_operator(
         # App snapshots can lag that observation. Recheck the business identity
         # and the original session while holding the lease admission fence.
         owner_ms, _guest_ms = collaboration_service.authorization(
-            session, collaboration, start_lease
+            session, collaboration, start_lease, scope_locked=True
         )
         if not owner_ms:
             raise _unauthorized_remote_event()
     return collaboration.owner_user_id if context.actor == "owner" else collaboration.guest_user_id
 
 
-def _tracked_original_operator(session: Session, payload: FileTransferEventRequest) -> UUID | None:
+def _bound_original_operator(
+    session: Session, payload: FileTransferEventRequest, *, settling: bool
+) -> UUID | None:
     """Resolve the historical original identity after live admission ends."""
-    intent = session.scalar(
-        select(GuacamoleLaunchIntent).where(
-            GuacamoleLaunchIntent.lease_id == payload.lease_id,
-            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
-            GuacamoleLaunchIntent.collaboration_tracking.is_(True),
-        )
+    query = select(GuacamoleLaunchIntent).where(
+        GuacamoleLaunchIntent.lease_id == payload.lease_id,
+        GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
     )
+    if not (settling and hospital_access_enforced()):
+        query = query.where(GuacamoleLaunchIntent.collaboration_tracking.is_(True))
+    intent = session.scalar(query)
     if intent is None:
         return None
+    bound_session = (
+        RemoteSession.lease_id == payload.lease_id,
+        RemoteSession.launch_reference == payload.launch_reference,
+        RemoteSession.connection_id == intent.connection_id,
+    )
     actor = session.scalar(
         select(WorkspaceLease.user_id)
         .join(RemoteSession, RemoteSession.lease_id == WorkspaceLease.id)
         .where(
-            WorkspaceLease.id == payload.lease_id,
+            *bound_session,
             RemoteSession.guacamole_session_id == payload.guacamole_session_id,
-            RemoteSession.launch_reference == payload.launch_reference,
-            RemoteSession.connection_id == intent.connection_id,
         )
     )
-    if actor is None:
+    if actor is None and (
+        intent.collaboration_tracking
+        or session.scalar(select(RemoteSession.id).where(*bound_session).limit(1)) is not None
+    ):
         raise _unauthorized_remote_event()
     return actor
 
 
-def _historical_operator(session: Session, payload: FileTransferEventRequest) -> UUID | None:
+def _historical_operator(
+    session: Session, payload: FileTransferEventRequest, *, settling: bool = False
+) -> UUID | None:
     if payload.collaboration is not None:
         return _collaboration_operator(session, payload, payload.collaboration)
-    return _tracked_original_operator(session, payload)
+    return _bound_original_operator(session, payload, settling=settling)
 
 
 def _tracked_transfer_record(
@@ -423,6 +445,13 @@ def list_file_transfers(
     lease = session.get(WorkspaceLease, lease_id)
     if lease is None or (user.role != UserRole.ADMIN and lease.user_id != user.id):
         raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", 404)
+    if user.role != UserRole.ADMIN:
+        try:
+            require_lease_hospital_access(session, lease, user_id=user.id)
+        except AppError as error:
+            if error.code != "HOSPITAL_ACCESS_DENIED":
+                raise
+            raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", 404) from error
     records = session.scalars(
         select(FileTransferRecord)
         .where(FileTransferRecord.lease_id == lease_id)
@@ -462,7 +491,7 @@ def receive_transfer_event(
                 file_name_digest=payload.file_name_digest,
             )
         else:
-            operator_id = _historical_operator(session, payload)
+            operator_id = _historical_operator(session, payload, settling=True)
             if operator_id is not None:
                 # Terminal settlement survives revocation and requires the
                 # metadata admitted by the original START.

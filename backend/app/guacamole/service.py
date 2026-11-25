@@ -14,6 +14,11 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
+from app.auth.hospital_access import (
+    hospital_access_enforced,
+    lock_hospital_access,
+    require_lease_hospital_access,
+)
 from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
@@ -345,6 +350,7 @@ def _refresh_disconnected_instance_if_needed(
     lease = session.get(WorkspaceLease, lease_id)
     if lease is None or lease.user_id != user_id:
         return
+    require_lease_hospital_access(session, lease)
     _ensure_lease_not_expired(lease)
     if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
         return
@@ -388,10 +394,12 @@ def _refresh_disconnected_instance_if_needed(
         return
     if provider is None:
         return
+    instance_id = instance.id
+    session.rollback()
     try:
         refresh_workspace_instance(
             session,
-            instance_id=instance.id,
+            instance_id=instance_id,
             actor_user_id=user_id,
             provider=provider,
             trigger="GUACAMOLE",
@@ -734,6 +742,7 @@ def _execute_provider_launch(
 ) -> GuacamoleLaunchResult:
     """Call the provider using the already-persisted idempotency reference."""
 
+    intent_id, lease_id = intent.id, lease.id
     try:
         result = provider.launch(
             connection_id=intent.connection_id,
@@ -748,8 +757,8 @@ def _execute_provider_launch(
         error = _error_for_provider(exc.reason)
         _mark_intent_failed(
             session,
-            intent_id=intent.id,
-            lease_id=lease.id,
+            intent_id=intent_id,
+            lease_id=lease_id,
             user_id=user_id,
             source_ip=source_ip,
             error=error,
@@ -759,8 +768,8 @@ def _execute_provider_launch(
         error = AppError("GUACAMOLE_UNAVAILABLE", "Guacamole is temporarily unavailable", 503)
         _mark_intent_failed(
             session,
-            intent_id=intent.id,
-            lease_id=lease.id,
+            intent_id=intent_id,
+            lease_id=lease_id,
             user_id=user_id,
             source_ip=source_ip,
             error=error,
@@ -768,10 +777,28 @@ def _execute_provider_launch(
         raise error from exc
 
     session.rollback()
-    persisted = session.get(GuacamoleLaunchIntent, intent.id)
-    lease_state = session.get(WorkspaceLease, lease.id)
+    scope_error: AppError | None = None
+    scope_enforced = hospital_access_enforced()
+    if scope_enforced:
+        lock_hospital_access(session)
+        lease_state = _locked_lease(session, lease_id)
+        try:
+            require_lease_hospital_access(session, lease_state, locked=True)
+        except AppError as error:
+            if error.code != "HOSPITAL_ACCESS_DENIED":
+                raise
+            scope_error = error
+        persisted = session.scalar(
+            select(GuacamoleLaunchIntent)
+            .where(GuacamoleLaunchIntent.id == intent_id)
+            .with_for_update()
+        )
+    else:
+        persisted = session.get(GuacamoleLaunchIntent, intent_id)
+        lease_state = session.get(WorkspaceLease, lease_id)
     should_revoke = (
-        persisted is None
+        scope_error is not None
+        or persisted is None
         or lease_state is None
         or lease_state.status
         in {
@@ -784,13 +811,13 @@ def _execute_provider_launch(
         or (persisted is not None and persisted.expires_at <= _now())
         or (lease_state is not None and lease_state.expected_end_at <= _now())
     )
-    if should_revoke:
+    if should_revoke and not scope_enforced:
         # Provider I/O ran outside all database locks.  Reacquire the common
         # lease -> instance order before writing the compensating revoke so a
         # release/slot transition cannot race this post-launch cleanup.
-        lease_state = _locked_lease(session, lease.id)
+        lease_state = _locked_lease(session, lease_id)
         lease = lease_state
-        persisted = session.get(GuacamoleLaunchIntent, intent.id)
+        persisted = session.get(GuacamoleLaunchIntent, intent_id)
         should_revoke = (
             persisted is None
             or lease_state.status
@@ -810,12 +837,14 @@ def _execute_provider_launch(
             persisted.status = GuacamoleLaunchIntentStatus.EXPIRED
             _queue_revoke(
                 session,
-                lease_id=lease.id,
+                lease_id=lease_id,
                 launch_reference=persisted.launch_reference,
                 reason="LEASE_EXPIRED" if expired_by_lease else "FORCE_RELEASED",
                 force_requeue=True,
             )
         session.commit()
+        if scope_error is not None:
+            raise scope_error
         raise AppError(
             "LEASE_EXPIRED" if expired_by_lease else "GUACAMOLE_LAUNCH_EXPIRED",
             "Workspace lease has expired" if expired_by_lease else "Guacamole launch has expired",
@@ -914,10 +943,12 @@ def launch_lease(
             provider=proxmox_provider,
             source_ip=source_ip,
         )
+        lock_hospital_access(session)
         assert_new_activity_allowed(session)
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)
+        require_lease_hospital_access(session, lease, locked=True)
         _assert_ordinary_admission(session, lease.id)
         _ensure_lease_not_expired(lease)
         if lease.status not in ACTIVE_LEASE_STATUSES:
@@ -1152,8 +1183,10 @@ def authorize_launch_claim(
 
     if operation not in CLAIM_OPERATIONS:
         raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    lock_hospital_access(session)
     assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
+    require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
@@ -1261,8 +1294,10 @@ def commit_launch_claim(
 ) -> GuacamoleAuthorizationResult:
     """Commit exactly one Gateway-created browser session digest."""
 
+    lock_hospital_access(session)
     assert_new_activity_allowed(session)
     lease = _locked_lease(session, lease_id)
+    require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
     environment = session.get(RemoteEnvironment, lease.remote_environment_id)
@@ -1334,21 +1369,29 @@ def record_connect_event(
     """Create RemoteSession only after an authenticated real connect event."""
 
     actor_user_id: UUID | None = None
+    exact_v1_connect = False
     try:
+        lock_hospital_access(session)
         assert_new_activity_allowed(session)
         lease = _locked_lease(session, lease_id)
         actor_user_id = lease.user_id
+        v1 = event_id is not None
+        # A possible scoped v1 handoff must prove its identity before a clock
+        # error can discard an event that is needed to settle its transport.
+        check_scope_before_expiry = v1 and hospital_access_enforced() and lease.status in {
+            WorkspaceLeaseStatus.LEASED,
+            WorkspaceLeaseStatus.DISCONNECTED,
+        }
         # A tunnel event that belongs to an already fenced RELEASING handoff
         # is still accepted so its disconnect event can provide the positive
         # witness.  Any connect event for a lease that has not entered that
         # release state is a new/late entry and must obey the expiry fence.
-        if lease.status != WorkspaceLeaseStatus.RELEASING:
+        if lease.status != WorkspaceLeaseStatus.RELEASING and not check_scope_before_expiry:
             _ensure_lease_not_expired(lease)
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         if instance is None:
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
         _validate_lease_mapping(session, lease=lease, instance=instance)
-        v1 = event_id is not None
         locked_sessions: list[RemoteSession] = []
         if (
             v1
@@ -1401,6 +1444,8 @@ def record_connect_event(
                 payload_sha256=payload_sha256,
             )
             if receipt is not None:
+                if check_scope_before_expiry:
+                    _ensure_lease_not_expired(lease)
                 locked_sessions = _locked_remote_sessions(session, lease.id)
                 replay = next(
                     (item for item in locked_sessions if item.id == receipt.remote_session_id),
@@ -1498,6 +1543,8 @@ def record_connect_event(
                     raise AppError(
                         "REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401
                     )
+                if check_scope_before_expiry:
+                    _ensure_lease_not_expired(lease)
                 _audit(
                     session,
                     actor_user_id=actor_user_id,
@@ -1524,6 +1571,7 @@ def record_connect_event(
         if (
             authorized_claim.claim_expires_at <= _now()
             and lease.status != WorkspaceLeaseStatus.RELEASING
+            and not check_scope_before_expiry
         ):
             raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
         reconnecting = False
@@ -1537,6 +1585,12 @@ def record_connect_event(
                 None,
             )
             if existing is not None:
+                if check_scope_before_expiry:
+                    _ensure_lease_not_expired(lease)
+                    if authorized_claim.claim_expires_at <= _now():
+                        raise AppError(
+                            "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                        )
                 if authorized_claim.operation == "RECONNECT":
                     # A reconnect claim must create a new remote-session
                     # identity.  Reusing a disconnected tunnel ID would
@@ -1585,7 +1639,13 @@ def record_connect_event(
             )
             if active_after_disconnect is not None:
                 raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
-            if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
+            fenced_reconnect_witness = (
+                v1
+                and hospital_access_enforced()
+                and lease.status == WorkspaceLeaseStatus.RELEASING
+                and authorized_claim.operation == "RECONNECT"
+            )
+            if lease.status != WorkspaceLeaseStatus.DISCONNECTED and not fenced_reconnect_witness:
                 raise AppError(
                     "WORKSPACE_SESSION_INCONSISTENT",
                     "Workspace session state requires administrator review",
@@ -1594,10 +1654,9 @@ def record_connect_event(
             # A lease may reconnect during the P2-001 grace period.  The
             # launch intent is retained as the idempotent provider entry,
             # while each authenticated connect event creates a new session row.
-            intent.status = GuacamoleLaunchIntentStatus.CONNECTED
             reconnecting = True
         if lease.status != WorkspaceLeaseStatus.RELEASING and (
-            intent.expires_at <= _now()
+            (not check_scope_before_expiry and intent.expires_at <= _now())
             or (not reconnecting and intent.status != GuacamoleLaunchIntentStatus.PENDING)
         ):
             raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
@@ -1618,6 +1677,21 @@ def record_connect_event(
         )
         if duplicate is not None:
             raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        # At this point the authenticated v1 payload and durable committed
+        # handoff agree on the lease, connection, launch and browser identity.
+        exact_v1_connect = v1
+        if lease.status != WorkspaceLeaseStatus.RELEASING:
+            require_lease_hospital_access(session, lease, locked=True)
+            if check_scope_before_expiry:
+                _ensure_lease_not_expired(lease)
+                if authorized_claim.claim_expires_at <= _now() or intent.expires_at <= _now():
+                    raise AppError(
+                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                    )
+        elif lease.release_reason == "hospital_access_revoked" and not v1:
+            # A revoked lease can record a late connect only as a v1
+            # release witness. Legacy events lack that durable identity.
+            raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
         remote_session = RemoteSession(
             lease_id=lease.id,
             guacamole_session_id=(
@@ -1705,6 +1779,16 @@ def record_connect_event(
             current_release_generation=marked.release_generation if v1 else None,
         )
     except AppError as error:
+        if exact_v1_connect and error.code == "HOSPITAL_ACCESS_DENIED":
+            # Keep the Gateway's ordered CONNECT/DISCONNECT chain retryable
+            # until the release worker can fence this exact transport. No
+            # session, receipt or repeated failure audit is committed here.
+            session.rollback()
+            raise AppError(
+                "HOSPITAL_ACCESS_RELEASE_PENDING",
+                "The remote session is awaiting its release fence",
+                503,
+            ) from error
         _record_failure(
             session,
             actor_user_id=actor_user_id,

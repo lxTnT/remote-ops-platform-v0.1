@@ -41,6 +41,15 @@ public final class SessionRevocationMonitorTest {
     }
 
     @Test
+    public void scopedSessionClosesWhenGatewayCannotProveActiveAuthorization() {
+        FakeTunnel tunnel = new FakeTunnel();
+        boolean closed = new SessionRevocationMonitor(true).checkOnce(
+                new FailingGateway(), "ticket-redacted", "session-redacted", tunnel);
+        Assert.assertTrue(closed);
+        Assert.assertTrue(tunnel.closed);
+    }
+
+    @Test
     public void closeFailureDoesNotInventAClosedSession() {
         boolean closed = new SessionRevocationMonitor().checkOnce(
                 new FakeGateway("REVOKED"),

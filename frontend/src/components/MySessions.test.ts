@@ -101,6 +101,38 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
+  it('keeps cleanup available when a current lease loses hospital access', async () => {
+    const revokedLease: WorkspaceLease = {
+      ...activeLease,
+      workspace_instance_id: null,
+      remote_environment_id: null,
+      hospital_access_revoked: true,
+      hospital_name: null,
+      environment_name: null,
+      workspace_name: null,
+      reason: null,
+      ticket_no: null,
+    }
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [revokedLease],
+        total: 1,
+        offset: 0,
+        limit: 20,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('医院访问授权已失效。')
+    const actions = wrapper.findAll('button').map((button) => button.text())
+    expect(actions).toContain('释放')
+    expect(actions).not.toContain('重连')
+    expect(actions).not.toContain('续用 4 小时')
+    expect(wrapper.text()).not.toContain('已断开（可重连）')
+    wrapper.unmount()
+  })
+
   const ownerSession: CollaborationSession = {
     id: 'collaboration-1',
     lease_id: activeLease.id,

@@ -65,6 +65,7 @@ const terminalLeaseStatuses = new Set(['RELEASED', 'EXPIRED', 'FORCE_RELEASED'])
 function canContinue(lease: WorkspaceLease): boolean {
   return (
     ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
+    !lease.hospital_access_revoked &&
     !lease.disconnect_requested_at
   )
 }
@@ -139,8 +140,11 @@ function hasEnvironmentTarget(lease: WorkspaceLease): boolean {
   return typeof lease.remote_environment_id === 'string' && Boolean(lease.remote_environment_id.trim())
 }
 
-function hasRequestTarget(lease: WorkspaceLease): lease is WorkspaceLease & { hospital_id: string } {
+function hasRequestTarget(
+  lease: WorkspaceLease,
+): lease is WorkspaceLease & { hospital_id: string; remote_environment_id: string } {
   return (
+    !lease.hospital_access_revoked &&
     typeof lease.hospital_id === 'string' &&
     Boolean(lease.hospital_id.trim()) &&
     hasEnvironmentTarget(lease)

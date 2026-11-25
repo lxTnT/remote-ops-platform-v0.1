@@ -126,6 +126,8 @@ final class CollaborationRuntime {
 
         private volatile boolean connected;
         private volatile boolean closing;
+        // Protected by the group lock, which also serializes promotion.
+        private Runnable cancelOrdinaryMonitor;
         private String guacdConnectionId;
         private CollaborationGuacdSocket.Endpoint peer;
         private GuacamoleClientInformation display;
@@ -175,6 +177,25 @@ final class CollaborationRuntime {
 
         boolean isPromoted() {
             return group.promoted;
+        }
+
+        void cancelOrdinaryMonitorOnPromotion(Runnable cancel) {
+            synchronized (group) {
+                if (!group.promoted) {
+                    cancelOrdinaryMonitor = cancel;
+                    return;
+                }
+            }
+            cancel.run();
+        }
+
+        boolean beginOrdinaryRevocation() {
+            synchronized (group) {
+                if (group.promoted)
+                    return false;
+                closing = true;
+                return true;
+            }
         }
 
         LeaseTransferProtocol createTransfers() {
@@ -615,13 +636,18 @@ final class CollaborationRuntime {
                 pulse = pulseAnchor(ready, reserved);
                 raw.keepReadingUntilClose();
                 awaitAnchorFrame(ready);
+                Runnable cancelOrdinaryMonitor = null;
                 synchronized (this) {
                     established = anchor == reserved && reserved.isOpen() && canPrepare(command);
                     if (established) {
                         pendingPromotion = command;
                         promoted = true;
+                        cancelOrdinaryMonitor = original.cancelOrdinaryMonitor;
+                        original.cancelOrdinaryMonitor = null;
                     }
                 }
+                if (cancelOrdinaryMonitor != null)
+                    cancelOrdinaryMonitor.run();
                 setupTimeout.cancel(false);
                 LOGGER.info("REMOTE_OPS_COLLABORATION phase=ANCHOR_FIRST_FRAME established={}",
                         established);

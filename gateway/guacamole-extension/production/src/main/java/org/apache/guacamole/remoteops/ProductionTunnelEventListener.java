@@ -1,8 +1,12 @@
 package org.apache.guacamole.remoteops;
 
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.net.GuacamoleTunnel;
@@ -23,18 +27,28 @@ public final class ProductionTunnelEventListener implements Listener {
             LoggerFactory.getLogger(ProductionTunnelEventListener.class);
 
     private static final long DEFAULT_STATUS_POLL_MILLIS = 2000L;
+    private static final long AUTHORIZATION_GRACE_MILLIS = 15000L;
     private static final int MAX_DISCONNECT_DELIVERY_ATTEMPTS = 3;
     private static final long DISCONNECT_RETRY_DELAY_MILLIS = 50L;
     private static final int STATUS_WORKER_THREADS = 4;
     private static final ScheduledExecutorService STATUS_EXECUTOR =
-            Executors.newScheduledThreadPool(STATUS_WORKER_THREADS, new ThreadFactory() {
-                @Override
-                public Thread newThread(Runnable runnable) {
-                    Thread thread = new Thread(runnable, "remote-ops-session-status");
-                    thread.setDaemon(true);
-                    return thread;
-                }
-            });
+            Executors.newScheduledThreadPool(STATUS_WORKER_THREADS, daemon("remote-ops-session-status"));
+    private static final ScheduledThreadPoolExecutor AUTHORIZATION_TIMER =
+            new ScheduledThreadPoolExecutor(1, daemon("remote-ops-session-deadline"));
+    private static final Executor AUTHORIZATION_CLOSER =
+            Executors.newCachedThreadPool(daemon("remote-ops-session-close"));
+
+    static {
+        AUTHORIZATION_TIMER.setRemoveOnCancelPolicy(true);
+    }
+
+    private static ThreadFactory daemon(String name) {
+        return runnable -> {
+            Thread thread = new Thread(runnable, name);
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
 
     static ScheduledExecutorService transferStatusExecutor() {
         return STATUS_EXECUTOR;
@@ -43,8 +57,11 @@ public final class ProductionTunnelEventListener implements Listener {
     private final ExtensionGateway gateway;
     private final String ticketCookieName;
     private final String sessionCookieName;
-    private final SessionRevocationMonitor revocationMonitor = new SessionRevocationMonitor();
+    private final SessionRevocationMonitor revocationMonitor;
     private final SessionStatusScheduler statusScheduler;
+    private final boolean enforceFreshness;
+    private final ConcurrentMap<UUID, SessionAuthorizationWatchdog> watchdogs =
+            new ConcurrentHashMap<>();
 
     /** Guacamole extension manifest constructor. */
     public ProductionTunnelEventListener() {
@@ -62,6 +79,8 @@ public final class ProductionTunnelEventListener implements Listener {
                 ? RuntimeSettings.DEFAULT_TICKET_COOKIE : runtime.getTicketCookieName();
         sessionCookieName = runtime == null
                 ? RuntimeSettings.DEFAULT_SESSION_COOKIE : runtime.getSessionCookieName();
+        enforceFreshness = runtime != null && runtime.isHospitalAccessEnforced();
+        revocationMonitor = new SessionRevocationMonitor(enforceFreshness);
         statusScheduler = new SessionStatusScheduler(
                 STATUS_EXECUTOR,
                 runtime == null
@@ -98,6 +117,8 @@ public final class ProductionTunnelEventListener implements Listener {
         this.gateway = gateway;
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
+        this.enforceFreshness = false;
+        this.revocationMonitor = new SessionRevocationMonitor();
         this.statusScheduler = new SessionStatusScheduler(
                 executor, intervalMillis);
     }
@@ -136,6 +157,8 @@ public final class ProductionTunnelEventListener implements Listener {
             stopStatusChecks(tunnelId);
             return;
         }
+        if (disconnect && enforceFreshness)
+            stopStatusChecks(tunnelId);
         CollaborationRuntime.Original original = runtime.originalForEvent(tunnelId);
         if (disconnect && original != null && !original.beginClosing()) {
             stopStatusChecks(tunnelId);
@@ -253,6 +276,10 @@ public final class ProductionTunnelEventListener implements Listener {
     private void startStatusChecks(
             final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies,
             final CollaborationRuntime.Original original) {
+        if (enforceFreshness) {
+            startScopedStatusChecks(tunnel, tunnelId, cookies, original);
+            return;
+        }
         final Runnable check = new Runnable() {
             @Override
             public void run() {
@@ -289,7 +316,41 @@ public final class ProductionTunnelEventListener implements Listener {
         statusScheduler.watch(tunnelId, check);
     }
 
+    private void startScopedStatusChecks(GuacamoleTunnel tunnel, UUID tunnelId, CookieClaims cookies,
+            CollaborationRuntime.Original original) {
+        if (statusScheduler.isClosed(tunnelId))
+            return;
+        SessionAuthorizationWatchdog watchdog = new SessionAuthorizationWatchdog(
+                AUTHORIZATION_TIMER, AUTHORIZATION_CLOSER, AUTHORIZATION_GRACE_MILLIS, () -> {
+                    if (original == null || original.beginOrdinaryRevocation())
+                        tunnel.close();
+                    stopStatusChecks(tunnelId);
+                });
+        // Duplicate connect events cannot replace a running watch or renew its initial grace.
+        if (watchdogs.putIfAbsent(tunnelId, watchdog) != null)
+            return;
+        if (original != null)
+            original.cancelOrdinaryMonitorOnPromotion(() -> stopStatusChecks(tunnelId));
+        if (statusScheduler.isClosed(tunnelId)) {
+            stopStatusChecks(tunnelId);
+            return;
+        }
+        watchdog.start();
+        Runnable check = () -> {
+            if (!statusScheduler.isClosed(tunnelId)) {
+                revocationMonitor.checkOnce(gateway, cookies.getTicket(),
+                        cookies.getBrowserSession(), watchdog::revoke, watchdog::observeActive);
+            }
+        };
+        LOGGER.info("REMOTE_OPS_STATUS_POLL_STARTED");
+        check.run();
+        statusScheduler.watch(tunnelId, check);
+    }
+
     private void stopStatusChecks(UUID tunnelId) {
         statusScheduler.stop(tunnelId);
+        SessionAuthorizationWatchdog watchdog = watchdogs.remove(tunnelId);
+        if (watchdog != null)
+            watchdog.cancel();
     }
 }

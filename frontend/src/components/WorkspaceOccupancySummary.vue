@@ -43,6 +43,7 @@ const unavailableLabels: Record<
   OFFLINE: '离线或未运行',
   MAINTENANCE: '维护中',
   REUSE_PENDING: '待复用确认',
+  OCCUPIED: '已占用',
   UNKNOWN: '状态待确认',
   UNAVAILABLE: '其他不可用',
 }

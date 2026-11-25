@@ -938,6 +938,53 @@ def test_extension_session_status_is_authenticated_narrow_and_tracks_revocation(
     assert revoked.json() == {"status": "REVOKED"}
 
 
+def test_scoped_extension_redeem_and_live_poll_recheck_exact_launch(monkeypatch) -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    control = service.control
+    service.settings.hospital_access_enforced = True
+    calls = []
+    permitted = True
+
+    def permission(*, lease_id, launch_reference, browser_session_digest, authorization_id,
+                   ticket_digest):
+        calls.append((lease_id, launch_reference, browser_session_digest, authorization_id, ticket_digest))
+        return permitted
+
+    monkeypatch.setattr(control, "hospital_access_permitted", permission, raising=False)
+    attempt_id = uuid4()
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=attempt_id, origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.extension_redeem(
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session, catalog_digest=CATALOG_DIGEST
+    )
+    session = {"raw_ticket": redirect.ticket, "browser_session": redirect.browser_session}
+    assert service.extension_session_status(**session) == "ACTIVE"
+    permitted = False
+    assert service.extension_session_status(**session) == "REVOKED"
+    ticket = service.store.find_ticket(digest(redirect.ticket))
+    assert ticket is not None and ticket.authorization_id is not None
+    assert calls == [
+        (UUID(lease_id), launch_reference, digest(redirect.browser_session), ticket.authorization_id,
+         ticket.ticket_digest)
+    ] * 5
+    with pytest.raises(GatewayError, match="Hospital access is unavailable"):
+        service.redeem(
+            launch_reference=launch_reference, attempt_id=attempt_id, origin="https://ops.test"
+        )
+    with pytest.raises(GatewayError, match="Hospital access is unavailable"):
+        service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    with pytest.raises(GatewayError, match="Hospital access is unavailable"):
+        service.extension_redeem(**session, catalog_digest=CATALOG_DIGEST)
+
+    def unavailable(**_arguments):
+        raise GatewayError("CONTROL_API_UNAVAILABLE", "synthetic unavailability", 503)
+
+    monkeypatch.setattr(control, "hospital_access_permitted", unavailable)
+    assert service.extension_session_status(**session) == "REVOKED"
+
+
 def test_sql_store_revoke_deactivates_browser_session_atomically(tmp_path) -> None:
     """A revoked launch must make its durable browser session unusable.
 

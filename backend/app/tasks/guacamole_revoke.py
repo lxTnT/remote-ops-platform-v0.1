@@ -15,13 +15,20 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
+from app.auth.hospital_access import hospital_scope_filter
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
-from app.db.models import GuacamoleRevokeOutbox, utcnow
+from app.db.models import (
+    GuacamoleRevokeOutbox,
+    RemoteEnvironment,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    utcnow,
+)
 from app.db.session import SessionLocal
 from app.guacamole.provider import (
     GuacamoleFailureReason,
@@ -46,6 +53,73 @@ class _ClaimStopped(Exception):
     """Abort only this worker's not-yet-durable claim transaction."""
 
 
+def revoke_unscoped_leases(session: Session, *, settings: Settings, now: datetime) -> int:
+    released, _ = _revoke_unscoped_batch(session, settings=settings, now=now)
+    return released
+
+
+def _revoke_unscoped_batch(
+    session: Session,
+    *,
+    settings: Settings,
+    now: datetime,
+    after: tuple[datetime, UUID] | None = None,
+) -> tuple[int, tuple[datetime, UUID] | None]:
+    """Convert lost access into a durable release without touching live transport."""
+
+    if not settings.hospital_access_enforced:
+        return 0, None
+    from app.workspaces.service import revoke_unauthorized_lease
+
+    lease = WorkspaceLease
+    statement = (
+        select(lease.expected_end_at, lease.id)
+        .outerjoin(RemoteEnvironment, RemoteEnvironment.id == lease.remote_environment_id)
+        .where(
+            lease.status.in_(
+                (
+                    WorkspaceLeaseStatus.LEASED,
+                    WorkspaceLeaseStatus.IN_USE,
+                    WorkspaceLeaseStatus.DISCONNECTED,
+                )
+            ),
+            RemoteEnvironment.id.is_(None)
+            | ~hospital_scope_filter(lease.user_id, RemoteEnvironment.hospital_id, at=now),
+        )
+    )
+    if after is not None:
+        deadline, lease_id = after
+        statement = statement.where(
+            or_(
+                lease.expected_end_at > deadline,
+                and_(lease.expected_end_at == deadline, lease.id > lease_id),
+            )
+        )
+    work = list(
+        session.execute(
+            statement.order_by(lease.expected_end_at, lease.id)
+            .limit(settings.workspace_expiry_scan_batch_size)
+        )
+    )
+    session.rollback()  # End the worklist snapshot before acquiring a fresh writer fence.
+    released = 0
+    for _, lease_id in work:
+        try:
+            if revoke_unauthorized_lease(session, lease_id):
+                released += 1
+            else:
+                session.rollback()
+        except AppError as exc:
+            session.rollback()
+            logger.warning("HOSPITAL_ACCESS_RELEASE_DEFERRED reason=%s", exc.code)
+    # A deferred row must not starve later leases. Resume the sorted worklist
+    # on the next tick, then wrap to retry earlier rows.
+    cursor = None
+    if len(work) == settings.workspace_expiry_scan_batch_size:
+        cursor = work[-1][0], work[-1][1]
+    return released, cursor
+
+
 def _finalize_releasing_leases(
     session: Session,
     *,
@@ -65,7 +139,7 @@ def _finalize_releasing_leases(
 
     from app.collaboration.gateway import CollaborationGateway
     from app.collaboration.service import reconcile_workspaces, recover_close_witness
-    from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
+    from app.db.models import RemoteSession
     from app.workspaces.service import complete_release
 
     finalized = 0
@@ -402,6 +476,7 @@ def run_worker_iteration(
         settings=settings,
         proxmox_refresh_deadline=refresh_deadline,
     )
+    revoke_unscoped_leases(session, settings=settings, now=now or utcnow())
     result = run_revoke_once(
         session,
         provider,
@@ -447,6 +522,7 @@ def run_scheduled_revoke_worker() -> None:
     }
     try:
         last_expiry_scan: datetime | None = None
+        scope_cursor: tuple[datetime, UUID] | None = None
         while not stopping.is_set():
             try:
                 settings = get_settings()
@@ -469,6 +545,9 @@ def run_scheduled_revoke_worker() -> None:
                             proxmox_provider=proxmox_provider,
                             settings=settings,
                             proxmox_refresh_deadline=refresh_deadline,
+                        )
+                        _, scope_cursor = _revoke_unscoped_batch(
+                            session, settings=settings, now=current, after=scope_cursor
                         )
                         last_expiry_scan = current
                     if stopping.is_set():

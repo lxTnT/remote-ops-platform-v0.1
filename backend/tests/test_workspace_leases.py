@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -19,7 +20,7 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.workspaces import _lease_response, get_proxmox_provider
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -31,6 +32,7 @@ from app.db.models import (
     GuacamoleMaintenanceFence,
     GuacamoleRevokeOutbox,
     Hospital,
+    HospitalAccessGrant,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -48,6 +50,7 @@ from app.db.models import (
     utcnow,
 )
 from app.main import create_app
+from app.onboarding_contract import OnboardingMode
 from app.proxmox.provider import (
     FakeProxmoxProvider,
     ProxmoxFailureReason,
@@ -55,7 +58,7 @@ from app.proxmox.provider import (
     ProxmoxProviderError,
     ProxmoxVmSnapshot,
 )
-from app.onboarding_contract import OnboardingMode
+from app.workspaces.onboarding import create_operation
 from app.workspaces.reuse import (
     DIRECTORY_CLEANUP_FAILED,
     DIRECTORY_NOT_REQUIRED,
@@ -71,7 +74,6 @@ from app.workspaces.service import (
     mark_disconnected,
     mark_in_use,
 )
-from app.workspaces.onboarding import create_operation
 
 
 @pytest.fixture
@@ -849,6 +851,160 @@ def test_my_leases_expose_navigation_only_for_the_owners_visible_hospital(worksp
         unlinked = client.get("/api/v1/leases/mine", params={"scope": "all"})
         assert unlinked.status_code == 200
         assert unlinked.json()["items"][0]["hospital_id"] is None
+
+
+def test_scoped_lease_history_and_cleanup_redact_revoked_resource_details(
+    workspace_db, monkeypatch
+) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    now = utcnow()
+    with workspace_db() as session:
+        grant = HospitalAccessGrant(hospital_id=environment.hospital_id, user_id=operator.id)
+        historical = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            reason="Synthetic protected reason",
+            ticket_no="Synthetic protected ticket",
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now - timedelta(hours=1),
+            released_at=now - timedelta(hours=1),
+            release_reason="Synthetic protected release detail",
+            file_upload_enabled=True,
+        )
+        pending = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            reason="Synthetic protected active reason",
+            started_at=now,
+            expected_end_at=now + timedelta(hours=1),
+        )
+        session.add_all([grant, historical, pending])
+        session.flush()
+        managed_instance = session.get(WorkspaceInstance, instance.id)
+        assert managed_instance is not None
+        managed_instance.status = WorkspaceInstanceStatus.LEASED
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=pending.id))
+        session.commit()
+
+    with _client(
+        workspace_db, user=operator, proxmox_provider=FakeProxmoxProvider()
+    ) as client:
+        visible = client.get("/api/v1/leases/mine", params={"scope": "history"})
+        assert visible.status_code == 200
+        assert visible.json()["items"][0]["hospital_id"] == str(environment.hospital_id)
+        assert visible.json()["items"][0]["hospital_access_revoked"] is False
+        assert client.get("/api/v1/workspace-instances").status_code == 403
+        assert client.get(f"/api/v1/workspace-instances/{instance.id}").status_code == 403
+
+        with workspace_db() as session:
+            stored_grant = session.get(HospitalAccessGrant, grant.id)
+            assert stored_grant is not None
+            session.delete(stored_grant)
+            session.commit()
+
+        def assert_redacted(item: dict) -> None:
+            assert item["hospital_access_revoked"] is True
+            assert item["collaboration_available"] is False
+            assert item["file_transfer_available"] is False
+            for key in (
+                "hospital_id", "hospital_name", "remote_environment_id", "environment_name",
+                "workspace_instance_id", "workspace_name", "workspace_policy",
+                "file_transfer_drive_path", "reason", "ticket_no", "release_reason",
+            ):
+                assert item[key] is None, key
+
+        redacted = client.get("/api/v1/leases/mine", params={"scope": "history"})
+        assert redacted.status_code == 200
+        assert redacted.headers["cache-control"] == "no-store"
+        assert redacted.json()["total"] == 1
+        (receipt,) = redacted.json()["items"]
+        assert receipt["id"] == str(historical.id)
+        assert receipt["status"] == "RELEASED"
+        assert receipt["released_at"]
+        assert_redacted(receipt)
+        current = client.get("/api/v1/leases/mine", params={"scope": "current"})
+        (active,) = current.json()["items"]
+        assert active["id"] == str(pending.id)
+        assert_redacted(active)
+        release = client.post(f"/api/v1/leases/{pending.id}/release")
+        assert release.status_code == 200
+        assert release.json()["status"] in {"RELEASED", "RELEASING"}
+        assert_redacted(release.json())
+
+    with _client(workspace_db, user=admin, admin=admin) as client:
+        assert client.get("/api/v1/workspace-instances").status_code == 200
+        assert client.get(f"/api/v1/workspace-instances/{instance.id}").status_code == 200
+
+
+def test_scoped_gateway_transfer_policy_and_status_follow_live_grant(
+    workspace_db, monkeypatch
+) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    monkeypatch.setattr(get_settings(), "guacamole_control_key", SecretStr("synthetic-control-key"))
+    now = utcnow()
+    with workspace_db() as session:
+        grant = HospitalAccessGrant(hospital_id=environment.hospital_id, user_id=operator.id)
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=now,
+            expected_end_at=now + timedelta(hours=1),
+            file_upload_enabled=True,
+        )
+        session.add_all([grant, lease])
+        session.flush()
+        launch = GuacamoleLaunchIntent(
+            lease_id=lease.id,
+            idempotency_key_hash="synthetic-idempotency",
+            request_fingerprint="synthetic-fingerprint",
+            connection_id="synthetic-connection",
+            launch_reference=f"remote-launch:{uuid.uuid4()}",
+            status=GuacamoleLaunchIntentStatus.PENDING,
+            expires_at=now + timedelta(minutes=3),
+        )
+        session.add_all([
+            launch,
+            FileTransferSetting(id="global", kill_switch_enabled=False, state_version=7),
+        ])
+        session.commit()
+
+    body = {"lease_id": str(lease.id), "launch_reference": launch.launch_reference}
+    headers = {"X-Guacamole-Control-Key": "synthetic-control-key"}
+    with _client(workspace_db, user=operator) as client:
+        policy = client.post("/api/v1/guacamole/transfer-policy", json=body, headers=headers)
+        status = client.post("/api/v1/guacamole/transfer-status", json=body, headers=headers)
+        assert policy.status_code == status.status_code == 200
+        assert policy.json()["file_upload_enabled"] is True
+        assert status.json()["lease_transfer_allowed"] is True
+
+        with workspace_db() as session:
+            stored_grant = session.get(HospitalAccessGrant, grant.id)
+            assert stored_grant is not None
+            session.delete(stored_grant)
+            session.commit()
+
+        revoked_policy = client.post(
+            "/api/v1/guacamole/transfer-policy", json=body, headers=headers
+        )
+        revoked_status = client.post(
+            "/api/v1/guacamole/transfer-status", json=body, headers=headers
+        )
+        assert revoked_policy.status_code == 404
+        assert "file_transfer_drive_path" not in revoked_policy.json()
+        assert revoked_status.status_code == 200
+        result = revoked_status.json()
+        assert result["scope"] == "LEASE"
+        assert result["lease_transfer_allowed"] is False
+        assert result["reason_code"] == "HOSPITAL_ACCESS_REVOKED"
+        assert result["state_version"] == 7
 
 
 def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None:

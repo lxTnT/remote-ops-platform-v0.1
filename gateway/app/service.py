@@ -167,6 +167,11 @@ class GatewayStore(Protocol):
 
 
 class ControlPort(Protocol):
+    def hospital_access_permitted(
+        self, *, lease_id: UUID, launch_reference: str, browser_session_digest: str,
+        authorization_id: UUID, ticket_digest: str,
+    ) -> bool: ...
+
     def authorize(
         self,
         *,
@@ -417,8 +422,30 @@ class GatewayService:
         # the ticket has been consumed, the durable browser-session state and
         # an explicit revoke are the only lifecycle facts used by this poll.
         if ticket.state == TicketState.CONSUMED and browser.active:
+            try:
+                self._require_hospital_access(
+                    launch, ticket, browser
+                )
+            except GatewayError:
+                return "REVOKED"
             return "ACTIVE"
         return "EXPIRED"
+
+    def _require_hospital_access(
+        self, launch: LaunchRecord, ticket: BrowserTicket, browser: BrowserSession
+    ) -> None:
+        if not self.settings.hospital_access_enforced:
+            return
+        if ticket.authorization_id is None or not self.control.hospital_access_permitted(
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            browser_session_digest=browser.session_digest,
+            authorization_id=ticket.authorization_id,
+            ticket_digest=ticket.ticket_digest,
+        ):
+            raise GatewayError(
+                "HOSPITAL_ACCESS_REVOKED", "Hospital access is unavailable", 409
+            )
 
     def extension_transfer_status(
         self, *, raw_ticket: str, browser_session: str
@@ -590,6 +617,7 @@ class GatewayService:
                     launch=launch,
                 )
                 self.store.commit_claim(existing_claim.authorization_id, session.session_digest)
+            self._require_hospital_access(launch, existing_ticket, session)
             if not self.store.set_ticket_ready(existing_ticket.ticket_digest):
                 raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
             ticket = _opaque(self.settings, f"ticket:{existing_ticket.authorization_id}")
@@ -699,6 +727,7 @@ class GatewayService:
             # move the ticket to READY without losing the committed digest.
             logger.exception("Gateway local commit reconciliation pending")
             raise
+        self._require_hospital_access(launch, ticket_row, session)
         if not self.store.set_ticket_ready(ticket_digest):
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         return BrowserRedirect(
@@ -815,6 +844,11 @@ class GatewayService:
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         if ticket.expires_at <= utcnow() or session.expires_at <= utcnow():
             raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        if self.settings.hospital_access_enforced:
+            if not session.active:
+                raise GatewayError("HOSPITAL_ACCESS_REVOKED", "Hospital access is unavailable", 409)
+            launch = self._launch_for_redeem(ticket.launch_reference)
+            self._require_hospital_access(launch, ticket, session)
         if ticket.state == TicketState.CONSUMED and ticket.handoff_location:
             return ticket.handoff_location
         if ticket.state != TicketState.READY:
@@ -935,7 +969,7 @@ class GatewayService:
     ) -> ExtensionRedeem:
         """Return one controlled connection mapping to the Guacamole extension."""
 
-        ticket, _session, launch = self._extension_context(
+        ticket, browser, launch = self._extension_context(
             raw_ticket=raw_ticket, browser_session=browser_session
         )
         if launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
@@ -944,6 +978,7 @@ class GatewayService:
             raise GatewayError(
                 "GUACAMOLE_CATALOG_BINDING_MISMATCH", "Guacamole catalog binding failed", 409
             )
+        self._require_hospital_access(launch, ticket, browser)
         policy = self._transfer_policies.get(launch.launch_reference)
         if policy is None:
             transfer_policy = getattr(self.control, "transfer_policy", None)
@@ -1268,7 +1303,11 @@ class EventWorker:
                 except Exception:
                     logger.exception("gateway transfer audit presence update failed")
                 return event
-            if exc.code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
+            if exc.code in {
+                "EVENT_STATE_UNKNOWN",
+                "COMMIT_RESULT_UNKNOWN",
+                "HOSPITAL_ACCESS_RELEASE_PENDING",
+            }:
                 failure_time = current if now is not None else utcnow()
                 try:
                     if (

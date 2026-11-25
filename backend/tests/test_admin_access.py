@@ -161,6 +161,7 @@ def test_group_and_membership_configuration_is_audited_and_idempotent(local_cont
         "total": 2,
         "offset": 1,
         "limit": 1,
+        "enforced": False,
     }
     assert client.get(GROUPS, params={"limit": 101}).status_code == 422
     assert client.delete(path).json() == {"changed": True}

@@ -28,6 +28,7 @@ from app.db.models import (
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     Hospital,
+    HospitalAccessGrant,
     ProxmoxRefreshControl,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -531,6 +532,74 @@ def test_valid_start_replay_completion_and_late_terminal_are_idempotent(
     assert late.id == completed.id
     assert late.status == TransferStatus.COMPLETED
     assert _counts(session, transfer_fixture.lease.id) == (1, 2, 2)
+
+
+def test_scoped_transfer_revocation_blocks_start_but_settles_exact_ordinary_transfer(
+    session: Session,
+    transfer_fixture: TransferFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = transfer_fixture
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    environment = session.get(RemoteEnvironment, fixture.lease.remote_environment_id)
+    assert environment is not None
+    assert not fixture.intent.collaboration_tracking
+    fixture.remote_session.launch_reference = fixture.intent.launch_reference
+    fixture.remote_session.connection_id = fixture.intent.connection_id
+    grant = HospitalAccessGrant(hospital_id=environment.hospital_id, user_id=fixture.user.id)
+    session.add(grant)
+    session.commit()
+
+    service = _service(session, tmp_path)
+    payload = _payload(fixture)
+    started = _receive(session, payload, monkeypatch, service)
+    listed = file_transfers.list_file_transfers(fixture.lease.id, Response(), session, fixture.user)
+    assert [record.id for record in listed] == [started.id]
+    terminal = payload.model_copy(update={"status": "CANCELLED", "reason_code": "LEASE_RELEASED"})
+    other_session = RemoteSession(
+        lease_id=fixture.lease.id,
+        guacamole_session_id=f"other-session:{uuid4()}",
+        launch_reference="other-launch",
+        connection_id=fixture.intent.connection_id,
+    )
+    session.add(other_session)
+    session.commit()
+    mismatched_terminal = terminal.model_copy(
+        update={"guacamole_session_id": other_session.guacamole_session_id}
+    )
+    with pytest.raises(AppError) as mismatched:
+        _receive(session, mismatched_terminal, monkeypatch, service)
+    assert mismatched.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    assert _counts(session, fixture.lease.id) == (1, 1, 1)
+
+    session.delete(grant)
+    session.commit()
+    with pytest.raises(AppError) as denied:
+        _receive(
+            session, _payload(fixture, transfer_id="new-after-revocation"), monkeypatch, service
+        )
+    assert (denied.value.code, denied.value.status_code) == ("REMOTE_EVENT_UNAUTHORIZED", 401)
+    with pytest.raises(AppError) as missing:
+        file_transfers.list_file_transfers(fixture.lease.id, Response(), session, fixture.user)
+    assert (missing.value.code, missing.value.status_code) == ("LEASE_NOT_FOUND", 404)
+
+    fixture.lease.status = WorkspaceLeaseStatus.RELEASING
+    fixture.remote_session.disconnected_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    fixture.intent.status = GuacamoleLaunchIntentStatus.EXPIRED
+    session.commit()
+    with pytest.raises(AppError) as mismatched:
+        _receive(
+            session,
+            terminal.model_copy(update={"guacamole_session_id": "unrelated-session"}),
+            monkeypatch,
+            service,
+        )
+    assert mismatched.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    settled = _receive(session, terminal, monkeypatch, service)
+    assert (settled.id, settled.status) == (started.id, TransferStatus.CANCELLED)
+    assert _receive(session, terminal, monkeypatch, service).id == settled.id
+    assert _counts(session, fixture.lease.id) == (1, 2, 2)
 
 
 def test_start_rejects_same_direction_and_transfer_id_conflicts_without_drift(

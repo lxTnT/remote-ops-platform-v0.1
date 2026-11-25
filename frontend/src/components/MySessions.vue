@@ -202,6 +202,9 @@ function duration(lease: WorkspaceLease): string {
 }
 
 function statusLabel(lease: WorkspaceLease): string {
+  if (lease.status === 'DISCONNECTED' && lease.hospital_access_revoked) {
+    return '已断开'
+  }
   if (lease.status === 'RELEASING' && !lease.disconnect_requested_at) {
     return '释放中（自动清理）'
   }
@@ -246,6 +249,7 @@ function transferPolicyLabel(lease: WorkspaceLease): string {
 function canEnter(lease: WorkspaceLease): boolean {
   return (
     ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
+    !lease.hospital_access_revoked &&
     !isDisconnecting(lease)
   )
 }
@@ -264,6 +268,7 @@ function canRelease(lease: WorkspaceLease): boolean {
 
 function canRenew(lease: WorkspaceLease): boolean {
   return (
+    !lease.hospital_access_revoked &&
     !isDisconnecting(lease) &&
     ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
   )
@@ -301,7 +306,9 @@ function updateLifecycleNotice(
       !after.disconnect_requested_at &&
       after.status === 'DISCONNECTED'
     ) {
-      actionNotice.value = '远程桌面已断开，租约仍保留，可按需重连。'
+      actionNotice.value = after.hospital_access_revoked
+        ? '远程桌面已断开。'
+        : '远程桌面已断开，租约仍保留，可按需重连。'
       return
     }
     if (
@@ -557,7 +564,7 @@ async function enter(lease: WorkspaceLease) {
 async function renew(lease: WorkspaceLease) {
   if (
     lease.user_id !== props.user.id ||
-    isDisconnecting(lease) ||
+    !canRenew(lease) ||
     working.value.has(lease.id)
   ) return
   const action = beginLeaseAction(lease.id)
@@ -1145,7 +1152,7 @@ onBeforeUnmount(() => {
             <dt>使用原因</dt>
             <dd>{{ lease.reason }}</dd>
           </div>
-          <div>
+          <div v-if="!lease.hospital_access_revoked">
             <dt>文件中转</dt>
             <dd>
               {{ transferPolicyLabel(lease) }}
@@ -1160,6 +1167,7 @@ onBeforeUnmount(() => {
             </dd>
           </div>
         </dl>
+        <p v-if="lease.hospital_access_revoked" class="muted">医院访问授权已失效。</p>
         <div v-if="scope === 'current'" class="session-actions">
           <button
             v-if="canEnter(lease) && (!ownedCollaborations.has(lease.id) || ownedCollaborations.get(lease.id)?.state === 'invited')"
@@ -1217,7 +1225,7 @@ onBeforeUnmount(() => {
         <template v-if="scope === 'current'">
           <div v-if="ownedCollaborations.has(lease.id)" class="collaboration-panel">
             <template v-for="session in [ownedCollaborations.get(lease.id)!]" :key="session.id">
-              <h3>桌面协作 · {{ session.guest_display_name }}</h3>
+              <h3>桌面协作<span v-if="!lease.hospital_access_revoked"> · {{ session.guest_display_name }}</span></h3>
               <p role="status">
                 {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
                 <span v-if="session.state === 'invited' && session.invitation_expires_at">
@@ -1226,7 +1234,7 @@ onBeforeUnmount(() => {
               </p>
               <div class="session-actions">
                 <button
-                  v-if="session.capabilities.connect"
+                  v-if="session.capabilities.connect && !lease.hospital_access_revoked"
                   class="secondary-button"
                   type="button"
                   :disabled="collaborationWorking || collaborationStale"

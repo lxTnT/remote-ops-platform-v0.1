@@ -35,7 +35,11 @@ TaskResult = Literal[
 ]
 
 PVE_ACTIONS = ("PROXMOX_STATUS_REFRESHED", "PROXMOX_STATUS_REFRESH_FAILED")
-LEASE_REQUEST_ACTIONS = ("LEASE_EXPIRY_RELEASE_REQUESTED", "LEASE_RELEASE_RETRY_REQUESTED")
+LEASE_REQUEST_ACTIONS = (
+    "LEASE_EXPIRY_RELEASE_REQUESTED",
+    "LEASE_HOSPITAL_ACCESS_RELEASE_REQUESTED",
+    "LEASE_RELEASE_RETRY_REQUESTED",
+)
 LEASE_ACTIONS = (*LEASE_REQUEST_ACTIONS, "LEASE_EXPIRED", "LEASE_RELEASE_FAILED")
 PVE_REASON_CODES = frozenset(reason.value for reason in ProxmoxFailureReason) | {
     "abandoned",
@@ -47,6 +51,7 @@ PVE_REASON_CODES = frozenset(reason.value for reason in ProxmoxFailureReason) | 
 LEASE_REASON_CODES = frozenset(
     {
         "lease_expired",
+        "hospital_access_revoked",
         "LEASE_NOT_FOUND",
         "LEASE_FORBIDDEN",
         "LEASE_DISCONNECT_REQUIRED",
@@ -149,7 +154,9 @@ def _lease_records() -> Select[Any]:
     )
     reason = case(
         (
-            AuditLog.action == "LEASE_EXPIRY_RELEASE_REQUESTED",
+            AuditLog.action.in_(
+                ("LEASE_EXPIRY_RELEASE_REQUESTED", "LEASE_HOSPITAL_ACCESS_RELEASE_REQUESTED")
+            ),
             AuditLog.change_summary["reason"].as_string(),
         ),
         (

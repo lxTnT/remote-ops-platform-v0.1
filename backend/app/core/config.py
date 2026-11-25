@@ -138,6 +138,7 @@ class Settings(BaseSettings):
     guacamole_gateway_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     collaboration_enabled: bool = False
     collaboration_file_transfer_enabled: bool = False
+    hospital_access_enforced: bool = False
     collaboration_browser_cookie_name: str = "remote_ops_browser_session"
     collaboration_ticket_cookie_name: str = "remote_ops_guacamole_ticket"
     guacamole_launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)

@@ -26,6 +26,8 @@ from runtime_release.config import (  # noqa: E402
     COLLABORATION_FILES_KEY,
     COLLABORATION_FILES_ROLE_KEY,
     GUACD_IMAGE_KEY,
+    HOSPITAL_ACCESS_KEY,
+    HOSPITAL_ACCESS_ROLE_KEYS,
     STOCK_GUACD_IMAGE,
     CONTROLLED_CAPABILITY_KEY,
     DEFAULT_SCHEMA,
@@ -33,12 +35,15 @@ from runtime_release.config import (  # noqa: E402
     RoleSnapshot,
     _collaboration_roles,
     _collaboration_file_roles,
+    _hospital_access_roles,
     build_compose_render,
     decode_compose_serialized_value,
     import_actual,
+    map_database_clients,
     parse_env,
     render_role_expectations,
     synthetic_role_snapshots_from_compose,
+    validate_role_database_snapshot,
 )
 from runtime_release.core import ReleaseError  # noqa: E402
 from test_runtime_release_config import (  # noqa: E402
@@ -66,6 +71,41 @@ def test_collaboration_role_projection_from_existing_snapshot(enabled):
         services["gateway"]["environment"][COLLABORATION_ROLE_KEYS["gateway"]] = enabled
         with pytest.raises(ReleaseError, match="CONFIG_COLLABORATION_INVALID"):
             _collaboration_roles(roles, {"services": services}, compose, {**values, "BROWSER_TRANSPORT_MODE": "http"})
+
+
+def test_hospital_access_requires_one_matching_value_across_consumers():
+    compose = (ROOT / "deploy/p2-003/docker-compose.yml").read_text(encoding="utf-8")
+    roles = {role: RoleSnapshot(role, {}) for role in HOSPITAL_ACCESS_ROLE_KEYS}
+    services = {
+        role: {"environment": {key: "true"}} for role, key in HOSPITAL_ACCESS_ROLE_KEYS.items()
+    }
+    values = {HOSPITAL_ACCESS_KEY: "true", "BROWSER_TRANSPORT_MODE": "https"}
+    result = _hospital_access_roles(roles, {"services": services}, compose, values)
+    assert {role: dict(item.environment) for role, item in result.items()} == {
+        role: {key: "true"} for role, key in HOSPITAL_ACCESS_ROLE_KEYS.items()
+    }
+    with pytest.raises(ReleaseError, match="CONFIG_HOSPITAL_ACCESS_INVALID"):
+        _hospital_access_roles(roles, {"services": services}, compose, {
+            **values, "BROWSER_TRANSPORT_MODE": "http",
+        })
+    services["revoke-worker"]["environment"]["APP_HOSPITAL_ACCESS_ENFORCED"] = "false"
+    with pytest.raises(ReleaseError, match="CONFIG_HOSPITAL_ACCESS_INVALID"):
+        _hospital_access_roles(roles, {"services": services}, compose, values)
+
+
+def test_hospital_access_is_recognized_by_role_snapshot_validation():
+    values = {
+        **parse_env(actual_env_text()),
+        HOSPITAL_ACCESS_KEY: "true",
+        "BROWSER_TRANSPORT_MODE": "https",
+    }
+    roles = {
+        item.client: RoleSnapshot(item.client, {}, database_client=item)
+        for item in map_database_clients(values)
+    }
+    for role, key in HOSPITAL_ACCESS_ROLE_KEYS.items():
+        roles[role] = replace(roles[role], environment={key: "true"})
+    validate_role_database_snapshot(values, roles)
 
 
 def test_collaboration_files_requires_versioned_guacd_and_both_backend_roles():
