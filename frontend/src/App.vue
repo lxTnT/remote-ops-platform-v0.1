@@ -3,6 +3,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
+  ApiError,
   isAuthenticationError,
   isDisabledUserError,
   isPermissionError,
@@ -34,12 +35,21 @@ const authState = ref<
 const authError = ref('')
 const loginUsername = ref('')
 const loginPassword = ref('')
-const loginProvider = ref<'LOCAL' | 'LDAP'>('LOCAL')
+const localLoginSelected = ref(false)
 const authMethods = ref({
   local_enabled: true,
   ldap_enabled: false,
   ldap_configured: false,
 })
+const domainLoginAvailable = computed(
+  () =>
+    authMethods.value.ldap_enabled &&
+    authMethods.value.ldap_configured &&
+    typeof platformApi.loginDomain === 'function',
+)
+const loginProvider = computed(() =>
+  domainLoginAvailable.value && !localLoginSelected.value ? 'LDAP' : 'LOCAL',
+)
 const loginSubmitting = ref(false)
 const loginError = ref('')
 const logoutSubmitting = ref(false)
@@ -54,6 +64,11 @@ watch(route, () => { sessionNavigationId.value += 1 })
 function resetLoginCredentials() {
   loginPassword.value = ''
   loginError.value = ''
+}
+function switchLoginProvider() {
+  if (loginSubmitting.value || !domainLoginAvailable.value) return
+  localLoginSelected.value = !localLoginSelected.value
+  resetLoginCredentials()
 }
 const sidebarVisible = computed(
   () =>
@@ -98,26 +113,33 @@ function handleSessionExpired() {
   if (authState.value === 'signed-out') return
   authState.value = 'signed-out'
   user.value = null
+  localLoginSelected.value = false
+  resetLoginCredentials()
 }
 
-async function submitLocalLogin() {
+async function submitLogin() {
   if (loginSubmitting.value) return
+  const provider = loginProvider.value
+  const login = provider === 'LDAP' ? platformApi.loginDomain : platformApi.loginLocal
+  if (!login) return
   loginSubmitting.value = true
   loginError.value = ''
   try {
-    if (loginProvider.value === 'LDAP') {
-      if (!authMethods.value.ldap_configured || !platformApi.loginDomain) {
-        loginError.value = '域登录暂不可用，请使用本地维护账号。'
-        return
-      }
-      await platformApi.loginDomain(loginUsername.value, loginPassword.value)
-    } else {
-      await platformApi.loginLocal(loginUsername.value, loginPassword.value)
-    }
+    await login(loginUsername.value, loginPassword.value)
     loginPassword.value = ''
     await loadSession()
   } catch (error) {
-    loginError.value = safeErrorMessage(error, '登录失败')
+    if (error instanceof ApiError && error.code === 'AUTHENTICATION_FAILED') {
+      loginError.value = '登录失败，请确认账号和密码。'
+    } else if (
+      provider === 'LDAP' &&
+      error instanceof ApiError &&
+      error.code === 'DIRECTORY_UNAVAILABLE'
+    ) {
+      loginError.value = '域账号登录暂不可用，请稍后重试或使用本地账号。'
+    } else {
+      loginError.value = safeErrorMessage(error, '登录失败')
+    }
   } finally {
     loginPassword.value = ''
     loginSubmitting.value = false
@@ -145,9 +167,7 @@ async function submitLogout() {
   try {
     await platformApi.logout()
     clearWorkspaceState()
-    user.value = null
-    authState.value = 'signed-out'
-    loginPassword.value = ''
+    handleSessionExpired()
     navigate({ name: 'directory' })
   } catch (error) {
     logoutError.value = safeErrorMessage(error, '退出登录失败')
@@ -272,22 +292,14 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           </p>
           <h1>进入远程运维平台</h1>
           <p class="muted">
-            使用已开通的账号登录。目录不可用时，本地维护账号仍可使用。
+            {{ loginProvider === 'LDAP' ? '使用已开通的公司域账号登录。' : '使用已开通的本地账号登录。' }}
           </p>
-          <form class="environment-form" @submit.prevent="submitLocalLogin">
-            <label v-if="authMethods.ldap_enabled" class="full-width">
-              登录方式
-              <select
-                v-model="loginProvider"
-                :disabled="loginSubmitting"
-                @change="resetLoginCredentials"
-              >
-                <option value="LOCAL">本地账号</option>
-                <option value="LDAP" :disabled="!authMethods.ldap_configured">
-                  域账号
-                </option>
-              </select>
-            </label>
+          <form
+            class="environment-form"
+            data-testid="login-form"
+            :data-provider="loginProvider"
+            @submit.prevent="submitLogin"
+          >
             <label class="full-width">
               用户名
               <input
@@ -309,7 +321,9 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
                 required
               />
             </label>
-            <p v-if="loginError" class="form-error">{{ loginError }}</p>
+            <p v-if="loginError" class="form-error full-width" role="alert">
+              {{ loginError }}
+            </p>
             <div class="form-actions">
               <button
                 class="primary-button"
@@ -320,6 +334,16 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
               </button>
             </div>
           </form>
+          <button
+            v-if="domainLoginAvailable"
+            type="button"
+            class="login-provider-switch"
+            data-testid="login-provider-switch"
+            :disabled="loginSubmitting"
+            @click="switchLoginProvider"
+          >
+            {{ loginProvider === 'LDAP' ? '本地账号登录' : '域账号登录' }}
+          </button>
         </section>
         <section
           v-else-if="
@@ -424,3 +448,16 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
     </div>
   </div>
 </template>
+
+<style scoped>
+.login-provider-switch {
+  margin-top: 14px;
+  padding: 4px 0;
+  border: 0;
+  color: var(--fe-brand-strong);
+  background: transparent;
+  font: inherit;
+  font-size: 0.85rem;
+  text-decoration: underline;
+}
+</style>

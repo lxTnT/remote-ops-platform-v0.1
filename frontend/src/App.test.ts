@@ -1,10 +1,30 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App.vue'
 
 function response(body: unknown, ok = true, status = 200) {
   return { ok, status, json: async () => body }
+}
+
+const domainMethods = { local_enabled: true, ldap_enabled: true, ldap_configured: true }
+const testUser = { id: 'test-operator', name: '测试运维', role: 'OPERATOR', status: 'ACTIVE' }
+const loginForm = '[data-testid="login-form"]'
+const providerSwitch = '[data-testid="login-provider-switch"]'
+
+function authFailure(code: string, status = 401) {
+  return response({ error: { code, message: 'raw-auth-error' } }, false, status)
+}
+
+async function fillLogin(wrapper: VueWrapper, password = 'test-secret') {
+  await wrapper.get('input[autocomplete="username"]').setValue('same-user')
+  await wrapper.get('input[type="password"]').setValue(password)
+}
+
+function loginRequests(calls: [RequestInfo | URL, RequestInit?][]) {
+  return calls
+    .map(([input]) => String(input))
+    .filter((url) => /\/auth\/(ldap|local)\/login$/.test(url))
 }
 
 afterEach(() => {
@@ -224,6 +244,170 @@ describe('App', () => {
       expect.stringContaining('/api/v1/auth/local/login'),
       expect.objectContaining({ method: 'POST' }),
     )
+  })
+
+  it('uses the domain form by default and submits only once while authentication is pending', async () => {
+    let authenticated = false
+    let respondToLogin!: (result: ReturnType<typeof response>) => void
+    const pendingLogin = new Promise<ReturnType<typeof response>>((resolve) => {
+      respondToLogin = resolve
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) {
+        return authenticated ? response(testUser) : authFailure('AUTHENTICATION_REQUIRED')
+      }
+      if (url.endsWith('/auth/ldap/login')) {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          username: 'same-user',
+          password: 'test-secret',
+        })
+        return pendingLogin
+      }
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+    expect(wrapper.find(`${loginForm} select`).exists()).toBe(false)
+    expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('off')
+    expect(wrapper.get(providerSwitch).text()).toBe('本地账号登录')
+    await fillLogin(wrapper)
+    await wrapper.get(loginForm).trigger('submit')
+    expect(wrapper.get(providerSwitch).attributes('disabled')).toBeDefined()
+    await wrapper.get(providerSwitch).trigger('click')
+    await wrapper.get(loginForm).trigger('submit')
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+    expect(loginRequests(fetchMock.mock.calls)).toEqual(['/api/v1/auth/ldap/login'])
+
+    authenticated = true
+    respondToLogin(response({ authenticated: true, user: { ...testUser, auth_provider: 'LDAP' } }))
+    await flushPromises()
+    expect(wrapper.find('#directory-title').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['AUTHENTICATION_FAILED', 401, '登录失败，请确认账号和密码。'],
+    ['DIRECTORY_UNAVAILABLE', 503, '域账号登录暂不可用，请稍后重试或使用本地账号。'],
+  ])('keeps the selected provider after %s and allows explicit local login', async (code, status, message) => {
+    let authenticated = false
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) {
+        return authenticated ? response(testUser) : authFailure('AUTHENTICATION_REQUIRED')
+      }
+      if (url.endsWith('/auth/ldap/login')) return authFailure(code, status)
+      if (url.endsWith('/auth/local/login')) {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          username: 'same-user',
+          password: 'local-test-secret',
+        })
+        authenticated = true
+        return response({ authenticated: true, user: testUser })
+      }
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+    await fillLogin(wrapper)
+    await wrapper.get(loginForm).trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+    expect(wrapper.get(`${loginForm} [role="alert"]`).text()).toBe(message)
+    expect(loginRequests(fetchMock.mock.calls)).toEqual(['/api/v1/auth/ldap/login'])
+    await wrapper.get('input[type="password"]').setValue('unsent-password')
+    await wrapper.get(providerSwitch).trigger('click')
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LOCAL')
+    expect(wrapper.get(providerSwitch).text()).toBe('域账号登录')
+    expect(wrapper.find(`${loginForm} [role="alert"]`).exists()).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
+    expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('current-password')
+    await wrapper.get('input[type="password"]').setValue('unsent-local-password')
+    await wrapper.get(providerSwitch).trigger('click')
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+    expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
+    await wrapper.get(providerSwitch).trigger('click')
+    await fillLogin(wrapper, 'local-test-secret')
+    await wrapper.get(loginForm).trigger('submit')
+    await flushPromises()
+
+    expect(loginRequests(fetchMock.mock.calls)).toEqual([
+      '/api/v1/auth/ldap/login',
+      '/api/v1/auth/local/login',
+    ])
+    expect(wrapper.find('#directory-title').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['disabled', { ...domainMethods, ldap_enabled: false }],
+    ['unconfigured', { ...domainMethods, ldap_configured: false }],
+    ['methods request fails', null],
+  ])('opens the local form directly when LDAP is %s', async (_scenario, methods) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) {
+        if (!methods) throw new Error('methods unavailable')
+        return response(methods)
+      }
+      return authFailure('AUTHENTICATION_REQUIRED')
+    }))
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LOCAL')
+    expect(wrapper.find(providerSwitch).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['logout', 'expiry'])('returns to the default domain form after %s of a local session', async (reason) => {
+    let authenticated = false
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) {
+        return authenticated ? response(testUser) : authFailure('AUTHENTICATION_REQUIRED')
+      }
+      if (url.endsWith('/auth/local/login')) {
+        authenticated = true
+        return response({ authenticated: true, user: testUser })
+      }
+      if (url.endsWith('/auth/logout')) {
+        authenticated = false
+        return response({ logged_out: true })
+      }
+      if (!authenticated) return authFailure('AUTHENTICATION_REQUIRED')
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get(providerSwitch).trigger('click')
+    await fillLogin(wrapper)
+    await wrapper.get(loginForm).trigger('submit')
+    await flushPromises()
+
+    if (reason === 'logout') {
+      const logout = wrapper.findAll('button').find((button) => button.text() === '退出登录')
+      expect(logout).toBeDefined()
+      await logout?.trigger('click')
+    } else {
+      authenticated = false
+      await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    }
+    await flushPromises()
+
+    expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+    expect(wrapper.get(providerSwitch).text()).toBe('本地账号登录')
+    expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
+    expect(loginRequests(fetchMock.mock.calls)).toEqual(['/api/v1/auth/local/login'])
+    wrapper.unmount()
   })
 
   it('keeps the first-password-change screen in the full-width authentication layout', async () => {
