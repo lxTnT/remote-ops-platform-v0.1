@@ -1,5 +1,7 @@
 import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 
+import type { AdminTaskAuditKind } from '@/api/admin'
+
 export type Route =
   | { name: 'directory' }
   | { name: 'hospital'; id: string; initialEnvironmentId?: string }
@@ -8,7 +10,13 @@ export type Route =
   | { name: 'admin-users' }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
   | { name: 'admin-ops-health' }
-  | { name: 'admin-audit'; leaseObjectId?: string; leaseTimelineId?: string }
+  | {
+      name: 'admin-audit'
+      leaseObjectId?: string
+      leaseTimelineId?: string
+      taskKind?: AdminTaskAuditKind
+      taskTargetId?: string
+    }
   | {
       name: 'admin-resources'
       initialHospitalId?: string
@@ -59,9 +67,19 @@ export function parseRoute(
     const leaseTimelineId = params.get('audit_lease_id')
     if (leaseTimelineId) return { name: 'admin-audit', leaseTimelineId }
     const leaseObjectId = params.get('object_id')
-    return params.get('object_type') === 'WORKSPACE_LEASE' && leaseObjectId
-      ? { name: 'admin-audit', leaseObjectId }
-      : { name: 'admin-audit' }
+    if (params.get('object_type') === 'WORKSPACE_LEASE' && leaseObjectId) {
+      return { name: 'admin-audit', leaseObjectId }
+    }
+    if (params.get('view') === 'tasks') {
+      const kind = params.get('task_kind')
+      const taskKind =
+        kind === 'PVE_REFRESH' || kind === 'LEASE_RELEASE' ? kind : 'FEISHU_SYNC'
+      const taskTargetId = params.get('task_target_id')
+      return taskTargetId
+        ? { name: 'admin-audit', taskKind, taskTargetId }
+        : { name: 'admin-audit', taskKind }
+    }
+    return { name: 'admin-audit' }
   }
   if (normalized === '/admin/resources') {
     const params = new URLSearchParams(queryString)
@@ -87,6 +105,10 @@ function auditPath(route: Extract<Route, { name: 'admin-audit' }>): string {
   } else if (route.leaseObjectId) {
     search.set('object_type', 'WORKSPACE_LEASE')
     search.set('object_id', route.leaseObjectId)
+  } else if (route.taskKind) {
+    search.set('view', 'tasks')
+    search.set('task_kind', route.taskKind)
+    if (route.taskTargetId) search.set('task_target_id', route.taskTargetId)
   }
   return search.size ? `/admin/audit?${search}` : '/admin/audit'
 }

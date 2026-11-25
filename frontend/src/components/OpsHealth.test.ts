@@ -115,12 +115,22 @@ it('renders the four states and opens each exact target in one click', async () 
     .get('[data-testid="ops-release-lease"][data-lease-id="test-lease"]')
     .trigger('click')
   await wrapper.get('[data-testid="ops-transfer-settings"]').trigger('click')
+  await wrapper.get('[data-testid="ops-sync-task-audit"]').trigger('click')
+  await wrapper
+    .get('[data-testid="ops-pve-task-audit"][data-asset-id="test-asset"]')
+    .trigger('click')
+  await wrapper
+    .get('[data-testid="ops-release-task-audit"][data-lease-id="test-lease"]')
+    .trigger('click')
 
   expect(vi.mocked(navigate).mock.calls).toEqual([
     [{ name: 'sync', initialRunId: 'test-run' }],
     [{ name: 'admin-resources', initialAssetId: 'test-asset' }],
     [{ name: 'admin-dashboard', initialLeaseId: 'test-lease' }],
     [{ name: 'admin-dashboard', showTransferSettings: true }],
+    [{ name: 'admin-audit', taskKind: 'FEISHU_SYNC', taskTargetId: 'test-run' }],
+    [{ name: 'admin-audit', taskKind: 'PVE_REFRESH', taskTargetId: 'test-asset' }],
+    [{ name: 'admin-audit', taskKind: 'LEASE_RELEASE', taskTargetId: 'test-lease' }],
   ])
 })
 
@@ -165,6 +175,16 @@ it('distinguishes unknown state from a known empty queue', async () => {
   expect(wrapper.text()).toContain('当前没有待完成的释放')
   expect(wrapper.find('[data-testid="ops-sync-run"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('容量检查通过')
+
+  await wrapper.get('[data-testid="ops-sync-task-audit"]').trigger('click')
+  await wrapper.get('[data-testid="ops-pve-task-audit-all"]').trigger('click')
+  await wrapper.get('[data-testid="ops-release-task-audit-all"]').trigger('click')
+
+  expect(vi.mocked(navigate).mock.calls).toEqual([
+    [{ name: 'admin-audit', taskKind: 'FEISHU_SYNC' }],
+    [{ name: 'admin-audit', taskKind: 'PVE_REFRESH' }],
+    [{ name: 'admin-audit', taskKind: 'LEASE_RELEASE' }],
+  ])
 })
 
 it('marks an old observation or a failed refresh as stale and updates on recovery', async () => {

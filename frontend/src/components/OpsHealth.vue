@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import type { AdminPlatformApi, OpsHealthSummary } from '@/api/admin'
+import type {
+  AdminPlatformApi,
+  AdminTaskAuditKind,
+  OpsHealthSummary,
+} from '@/api/admin'
 import {
   type CurrentUser,
   isAuthenticationError,
@@ -119,6 +123,10 @@ function reasonLabel(code: string | null): string {
 
 function formatTime(value: string | null): string {
   return value ? formatApiDateTime(value) : '暂无记录'
+}
+
+function openTaskAudit(taskKind: AdminTaskAuditKind, taskTargetId?: string) {
+  navigate({ name: 'admin-audit', taskKind, taskTargetId })
 }
 
 function clearStaleTimer() {
@@ -239,20 +247,31 @@ onBeforeUnmount(clearView)
             <p v-if="reasonLabel(health.sync.reason_code)" class="muted">
               {{ reasonLabel(health.sync.reason_code) }}
             </p>
-            <button
-              v-if="health.sync.run_id"
-              type="button"
-              class="secondary-button"
-              data-testid="ops-sync-run"
-              @click="
-                navigate({
-                  name: 'sync',
-                  initialRunId: health.sync.run_id ?? undefined,
-                })
-              "
-            >
-              查看对应批次
-            </button>
+            <div class="ops-health-actions">
+              <button
+                v-if="health.sync.run_id"
+                type="button"
+                class="secondary-button"
+                data-testid="ops-sync-run"
+                @click="
+                  navigate({
+                    name: 'sync',
+                    initialRunId: health.sync.run_id ?? undefined,
+                  })
+                "
+              >
+                查看对应批次
+              </button>
+              <button
+                type="button"
+                class="secondary-button"
+                data-testid="ops-sync-task-audit"
+                :data-run-id="health.sync.run_id"
+                @click="openTaskAudit('FEISHU_SYNC', health.sync.run_id ?? undefined)"
+              >
+                查看任务记录
+              </button>
+            </div>
           </section>
 
           <section class="panel" aria-labelledby="ops-pve-title">
@@ -290,20 +309,32 @@ onBeforeUnmount(clearView)
                   <span class="muted">{{ snapshotLabels[asset.state] ?? '状态待确认' }} ·
                     {{ formatTime(asset.observed_at) }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="secondary-button"
-                  data-testid="ops-pve-asset"
-                  :data-asset-id="asset.asset_id"
-                  @click="
-                    navigate({
-                      name: 'admin-resources',
-                      initialAssetId: asset.asset_id,
-                    })
-                  "
-                >
-                  定位资产
-                </button>
+                <div class="ops-health-actions">
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-testid="ops-pve-asset"
+                    :data-asset-id="asset.asset_id"
+                    @click="
+                      navigate({
+                        name: 'admin-resources',
+                        initialAssetId: asset.asset_id,
+                      })
+                    "
+                  >
+                    定位资产
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-testid="ops-pve-task-audit"
+                    :data-asset-id="asset.asset_id"
+                    :aria-label="`查看 ${asset.vm_name} 的任务记录`"
+                    @click="openTaskAudit('PVE_REFRESH', asset.asset_id)"
+                  >
+                    查看任务记录
+                  </button>
+                </div>
               </li>
             </ul>
             <p
@@ -323,13 +354,23 @@ onBeforeUnmount(clearView)
               }}
               项。
             </p>
-            <button
-              type="button"
-              class="secondary-button"
-              @click="navigate({ name: 'sync' })"
-            >
-              查看刷新详情
-            </button>
+            <div class="ops-health-actions">
+              <button
+                type="button"
+                class="secondary-button"
+                @click="navigate({ name: 'sync' })"
+              >
+                查看刷新详情
+              </button>
+              <button
+                type="button"
+                class="secondary-button"
+                data-testid="ops-pve-task-audit-all"
+                @click="openTaskAudit('PVE_REFRESH')"
+              >
+                查看全部任务记录
+              </button>
+            </div>
           </section>
 
           <section class="panel" aria-labelledby="ops-release-title">
@@ -351,20 +392,32 @@ onBeforeUnmount(clearView)
                     reasonLabel(lease.reason_code)
                   }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="secondary-button"
-                  data-testid="ops-release-lease"
-                  :data-lease-id="lease.lease_id"
-                  @click="
-                    navigate({
-                      name: 'admin-dashboard',
-                      initialLeaseId: lease.lease_id,
-                    })
-                  "
-                >
-                  查看释放诊断
-                </button>
+                <div class="ops-health-actions">
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-testid="ops-release-lease"
+                    :data-lease-id="lease.lease_id"
+                    @click="
+                      navigate({
+                        name: 'admin-dashboard',
+                        initialLeaseId: lease.lease_id,
+                      })
+                    "
+                  >
+                    查看释放诊断
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-testid="ops-release-task-audit"
+                    :data-lease-id="lease.lease_id"
+                    :aria-label="`查看 ${lease.environment_name} 的释放任务记录`"
+                    @click="openTaskAudit('LEASE_RELEASE', lease.lease_id)"
+                  >
+                    查看任务记录
+                  </button>
+                </div>
               </li>
             </ul>
             <p
@@ -374,6 +427,14 @@ onBeforeUnmount(clearView)
               显示 {{ health.releases.items.length }} 项，合计
               {{ health.releases.total }} 项。
             </p>
+            <button
+              type="button"
+              class="secondary-button"
+              data-testid="ops-release-task-audit-all"
+              @click="openTaskAudit('LEASE_RELEASE')"
+            >
+              查看全部任务记录
+            </button>
           </section>
 
           <section class="panel" aria-labelledby="ops-transfer-title">
@@ -482,5 +543,11 @@ onBeforeUnmount(clearView)
 
 .ops-health-list .muted {
   display: block;
+}
+
+.ops-health-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
 }
 </style>

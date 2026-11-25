@@ -14,6 +14,7 @@ import { navigateToDashboardPreservingSearch } from '@/router'
 import AuditLeasePanel from './AuditLeasePanel.vue'
 import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 import StatePanel from './StatePanel.vue'
+import TaskAuditPanel from './TaskAuditPanel.vue'
 
 const props = defineProps<{
   api: AdminPlatformApi &
@@ -49,7 +50,8 @@ const logViews = [
   { id: 'operation', label: '操作日志' },
   { id: 'all', label: '全部日志' },
 ] as const
-type AuditView = (typeof sessionViews | typeof logViews)[number]['id']
+const taskViews = [{ id: 'tasks', label: '后台任务记录' }] as const
+type AuditView = (typeof sessionViews | typeof logViews | typeof taskViews)[number]['id']
 const auditView = ref<AuditView>('all')
 const timelineLeaseId = ref('')
 const auditSearch = ref('')
@@ -61,6 +63,8 @@ const showLeasePanel = computed(
   () => !!sessionScope.value || !!timelineLeaseId.value,
 )
 const showFilePanel = computed(() => auditView.value === 'files' && !showLeasePanel.value)
+const showTaskPanel = computed(() => auditView.value === 'tasks' && !showLeasePanel.value)
+const showLogPanel = computed(() => !showLeasePanel.value && !showFilePanel.value && !showTaskPanel.value)
 const canViewAudit = computed(
   () => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE' && !props.user.password_change_required,
 )
@@ -198,7 +202,7 @@ function readUrlState(): void {
   auditSearch.value = params.toString()
   const view = params.get('view')
   auditView.value =
-    [...sessionViews, ...logViews].find((item) => item.id === view)?.id ?? 'all'
+    [...sessionViews, ...logViews, ...taskViews].find((item) => item.id === view)?.id ?? 'all'
   timelineLeaseId.value = params.get('audit_lease_id') ?? ''
   action.value = params.get('action') ?? ''
   result.value = params.get('result') ?? ''
@@ -243,7 +247,7 @@ async function load(requestedOffset = offset.value) {
     state.value = 'forbidden'
     return
   }
-  if (requestInFlight.value || showLeasePanel.value || showFilePanel.value) return
+  if (requestInFlight.value || !showLogPanel.value) return
   const generation = ++loadGeneration
   const userId = props.user.id
   const api = props.api
@@ -368,7 +372,7 @@ function handlePopState() {
   expandedLogId.value = ''
   copyNotice.value = ''
   if (wasLeasePanel || priorView !== auditView.value) logs.value = []
-  if (!showLeasePanel.value && !showFilePanel.value) void load(offset.value)
+  if (showLogPanel.value) void load(offset.value)
 }
 
 function applySearch(params: URLSearchParams): void {
@@ -434,7 +438,7 @@ onBeforeUnmount(() => {
         <h1 id="admin-audit-title">审计中心</h1>
       </div>
       <button
-        v-if="!showLeasePanel && !showFilePanel && state === 'ready'"
+        v-if="showLogPanel && state === 'ready'"
         class="secondary-button"
         type="button"
         :disabled="requestInFlight"
@@ -448,6 +452,7 @@ onBeforeUnmount(() => {
         v-for="group in [
           { label: '会话审计', items: sessionViews },
           { label: '日志审计', items: logViews },
+          { label: '任务审计', items: taskViews },
         ]"
         :key="group.label"
       >
@@ -472,13 +477,21 @@ onBeforeUnmount(() => {
       :scope="sessionScope ?? 'history'"
       :query-string="auditSearch"
       :lease-id="timelineLeaseId"
-      :return-label="auditView === 'files' ? '返回文件传输' : sessionScope ? '返回会话记录' : '返回上一页'"
+      :return-label="auditView === 'files' ? '返回文件传输' : auditView === 'tasks' ? '返回后台任务记录' : sessionScope ? '返回会话记录' : '返回上一页'"
       @open="openLeaseTimeline"
       @back="closeLeaseTimeline"
       @search="applySearch"
     />
     <FileTransferAuditPanel
       v-else-if="showFilePanel"
+      :api="api"
+      :user="user"
+      :query-string="auditSearch"
+      @open="openLeaseTimeline"
+      @search="applySearch"
+    />
+    <TaskAuditPanel
+      v-else-if="showTaskPanel"
       :api="api"
       :user="user"
       :query-string="auditSearch"

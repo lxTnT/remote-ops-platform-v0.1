@@ -6,6 +6,7 @@ import type {
   AdminFileTransferAuditQuery,
   AdminLeaseAuditPage,
   AdminPlatformApi,
+  AdminTaskAuditQuery,
   AdminWorkspaceLease,
 } from '@/api/admin'
 import type { PlatformApi } from '@/api/platform'
@@ -552,6 +553,66 @@ describe('AdminAudit', () => {
       expect(window.location.search).toBe(appliedSearch)
       expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('第 2 页')
     })
+    wrapper.unmount()
+  })
+
+  it('restores the selected task, its filters, and its page after viewing the exact lease', async () => {
+    const leaseId = '20000000-0000-0000-0000-000000000002'
+    const applied = new URLSearchParams({
+      view: 'tasks',
+      task_kind: 'LEASE_RELEASE',
+      task_target_id: leaseId,
+      task_result: 'REQUESTED',
+      task_from: '2026-11-24T00:00:00.000Z',
+      task_offset: '20',
+    })
+    window.history.replaceState({}, '', `/admin/audit?${applied}`)
+    const listAdminAuditLogs = vi.fn()
+    const listAdminTaskAudit = vi.fn(async (query: AdminTaskAuditQuery) => ({
+      items: [{
+        id: 'synthetic-expiry-request',
+        kind: 'LEASE_RELEASE' as const,
+        action: 'LEASE_EXPIRY_RELEASE_REQUESTED',
+        result: 'REQUESTED' as const,
+        occurred_at: '2026-11-25T01:00:00Z',
+        finished_at: null,
+        target_id: leaseId,
+        target_name: '测试远程环境',
+        reason_code: 'lease_expired',
+      }],
+      offset: query.offset ?? 0,
+      limit: 20,
+      total: 21,
+    }))
+    const getAdminLeaseAuditTimeline = vi.fn().mockRejectedValue(new Error('readback failed'))
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: { ...apiWith(listAdminAuditLogs), listAdminTaskAudit, getAdminLeaseAuditTimeline },
+        user: admin,
+      },
+    })
+    await flushPromises()
+    const tab = wrapper.get('[data-testid="audit-view-tasks"]')
+    expect(tab.attributes('aria-current')).toBe('page')
+    expect(wrapper.get('[data-testid="task-audit"]').text()).toContain('第 2 页')
+    expect(wrapper.text()).toContain('到期回收请求')
+    await wrapper.get('[data-testid="task-audit-target"]').trigger('click')
+    await flushPromises()
+    expect(getAdminLeaseAuditTimeline).toHaveBeenCalledExactlyOnceWith(leaseId, { offset: 0, limit: 20 })
+    expect(new URLSearchParams(window.location.search).get('audit_lease_id')).toBe(leaseId)
+    const back = wrapper.get('[data-testid="lease-audit-return"]')
+    expect(back.text()).toBe('返回后台任务记录')
+    await back.trigger('click')
+    await flushPromises()
+    expect(window.location.search).toBe(`?${applied}`)
+    expect(listAdminTaskAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: 'LEASE_RELEASE',
+      target_id: leaseId,
+      result: 'REQUESTED',
+      occurred_from: '2026-11-24T00:00:00.000Z',
+      offset: 20,
+    }))
+    expect(listAdminAuditLogs).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

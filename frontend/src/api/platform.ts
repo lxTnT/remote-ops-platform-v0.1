@@ -1,6 +1,7 @@
 import type {
   AdminAuditLogPage,
   AdminFileTransferAuditPage,
+  AdminTaskAuditPage,
   AdminLeaseAuditPage,
   AdminPlatformApi,
   AdminReleaseRecovery,
@@ -1853,6 +1854,19 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         direction: query.direction,
         status: query.status,
         lease_id: query.lease_id,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
+
+  listAdminTaskAudit: (query) =>
+    request<AdminTaskAuditPage>(
+      pathWithQuery('/api/v1/admin/task-audit', {
+        kind: query.kind,
+        target_id: query.target_id,
+        occurred_from: query.occurred_from,
+        occurred_to: query.occurred_to,
+        result: query.result,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),

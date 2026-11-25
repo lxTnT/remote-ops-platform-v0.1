@@ -22,6 +22,7 @@ from app.api.proxmox_refresh import router as proxmox_refresh_router
 from app.api.remote_environments import router as remote_environments_router
 from app.api.resource_onboarding import router as resource_onboarding_router
 from app.api.sync import router as sync_router
+from app.api.task_audit import router as task_audit_router
 from app.api.workspaces import router as workspaces_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -92,6 +93,7 @@ def create_app() -> FastAPI:
     application.include_router(collaboration_router)
     application.include_router(admin_workspaces_router)
     application.include_router(audit_timeline_router)
+    application.include_router(task_audit_router)
     application.include_router(p2_003e_acceptance_router)
     application.include_router(proxmox_refresh_router)
     application.include_router(resource_onboarding_router)

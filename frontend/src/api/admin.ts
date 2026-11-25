@@ -225,6 +225,46 @@ export interface AdminFileTransferAuditPage {
   total: number
 }
 
+export type AdminTaskAuditKind = 'FEISHU_SYNC' | 'PVE_REFRESH' | 'LEASE_RELEASE'
+export type AdminTaskAuditResult =
+  | 'RUNNING'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'PARTIAL'
+  | 'UNAVAILABLE'
+  | 'REQUESTED'
+  | 'DISCARDED'
+  | 'UNKNOWN'
+
+export interface AdminTaskAuditQuery {
+  kind: AdminTaskAuditKind
+  target_id?: string
+  occurred_from?: string
+  occurred_to?: string
+  result?: AdminTaskAuditResult
+  offset?: number
+  limit?: number
+}
+
+export interface AdminTaskAuditRecord {
+  id: string
+  kind: AdminTaskAuditKind
+  action: string
+  result: AdminTaskAuditResult
+  occurred_at: string
+  finished_at: string | null
+  target_id: string | null
+  target_name: string | null
+  reason_code: string | null
+}
+
+export interface AdminTaskAuditPage {
+  items: AdminTaskAuditRecord[]
+  offset: number
+  limit: number
+  total: number
+}
+
 export interface AdminLeaseAuditEvent {
   key: string
   category: 'LEASE' | 'RDP' | 'COLLABORATION' | 'FILE_TRANSFER'
@@ -265,6 +305,7 @@ export interface AdminPlatformApi {
   listAdminFileTransferAudit?(
     query?: AdminFileTransferAuditQuery,
   ): Promise<AdminFileTransferAuditPage>
+  listAdminTaskAudit?(query: AdminTaskAuditQuery): Promise<AdminTaskAuditPage>
   getAdminLeaseAuditTimeline?(
     leaseId: string,
     query?: { offset?: number; limit?: number },

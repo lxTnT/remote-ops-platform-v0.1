@@ -139,6 +139,36 @@ describe('router query context', () => {
     expect(window.location.search).toBe('')
   })
 
+  it('round trips task audit targets and keeps existing lease audit priority', () => {
+    const selection = {
+      name: 'admin-audit',
+      taskKind: 'PVE_REFRESH',
+      taskTargetId: 'asset + one',
+    } as const
+    navigate(selection)
+    expect(window.location.pathname).toBe('/admin/audit')
+    const params = new URLSearchParams(window.location.search)
+    expect(Object.fromEntries(params)).toEqual({
+      view: 'tasks',
+      task_kind: 'PVE_REFRESH',
+      task_target_id: 'asset + one',
+    })
+    expect(parseRoute()).toEqual(selection)
+
+    params.set('audit_lease_id', 'exact-lease')
+    expect(parseRoute(`/admin/audit?${params}`)).toEqual({
+      name: 'admin-audit',
+      leaseTimelineId: 'exact-lease',
+    })
+    expect(parseRoute('/admin/audit?view=tasks')).toEqual({
+      name: 'admin-audit',
+      taskKind: 'FEISHU_SYNC',
+    })
+    expect(parseRoute('/admin/audit?task_kind=PVE_REFRESH')).toEqual({
+      name: 'admin-audit',
+    })
+  })
+
   it('carries the exact environment target without losing the return search', () => {
     window.history.replaceState({}, '', '/?q=脱敏医院')
     navigate({
