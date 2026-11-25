@@ -29,6 +29,7 @@ BASE_COMMIT = "5685456b48573148df7ee5478423ceecd5265a56"
 REVISION = "20261029_0027"
 COLLABORATION_REVISION = "20261121_0028"
 ASSET_LIST_REVISION = "20261124_0029"
+ACCESS_GROUP_REVISION = "20261125_0030"
 CONSTANTS = ("BACKEND_SCHEMA_REVISIONS", "_ONBOARDING_COLUMNS", "_ONBOARDING_UNIQUES")
 
 
@@ -441,16 +442,19 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     )
     _, original = schema_definitions(consumers(git_source(BASE_COMMIT))["host"])
     assert host[1] == backend
-    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION})
+    assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
+        REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
+    })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])
 @pytest.mark.parametrize("missing_table", [False, True])
-def test_asset_list_revision_requires_the_membership_table(mode, missing_table, tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", [ASSET_LIST_REVISION, ACCESS_GROUP_REVISION])
+def test_asset_list_revision_requires_the_membership_table(mode, missing_table, revision, tmp_path, monkeypatch):
     inspector, connection = Inspector(), Connection()
-    connection.revision = ASSET_LIST_REVISION
+    connection.revision = revision
     monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
     monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
     if missing_table:

@@ -99,6 +99,12 @@ const classifiedActions: Record<string, string> = {
   USER_UNLOCKED: '解锁用户',
   LDAP_USER_APPROVED: '开通域账号',
   LDAP_SESSIONS_REVOKED: '撤销域账号登录会话',
+  ACCESS_GROUP_CREATED: '创建用户组',
+  ACCESS_GROUP_UPDATED: '更新用户组',
+  ACCESS_GROUP_MEMBER_ADDED: '添加组成员',
+  ACCESS_GROUP_MEMBER_REMOVED: '移除组成员',
+  HOSPITAL_ACCESS_GRANT_CREATED: '新增医院授权',
+  HOSPITAL_ACCESS_GRANT_REVOKED: '撤销医院授权',
   REMOTE_ENVIRONMENT_CREATED: '创建远程环境',
   REMOTE_ENVIRONMENT_UPDATED: '更新远程环境',
   WORKSPACE_INSTANCE_CREATED: '登记工作空间资产',
@@ -156,6 +162,8 @@ const objectTypeLabels: Record<string, string> = {
   USER: '用户',
   AUTHENTICATION: '登录认证',
   WORKSPACE_POOL: '共享池',
+  ACCESS_GROUP: '用户组',
+  HOSPITAL_ACCESS_GRANT: '医院授权',
 }
 
 function actionLabel(value: string): string {
@@ -194,6 +202,21 @@ function objectTypeLabel(value: string): string {
 
 function formatDate(value: string): string {
   return formatApiDateTime(value)
+}
+
+function accessChangeDetails(log: AdminAuditLog): [string, string][] {
+  const change = log.access_change
+  if (!change) return []
+  const details: [string, string | null][] = [
+    ['用户编号', change.user_id],
+    ['用户组编号', change.group_id],
+    ['医院编号', change.hospital_id],
+    ['原组状态', change.enabled_before == null ? null : change.enabled_before ? '启用' : '停用'],
+    ['变更后组状态', change.enabled_after == null ? null : change.enabled_after ? '启用' : '停用'],
+    ['授权生效时间', change.starts_at ? formatDate(change.starts_at) : null],
+    ['授权到期时间', change.expires_at ? formatDate(change.expires_at) : null],
+  ]
+  return details.filter((entry): entry is [string, string] => entry[1] != null)
 }
 
 function readUrlState(): void {
@@ -690,6 +713,10 @@ onBeforeUnmount(() => {
                     >
                       <dt>变更字段</dt>
                       <dd>{{ log.detail_fields?.join('、') || '未记录' }}</dd>
+                    </div>
+                    <div v-for="[label, value] in accessChangeDetails(log)" :key="label">
+                      <dt>{{ label }}</dt>
+                      <dd>{{ value }}</dd>
                     </div>
                   </dl>
                   <div class="form-actions">

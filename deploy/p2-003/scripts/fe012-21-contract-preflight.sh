@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -343,7 +343,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -832,7 +832,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision != "20261124_0029":
+    if revision not in {"20261124_0029", "20261125_0030"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -848,7 +848,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = {"20261121_0028", "20261124_0029"} if role == "backend" else {"0004_fe010_collaboration"}
+    heads = {"20261121_0028", "20261124_0029", "20261125_0030"} if role == "backend" else {"0004_fe010_collaboration"}
     if revision not in heads:
         if enabled:
             raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
@@ -1054,7 +1054,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1543,7 +1543,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision != "20261124_0029":
+    if revision not in {"20261124_0029", "20261125_0030"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1559,7 +1559,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = {"20261121_0028", "20261124_0029"} if role == "backend" else {"0004_fe010_collaboration"}
+    heads = {"20261121_0028", "20261124_0029", "20261125_0030"} if role == "backend" else {"0004_fe010_collaboration"}
     if revision not in heads:
         if enabled:
             raise RuntimeError("COLLABORATION_SCHEMA_INVALID")
@@ -1633,7 +1633,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030"})
     required = (
         {
             "gateway_event_outbox": {

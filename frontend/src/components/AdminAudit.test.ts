@@ -126,6 +126,51 @@ describe('AdminAudit', () => {
     expect(wrapper.text()).toContain('UNLISTED_OBJECT')
   })
 
+  it('shows the recorded grant subject and hospital after revocation', async () => {
+    window.history.replaceState({}, '', '/admin/audit?view=operation')
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: apiWith(
+          vi.fn().mockResolvedValue({
+            items: [{
+              id: 'audit-grant-test',
+              actor_user_id: 'admin-test',
+              actor_name: '测试管理员',
+              action: 'HOSPITAL_ACCESS_GRANT_REVOKED',
+              object_type: 'HOSPITAL_ACCESS_GRANT',
+              object_id: 'grant-test',
+              result: 'SUCCESS',
+              occurred_at: '2026-11-25T08:00:00Z',
+              access_change: {
+                user_id: null,
+                group_id: 'group-test',
+                hospital_id: 'hospital-test',
+                enabled_before: null,
+                enabled_after: null,
+                starts_at: null,
+                expires_at: '2026-12-25T08:00:00Z',
+              },
+              change_summary: { provider_data: 'internal raw value' },
+            }],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        ),
+        user: admin,
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('撤销医院授权')
+    await wrapper.get('.audit-detail-button').trigger('click')
+    const details = wrapper.get('.audit-record-detail')
+    expect(details.text()).toContain('group-test')
+    expect(details.text()).toContain('hospital-test')
+    expect(details.text()).toContain('授权到期时间')
+    expect(details.text()).not.toContain('internal raw value')
+    wrapper.unmount()
+  })
+
   it('shows discarded observations as neutral and keeps the fixed raw result', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [

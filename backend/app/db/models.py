@@ -358,6 +358,92 @@ class Hospital(TimestampMixin, Base):
     remote_environments: Mapped[list[RemoteEnvironment]] = relationship(back_populates="hospital")
 
 
+class AccessGroup(TimestampMixin, Base):
+    """An administrator-managed group of platform users."""
+
+    __tablename__ = "access_groups"
+    __table_args__ = table_args(
+        UniqueConstraint("name_key", name="uq_access_groups_name_key"),
+    )
+
+    id = uuid_column()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(500))
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+
+
+class AccessGroupMember(Base):
+    __tablename__ = "access_group_memberships"
+    __table_args__ = table_args(
+        Index("ix_access_group_memberships_user_group", "user_id", "group_id"),
+    )
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "access_groups.id", name="fk_access_group_memberships_group", ondelete="RESTRICT"
+        ),
+        primary_key=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_access_group_memberships_user", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+
+class HospitalAccessGrant(Base):
+    """An explicit hospital grant for exactly one user or one access group."""
+
+    __tablename__ = "hospital_access_grants"
+    __table_args__ = table_args(
+        CheckConstraint(
+            "(user_id IS NOT NULL AND group_id IS NULL) "
+            "OR (user_id IS NULL AND group_id IS NOT NULL)",
+            name="ck_hospital_access_grants_principal",
+        ),
+        CheckConstraint(
+            "starts_at IS NULL OR expires_at IS NULL OR starts_at < expires_at",
+            name="ck_hospital_access_grants_window",
+        ),
+        UniqueConstraint(
+            "user_id", "hospital_id", name="uq_hospital_access_grants_user_hospital"
+        ),
+        UniqueConstraint(
+            "group_id", "hospital_id", name="uq_hospital_access_grants_group_hospital"
+        ),
+        Index("ix_hospital_access_grants_hospital", "hospital_id"),
+    )
+
+    id = uuid_column()
+    hospital_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("hospitals.id", name="fk_hospital_access_grants_hospital", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        # MySQL uses a restrictive default and disallows explicit referential
+        # actions on columns used by a CHECK constraint.
+        ForeignKey("users.id", name="fk_hospital_access_grants_user"),
+    )
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("access_groups.id", name="fk_hospital_access_grants_group"),
+    )
+    starts_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+
 class SyncRun(Base):
     __tablename__ = "sync_runs"
     __table_args__ = table_args(

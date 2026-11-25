@@ -1,4 +1,5 @@
 import type {
+  AccessManagementApi,
   AdminAuditLogPage,
   AdminFileTransferAuditPage,
   AdminTaskAuditPage,
@@ -1136,7 +1137,7 @@ function pathWithQuery(
     }
   })
   const suffix = params.toString()
-  return `${apiBaseUrl}${path}${suffix ? `?${suffix}` : ''}`
+  return `${path}${suffix ? `?${suffix}` : ''}`
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -1237,7 +1238,7 @@ export interface PlatformApi {
   loginLocal(username: string, password: string): Promise<CurrentUser>
   logout(): Promise<void>
   changePassword(currentPassword: string, newPassword: string): Promise<void>
-  listLocalUsers(): Promise<LocalUser[]>
+  listLocalUsers(signal?: AbortSignal): Promise<LocalUser[]>
   createLocalUser(input: CreateLocalUserInput): Promise<LocalUser>
   updateLocalUser(id: string, input: UpdateLocalUserInput): Promise<LocalUser>
   resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
@@ -1371,7 +1372,14 @@ export interface PlatformApi {
   openBrowserHandoff(leaseId: string): Window | null
 }
 
-export const platformApi: PlatformApi & AdminPlatformApi = {
+const adminAccessGroupsPath = '/api/v1/admin/access-groups'
+const adminHospitalGrantsPath = '/api/v1/admin/hospital-grants'
+
+function adminAccessGroupPath(groupId: string): string {
+  return `${adminAccessGroupsPath}/${encodeURIComponent(groupId)}`
+}
+
+export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi = {
   collaboration: {
     pendingInvitationCount: (signal) =>
       request('/api/v1/me/collaborations/pending-count', { signal, cache: 'no-store' }),
@@ -1446,8 +1454,8 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     })
   },
 
-  listLocalUsers: async () => {
-    const result = await request<{ items: LocalUser[] }>('/api/v1/users')
+  listLocalUsers: async (signal) => {
+    const result = await request<{ items: LocalUser[] }>('/api/v1/users', { signal })
     return result.items
   },
 
@@ -1802,6 +1810,66 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       method: 'POST',
       body: JSON.stringify({ reconnect_attempt_id: attemptId }),
     }),
+
+  listAccessGroups: (query = {}, signal) =>
+    request(pathWithQuery(adminAccessGroupsPath, { ...query }), { signal }),
+
+  createAccessGroup: (input, signal) =>
+    request(adminAccessGroupsPath, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  updateAccessGroup: (groupId, input, signal) =>
+    request(adminAccessGroupPath(groupId), {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  listAccessGroupMembers: (groupId, query = {}, signal) =>
+    request(
+      pathWithQuery(`${adminAccessGroupPath(groupId)}/members`, { ...query }),
+      { signal },
+    ),
+
+  addAccessGroupMember: (groupId, userId, signal) =>
+    request(`${adminAccessGroupPath(groupId)}/members/${encodeURIComponent(userId)}`, {
+      method: 'PUT',
+      signal,
+    }),
+
+  removeAccessGroupMember: (groupId, userId, signal) =>
+    request(`${adminAccessGroupPath(groupId)}/members/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      signal,
+    }),
+
+  listHospitalGrants: (query = {}, signal) =>
+    request(pathWithQuery(adminHospitalGrantsPath, { ...query }), { signal }),
+
+  createHospitalGrant: (input, signal) =>
+    request(adminHospitalGrantsPath, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  revokeHospitalGrant: (grantId, signal) =>
+    request(`${adminHospitalGrantsPath}/${encodeURIComponent(grantId)}`, {
+      method: 'DELETE',
+      signal,
+    }),
+
+  previewHospitalAccess: (userId, query = {}, signal) =>
+    request(
+      pathWithQuery(
+        `/api/v1/admin/users/${encodeURIComponent(userId)}/hospital-access-preview`,
+        { ...query },
+      ),
+      { signal },
+    ),
 
   getOpsHealth: () => request<OpsHealthSummary>('/api/v1/admin/ops-health'),
 

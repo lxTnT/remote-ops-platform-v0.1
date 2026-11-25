@@ -40,6 +40,12 @@ describe('router query context', () => {
     expect(window.location.pathname).toBe('/admin/resources')
   })
 
+  it('opens the access management route directly and from app navigation', () => {
+    expect(parseRoute('/admin/access')).toEqual({ name: 'admin-access' })
+    navigate({ name: 'admin-access' })
+    expect(window.location.pathname).toBe('/admin/access')
+  })
+
   it('keeps the preselected hospital when history navigation updates the route', () => {
     navigate({
       name: 'admin-resources',

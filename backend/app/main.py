@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
+from app.api.admin_access import router as admin_access_router
 from app.api.admin_workspaces import router as admin_workspaces_router
 from app.api.audit_timeline import router as audit_timeline_router
 from app.api.auth import router as auth_router
@@ -76,7 +77,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=[str(origin).rstrip("/") for origin in settings.cors_origins],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH"],
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
         allow_headers=["*"],
     )
     register_error_handlers(application)
@@ -91,6 +92,7 @@ def create_app() -> FastAPI:
     application.include_router(file_transfer_audit_router)
     application.include_router(workspaces_router)
     application.include_router(collaboration_router)
+    application.include_router(admin_access_router)
     application.include_router(admin_workspaces_router)
     application.include_router(audit_timeline_router)
     application.include_router(task_audit_router)

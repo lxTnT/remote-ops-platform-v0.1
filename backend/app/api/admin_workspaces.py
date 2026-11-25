@@ -73,6 +73,12 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "USER_CREATED",
         "USER_UPDATED",
         "USER_UNLOCKED",
+        "ACCESS_GROUP_CREATED",
+        "ACCESS_GROUP_UPDATED",
+        "ACCESS_GROUP_MEMBER_ADDED",
+        "ACCESS_GROUP_MEMBER_REMOVED",
+        "HOSPITAL_ACCESS_GRANT_CREATED",
+        "HOSPITAL_ACCESS_GRANT_REVOKED",
         "LDAP_USER_APPROVED",
         "LDAP_SESSIONS_REVOKED",
         "REMOTE_ENVIRONMENT_CREATED",
@@ -134,6 +140,7 @@ AUDIT_LOGIN_REASONS = frozenset(
     }
 )
 AUDIT_CHANGE_FIELDS = {
+    "ACCESS_GROUP": frozenset({"name", "description", "enabled"}),
     "USER": frozenset({"name", "role", "status"}),
     "REMOTE_ENVIRONMENT": frozenset(
         {
@@ -153,6 +160,7 @@ AUDIT_CHANGE_FIELDS = {
     "WORKSPACE_POOL": frozenset({"name", "pool_type", "enabled"}),
 }
 AUDIT_FIELD_ACTIONS = {
+    "ACCESS_GROUP_UPDATED": "ACCESS_GROUP",
     "USER_UPDATED": "USER",
     "REMOTE_ENVIRONMENT_CREATED": "REMOTE_ENVIRONMENT",
     "REMOTE_ENVIRONMENT_UPDATED": "REMOTE_ENVIRONMENT",
@@ -280,6 +288,16 @@ class AdminReleaseRecoveryResponse(ApiModel):
     idempotent_replay: bool
 
 
+class AccessAuditChange(ApiModel):
+    user_id: UUID | None = None
+    group_id: UUID | None = None
+    hospital_id: UUID | None = None
+    enabled_before: bool | None = None
+    enabled_after: bool | None = None
+    starts_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
 class AdminAuditLogResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -295,6 +313,7 @@ class AdminAuditLogResponse(ApiModel):
     auth_method: AuditAuthMethod | None = None
     reason_code: str | None = None
     detail_fields: list[str] = Field(default_factory=list)
+    access_change: AccessAuditChange | None = None
 
 
 class AdminAuditLogListResponse(ApiModel):
@@ -797,6 +816,68 @@ def _audit_log_details(audit: AuditLog) -> tuple[AuditAuthMethod | None, str | N
     return auth_method, reason_code, detail_fields
 
 
+def _audit_uuid(value: object) -> UUID | None:
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return None
+    return parsed if str(parsed) == value else None
+
+
+def _audit_utc(value: object) -> datetime | None:
+    if not isinstance(value, str) or len(value) not in (20, 27) or not value.endswith("Z"):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1])
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None or parsed.year < 1000 or parsed.isoformat() + "Z" != value:
+        return None
+    return parsed
+
+
+def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
+    summary = audit.change_summary
+    if not isinstance(summary, dict) or audit.object_id is None:
+        return None
+    if audit.object_type == "ACCESS_GROUP":
+        if audit.action == "ACCESS_GROUP_CREATED":
+            enabled = summary.get("enabled_after")
+            return AccessAuditChange(
+                group_id=audit.object_id,
+                enabled_after=enabled if isinstance(enabled, bool) else None,
+            )
+        if audit.action == "ACCESS_GROUP_UPDATED":
+            before, after = summary.get("enabled_before"), summary.get("enabled_after")
+            if isinstance(before, bool) and isinstance(after, bool) and before != after:
+                return AccessAuditChange(
+                    group_id=audit.object_id, enabled_before=before, enabled_after=after
+                )
+            return AccessAuditChange(group_id=audit.object_id)
+        if audit.action in ("ACCESS_GROUP_MEMBER_ADDED", "ACCESS_GROUP_MEMBER_REMOVED"):
+            return AccessAuditChange(
+                group_id=audit.object_id, user_id=_audit_uuid(summary.get("user_id"))
+            )
+    if audit.object_type == "HOSPITAL_ACCESS_GRANT" and audit.action in (
+        "HOSPITAL_ACCESS_GRANT_CREATED",
+        "HOSPITAL_ACCESS_GRANT_REVOKED",
+    ):
+        user = _audit_uuid(summary.get("user_id"))
+        group = _audit_uuid(summary.get("group_id"))
+        hospital = _audit_uuid(summary.get("hospital_id"))
+        if hospital is None or (user is None) == (group is None):
+            return None
+        start, end = _audit_utc(summary.get("starts_at")), _audit_utc(summary.get("expires_at"))
+        if start is not None and end is not None and end <= start:
+            start, end = None, None
+        return AccessAuditChange(
+            user_id=user, group_id=group, hospital_id=hospital, starts_at=start, expires_at=end
+        )
+    return None
+
+
 @router.get("/audit-logs", response_model=AdminAuditLogListResponse)
 def list_audit_logs(
     session: DBSession,
@@ -899,6 +980,7 @@ def list_audit_logs(
                 auth_method=auth_method,
                 reason_code=reason_code,
                 detail_fields=detail_fields,
+                access_change=_access_audit_change(audit),
             )
         )
     return AdminAuditLogListResponse(items=items, offset=offset, limit=limit, total=total)

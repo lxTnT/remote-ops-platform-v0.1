@@ -15,6 +15,7 @@ import {
 import HospitalDetail from '@/components/HospitalDetail.vue'
 import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
+import AccessManagement from '@/components/AccessManagement.vue'
 import AdminDashboard from '@/components/AdminDashboard.vue'
 import AdminAudit from '@/components/AdminAudit.vue'
 import OpsHealth from '@/components/OpsHealth.vue'
@@ -416,6 +417,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         />
         <AdminUsers
           v-else-if="user && route.name === 'admin-users'"
+          :api="platformApi"
+          :user="user"
+        />
+        <AccessManagement
+          v-else-if="user && route.name === 'admin-access'"
           :api="platformApi"
           :user="user"
         />

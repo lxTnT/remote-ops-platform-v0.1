@@ -330,7 +330,8 @@ _REFRESH_REVISION = "20260912_0022"
 _EVENT_CONTRACT_REVISION = "20260913_0023"
 _LDAP_REVISION = "20261029_0027"
 _COLLABORATION_REVISION = "20261121_0028"
-_BACKEND_HEAD = "20261124_0029"
+_ASSET_LIST_REVISION = "20261124_0029"
+_BACKEND_HEAD = "20261125_0030"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1147,8 +1148,8 @@ def test_hospital_asset_migration_preserves_and_backfills_legacy_config(tmp_path
                 )
             )
 
-        command.upgrade(config, _BACKEND_HEAD)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        command.upgrade(config, _ASSET_LIST_REVISION)
+        _assert_migration_revision(engine, _ASSET_LIST_REVISION)
         with engine.connect() as connection:
             assert set(
                 connection.execute(
@@ -1167,7 +1168,7 @@ def test_hospital_asset_migration_preserves_and_backfills_legacy_config(tmp_path
         command.downgrade(config, _COLLABORATION_REVISION)
         _assert_migration_revision(engine, _COLLABORATION_REVISION)
         assert "remote_environment_assets" not in inspect(engine).get_table_names()
-        command.upgrade(config, _BACKEND_HEAD)
+        command.upgrade(config, _ASSET_LIST_REVISION)
         with engine.begin() as connection:
             connection.execute(
                 text(
@@ -1178,7 +1179,7 @@ def test_hospital_asset_migration_preserves_and_backfills_legacy_config(tmp_path
             )
         with pytest.raises(RuntimeError, match="Changed hospital asset lists"):
             command.downgrade(config, _COLLABORATION_REVISION)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _ASSET_LIST_REVISION)
         assert "remote_environment_assets" in inspect(engine).get_table_names()
     finally:
         engine.dispose()

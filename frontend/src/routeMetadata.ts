@@ -60,6 +60,12 @@ export const routeMetadata = {
     activeName: 'admin-users',
     icon: 'users',
   },
+  'admin-access': {
+    name: 'admin-access',
+    label: '访问授权',
+    activeName: 'admin-access',
+    icon: 'users',
+  },
   'admin-audit': {
     name: 'admin-audit',
     label: '审计查询',
@@ -96,6 +102,7 @@ const adminGroups = [
       routeMetadata['admin-ops-health'],
       routeMetadata.sync,
       routeMetadata['admin-users'],
+      routeMetadata['admin-access'],
       routeMetadata['admin-audit'],
     ],
   },

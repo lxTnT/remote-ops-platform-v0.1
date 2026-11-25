@@ -3,6 +3,8 @@ import type {
   FileTransferSettings,
   ProxmoxRefreshState,
   SyncRunStatus,
+  UserRole,
+  UserStatus,
   WorkspaceBinding,
   WorkspaceLeaseStatus,
 } from './platform'
@@ -167,6 +169,15 @@ export interface AdminAuditLog {
   auth_method?: 'LOCAL' | 'LDAP' | 'FEISHU' | null
   reason_code?: string | null
   detail_fields?: string[]
+  access_change?: {
+    user_id: string | null
+    group_id: string | null
+    hospital_id: string | null
+    enabled_before: boolean | null
+    enabled_after: boolean | null
+    starts_at: string | null
+    expires_at: string | null
+  } | null
 }
 
 export type AdminAuditCategory = 'LOGIN' | 'PASSWORD' | 'OPERATION'
@@ -293,6 +304,115 @@ export interface AdminLeaseAuditPage {
   offset: number
   limit: number
   total: number
+}
+
+export interface AccessPageQuery {
+  offset?: number
+  limit?: number
+}
+
+export interface AccessPage<T> {
+  items: T[]
+  total: number
+  offset: number
+  limit: number
+}
+
+export interface AccessGroup {
+  id: string
+  name: string
+  description: string | null
+  enabled: boolean
+  member_count: number
+}
+
+export interface AccessGroupMember {
+  id: string
+  name: string
+  role: UserRole
+  status: UserStatus
+}
+
+export interface HospitalAccessGrant {
+  id: string
+  hospital_id: string
+  hospital_name: string
+  user_id: string | null
+  group_id: string | null
+  starts_at: string | null
+  expires_at: string | null
+}
+
+export type HospitalGrantInput = Pick<HospitalAccessGrant, 'hospital_id'> &
+  (
+    | { user_id: string; group_id?: never }
+    | { group_id: string; user_id?: never }
+  ) &
+  Partial<Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>>
+
+export interface HospitalGrantQuery extends AccessPageQuery {
+  user_id?: string
+  group_id?: string
+  hospital_id?: string
+}
+
+export interface HospitalAccessPreview extends AccessPage<{
+  hospital_id: string
+  hospital_name: string
+  hospital_enabled: boolean
+  direct: boolean
+  groups: { id: string; name: string }[]
+}> {
+  user_id: string
+  global_admin: boolean
+}
+
+export interface AccessManagementApi {
+  listAccessGroups(
+    query?: AccessPageQuery,
+    signal?: AbortSignal,
+  ): Promise<AccessPage<AccessGroup>>
+  createAccessGroup(
+    input: { name: string; description?: string | null },
+    signal?: AbortSignal,
+  ): Promise<AccessGroup>
+  updateAccessGroup(
+    groupId: string,
+    input: Partial<Pick<AccessGroup, 'name' | 'description' | 'enabled'>>,
+    signal?: AbortSignal,
+  ): Promise<AccessGroup>
+  listAccessGroupMembers(
+    groupId: string,
+    query?: AccessPageQuery,
+    signal?: AbortSignal,
+  ): Promise<AccessPage<AccessGroupMember>>
+  addAccessGroupMember(
+    groupId: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean }>
+  removeAccessGroupMember(
+    groupId: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean }>
+  listHospitalGrants(
+    query?: HospitalGrantQuery,
+    signal?: AbortSignal,
+  ): Promise<AccessPage<HospitalAccessGrant>>
+  createHospitalGrant(
+    input: HospitalGrantInput,
+    signal?: AbortSignal,
+  ): Promise<HospitalAccessGrant>
+  revokeHospitalGrant(
+    grantId: string,
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean }>
+  previewHospitalAccess(
+    userId: string,
+    query?: AccessPageQuery,
+    signal?: AbortSignal,
+  ): Promise<HospitalAccessPreview>
 }
 
 export interface AdminPlatformApi {

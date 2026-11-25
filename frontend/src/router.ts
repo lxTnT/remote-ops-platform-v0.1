@@ -8,6 +8,7 @@ export type Route =
   | { name: 'sessions'; initialLeaseId?: string; showInvitations?: boolean; showHistory?: boolean }
   | { name: 'sync'; initialRunId?: string }
   | { name: 'admin-users' }
+  | { name: 'admin-access' }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
   | { name: 'admin-ops-health' }
   | {
@@ -53,6 +54,7 @@ export function parseRoute(
     return initialRunId ? { name: 'sync', initialRunId } : { name: 'sync' }
   }
   if (normalized === '/admin/users') return { name: 'admin-users' }
+  if (normalized === '/admin/access') return { name: 'admin-access' }
   if (normalized === '/admin/ops-health') return { name: 'admin-ops-health' }
   if (normalized === '/admin/workspaces') {
     const params = new URLSearchParams(queryString)
@@ -149,17 +151,19 @@ export function navigate(route: Route): void {
         ? `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`
         : route.name === 'sessions'
           ? sessionsPath(route)
-          : route.name === 'admin-users'
-            ? '/admin/users'
-            : route.name === 'admin-dashboard'
-              ? dashboardPath(route)
-              : route.name === 'admin-ops-health'
-                ? '/admin/ops-health'
-                : route.name === 'admin-audit'
-                  ? auditPath(route)
-                  : route.name === 'admin-resources'
-                    ? resourcesPath(route)
-                    : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
+          : route.name === 'admin-access'
+            ? '/admin/access'
+            : route.name === 'admin-users'
+              ? '/admin/users'
+              : route.name === 'admin-dashboard'
+                ? dashboardPath(route)
+                : route.name === 'admin-ops-health'
+                  ? '/admin/ops-health'
+                  : route.name === 'admin-audit'
+                    ? auditPath(route)
+                    : route.name === 'admin-resources'
+                      ? resourcesPath(route)
+                      : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
       ? { directorySearch: window.location.search }

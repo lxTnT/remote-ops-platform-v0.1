@@ -6,7 +6,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029"})
+BACKEND_SCHEMA_REVISIONS = frozenset(
+    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030"}
+)
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",

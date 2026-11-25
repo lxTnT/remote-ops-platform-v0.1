@@ -36,6 +36,39 @@ describe('collaboration invitation count API', () => {
   })
 })
 
+describe('administrator access management API', () => {
+  it('uses the access endpoints with room for filters and abortable calls', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ changed: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubEnv('VITE_API_BASE_URL', 'https://example.test')
+    vi.resetModules()
+    try {
+      const { platformApi: configuredApi } = await import('./platform')
+      const signal = new AbortController().signal
+      await configuredApi.listHospitalGrants({ group_id: 'group/test', limit: 20 }, signal)
+      await configuredApi.addAccessGroupMember('group/test', 'user/test', signal)
+
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        'https://example.test/api/v1/admin/hospital-grants?group_id=group%2Ftest&limit=20',
+        expect.objectContaining({ signal, credentials: 'include' }),
+      )
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        'https://example.test/api/v1/admin/access-groups/group%2Ftest/members/user%2Ftest',
+        expect.objectContaining({ method: 'PUT', signal, credentials: 'include' }),
+      )
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+})
+
 describe('administrator environment options API', () => {
   it('serializes repeated option ids without collapsing them', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
