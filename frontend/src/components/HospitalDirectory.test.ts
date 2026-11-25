@@ -7,6 +7,8 @@ import {
   type HospitalQuery,
   type PlatformApi,
   type WorkspaceLease,
+  platformApi,
+  setSessionExpiredHandler,
 } from '@/api/platform'
 import { favoriteHospitalLimit, writeFavoriteHospitals } from '@/favoriteHospitals'
 
@@ -102,7 +104,9 @@ function shortcutLease(
 describe('HospitalDirectory', () => {
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
+    setSessionExpiredHandler(null)
     window.localStorage.clear()
     Object.defineProperty(document, 'hidden', {
       configurable: true,
@@ -201,7 +205,7 @@ describe('HospitalDirectory', () => {
     wrapper.unmount()
   })
 
-  it('does not start a polling timer after unmounting during the initial request', async () => {
+  it('aborts the initial request and leaves no polling timer after unmounting', async () => {
     vi.useFakeTimers()
     let resolveInitial: ((value: unknown) => void) | undefined
     const initial = new Promise((resolve) => {
@@ -212,6 +216,7 @@ describe('HospitalDirectory', () => {
       props: { api: apiWith(listHospitals), user },
     })
     wrapper.unmount()
+    expect(listHospitals.mock.calls[0]?.[1]).toHaveProperty('aborted', true)
     resolveInitial?.(hospitalPage([]))
     await flushPromises()
     await vi.advanceTimersByTimeAsync(10_000)
@@ -242,6 +247,7 @@ describe('HospitalDirectory', () => {
     expect(wrapper.text()).toContain('2026')
     expect(listHospitals).toHaveBeenCalledWith(
       expect.objectContaining({ offset: 0, limit: 20 }),
+      expect.any(AbortSignal),
     )
     expect(wrapper.find('button').exists()).toBe(true)
   })
@@ -348,6 +354,7 @@ describe('HospitalDirectory', () => {
         offset: 0,
         limit: 20,
       }),
+      expect.any(AbortSignal),
     )
     expect(listHospitals.mock.calls.at(-1)?.[0]).not.toHaveProperty('region')
     expect(wrapper.text()).toContain('搜索医院名称')
@@ -357,6 +364,7 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
       expect.objectContaining({ q: '医院关键词', offset: 20, limit: 20 }),
+      expect.any(AbortSignal),
     )
     expect(wrapper.text()).toContain('第 2 / 2 页')
     expect(wrapper.text()).toContain('共 40 条')
@@ -384,6 +392,7 @@ describe('HospitalDirectory', () => {
 
     expect(listHospitals).toHaveBeenLastCalledWith(
       expect.objectContaining({ hospitalIds: [first.id, second.id], offset: 0, limit: 20 }),
+      expect.any(AbortSignal),
     )
     expect(wrapper.findAll('[data-testid="hospital-favorite-toggle"]').map((button) =>
       button.attributes('aria-pressed'),
@@ -402,26 +411,31 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
       expect.objectContaining({ hospitalIds: [first.id, second.id], q: '合成' }),
+      expect.any(AbortSignal),
     )
     await reopened.get('.directory-actions button:last-child').trigger('click')
     expect(window.location.pathname).toBe(`/hospitals/${first.id}`)
     reopened.unmount()
   })
 
-  it('ignores favorites from the previous user and drops their late result', async () => {
+  it('aborts the previous user’s favorites and suppresses a late session-expired response', async () => {
     const first = favoriteFixture(1)
     const second = favoriteFixture(2)
     const nextUser = { ...user, id: 'new-owner' }
     writeFavoriteHospitals(user.id, [first.id])
     writeFavoriteHospitals(nextUser.id, [second.id])
     window.history.replaceState({}, '', '/?view=favorites')
-    let resolveOld!: (page: ReturnType<typeof hospitalPage>) => void
-    const oldRead = new Promise<ReturnType<typeof hospitalPage>>((resolve) => {
+    let resolveOld!: (response: Response) => void
+    const oldRead = new Promise<Response>((resolve) => {
       resolveOld = resolve
     })
-    const listHospitals = vi.fn()
+    const fetchMock = vi.fn<typeof fetch>()
       .mockReturnValueOnce(oldRead)
-      .mockResolvedValueOnce(hospitalPage([second]))
+      .mockResolvedValueOnce(Response.json(hospitalPage([second])))
+    vi.stubGlobal('fetch', fetchMock)
+    const sessionExpired = vi.fn()
+    setSessionExpiredHandler(sessionExpired)
+    const listHospitals = vi.fn(platformApi.listHospitals)
     const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
     await wrapper.setProps({ user: nextUser })
     await flushPromises()
@@ -429,10 +443,14 @@ describe('HospitalDirectory', () => {
     expect(listHospitals.mock.calls.map(([criteria]) => criteria.hospitalIds)).toEqual([
       [first.id], [second.id],
     ])
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(listHospitals.mock.calls[0]?.[1])
+    expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(false)
     expect(wrapper.text()).toContain(second.name)
     expect(wrapper.get('input[type="search"]').attributes('disabled')).toBeUndefined()
-    resolveOld(hospitalPage([first]))
+    resolveOld(Response.json({ error: { code: 'AUTHENTICATION_REQUIRED' } }, { status: 401 }))
     await flushPromises()
+    expect(sessionExpired).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain(first.name)
     expect(wrapper.text()).toContain(second.name)
     wrapper.unmount()
@@ -456,7 +474,7 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
       hospitalIds: [unavailable.id],
-    }))
+    }), expect.any(AbortSignal))
     expect(wrapper.text()).toContain('没有匹配的医院')
     expect(wrapper.findAll('.hospital-card')).toHaveLength(0)
 
@@ -513,7 +531,7 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
       hospitalIds: saved.slice(0, favoriteHospitalLimit),
-    }))
+    }), expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -611,6 +629,40 @@ describe('HospitalDirectory', () => {
     expect(forbidden.text()).toContain('暂无目录权限')
   })
 
+  it('removes previously visible cards and stale metadata when a refresh returns forbidden', async () => {
+    const item = favoriteFixture(1)
+    const page = {
+      ...hospitalPage([item]),
+      freshness: {
+        server_time: '2026-11-25T03:00:00Z',
+        data_updated_at: '2026-11-25T02:59:00Z',
+        last_successful_refresh_at: '2026-11-25T03:00:00Z',
+      },
+    }
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new ApiError(403, 'FORBIDDEN', '无权限'))
+      .mockResolvedValueOnce(page)
+    writeFavoriteHospitals(user.id, [item.id])
+    window.history.replaceState({}, '', '/?view=favorites')
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    expect(wrapper.text()).toContain(item.name)
+    expect(wrapper.text()).toContain('最近成功刷新')
+
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无目录权限')
+    expect(wrapper.findAll('.hospital-card')).toHaveLength(0)
+    expect(wrapper.find('.freshness-status').exists()).toBe(false)
+    expect(wrapper.find('.pagination').exists()).toBe(false)
+
+    await wrapper.get('.state-panel button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(item.name)
+    wrapper.unmount()
+  })
+
   it('restores query and page state from the browser URL', async () => {
     window.history.replaceState({}, '', '/?q=脱敏医院&offset=20')
     const listHospitals = vi.fn().mockResolvedValue(hospitalPage([], 20))
@@ -619,12 +671,15 @@ describe('HospitalDirectory', () => {
     })
     await flushPromises()
 
-    expect(listHospitals).toHaveBeenCalledWith({
-      q: '脱敏医院',
-      remoteStatus: undefined,
-      offset: 20,
-      limit: 20,
-    })
+    expect(listHospitals).toHaveBeenCalledWith(
+      {
+        q: '脱敏医院',
+        remoteStatus: undefined,
+        offset: 20,
+        limit: 20,
+      },
+      expect.any(AbortSignal),
+    )
     expect(wrapper.get('input[type="search"]').element).toHaveProperty(
       'value',
       '脱敏医院',
@@ -685,6 +740,8 @@ describe('HospitalDirectory', () => {
     expect(listHospitals.mock.calls[2]?.[0]).toEqual(
       expect.objectContaining({ q: '新查询' }),
     )
+    expect(listHospitals.mock.calls[1]?.[1]).toHaveProperty('aborted', true)
+    expect(listHospitals.mock.calls[2]?.[1]).toHaveProperty('aborted', false)
 
     resolveNew(hospitalPage([makeHospital('new', '新查询医院')]))
     await flushPromises()

@@ -178,7 +178,7 @@ const pageError = ref('')
 const pageNotice = ref('')
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
-let requestSequence = 0
+let directoryRequest: AbortController | null = null
 let mounted = false
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
@@ -286,13 +286,15 @@ async function load(
   allowConcurrent = false,
 ): Promise<boolean> {
   if (pageLoading.value && !allowConcurrent) return false
-  const requestId = ++requestSequence
+  directoryRequest?.abort()
+  const request = new AbortController()
+  directoryRequest = request
   const { id, role, status } = props.user
   const api = props.api
   const view = scope.value
   const isCurrent = () =>
     mounted &&
-    requestId === requestSequence &&
+    directoryRequest === request &&
     props.user.id === id &&
     props.user.role === role &&
     props.user.status === status &&
@@ -317,13 +319,16 @@ async function load(
       state.value = 'ready'
       return true
     }
-    const result = await api.listHospitals({
-      q: requestQuery,
-      remoteStatus: requestStatus,
-      offset: requestedOffset,
-      limit: pageSize,
-      ...(view === 'favorites' ? { hospitalIds: [...favoriteIds.value] } : {}),
-    })
+    const result = await api.listHospitals(
+      {
+        q: requestQuery,
+        remoteStatus: requestStatus,
+        offset: requestedOffset,
+        limit: pageSize,
+        ...(view === 'favorites' ? { hospitalIds: [...favoriteIds.value] } : {}),
+      },
+      request.signal,
+    )
     if (!isCurrent()) return false
     if (requestedOffset > 0 && result.items.length === 0) {
       if (view === 'favorites') {
@@ -346,17 +351,20 @@ async function load(
     return true
   } catch (error) {
     if (!isCurrent()) return false
-    const message = safeErrorMessage(error, '医院目录加载失败')
-    if (hasVisiblePage) {
-      pageError.value = message
+    if (isPermissionError(error)) {
+      clearDirectoryResults()
+      state.value = 'forbidden'
+    } else if (hasVisiblePage) {
+      pageError.value = safeErrorMessage(error, '医院目录加载失败')
       state.value = 'ready'
     } else {
-      state.value = isPermissionError(error) ? 'forbidden' : 'error'
-      errorMessage.value = message
+      state.value = 'error'
+      errorMessage.value = safeErrorMessage(error, '医院目录加载失败')
     }
     return false
   } finally {
     if (isCurrent()) {
+      directoryRequest = null
       pageLoading.value = false
       polling.reschedule()
     }
@@ -451,6 +459,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   mounted = false
+  directoryRequest?.abort()
+  directoryRequest = null
   polling.stop()
   window.removeEventListener('popstate', handlePopState)
 })
@@ -612,7 +622,7 @@ onBeforeUnmount(() => {
     </form>
 
     <p
-      v-if="freshness || freshnessIsStale"
+      v-if="state === 'ready' && (freshness || freshnessIsStale)"
       class="source-state freshness-status"
     >
       最近成功刷新：{{

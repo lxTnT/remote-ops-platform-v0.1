@@ -813,7 +813,8 @@ describe('platform API session handling', () => {
       }),
     )
 
-    await expect(platformApi.listHospitals({})).rejects.toMatchObject({
+    const request = new AbortController()
+    await expect(platformApi.listHospitals({}, request.signal)).rejects.toMatchObject({
       status: 401,
       code: 'AUTHENTICATION_REQUIRED',
     })

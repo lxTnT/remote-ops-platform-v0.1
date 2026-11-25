@@ -1242,7 +1242,7 @@ export interface PlatformApi {
   updateLocalUser(id: string, input: UpdateLocalUserInput): Promise<LocalUser>
   resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
   unlockLocalUser(id: string): Promise<LocalUser>
-  listHospitals(query: HospitalQuery): Promise<HospitalPage>
+  listHospitals(query: HospitalQuery, signal?: AbortSignal): Promise<HospitalPage>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<ApiCollection<SyncRun>>
   getSyncRun?(runId: string): Promise<SyncRun>
@@ -1477,7 +1477,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       method: 'POST',
     }),
 
-  listHospitals: async (query) => {
+  listHospitals: async (query, signal) => {
     const offset = query.offset ?? 0
     const limit = query.limit ?? 20
     if (query.hospitalIds?.length === 0) return { items: [], offset, limit, total: 0 }
@@ -1490,6 +1490,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         offset,
         limit,
       }),
+      { signal },
     )
   },
 
