@@ -1635,7 +1635,8 @@ def verify_release(
         if graph is None:
             if contract["heads"] in (
                 ["20261016_0025"], ["20261019_0026"], ["20261029_0027"],
-                ["20261121_0028"], ["20261124_0029"], ["0004_fe010_collaboration"],
+                ["20261121_0028"], ["20261124_0029"], ["20261125_0030"],
+                ["0004_fe010_collaboration"],
             ):
                 _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
             continue

@@ -8,10 +8,12 @@ BACKEND_0026 = "20261019_0026"
 BACKEND_0027 = "20261029_0027"
 BACKEND_0028 = "20261121_0028"
 BACKEND_0029 = "20261124_0029"
+BACKEND_0030 = "20261125_0030"
 GATEWAY_0003 = "0003_fe01221_event_contract"
 GATEWAY_0004 = "0004_fe010_collaboration"
 FE010_SOURCE_COMMIT = "44b4bcb5bad470eba134d5ca0b964ca6c5c95711"
 ASSET_LIST_SOURCE_COMMIT = "2c381597faf6843e4fd8790d26031c104409c65e"
+HOSPITAL_ACCESS_SOURCE_COMMIT = "f3bbfd64d38f57825da2c8666d4cbdccd96387bb"
 SOURCE_0026_COMMIT = "06b35a505c28a49b1d997049203a87f15d7fcce7"
 SOURCE_0025_COMMIT = "717538c9295cf525e7b9d0d679accbbc199860a7"
 SOURCE_0026_COMMITS = frozenset(
@@ -20,13 +22,15 @@ SOURCE_0026_COMMITS = frozenset(
         "71e0e323cb85055dedefcb5acc10b357c79dd866",  # v0.14.1 administrator configuration
     }
 )
+APP_UPGRADE_PAIRS = frozenset({(BACKEND_0028, BACKEND_0029), (BACKEND_0029, BACKEND_0030)})
+RETAINED_SCHEMA_PAIRS = frozenset((head, head) for head in (BACKEND_0028, BACKEND_0029, BACKEND_0030))
 APPROVED_SCHEMA_PAIRS = frozenset(
     {
         (BACKEND_0024, BACKEND_0025),
         (BACKEND_0025, BACKEND_0026),
         (BACKEND_0026, BACKEND_0027),
         (BACKEND_0027, BACKEND_0028),
-        (BACKEND_0028, BACKEND_0029),
+        *APP_UPGRADE_PAIRS,
     }
 )
 
@@ -46,12 +50,12 @@ def spec_schema_pair(spec):
         app_upgrade = mode == "app_upgrade"
         if mode not in {None, "dual_upgrade", "retained_rollback", "app_upgrade"}:
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
-        if retained and heads not in {(BACKEND_0028, BACKEND_0028), (BACKEND_0029, BACKEND_0029)}:
+        if retained and heads not in RETAINED_SCHEMA_PAIRS:
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
-        if app_upgrade != (heads == (BACKEND_0028, BACKEND_0029)):
+        if app_upgrade != (heads in APP_UPGRADE_PAIRS):
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
         backend = heads if retained else schema_pair(*heads)
-        if backend[1] in {BACKEND_0028, BACKEND_0029}:
+        if backend[1] in {BACKEND_0028, BACKEND_0029, BACKEND_0030}:
             gateway = spec["gateway"]
             if (
                 spec["version"] != 2
@@ -73,6 +77,7 @@ def require_schema_source_commit(source_head, target_head, source_commit):
         (BACKEND_0026, BACKEND_0027): SOURCE_0026_COMMITS,
         (BACKEND_0027, BACKEND_0028): {FE010_SOURCE_COMMIT},
         (BACKEND_0028, BACKEND_0029): {ASSET_LIST_SOURCE_COMMIT},
+        (BACKEND_0029, BACKEND_0030): {HOSPITAL_ACCESS_SOURCE_COMMIT},
     }.get((source_head, target_head))
     if allowed is not None and source_commit not in allowed:
         raise ReleaseError("SCHEMA_SOURCE_IMAGE_MISMATCH")

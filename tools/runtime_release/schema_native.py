@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -31,8 +32,11 @@ from .core import (
     read_private_json,
     sha256,
 )
-from .config import STOCK_GUACD_IMAGE, parse_env
-from .schema_versions import BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029, spec_schema_pair
+from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
+from .schema_versions import (
+    BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
+    BACKEND_0030, spec_schema_pair,
+)
 
 SOURCE_HEAD = "20261003_0024"
 TARGET_HEAD = "20261016_0025"
@@ -42,6 +46,10 @@ DATA = ("app-mysql", "gateway-db", "guac-db", "guacd")
 FE010_BACKEND_HEAD = "20261121_0028"
 FE010_GATEWAY_SOURCE = "0003_fe01221_event_contract"
 FE010_GATEWAY_HEAD = "0004_fe010_collaboration"
+HOSPITAL_ACCESS_TABLES = ("access_groups", "access_group_memberships", "hospital_access_grants")
+_HOSPITAL_ACCESS_TABLE_SQL = ",".join(f"'{table}'" for table in HOSPITAL_ACCESS_TABLES)
+_HOSPITAL_ACCESS_BASELINE_GROUP = uuid.uuid5(uuid.NAMESPACE_URL, "urn:remote-ops:legacy-hospital-access:v1")
+_HOSPITAL_ACCESS_BASELINE_NAME_KEY = sha256("迁移前运维访问范围".encode())
 LEGACY_SOURCE = "a60e446f5d46bad32cf2c326b1da2c3d42fab8c6"
 LEGACY_API_IMAGE = "sha256:54492cd6d30583925d3170004602d73ab2e727255ee82edd4a1e358acc9a8257"
 LEGACY_COMMANDS = {
@@ -570,20 +578,29 @@ class NativeSchemaTransition:
             fail("SCHEMA_HEAD_UNAVAILABLE")
         if rows[0] == BACKEND_0024 and len(rows) == 1:
             return {"head": BACKEND_0024, "marker": None}
-        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema()
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
                 self._validate_ldap_schema()
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] == BACKEND_0029:
+            if rows[0] in {BACKEND_0029, BACKEND_0030}:
                 self._validate_asset_lists_layout()
+            if rows[0] == BACKEND_0030:
+                self._validate_hospital_access_layout()
+            elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
+                existing = self.sql(
+                    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                    "AND TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ");"
+                ).strip()
+                if existing != b"0":
+                    fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
 
@@ -605,6 +622,155 @@ class NativeSchemaTransition:
         if view != ["tinyint(1)\tNO\t0", "remote_environment_id\tbinary(16)\tNO\tPRI",
                     "workspace_instance_id\tbinary(16)\tNO\tPRI", "2"]:
             fail("SCHEMA_ASSET_LIST_LAYOUT_INVALID")
+
+    def _validate_hospital_access_layout(self):
+        table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        tables = self.sql(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE " + table_filter
+            + " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND TABLE_COLLATION LIKE 'utf8mb4%';"
+        ).decode().splitlines()
+        if sorted(tables) != sorted(HOSPITAL_ACCESS_TABLES):
+            fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
+
+        key = ("binary(16)", "no", "<null>")
+        optional_key = ("binary(16)", "yes", "<null>")
+        instant = ("datetime(6)", "no", "current_timestamp(6)")
+        optional_instant = ("datetime(6)", "yes", "<null>")
+        columns = {
+            "access_groups": {
+                "id": key, "name": ("varchar(120)", "no", "<null>"),
+                "name_key": ("varchar(64)", "no", "<null>"),
+                "description": ("varchar(500)", "yes", "<null>"), "enabled": ("tinyint(1)", "no", "1"),
+                "created_at": instant, "updated_at": instant,
+            },
+            "access_group_memberships": {"group_id": key, "user_id": key, "created_at": instant},
+            "hospital_access_grants": {
+                "id": key, "hospital_id": key, "user_id": optional_key, "group_id": optional_key,
+                "starts_at": optional_instant, "expires_at": optional_instant, "created_at": instant,
+            },
+        }
+        expected_columns = ["\t".join((table, field, *definition))
+                            for table, fields in columns.items() for field, definition in fields.items()]
+        observed_columns = self.sql(
+            "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'<NULL>') "
+            "FROM information_schema.COLUMNS WHERE " + table_filter + ";"
+        ).decode().lower().splitlines()
+        if sorted(observed_columns) != sorted(expected_columns):
+            fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
+
+        indexes = {
+            "access_groups": {"PRIMARY": (0, "id"), "uq_access_groups_name_key": (0, "name_key")},
+            "access_group_memberships": {
+                "PRIMARY": (0, "group_id", "user_id"), "ix_access_group_memberships_user_group": (1, "user_id", "group_id"),
+            },
+            "hospital_access_grants": {
+                "PRIMARY": (0, "id"), "uq_hospital_access_grants_user_hospital": (0, "user_id", "hospital_id"),
+                "uq_hospital_access_grants_group_hospital": (0, "group_id", "hospital_id"),
+                "ix_hospital_access_grants_hospital": (1, "hospital_id"),
+            },
+        }
+        expected_indexes = [f"{table}\t{name}\t{non_unique}\t{index}\t{field}\t<NULL>"
+                            for table, fields in indexes.items() for name, (non_unique, *keys) in fields.items()
+                            for index, field in enumerate(keys, 1)]
+        observed_indexes = self.sql(
+            "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COALESCE(COLUMN_NAME,'<NULL>'),"
+            "COALESCE(SUB_PART,'<NULL>') FROM information_schema.STATISTICS WHERE " + table_filter
+            + " AND (NON_UNIQUE=0 OR INDEX_NAME IN "
+              "('ix_access_group_memberships_user_group','ix_hospital_access_grants_hospital'));"
+        ).decode().splitlines()
+        if sorted(observed_indexes) != sorted(expected_indexes):
+            fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
+
+        references = self.sql(
+            "SELECT k.TABLE_NAME,k.CONSTRAINT_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_NAME,"
+            "k.REFERENCED_COLUMN_NAME,(k.REFERENCED_TABLE_SCHEMA=DATABASE()),"
+            "(r.DELETE_RULE IN ('RESTRICT','NO ACTION') AND r.UPDATE_RULE IN ('RESTRICT','NO ACTION')) "
+            "FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
+            "ON k.CONSTRAINT_SCHEMA=r.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME=r.CONSTRAINT_NAME "
+            "AND k.TABLE_NAME=r.TABLE_NAME WHERE k.TABLE_SCHEMA=DATABASE() "
+            "AND k.TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ");"
+        ).decode().splitlines()
+        expected_references = [
+            f"{table}\tfk_{table}_{name}\t{field}\t{target}\tid\t1\t1"
+            for table, name, field, target in (
+                ("access_group_memberships", "group", "group_id", "access_groups"),
+                ("access_group_memberships", "user", "user_id", "users"),
+                ("hospital_access_grants", "hospital", "hospital_id", "hospitals"),
+                ("hospital_access_grants", "user", "user_id", "users"),
+                ("hospital_access_grants", "group", "group_id", "access_groups"),
+            )
+        ]
+        if sorted(references) != sorted(expected_references):
+            fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
+
+        checks = self.sql(
+            "SELECT t.TABLE_NAME,t.CONSTRAINT_NAME,t.ENFORCED,c.CHECK_CLAUSE "
+            "FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c "
+            "ON t.CONSTRAINT_SCHEMA=c.CONSTRAINT_SCHEMA AND t.CONSTRAINT_NAME=c.CONSTRAINT_NAME "
+            "WHERE t.TABLE_SCHEMA=DATABASE() AND t.CONSTRAINT_TYPE='CHECK' "
+            "AND t.TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ");"
+        ).decode().splitlines()
+        expected_checks = [
+            "hospital_access_grants\tck_hospital_access_grants_principal\tYES\t"
+            "(((`user_id` is not null) and (`group_id` is null)) or ((`user_id` is null) and (`group_id` is not null)))",
+            "hospital_access_grants\tck_hospital_access_grants_window\tYES\t"
+            "((`starts_at` is null) or (`expires_at` is null) or (`starts_at` < `expires_at`))",
+        ]
+        if sorted(checks) != sorted(expected_checks):
+            fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
+
+    def assert_empty_hospital_access(self):
+        rows = self.sql(";".join(f"SELECT COUNT(*) FROM {table}" for table in HOSPITAL_ACCESS_TABLES) + ";")
+        if rows.decode().splitlines() != ["0"] * len(HOSPITAL_ACCESS_TABLES):
+            fail("SCHEMA_HOSPITAL_ACCESS_INITIAL_STATE_INVALID")
+
+    def hospital_access_baseline(self):
+        """Independently confirm the approved legacy grant import using one read view."""
+        group_id = f"X'{_HOSPITAL_ACCESS_BASELINE_GROUP.hex}'"
+        rows = self.sql(
+            "SELECT 'user',LOWER(HEX(id)) FROM users WHERE BINARY role='OPERATOR' "
+            "AND BINARY status='ACTIVE' UNION ALL "
+            "SELECT 'hospital',LOWER(HEX(h.id)) FROM hospitals h WHERE h.feishu_record_id IS NOT NULL "
+            "AND h.enabled IS TRUE AND EXISTS (SELECT 1 FROM remote_environments e "
+            "WHERE e.hospital_id=h.id AND BINARY e.status='ENABLED') UNION ALL "
+            "SELECT 'group',CONCAT(name_key,':',enabled) FROM access_groups WHERE id=" + group_id +
+            " UNION ALL SELECT 'member',LOWER(HEX(user_id)) FROM access_group_memberships "
+            "WHERE group_id=" + group_id +
+            " UNION ALL SELECT 'grant',IF(starts_at IS NULL AND expires_at IS NULL AND user_id IS NULL,"
+            "LOWER(HEX(hospital_id)),'INVALID') FROM hospital_access_grants WHERE group_id=" + group_id +
+            " UNION ALL SELECT 'audit',CAST(change_summary AS CHAR CHARACTER SET utf8mb4) FROM audit_logs "
+            "WHERE BINARY action='HOSPITAL_ACCESS_BASELINE_IMPORTED' AND BINARY object_type='ACCESS_GROUP' "
+            "AND object_id=" + group_id + " AND actor_user_id IS NULL AND BINARY result='SUCCESS';"
+        ).decode().splitlines()
+        parts = {label: [] for label in ("user", "hospital", "group", "member", "grant", "audit")}
+        try:
+            for line in rows:
+                label, value = line.split("\t", 1)
+                parts[label].append(value)
+            if (
+                parts["group"] != [_HOSPITAL_ACCESS_BASELINE_NAME_KEY + ":1"]
+                or len(parts["audit"]) != 1
+                or sorted(parts["user"]) != sorted(parts["member"])
+                or sorted(parts["hospital"]) != sorted(parts["grant"])
+                or any(not re.fullmatch("[0-9a-f]{32}", value)
+                       for label in ("user", "hospital") for value in parts[label])
+            ):
+                fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_INVALID")
+            snapshot = {
+                "schema": "remote-ops-legacy-hospital-access-v1",
+                "user_ids": [str(uuid.UUID(hex=value)) for value in sorted(parts["user"])],
+                "hospital_ids": [str(uuid.UUID(hex=value)) for value in sorted(parts["hospital"])],
+            }
+            receipt = {
+                "snapshot_sha256": sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("ascii")),
+                "operator_count": len(parts["user"]),
+                "hospital_count": len(parts["hospital"]),
+            }
+            if canonical_bytes(json.loads(parts["audit"][0])) != canonical_bytes(receipt):
+                fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_CHANGED")
+            return receipt
+        except (KeyError, ValueError):
+            fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_INVALID")
 
     def _validate_fe010_layout(self, tables, flags):
         """Require the new durable storage before a retained head is accepted."""
@@ -837,7 +1003,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029}:
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
             # a terminal owning lease and the independent global session,
@@ -888,6 +1054,8 @@ class NativeSchemaTransition:
                 " AND TABLE_NAME<>'remote_environment_assets'"
                 " AND NOT (TABLE_NAME='remote_environments' AND COLUMN_NAME='asset_list_enabled')"
             )
+        if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
+            return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
         return ""
 
     def data_digest(self):
@@ -1663,6 +1831,37 @@ class NativeSchemaTransition:
             project_directory=str(root))
         return root, rendered
 
+    def assert_hospital_access_target(self):
+        """Confirm the exact four-role projection before a scoped writer can start."""
+        from .config import _hospital_access_roles
+
+        root, rendered = self._target_rendered()
+        values = parse_env(read_ordinary(root / ".env", private=True).decode())
+        compose = read_ordinary(root / "docker-compose.yml", private=True).decode()
+        _hospital_access_roles({}, rendered, compose, values)
+        if values.get(HOSPITAL_ACCESS_KEY) != "true":
+            fail("SCHEMA_HOSPITAL_ACCESS_TARGET_UNVERIFIED")
+        try:
+            with zipfile.ZipFile(root / "extensions" / "remote-ops-guacamole.jar") as jar:
+                names = jar.namelist()
+                path = "org/apache/guacamole/remoteops/"
+                if any(names.count(path + name) != 1 for name in (
+                    "SessionAuthorizationWatchdog.class", "ProductionTunnelEventListener.class",
+                    "RuntimeSettings.class",
+                )) or HOSPITAL_ACCESS_KEY.encode() not in jar.read(path + "RuntimeSettings.class"):
+                    fail("SCHEMA_HOSPITAL_ACCESS_TARGET_UNVERIFIED")
+        except (OSError, zipfile.BadZipFile, KeyError):
+            fail("SCHEMA_HOSPITAL_ACCESS_TARGET_UNVERIFIED")
+
+    def assert_hospital_access_source(self):
+        """Detect actual scope drift before replacing any source role."""
+        enabled = self.values.get(HOSPITAL_ACCESS_KEY) == "true"
+        for role, key in HOSPITAL_ACCESS_ROLE_KEYS.items():
+            environment = self.service(role)["Config"].get("Env") or []
+            observed = [entry.partition("=")[2] for entry in environment if entry.startswith(key + "=")]
+            if observed not in ((["true"],) if enabled else ([], ["false"])):
+                fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_CHANGED")
+
     def confirm_target_roles(self, admission_before):
         """Read the exact desired execution configuration; never recreate it."""
         from .source_material import validate_projected_container
@@ -1870,6 +2069,9 @@ class NativeSchemaTransition:
             ).decode().splitlines()
             if len(projected) != 4 or projected[0] != "0" or projected[1] != projected[2] or projected[3] != "0":
                 fail("SCHEMA_ASSET_LIST_BACKFILL_INVALID")
+        previous = self.directory / "migration-result.json"
+        output_path = self.directory / "migration-output.private"
+        known = read_private_json(previous) if self.paired and previous.exists() else None
         receipt = {
             "container_id": row["Id"],
             "image_id": row["Image"],
@@ -1881,10 +2083,14 @@ class NativeSchemaTransition:
             "database": self.spec["database"],
             "confirmed_at_ns": time.time_ns(),
         }
-        previous = self.directory / "migration-result.json"
-        output_path = self.directory / "migration-output.private"
-        if self.paired and previous.exists():
-            known = read_private_json(previous)
+        if (self.source_head, self.target_head) == (BACKEND_0029, BACKEND_0030):
+            # Check the actual empty state before recording the native proof.
+            # A lost target-up reply must not reclassify subsequent valid
+            # 0030 writes as part of the original migration.
+            if known is None:
+                self.assert_empty_hospital_access()
+            receipt["hospital_access_initial_state"] = "EMPTY"
+        if known is not None:
             receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
             if known != receipt or read_ordinary(output_path, private=True) != output:
                 fail("SCHEMA_MIGRATION_PROOF_CHANGED")
@@ -1908,6 +2114,9 @@ class NativeSchemaTransition:
             fail("SCHEMA_EXISTING_DATA_CHANGED")
         if self.paired and self.gateway().data_digest() != baseline.get("gateway_data"):
             fail("SCHEMA_GATEWAY_EXISTING_DATA_CHANGED")
+        if (self.source_head, self.target_head) == (BACKEND_0029, BACKEND_0030):
+            if self.schema()["head"] == BACKEND_0030:
+                self.assert_empty_hospital_access()
 
     def _assert_guacd_replacement(self, baseline, row, replacement, target_required):
         old = baseline["data_objects"]["guacd"]
@@ -2214,7 +2423,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session

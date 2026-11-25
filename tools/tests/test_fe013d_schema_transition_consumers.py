@@ -23,6 +23,7 @@ from runtime_release.schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
     BACKEND_0029,
+    BACKEND_0030,
     SOURCE_0025_COMMIT,
     require_schema_source_commit,
     schema_pair,
@@ -38,6 +39,7 @@ def test_finite_schema_pairs_and_0025_source_commit_are_exact():
             (BACKEND_0026, BACKEND_0027),
             (BACKEND_0027, BACKEND_0028),
             (BACKEND_0028, BACKEND_0029),
+            (BACKEND_0029, BACKEND_0030),
         }
     )
     assert schema_pair(BACKEND_0024, BACKEND_0025) == (BACKEND_0024, BACKEND_0025)
@@ -71,6 +73,16 @@ def test_asset_lists_upgrade_requires_exact_deployed_source():
     )
     with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
         require_schema_source_commit(BACKEND_0028, BACKEND_0029, "a" * 40)
+
+
+def test_hospital_access_upgrade_requires_exact_deployed_source():
+    require_schema_source_commit(
+        BACKEND_0029, BACKEND_0030, "f3bbfd64d38f57825da2c8666d4cbdccd96387bb"
+    )
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0029, BACKEND_0030, "32f2187ab2eae21c3abc5e911d3eaaa0fdd99456")
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        schema_pair(BACKEND_0030, BACKEND_0029)
 
 
 def _digest_probe(tmp_path, source_head):

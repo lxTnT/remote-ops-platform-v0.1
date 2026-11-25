@@ -22,13 +22,15 @@ from .core import (
     sha256,
     fsync_directory,
 )
-from .config import GUACD_IMAGE_KEY, STOCK_GUACD_IMAGE, parse_env
+from .config import GUACD_IMAGE_KEY, HOSPITAL_ACCESS_KEY, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
     BACKEND_0029,
+    BACKEND_0030,
     GATEWAY_0003,
     GATEWAY_0004,
+    RETAINED_SCHEMA_PAIRS,
     require_schema_source_commit,
     schema_pair,
     spec_schema_pair,
@@ -179,20 +181,34 @@ def fe010_schema_mode(source, target, services):
     old = ((BACKEND_0027,), (GATEWAY_0003,))
     new = ((BACKEND_0028,), (GATEWAY_0004,))
     asset_lists = ((BACKEND_0029,), (GATEWAY_0004,))
+    hospital_access = ((BACKEND_0030,), (GATEWAY_0004,))
     if not any(
-        set(pair[0]) & {BACKEND_0028, BACKEND_0029} or GATEWAY_0004 in pair[1]
+        set(pair[0]) & {BACKEND_0028, BACKEND_0029, BACKEND_0030} or GATEWAY_0004 in pair[1]
         for pair in (source_heads, target_heads)
     ):
         return None
     if (source_heads, target_heads) == (old, new):
         return "dual_upgrade"
-    if (source_heads, target_heads) == (new, asset_lists):
+    if (source_heads, target_heads) in {(new, asset_lists), (asset_lists, hospital_access)}:
         return "app_upgrade"
-    if (source_heads, target_heads) not in {(new, new), (asset_lists, asset_lists)}:
+    if source_heads != target_heads or source_heads not in {new, asset_lists, hospital_access}:
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     if set(services) & (set(FE010_WRITERS) | set(DATA) | {"app-migrate", "gateway-migrate"}):
         return "retained_rollback"
     return None
+
+
+def require_hospital_access_transition(source_head, target_head, source_values, target_values):
+    """Keep the additive migration staged and never turn an active policy off."""
+    source = source_values.get(HOSPITAL_ACCESS_KEY, "false")
+    target = target_values.get(HOSPITAL_ACCESS_KEY, "false")
+    if source not in {"false", "true"} or target not in {"false", "true"}:
+        fail("SCHEMA_HOSPITAL_ACCESS_SETTING_INVALID")
+    if source == "true" and target != "true":
+        fail("SCHEMA_HOSPITAL_ACCESS_DOWNGRADE_FORBIDDEN")
+    if target == "true" and (source_head, target_head) != (BACKEND_0030, BACKEND_0030):
+        fail("SCHEMA_HOSPITAL_ACCESS_MUST_BE_STAGED")
+    return source == "false" and target == "true"
 
 
 def _migration_graph(contract, source_head, target_head):
@@ -333,6 +349,16 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
     mode = fe010_schema_mode(source, target, plan.services)
     retained = plan.metadata.get("profile") == "retained-rollback" or mode == "retained_rollback"
     app_upgrade = mode == "app_upgrade"
+    source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
+    activates_hospital_access = False
+    if BACKEND_0030 in (source_head, target_head):
+        activates_hospital_access = require_hospital_access_transition(
+            source_head, target_head,
+            parse_env(read_ordinary(source_root / ".env", private=True).decode()),
+            parse_env(read_ordinary(target_root / ".env", private=True).decode()),
+        )
+        if activates_hospital_access and not retained:
+            fail("SCHEMA_HOSPITAL_ACCESS_COORDINATED_SWITCH_REQUIRED")
     changing_guacd = old.version_record.get("guacd_image", STOCK_GUACD_IMAGE) != (
         new.version_record.get("guacd_image", STOCK_GUACD_IMAGE)
     )
@@ -350,9 +376,8 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         return plan
     if plan.metadata.get("profile") not in {"ordinary", "retained-rollback"}:
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
-    source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
     if retained:
-        if (source_head, target_head) not in {(BACKEND_0028, BACKEND_0028), (BACKEND_0029, BACKEND_0029)}:
+        if (source_head, target_head) not in RETAINED_SCHEMA_PAIRS:
             fail("SCHEMA_TRANSITION_UNSUPPORTED")
     else:
         schema_pair(source_head, target_head)
@@ -489,6 +514,12 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         spec["guacd_replacement"] = _guacd_replacement(
             plan, native, old, new, source_root, target_root, target_env
         )
+    if source_head == BACKEND_0030:
+        native.assert_hospital_access_source()
+    if target_env.get(HOSPITAL_ACCESS_KEY) == "true":
+        native.assert_hospital_access_target()
+    if activates_hospital_access:
+        spec["hospital_access_activation"] = native.hospital_access_baseline()
     return replace(plan, metadata={**plan.metadata, "schema_transition": spec})
 
 
@@ -992,6 +1023,11 @@ class SchemaTransition:
             "gateway_head": spec["gateway"]["target"]["head"],
             "migration_issued": False,
         }
+        activation = spec.get("hospital_access_activation")
+        if activation is not None:
+            if not target_issued and native.hospital_access_baseline() != activation:
+                fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_CHANGED")
+            receipt["hospital_access_activation"] = activation
         replacement = spec.get("guacd_replacement")
         if replacement is not None:
             if (data["data_objects"].get("guacd") != replacement["source"]["object"]
@@ -1400,6 +1436,7 @@ class SchemaTransition:
             ):
                 fail("SCHEMA_DATABASE_IDENTITY_CHANGED")
             # Immutable input files remain fenced at every continuation.
+            access_values = {}
             for axis in ("source", "target"):
                 root = Path(spec[axis]["root"])
                 for key, name in [
@@ -1414,6 +1451,8 @@ class SchemaTransition:
                     if paired and name == ".env" and (axis == "target" or retained or app_upgrade):
                         if parse_env(raw.decode()).get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
                             fail("SCHEMA_FE010_MUST_BE_DISABLED")
+                    if name == ".env" and BACKEND_0030 in (self.source_head, self.target_head):
+                        access_values[axis] = parse_env(raw.decode())
                     if sha256(raw) != spec[axis][key]:
                         values = parse_env(raw.decode()) if name == ".env" else {}
                         values.pop("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED", None)
@@ -1427,10 +1466,28 @@ class SchemaTransition:
                             != spec[axis]["semantic_env_sha256"]
                         ):
                             fail("SCHEMA_TRANSITION_SOURCE_DRIFT")
+            if access_values:
+                activates_hospital_access = require_hospital_access_transition(
+                    self.source_head, self.target_head, access_values["source"], access_values["target"],
+                )
+                activation = spec.get("hospital_access_activation")
+                if activates_hospital_access:
+                    if (not retained or not isinstance(activation, dict)
+                            or set(activation) != {"snapshot_sha256", "operator_count", "hospital_count"}
+                            or not re.fullmatch("[0-9a-f]{64}", str(activation["snapshot_sha256"]))
+                            or any(type(activation[key]) is not int or activation[key] < 0
+                                   for key in ("operator_count", "hospital_count"))):
+                        fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_INVALID")
+                elif "hospital_access_activation" in spec:
+                    fail("SCHEMA_HOSPITAL_ACCESS_BASELINE_INVALID")
             context["status"] = "IN_PROGRESS"
             if restore_source:
                 return self.restore_source(context, high, native, plan)
             if phase == "PREPARED":
+                if self.source_head == BACKEND_0030:
+                    native.assert_hospital_access_source()
+                if access_values and access_values["target"].get(HOSPITAL_ACCESS_KEY) == "true":
+                    native.assert_hospital_access_target()
                 if engine.source_adapter_factory is None:
                     fail("SCHEMA_SOURCE_ADAPTER_MISSING")
                 engine.adapter = engine.source_adapter_factory(spec["source"])

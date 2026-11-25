@@ -100,6 +100,7 @@ const classifiedActions: Record<string, string> = {
   LDAP_USER_APPROVED: '开通域账号',
   LDAP_SESSIONS_REVOKED: '撤销域账号登录会话',
   ACCESS_GROUP_CREATED: '创建用户组',
+  HOSPITAL_ACCESS_BASELINE_IMPORTED: '导入原有运维医院范围',
   ACCESS_GROUP_UPDATED: '更新用户组',
   ACCESS_GROUP_MEMBER_ADDED: '添加组成员',
   ACCESS_GROUP_MEMBER_REMOVED: '移除组成员',

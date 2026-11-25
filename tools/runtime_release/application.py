@@ -43,6 +43,7 @@ from .config import (
     _ldap_worker_environment,
     COLLABORATION_FILES_KEY,
     GUACD_IMAGE_KEY,
+    HOSPITAL_ACCESS_KEY,
     STOCK_GUACD_IMAGE,
     validate_browser_target,
     project_generated_material_role_expectations,
@@ -51,6 +52,7 @@ from .config import (
     service_effective_config,
 )
 from .material import verify_release
+from .schema_versions import BACKEND_0030
 from .locks import HighMutex
 from .layout import resolve_layout
 from .core import (
@@ -1379,7 +1381,7 @@ class RuntimeApplication:
         runtime_root=Path(active.source.version_root)
         material=self.material_verifier(self.version_root)
         schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
-        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028'], ['20261124_0029']):
+        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028'], ['20261124_0029'], [BACKEND_0030]):
             _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
         if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
             _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')
@@ -1685,6 +1687,11 @@ class RuntimeApplication:
         )
         material = self._validate_target_layout(revision, root)
         current = self.store.current()
+        source_revision = self.store.read_revision(current.revision) if current else None
+        activates_access = self._require_hospital_access_policy(source_revision, revision, deploy=True)
+        if activates_access and (source_revision is None or not self._complete_material_required
+                                 or profile == "legacy-migrate"):
+            _fail("SCHEMA_HOSPITAL_ACCESS_MUST_BE_STAGED")
         env_raw = read_ordinary(root / ".env", private=True)
         actual = parse_env(env_raw.decode("utf-8"), schema=DEFAULT_SCHEMA)
         actual.pop(CONTROLLED_CAPABILITY_KEY, None)
@@ -1803,6 +1810,7 @@ class RuntimeApplication:
                 capability_rules=current_revision.capability_rules,
                 pve_host_mapping=current_revision.pve_host_mapping,
             )
+            self._require_hospital_access_policy(current_revision, revision)
             if self._complete_material_required:
                 material = self._validate_target_layout(revision, self.version_root)
                 self._require_guac_db_volume(
@@ -2816,6 +2824,7 @@ class RuntimeApplication:
     ) -> ConfigPlan:
         base = self.store.read_revision(base_revision)
         target = self.store.read_revision(target_revision)
+        self._require_hospital_access_policy(base, target)
         material = self._validate_target_layout(target, self.version_root)
         current = self.store.current()
         if current is None:
@@ -2837,6 +2846,7 @@ class RuntimeApplication:
     def _config_plan_from_mapping(self, value: Mapping[str, Any]) -> ConfigPlan:
         base = self.store.read_revision(str(value["base_revision"]))
         target = self.store.read_revision(str(value["target_revision"]))
+        self._require_hospital_access_policy(base, target)
         material = self._validate_target_layout(target, self.version_root)
         actual = self._actual_config_values(base)
         plan = create_plan(
@@ -2870,6 +2880,16 @@ class RuntimeApplication:
         ):
             _fail("COMPOSE_PROJECT_INVALID")
         return value
+
+    @staticmethod
+    def _require_hospital_access_policy(source, target, *, deploy=False):
+        before = source.values.get(HOSPITAL_ACCESS_KEY, "false") if source is not None else "false"
+        after = target.values.get(HOSPITAL_ACCESS_KEY, "false")
+        if before == "true" and after != "true":
+            _fail("SCHEMA_HOSPITAL_ACCESS_DOWNGRADE_FORBIDDEN")
+        if not deploy and before != after:
+            _fail("SCHEMA_HOSPITAL_ACCESS_COORDINATED_SWITCH_REQUIRED")
+        return before == "false" and after == "true"
 
     def _validate_target_layout(self, revision: ConfigRevision, root: Path):
         material = self.material_verifier(
@@ -4050,6 +4070,12 @@ class RuntimeApplication:
                 profile = plan.metadata.get('profile', 'ordinary')
                 if profile not in {'ordinary', 'retained-rollback', 'legacy-migrate'}:
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PROFILE_INVALID')
+                source_revision = self.store.read_revision(current.revision) if current else None
+                activates_access = self._require_hospital_access_policy(source_revision, revision, deploy=True)
+                if activates_access and (source_revision is None or not self._complete_material_required
+                                         or profile == "legacy-migrate"
+                                         or not plan.metadata.get("schema_transition", {}).get("hospital_access_activation")):
+                    return ActionOutcome('UNKNOWN', 'SCHEMA_HOSPITAL_ACCESS_MUST_BE_STAGED')
                 configured = read_private_json(root / 'config' / 'CONFIGURED.json')
                 if (configured.get('target_revision') != plan.target_revision
                         or configured.get('revision_fingerprint') != revision.fingerprint
@@ -4058,7 +4084,6 @@ class RuntimeApplication:
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
                 if (profile in {"ordinary", "retained-rollback"} and current is not None
                         and self._complete_material_required):
-                    source_revision = self.store.read_revision(current.revision)
                     self._require_guacd_replacement(source_revision, revision, plan.services)
                     self._require_guac_db_volume(
                         source_revision, revision, material,
@@ -4085,7 +4110,7 @@ class RuntimeApplication:
                             return ActionOutcome('UNKNOWN', 'SCHEMA_PAIRED_TRANSITION_REQUIRED')
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
         except ReleaseError as exc:
-            if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_')):
+            if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_', 'SCHEMA_HOSPITAL_ACCESS_')):
                 return ActionOutcome('UNKNOWN', exc.code)
             return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
         except (KeyError, ValueError, TypeError, OSError):

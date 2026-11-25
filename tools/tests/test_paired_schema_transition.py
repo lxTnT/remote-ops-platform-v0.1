@@ -25,8 +25,10 @@ from runtime_release.schema_versions import (
     BACKEND_0027,
     BACKEND_0028,
     BACKEND_0029,
+    BACKEND_0030,
     GATEWAY_0003,
     GATEWAY_0004,
+    HOSPITAL_ACCESS_SOURCE_COMMIT,
     spec_schema_pair,
 )
 
@@ -168,11 +170,16 @@ def test_missing_or_changed_gateway_backup_blocks_application_ddl():
     assert run.native.calls == run.native.gateway().calls == 0
 
 
-def test_application_only_schema_upgrade_recovers_without_gateway_migration():
+@pytest.mark.parametrize("source_head,target_head", [
+    (BACKEND_0028, BACKEND_0029), (BACKEND_0029, BACKEND_0030),
+])
+def test_application_only_schema_upgrade_recovers_without_gateway_migration(source_head, target_head):
     run = pair(app_upgrade=True)
-    assert spec_schema_pair(run.spec) == (BACKEND_0028, BACKEND_0029)
-    previous = {"backend": {"heads": [BACKEND_0028]}, "gateway": {"heads": [GATEWAY_0004]}}
-    updated = {**previous, "backend": {"heads": [BACKEND_0029]}}
+    run.spec["source"]["head"] = run.native.head = source_head
+    run.spec["target"]["head"] = target_head
+    assert spec_schema_pair(run.spec) == (source_head, target_head)
+    previous = {"backend": {"heads": [source_head]}, "gateway": {"heads": [GATEWAY_0004]}}
+    updated = {**previous, "backend": {"heads": [target_head]}}
     assert fe010_schema_mode(previous, updated, ("api",)) == "app_upgrade"
     run.backup()
     run.native.reply_lost = True
@@ -182,7 +189,7 @@ def test_application_only_schema_upgrade_recovers_without_gateway_migration():
     run.migrate(resumed)
     assert run.native.calls == 1
     assert run.native.gateway().calls == 0
-    assert resumed["schema_migration_receipt"]["schema"]["head"] == BACKEND_0029
+    assert resumed["schema_migration_receipt"]["schema"]["head"] == target_head
     assert resumed["schema_gateway_retained"]["gateway_head"] == GATEWAY_0004
     assert "gateway-migration" not in resumed["schema_effects"]
 
@@ -234,15 +241,19 @@ class RetainedPlan:
 @pytest.fixture
 def guacd_plan(tmp_path, monkeypatch):
     def build(*, returning_to_stock=False, active_collaboration=False, extra_service=None,
-              replace_guacd=True, retag=False, retag_drift=None, app_upgrade=False):
+              replace_guacd=True, retag=False, retag_drift=None, app_upgrade=False,
+              access_upgrade=False):
         source_root, target_root = tmp_path / "source", tmp_path / "target"
-        source_sha, target_sha = ASSET_LIST_SOURCE_COMMIT if app_upgrade else "1" * 40, "2" * 40
+        source_sha = (HOSPITAL_ACCESS_SOURCE_COMMIT if access_upgrade else
+                      ASSET_LIST_SOURCE_COMMIT if app_upgrade else "1" * 40)
+        source_head = BACKEND_0029 if access_upgrade else BACKEND_0028
+        target_sha = "2" * 40
         stock_id, patched_id = "sha256:" + "3" * 64, "sha256:" + "4" * 64
         manifest_by_root = {}
         record_by_root = {}
         env_by_root = {}
         schemas = {
-            "backend": {"service": "backend", "heads": [BACKEND_0028]},
+            "backend": {"service": "backend", "heads": [source_head]},
             "gateway": {"service": "gateway", "heads": [GATEWAY_0004]},
         }
         volumes = {"name": "retained-transfer", "mountpoint": "/var/lib/docker/transfer",
@@ -285,10 +296,11 @@ def guacd_plan(tmp_path, monkeypatch):
             env_by_root[root] = values
             (root / ".env").write_text("\n".join(f"{key}={value}" for key, value in values.items()))
             root_schemas = schemas
-            if app_upgrade and root == target_root:
+            if (app_upgrade or access_upgrade) and root == target_root:
+                target_head = BACKEND_0030 if access_upgrade else BACKEND_0029
                 root_schemas = {**schemas, "backend": {
-                    "service": "backend", "heads": [BACKEND_0029],
-                    "revisions": {BACKEND_0028: None, BACKEND_0029: BACKEND_0028},
+                    "service": "backend", "heads": [target_head],
+                    "revisions": {source_head: None, target_head: source_head},
                 }}
             version = {"required_db_schemas": list(root_schemas.values())}
             if patched:
@@ -355,7 +367,7 @@ def guacd_plan(tmp_path, monkeypatch):
 
             @staticmethod
             def schema():
-                return {"head": BACKEND_0028}
+                return {"head": source_head}
 
             @staticmethod
             def gateway():
@@ -376,13 +388,19 @@ def guacd_plan(tmp_path, monkeypatch):
     return build
 
 
-def test_app_upgrade_plan_retains_gateway_and_only_retags_same_guacd(guacd_plan):
-    plan, revision, old, new, _ = guacd_plan(retag=True, app_upgrade=True)
+@pytest.mark.parametrize("access_upgrade", [False, True])
+def test_app_upgrade_plan_retains_gateway_and_only_retags_same_guacd(guacd_plan, access_upgrade):
+    plan, revision, old, new, _ = guacd_plan(
+        retag=True, app_upgrade=not access_upgrade, access_upgrade=access_upgrade,
+    )
     planned = optional_plan(plan, revision)
     spec = planned.metadata["schema_transition"]
     assert planned.metadata["profile"] == "ordinary"
     assert spec["mode"] == "app_upgrade"
-    assert spec_schema_pair(spec) == (BACKEND_0028, BACKEND_0029)
+    assert spec_schema_pair(spec) == (
+        (BACKEND_0029, BACKEND_0030) if access_upgrade else (BACKEND_0028, BACKEND_0029)
+    )
+    assert "hospital_access_activation" not in spec
     assert spec["target"]["graph_sha256"] and spec["gateway"]["target"]["graph_sha256"] is None
     retag = spec["guacd_replacement"]
     assert retag["source"]["image_id"] == retag["target"]["image_id"] == old["image_id"] == new["image_id"]
@@ -487,6 +505,58 @@ def test_retained_guacd_issued_recovery_needs_exact_intent_and_confirmation():
     assert checked[-1] == {"guacd_replacement": replacement, "guacd_target_required": True}
 
     up["intent"]["guacd_replacement"]["target"]["image_id"] = "sha256:" + "b" * 64
+    with pytest.raises(ReleaseError, match="SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID"):
+        transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
+
+
+def test_hospital_access_activation_rechecks_before_up_and_keeps_original_receipt_on_resume():
+    run = pair(retained=True)
+    run.spec["source"]["head"] = run.spec["target"]["head"] = run.native.head = BACKEND_0030
+    run.plan.services = (*WRITERS, "gateway", "gateway-worker", "guacamole", "frontend")
+    objects = {
+        role: {"id": str(index) * 64, "image_id": "sha256:" + str(index + 4) * 64,
+               "mounts": [], "networks": {}}
+        for index, role in enumerate(DATA, 1)
+    }
+    run.spec["database"] = objects["app-mysql"]
+    run.spec["gateway"]["database"] = objects["gateway-db"]
+    proof = {"snapshot_sha256": "a" * 64, "operator_count": 2, "hospital_count": 3}
+    run.spec["hospital_access_activation"] = proof
+    data = {
+        "data_objects": objects,
+        "data_lifetimes": {
+            role: {"identity": identity, "running": True, "pid": 100, "restart_count": 0,
+                   "started_at": "2026-11-25T01:02:03Z", "entrypoint": None, "cmd": None,
+                   "stop_signal": None, "stop_timeout": None}
+            for role, identity in objects.items()
+        },
+    }
+    run.context.update(
+        schema_data_baseline=data,
+        schema_source_baseline={"data_objects": objects, "writers": {}},
+        schema_effects={"stop-writers": {"intent": {}, "state": "CONFIRMED",
+                                         "receipt": {"writers_stopped": True}}},
+        schema_phase="DATABASES_CONFIRMED",
+    )
+    run.native.assert_objects = lambda baseline: None
+    run.native.hospital_access_baseline = lambda: proof
+    transition = SchemaTransition(None)
+    receipt = transition.confirm_retained_databases(run.context, run.native, run.plan)
+    assert receipt["hospital_access_activation"] == proof
+
+    # A changed member or hospital after planning is a blocker until target-up.
+    run.native.hospital_access_baseline = lambda: {**proof, "snapshot_sha256": "b" * 64}
+    with pytest.raises(ReleaseError, match="SCHEMA_HOSPITAL_ACCESS_BASELINE_CHANGED"):
+        transition.confirm_retained_databases(run.context, run.native, run.plan)
+
+    run.context["schema_retained_receipt"] = deepcopy(receipt)
+    run.context["schema_effects"]["target-up"] = {
+        "state": "ISSUED", "intent": _target_up_intent(run.plan, run.spec),
+    }
+    assert transition.confirm_retained_databases(
+        run.context, run.native, run.plan, target_issued=True,
+    ) == receipt
+    run.context["schema_retained_receipt"]["hospital_access_activation"]["operator_count"] = 1
     with pytest.raises(ReleaseError, match="SCHEMA_RETAINED_ROLLBACK_PRIOR_PROOF_INVALID"):
         transition.confirm_retained_databases(run.context, run.native, run.plan, target_issued=True)
 
