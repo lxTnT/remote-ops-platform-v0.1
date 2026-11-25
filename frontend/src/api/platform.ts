@@ -1052,6 +1052,7 @@ export interface HospitalQuery {
   q?: string
   remoteStatus?: DirectoryRemoteStatus
   enabled?: boolean
+  hospitalIds?: string[]
   offset?: number
   limit?: number
 }
@@ -1476,16 +1477,21 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       method: 'POST',
     }),
 
-  listHospitals: (query) =>
-    request<HospitalPage>(
+  listHospitals: async (query) => {
+    const offset = query.offset ?? 0
+    const limit = query.limit ?? 20
+    if (query.hospitalIds?.length === 0) return { items: [], offset, limit, total: 0 }
+    return request<HospitalPage>(
       pathWithQuery('/api/v1/hospitals', {
         q: query.q,
         remote_status: query.remoteStatus,
         enabled: query.enabled,
-        offset: query.offset ?? 0,
-        limit: query.limit ?? 20,
+        hospital_id: query.hospitalIds,
+        offset,
+        limit,
       }),
-    ),
+    )
+  },
 
   getHospital: (id) =>
     request<HospitalDetailsResponse>(

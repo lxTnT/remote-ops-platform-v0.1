@@ -636,3 +636,83 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
         assert all("region" not in item for item in name_filtered.json()["items"])
 
     assert "remote_enabled" not in Hospital.__table__.columns
+
+
+def test_hospital_id_filter_intersects_directory_visibility_and_pagination(sync_context) -> None:
+    session_factory, _settings = sync_context
+    definitions = (
+        ("01 Other", True, True, RemoteEnvironmentStatus.ENABLED),
+        ("02 Favorite North", True, True, RemoteEnvironmentStatus.ENABLED),
+        ("03 Favorite South", True, True, RemoteEnvironmentStatus.ENABLED),
+        ("04 Favorite Disabled", False, True, RemoteEnvironmentStatus.ENABLED),
+        ("05 Favorite Paused", True, True, RemoteEnvironmentStatus.MAINTENANCE),
+        ("06 Favorite Unsynced", True, False, RemoteEnvironmentStatus.ENABLED),
+    )
+    with session_factory() as session:
+        hospitals: list[Hospital] = []
+        for index, (name, enabled, synced, environment_status) in enumerate(definitions):
+            hospital = Hospital(
+                external_hospital_id=f"synthetic-preference-{index}",
+                feishu_record_id=f"synthetic-record-{index}" if synced else None,
+                name=name,
+                enabled=enabled,
+                source_status="ACTIVE",
+            )
+            session.add(hospital)
+            session.flush()
+            session.add(
+                RemoteEnvironment(
+                    hospital_id=hospital.id,
+                    name="Synthetic environment",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=environment_status,
+                )
+            )
+            hospitals.append(hospital)
+        session.commit()
+
+    other, north, south, disabled, paused, unsynced = [str(row.id) for row in hospitals]
+    unknown = str(uuid.uuid4())
+    favorites = [
+        ("hospital_id", identifier)
+        for identifier in (south, unknown, unsynced, paused, north, disabled, north)
+    ]
+    viewer = User(id=uuid.uuid4(), name="Synthetic operator", role=UserRole.OPERATOR)
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[get_current_user] = lambda: viewer
+
+    with TestClient(application) as client:
+
+        def list_hospitals(params: list[tuple[str, str]]) -> tuple[int, list[str]]:
+            response = client.get("/api/v1/hospitals", params=params)
+            assert response.status_code == 200
+            page = response.json()
+            return page["total"], [item["id"] for item in page["items"]]
+
+        assert list_hospitals([("limit", "1")]) == (3, [other])
+        assert list_hospitals([*favorites, ("limit", "1")]) == (2, [north])
+        assert list_hospitals([*favorites, ("limit", "1"), ("offset", "1")]) == (2, [south])
+        assert list_hospitals([*favorites, ("q", "North")]) == (1, [north])
+        assert list_hospitals([("hospital_id", unknown)]) == (0, [])
+        assert list_hospitals([("hospital_id", disabled), ("hospital_id", paused)]) == (0, [])
+        assert list_hospitals([("hospital_id", north)] * 50) == (1, [north])
+
+        for identifiers in (["not-a-uuid"], [""], [north] * 51):
+            response = client.get(
+                "/api/v1/hospitals",
+                params=[("hospital_id", identifier) for identifier in identifiers],
+            )
+            assert response.status_code == 422
+            assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        viewer.role = UserRole.ADMIN
+        assert list_hospitals(favorites) == (4, [north, south, disabled, paused])
+        assert list_hospitals([*favorites, ("remote_status", "PAUSED")]) == (1, [paused])
+        assert list_hospitals([*favorites, ("enabled", "false")]) == (1, [disabled])

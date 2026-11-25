@@ -451,6 +451,33 @@ describe('platform API session handling', () => {
     expect(page.total).toBe(41)
   })
 
+  it('sends repeated hospital IDs and never requests an unfiltered page for an empty selection', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 20, limit: 20, total: 23 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const hospitalIds = [
+      '7af460a6-7997-430b-b3df-dff6e7a84584',
+      'fae22e36-ee54-4e26-86ee-0da2ee6cc781',
+    ]
+
+    await platformApi.listHospitals({ hospitalIds, q: '合成', offset: 20 })
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://synthetic.invalid')
+    expect(url.pathname).toBe('/api/v1/hospitals')
+    expect(url.searchParams.getAll('hospital_id')).toEqual(hospitalIds)
+    expect(url.searchParams.get('q')).toBe('合成')
+    expect(url.searchParams.get('offset')).toBe('20')
+    await expect(platformApi.listHospitals({ hospitalIds: [] })).resolves.toEqual({
+      items: [],
+      offset: 0,
+      limit: 20,
+      total: 0,
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
   it('normalizes refresh-aware resource collection envelopes without breaking arrays', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

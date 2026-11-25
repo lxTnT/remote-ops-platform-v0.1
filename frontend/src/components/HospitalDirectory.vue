@@ -13,6 +13,11 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
+import {
+  favoriteHospitalLimit,
+  readFavoriteHospitals,
+  writeFavoriteHospitals,
+} from '@/favoriteHospitals'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 
@@ -156,6 +161,10 @@ function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
 }
 
 const pageSize = 20
+const scope = ref<'all' | 'favorites'>('all')
+const favoriteIds = ref<string[]>([])
+const favoriteNotice = ref('')
+const favoriteReadFailed = ref(false)
 const query = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 const offset = ref(0)
@@ -170,7 +179,6 @@ const pageNotice = ref('')
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let requestSequence = 0
-let activeLoadCount = 0
 let mounted = false
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
@@ -183,6 +191,7 @@ const statusLabels: Record<DirectoryRemoteStatus, string> = {
 function readUrlState(): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams(window.location.search)
+  scope.value = params.get('view') === 'favorites' ? 'favorites' : 'all'
   query.value = params.get('q') ?? ''
   const status = params.get('remote_status') as DirectoryRemoteStatus | null
   selectedStatus.value = status && status in statusLabels ? status : ''
@@ -191,16 +200,17 @@ function readUrlState(): void {
     Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
 }
 
-function writeUrlState(nextOffset: number): void {
+function writeUrlState(nextOffset: number, replace = false): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams()
+  if (scope.value === 'favorites') params.set('view', 'favorites')
   if (query.value.trim()) params.set('q', query.value.trim())
   if (props.user.role === 'ADMIN' && selectedStatus.value) {
     params.set('remote_status', selectedStatus.value)
   }
   if (nextOffset > 0) params.set('offset', String(nextOffset))
   const search = params.toString()
-  window.history.pushState(
+  window.history[replace ? 'replaceState' : 'pushState'](
     {},
     '',
     `${window.location.pathname}${search ? `?${search}` : ''}`,
@@ -215,13 +225,79 @@ function statusLabel(status: DirectoryRemoteStatus): string {
   return statusLabels[status]
 }
 
+function clearDirectoryResults(): void {
+  hospitals.value = []
+  total.value = 0
+  freshness.value = null
+  freshnessReceivedAt.value = null
+  errorMessage.value = ''
+  pageError.value = ''
+  pageNotice.value = ''
+  state.value = 'loading'
+}
+
+function restoreFavorites(): void {
+  favoriteNotice.value = ''
+  favoriteReadFailed.value = false
+  try {
+    favoriteIds.value = readFavoriteHospitals(props.user.id)
+  } catch {
+    favoriteIds.value = []
+    favoriteReadFailed.value = true
+    favoriteNotice.value = '当前浏览器无法读取收藏，仍可使用全部医院。'
+  }
+}
+
+function changeScope(next: 'all' | 'favorites'): void {
+  if (scope.value === next) return
+  scope.value = next
+  clearDirectoryResults()
+  writeUrlState(0)
+  void load(0, true)
+}
+
+function toggleFavorite(hospitalId: string): void {
+  favoriteNotice.value = ''
+  const remove = favoriteIds.value.includes(hospitalId)
+  try {
+    const stored = readFavoriteHospitals(props.user.id)
+    if (!remove && !stored.includes(hospitalId) && stored.length >= favoriteHospitalLimit) {
+      favoriteNotice.value = `最多收藏 ${favoriteHospitalLimit} 家医院，请先取消一项收藏。`
+      return
+    }
+    const next = remove
+      ? stored.filter((id) => id !== hospitalId)
+      : [...new Set([...stored, hospitalId])]
+    writeFavoriteHospitals(props.user.id, next)
+    favoriteIds.value = next
+    favoriteReadFailed.value = false
+  } catch {
+    favoriteNotice.value = '收藏未保存。请检查浏览器站点存储后重试。'
+    return
+  }
+  if (scope.value === 'favorites') {
+    hospitals.value = hospitals.value.filter((hospital) => favoriteIds.value.includes(hospital.id))
+    void load(offset.value, true)
+  }
+}
+
 async function load(
   requestedOffset = offset.value,
   allowConcurrent = false,
 ): Promise<boolean> {
   if (pageLoading.value && !allowConcurrent) return false
   const requestId = ++requestSequence
-  activeLoadCount += 1
+  const { id, role, status } = props.user
+  const api = props.api
+  const view = scope.value
+  const isCurrent = () =>
+    mounted &&
+    requestId === requestSequence &&
+    props.user.id === id &&
+    props.user.role === role &&
+    props.user.status === status &&
+    props.api === api &&
+    scope.value === view
   lastRequestedOffset.value = requestedOffset
   const hasVisiblePage = hospitals.value.length > 0
   if (!hasVisiblePage && requestedOffset === 0) state.value = 'loading'
@@ -230,18 +306,30 @@ async function load(
   pageNotice.value = ''
   const requestQuery = query.value.trim() || undefined
   const requestStatus =
-    props.user.role === 'ADMIN' && selectedStatus.value
+    role === 'ADMIN' && selectedStatus.value
       ? selectedStatus.value
       : undefined
   try {
-    const result = await props.api.listHospitals({
+    if (view === 'favorites' && favoriteIds.value.length === 0) {
+      if (requestedOffset > 0) writeUrlState(0, true)
+      clearDirectoryResults()
+      offset.value = 0
+      state.value = 'ready'
+      return true
+    }
+    const result = await api.listHospitals({
       q: requestQuery,
       remoteStatus: requestStatus,
       offset: requestedOffset,
       limit: pageSize,
+      ...(view === 'favorites' ? { hospitalIds: [...favoriteIds.value] } : {}),
     })
-    if (requestId !== requestSequence) return false
+    if (!isCurrent()) return false
     if (requestedOffset > 0 && result.items.length === 0) {
+      if (view === 'favorites') {
+        writeUrlState(0, true)
+        return await load(0, true)
+      }
       total.value = result.total
       freshness.value = result.freshness ?? null
       freshnessReceivedAt.value = freshness.value ? Date.now() : null
@@ -257,7 +345,7 @@ async function load(
     state.value = 'ready'
     return true
   } catch (error) {
-    if (requestId !== requestSequence) return false
+    if (!isCurrent()) return false
     const message = safeErrorMessage(error, '医院目录加载失败')
     if (hasVisiblePage) {
       pageError.value = message
@@ -268,8 +356,7 @@ async function load(
     }
     return false
   } finally {
-    activeLoadCount -= 1
-    if (activeLoadCount === 0) {
+    if (isCurrent()) {
       pageLoading.value = false
       polling.reschedule()
     }
@@ -316,7 +403,9 @@ function clearSearch(): void {
 const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
 function handlePopState() {
+  const previousScope = scope.value
   readUrlState()
+  if (scope.value !== previousScope) clearDirectoryResults()
   void load(offset.value, true)
 }
 
@@ -330,18 +419,34 @@ function loadPersonalShortcuts(): void {
 
 function refreshDirectory(): void {
   for (const { key } of shortcutSections) void loadShortcut(key)
+  restoreFavorites()
   void polling.refreshManually()
 }
 
 watch(() => [props.api, props.user.id, canUsePersonalShortcuts.value], loadPersonalShortcuts)
+watch(
+  () => [props.api, props.user.id, props.user.role, props.user.status] as const,
+  (_current, previous) => {
+    if (!mounted) return
+    if (props.user.id !== previous[1]) {
+      query.value = ''
+      selectedStatus.value = ''
+      offset.value = 0
+      writeUrlState(0, true)
+    }
+    restoreFavorites()
+    clearDirectoryResults()
+    void load(offset.value, true)
+  },
+)
 
 onMounted(() => {
   mounted = true
   loadPersonalShortcuts()
+  restoreFavorites()
   readUrlState()
-  void load(offset.value).finally(() => {
-    if (mounted) polling.start()
-  })
+  polling.start()
+  void load(offset.value)
   window.addEventListener('popstate', handlePopState)
 })
 onBeforeUnmount(() => {
@@ -441,6 +546,28 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
+    <div class="directory-scope" role="group" aria-label="医院目录范围">
+      <button
+        type="button"
+        :class="scope === 'all' ? 'primary-button' : 'secondary-button'"
+        :aria-pressed="scope === 'all'"
+        data-testid="all-hospitals-tab"
+        @click="changeScope('all')"
+      >
+        全部医院
+      </button>
+      <button
+        type="button"
+        :class="scope === 'favorites' ? 'primary-button' : 'secondary-button'"
+        :aria-pressed="scope === 'favorites'"
+        data-testid="favorite-hospitals-tab"
+        @click="changeScope('favorites')"
+      >
+        常用医院
+      </button>
+    </div>
+    <p v-if="favoriteNotice" class="notice" role="status">{{ favoriteNotice }}</p>
+
     <form class="toolbar" @submit.prevent="search">
       <label class="search-field">
         <span>搜索医院名称</span>
@@ -529,9 +656,22 @@ onBeforeUnmount(() => {
       @retry="load"
     />
     <StatePanel
+      v-else-if="scope === 'favorites' && favoriteReadFailed"
+      title="收藏暂不可用"
+      action-label="查看全部医院"
+      @retry="changeScope('all')"
+    />
+    <StatePanel
+      v-else-if="scope === 'favorites' && favoriteIds.length === 0"
+      title="暂无收藏医院"
+      message="可在全部医院中收藏常用医院。"
+      action-label="查看全部医院"
+      @retry="changeScope('all')"
+    />
+    <StatePanel
       v-else-if="hospitals.length === 0"
       title="没有匹配的医院"
-      message="请调整搜索条件，或等待管理员完成远程环境配置。"
+      :message="scope === 'favorites' ? '可调整搜索条件，或到全部医院查看当前可访问的医院。' : '请调整搜索条件，或等待管理员完成远程环境配置。'"
       :action-label="query || selectedStatus ? '清除条件' : '重新加载'"
       @retry="query || selectedStatus ? clearSearch() : load()"
     />
@@ -571,13 +711,26 @@ onBeforeUnmount(() => {
           <strong>{{ formatDate(hospital.last_synced_at) }}</strong>
           <small>{{ hospital.enabled ? '主数据启用' : '主数据停用' }}</small>
         </div>
-        <button
-          class="secondary-button"
-          type="button"
-          @click="navigate({ name: 'hospital', id: hospital.id })"
-        >
-          查看医院详情
-        </button>
+        <div class="directory-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="hospital-favorite-toggle"
+            :data-hospital-id="hospital.id"
+            :aria-pressed="favoriteIds.includes(hospital.id)"
+            :aria-label="'收藏 ' + hospital.name"
+            @click="toggleFavorite(hospital.id)"
+          >
+            {{ favoriteIds.includes(hospital.id) ? '已收藏' : '收藏' }}
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            @click="navigate({ name: 'hospital', id: hospital.id })"
+          >
+            查看医院详情
+          </button>
+        </div>
       </article>
     </div>
 
@@ -613,6 +766,37 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.directory-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.75rem;
+}
+
+.directory-actions {
+  display: grid;
+  gap: 0.375rem;
+}
+
+.directory-actions button[aria-pressed='true'] {
+  border-color: var(--fe-brand);
+  color: var(--fe-brand-strong);
+}
+
+@media (max-width: 900px) {
+  .directory-actions {
+    grid-area: action;
+  }
+}
+
+@media (max-width: 760px) {
+  .directory-actions {
+    grid-area: auto;
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .shortcut-panels {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));

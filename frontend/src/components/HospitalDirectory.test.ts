@@ -1,7 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
+import {
+  ApiError,
+  type Hospital,
+  type HospitalQuery,
+  type PlatformApi,
+  type WorkspaceLease,
+} from '@/api/platform'
+import { favoriteHospitalLimit, writeFavoriteHospitals } from '@/favoriteHospitals'
 
 import HospitalDirectory from './HospitalDirectory.vue'
 
@@ -53,6 +60,20 @@ function hospitalPage(items: object[], total = items.length) {
   return { items, offset: 0, limit: 20, total }
 }
 
+function favoriteFixture(index: number): Hospital {
+  return {
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    external_hospital_id: `external-${index}`,
+    feishu_record_id: `record-${index}`,
+    name: `合成医院 ${index}`,
+    source_status: 'ACTIVE',
+    enabled: true,
+    remote_status: 'ENABLED',
+    source_updated_at: null,
+    last_synced_at: null,
+  }
+}
+
 function shortcutLease(
   id: string,
   overrides: Partial<WorkspaceLease> = {},
@@ -81,6 +102,8 @@ function shortcutLease(
 describe('HospitalDirectory', () => {
   afterEach(() => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
+    window.localStorage.clear()
     Object.defineProperty(document, 'hidden', {
       configurable: true,
       value: false,
@@ -337,6 +360,161 @@ describe('HospitalDirectory', () => {
     )
     expect(wrapper.text()).toContain('第 2 / 2 页')
     expect(wrapper.text()).toContain('共 40 条')
+  })
+
+  it('queries favorites across directory pages and restores them on a new mount', async () => {
+    const first = favoriteFixture(1)
+    const second = favoriteFixture(21)
+    const listHospitals = vi.fn().mockImplementation((criteria: HospitalQuery) =>
+      Promise.resolve(
+        criteria.hospitalIds
+          ? hospitalPage([first, second].filter((item) => criteria.hospitalIds?.includes(item.id)))
+          : hospitalPage([criteria.offset === 20 ? second : first], 21),
+      ),
+    )
+    const props = { api: apiWith(listHospitals), user }
+    const wrapper = mount(HospitalDirectory, { props })
+    await flushPromises()
+    await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
+    await wrapper.get('.pagination button:last-child').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
+    await wrapper.get('[data-testid="favorite-hospitals-tab"]').trigger('click')
+    await flushPromises()
+
+    expect(listHospitals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hospitalIds: [first.id, second.id], offset: 0, limit: 20 }),
+    )
+    expect(wrapper.findAll('[data-testid="hospital-favorite-toggle"]').map((button) =>
+      button.attributes('aria-pressed'),
+    )).toEqual(['true', 'true'])
+    expect(window.location.search).toBe('?view=favorites')
+    expect(window.localStorage.getItem(`remote-ops:favorite-hospitals:${user.id}`)).toBe(
+      JSON.stringify([first.id, second.id]),
+    )
+    wrapper.unmount()
+
+    const reopened = mount(HospitalDirectory, { props })
+    await flushPromises()
+    expect(reopened.text()).toContain(second.name)
+    await reopened.get('input[type="search"]').setValue('合成')
+    await reopened.get('form').trigger('submit')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hospitalIds: [first.id, second.id], q: '合成' }),
+    )
+    await reopened.get('.directory-actions button:last-child').trigger('click')
+    expect(window.location.pathname).toBe(`/hospitals/${first.id}`)
+    reopened.unmount()
+  })
+
+  it('ignores favorites from the previous user and drops their late result', async () => {
+    const first = favoriteFixture(1)
+    const second = favoriteFixture(2)
+    const nextUser = { ...user, id: 'new-owner' }
+    writeFavoriteHospitals(user.id, [first.id])
+    writeFavoriteHospitals(nextUser.id, [second.id])
+    window.history.replaceState({}, '', '/?view=favorites')
+    let resolveOld!: (page: ReturnType<typeof hospitalPage>) => void
+    const oldRead = new Promise<ReturnType<typeof hospitalPage>>((resolve) => {
+      resolveOld = resolve
+    })
+    const listHospitals = vi.fn()
+      .mockReturnValueOnce(oldRead)
+      .mockResolvedValueOnce(hospitalPage([second]))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await wrapper.setProps({ user: nextUser })
+    await flushPromises()
+
+    expect(listHospitals.mock.calls.map(([criteria]) => criteria.hospitalIds)).toEqual([
+      [first.id], [second.id],
+    ])
+    expect(wrapper.text()).toContain(second.name)
+    expect(wrapper.get('input[type="search"]').attributes('disabled')).toBeUndefined()
+    resolveOld(hospitalPage([first]))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain(first.name)
+    expect(wrapper.text()).toContain(second.name)
+    wrapper.unmount()
+  })
+
+  it('shows only server-visible favorites and removes the last displayed favorite without a broad query', async () => {
+    const unavailable = favoriteFixture(1)
+    const available = favoriteFixture(2)
+    writeFavoriteHospitals(user.id, [unavailable.id, available.id])
+    window.history.replaceState({}, '', '/?view=favorites')
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(hospitalPage([available]))
+      .mockResolvedValueOnce(hospitalPage([]))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    expect(wrapper.findAll('.hospital-card')).toHaveLength(1)
+    expect(wrapper.text()).toContain(available.name)
+    expect(wrapper.text()).not.toContain(unavailable.name)
+
+    await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
+      hospitalIds: [unavailable.id],
+    }))
+    expect(wrapper.text()).toContain('没有匹配的医院')
+    expect(wrapper.findAll('.hospital-card')).toHaveLength(0)
+
+    writeFavoriteHospitals(user.id, [])
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('暂无收藏医院')
+    wrapper.unmount()
+  })
+
+  it('leaves the directory usable when browser storage cannot be read or written', async () => {
+    const item = favoriteFixture(1)
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('synthetic read failure')
+    })
+    const listHospitals = vi.fn().mockResolvedValue(hospitalPage([item]))
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user: { ...user, role: 'ADMIN' } },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前浏览器无法读取收藏')
+    await wrapper.get('[data-testid="favorite-hospitals-tab"]').trigger('click')
+    expect(wrapper.text()).toContain('收藏暂不可用')
+    expect(listHospitals).toHaveBeenCalledOnce()
+
+    read.mockRestore()
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('synthetic write failure')
+    })
+    await wrapper.get('[data-testid="all-hospitals-tab"]').trigger('click')
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="hospital-favorite-toggle"]')
+    await toggle.trigger('click')
+    expect(wrapper.text()).toContain('收藏未保存')
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+    expect(wrapper.text()).toContain(item.name)
+    wrapper.unmount()
+  })
+
+  it('bounds favorites loaded from storage and explains when the limit is reached', async () => {
+    const saved = Array.from({ length: favoriteHospitalLimit + 1 }, (_, index) =>
+      favoriteFixture(index + 1).id,
+    )
+    writeFavoriteHospitals(user.id, ['invalid-id', saved[0]!, ...saved])
+    const extra = favoriteFixture(favoriteHospitalLimit + 2)
+    const listHospitals = vi.fn().mockResolvedValueOnce(hospitalPage([extra]))
+      .mockResolvedValueOnce(hospitalPage([]))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
+    expect(wrapper.text()).toContain(`最多收藏 ${favoriteHospitalLimit} 家医院`)
+    await wrapper.get('[data-testid="favorite-hospitals-tab"]').trigger('click')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
+      hospitalIds: saved.slice(0, favoriteHospitalLimit),
+    }))
+    wrapper.unmount()
   })
 
   it('keeps duplicate hospital names visible and uses the read-only ID only for disambiguation', async () => {

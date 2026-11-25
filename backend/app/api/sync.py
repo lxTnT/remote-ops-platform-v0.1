@@ -177,23 +177,23 @@ def list_hospitals(
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
     remote_status: DirectoryRemoteStatus | None = None,
+    hospital_id: Annotated[list[UUID] | None, Query(max_length=50)] = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> HospitalListResponse:
     status_expression = _remote_status_expression()
-    query = select(Hospital, status_expression.label("remote_status")).order_by(
-        Hospital.name, Hospital.external_hospital_id
+    query = (
+        select(Hospital, status_expression.label("remote_status"))
+        .where(*hospital_detail_visibility(user.role))
+        .order_by(Hospital.name, Hospital.external_hospital_id)
     )
-    query = query.where(Hospital.feishu_record_id.is_not(None))
+    if hospital_id is not None:
+        query = query.where(Hospital.id.in_(hospital_id))
     if q:
         pattern = f"%{q.strip()}%"
         query = query.where(Hospital.name.like(pattern))
     if enabled is not None:
         query = query.where(Hospital.enabled.is_(enabled))
-    if user.role != UserRole.ADMIN:
-        query = query.where(
-            Hospital.enabled.is_(True), _has_remote_environment(RemoteEnvironmentStatus.ENABLED)
-        )
     if remote_status is not None:
         query = query.where(status_expression == remote_status.value)
     total = int(
