@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from app.errors import GatewayError
 from app.models import EventRow
 from app.service import EventWorker
 from app.sql_store import SqlAlchemyStore
-from app.store import EventState, MemoryStore, utcnow
+from app.store import DISCONNECT_REVOKE_PENDING, EventState, MemoryStore, utcnow
 from tests.test_fe01221_business_mysql import _dead_letter_predecessor, _issued_mysql_service
 
 
@@ -71,6 +72,104 @@ class SequenceControl:
         outcome = self.outcomes.pop(0) if self.outcomes else None
         if isinstance(outcome, Exception):
             raise outcome
+
+
+@pytest.fixture
+def queued_disconnect(event_context):
+    service, store, _, _, redirect = event_context
+    ticket = {
+        "raw_ticket": redirect.ticket,
+        "browser_session": redirect.browser_session,
+        "guacamole_session_id": "release-fence-test-tunnel",
+    }
+    connect = service.extension_event(event_type="connect", **ticket)
+    disconnect = service.extension_event(
+        event_type="disconnect", disconnect_reason="server", **ticket
+    )
+    assert disconnect.body["canonicalization_version"] == "v1"
+    worker = EventWorker(service.settings, store, SequenceControl([None]))
+    assert worker.run_once().event_id == connect.event_id
+    assert store.find_event(connect.event_key).status == EventState.DELIVERED
+    return service, store, disconnect
+
+
+def test_release_fence_disconnect_is_retried_with_original_authenticated_json(queued_disconnect):
+    service, store, event = queued_disconnect
+    settings = service.settings.model_copy(update={"backoff_seconds": [1]})
+    control = SequenceControl([
+        GatewayError(DISCONNECT_REVOKE_PENDING, "current revoke pending", 409), None,
+    ])
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    now = utcnow()
+    EventWorker(settings, store, control).run_once(now=now)
+    deferred = store.find_event(event.event_key)
+    assert deferred.status == EventState.RETRYABLE
+    assert deferred.last_error_code == DISCONNECT_REVOKE_PENDING
+    assert deferred.last_error_http_status == 409
+    EventWorker(settings, store, control).run_once(now=now + timedelta(seconds=2))
+    delivered = store.find_event(event.event_key)
+    assert delivered.status == EventState.DELIVERED
+    assert delivered.attempts == 2
+    assert (
+        delivered.event_id, delivered.body, delivered.body_sha256, delivered.predecessor_key
+    ) == original
+    expected = {
+        "event_type": "disconnect", "payload": {**original[1], "payload_sha256": original[2]},
+    }
+    assert control.calls == [expected, expected]
+
+
+@pytest.mark.parametrize("exhausted_by", ["attempts", "deadline", "lost_owner"])
+def test_deferred_disconnect_budget_holds_exact_fact_without_resending(
+    queued_disconnect, exhausted_by,
+):
+    service, store, event = queued_disconnect
+    deadline = 5 if exhausted_by == "deadline" else 3600
+    delay = 8 if exhausted_by == "deadline" else 1
+    settings = service.settings.model_copy(update={
+        "backoff_seconds": [delay],
+        "event_retry_deadline_seconds": deadline,
+        "max_event_attempts": 2,
+    })
+    control = SequenceControl([
+        GatewayError(DISCONNECT_REVOKE_PENDING, "current revoke pending", 409),
+        GatewayError("CONTROL_API_UNAVAILABLE", "synthetic transient", 503),
+    ])
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    now = utcnow()
+    EventWorker(settings, store, control).run_once(now=now)
+    if exhausted_by == "lost_owner":
+        claimed = store.claim_event(owner="lost-worker", now=now + timedelta(seconds=2),
+                                    lease_seconds=1, deadline_seconds=deadline, max_attempts=2)
+        assert claimed is not None and claimed.attempts == 2
+        wakeup = now + timedelta(seconds=4)
+    else:
+        wakeup = now + timedelta(seconds=6 if exhausted_by == "deadline" else 2)
+    EventWorker(settings, store, control).run_once(now=wakeup)
+    held = store.find_event(event.event_key)
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.last_error_class == "MANUAL_REVIEW_REQUIRED"
+    assert (held.last_error_code, held.last_error_http_status) == (DISCONNECT_REVOKE_PENDING, 409)
+    assert held.lease_owner is None and held.lease_expires_at is None
+    assert len(control.calls) == (2 if exhausted_by == "attempts" else 1)
+    assert (held.event_id, held.body, held.body_sha256, held.predecessor_key) == original
+    if isinstance(store, SqlAlchemyStore):
+        with store.sessions() as session:
+            row = session.get(EventRow, original[0])
+            assert (json.loads(row.body), row.body_sha256, row.status) == (
+                original[1], original[2], "MANUAL_HOLD",
+            )
+
+
+def test_ordinary_disconnect_conflict_stays_nonretryable(queued_disconnect):
+    service, store, event = queued_disconnect
+    worker = EventWorker(service.settings, store, SequenceControl([
+        GatewayError("EVENT_PAYLOAD_CONFLICT", "synthetic conflict", 409),
+    ]))
+    worker.run_once()
+    retained = store.find_event(event.event_key)
+    assert retained.status == EventState.DEAD_LETTER
+    assert retained.last_error_code == "EVENT_PAYLOAD_CONFLICT"
 
 
 def _capture_claimed_event(monkeypatch, store, event_key):

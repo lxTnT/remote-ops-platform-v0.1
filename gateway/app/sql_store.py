@@ -23,6 +23,7 @@ from app.models import (
     LaunchRow,
 )
 from app.store import (
+    DISCONNECT_REVOKE_PENDING,
     BrowserSession,
     BrowserTicket,
     ClaimRecord,
@@ -32,7 +33,7 @@ from app.store import (
     OutboxEvent,
     TicketState,
     _event_retry_budget_exhausted,
-    _unknown_event_result_code,
+    _event_retry_review_code,
     explicit_dead_letter_predecessor_compatible,
     is_pending_connect_key,
     parse_pending_connect_key,
@@ -1283,6 +1284,11 @@ class SqlAlchemyStore:
                 EventRow.last_error_code.in_(
                     ("EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN")
                 ),
+                and_(
+                    EventRow.event_type == "disconnect",
+                    EventRow.last_error_code == DISCONNECT_REVOKE_PENDING,
+                    EventRow.last_error_http_status == 409,
+                ),
             )
             unknown_budget_exhausted = and_(
                 unknown_result,
@@ -1314,8 +1320,9 @@ class SqlAlchemyStore:
                     expired_at = row.lease_expires_at
                     if expired_at is None or expired_at > now_naive:
                         continue
-                    unknown_code = _unknown_event_result_code(
-                        row.last_error_class, row.last_error_code
+                    unknown_code = _event_retry_review_code(
+                        row.event_type, row.last_error_class, row.last_error_code,
+                        row.last_error_http_status,
                     )
                     if _event_retry_budget_exhausted(
                         created_at=row.created_at,
@@ -1347,8 +1354,9 @@ class SqlAlchemyStore:
                     EventState.RETRYABLE.value,
                 }:
                     continue
-                unknown_code = _unknown_event_result_code(
-                    row.last_error_class, row.last_error_code
+                unknown_code = _event_retry_review_code(
+                    row.event_type, row.last_error_class, row.last_error_code,
+                    row.last_error_http_status,
                 )
                 if unknown_code is not None and _event_retry_budget_exhausted(
                     created_at=row.created_at,
@@ -1541,20 +1549,20 @@ class SqlAlchemyStore:
         next_attempt: datetime,
         error_class: str,
         owner: str,
+        error_http_status: int | None = None,
     ) -> None:
         del now
-        self._update_event(
-            event_id,
-            owner=owner,
-            values={
-                "status": EventState.RETRYABLE.value,
-                "next_attempt_at": _naive(next_attempt),
-                "last_error_class": error_class,
-                "last_error_code": error_class,
-                "lease_owner": None,
-                "lease_expires_at": None,
-            },
-        )
+        values: dict[str, Any] = {
+            "status": EventState.RETRYABLE.value,
+            "next_attempt_at": _naive(next_attempt),
+            "last_error_class": error_class,
+            "last_error_code": error_class,
+            "lease_owner": None,
+            "lease_expires_at": None,
+        }
+        if error_http_status is not None:
+            values["last_error_http_status"] = error_http_status
+        self._update_event(event_id, owner=owner, values=values)
 
     def mark_dead_letter(self, event_id: UUID, *, error_class: str, owner: str) -> bool:
         return self._update_event(

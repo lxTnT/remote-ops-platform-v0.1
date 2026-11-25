@@ -26,6 +26,7 @@ from app.schemas import (
     TransferPolicyResponse,
     TransferStatusResponse,
 )
+from app.store import DISCONNECT_REVOKE_PENDING
 
 LEASE_SCOPED_CONTROL_ERRORS = frozenset(
     {
@@ -126,6 +127,15 @@ class ControlClient:
             }:
                 raise GatewayError(
                     str(error_code), "Control API rejected the remote event", status
+                ) from exc
+            if (
+                path == "/api/v1/guacamole/events/disconnect"
+                and payload.get("canonicalization_version") == "v1"
+                and exc.code == 409
+                and error_code == DISCONNECT_REVOKE_PENDING
+            ):
+                raise GatewayError(
+                    DISCONNECT_REVOKE_PENDING, "Current release revocation is still pending", 409
                 ) from exc
             if (
                 path == "/api/v1/guacamole/events/transfer"

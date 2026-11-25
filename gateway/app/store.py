@@ -45,13 +45,21 @@ class EventState(str, Enum):
 _UNKNOWN_EVENT_RESULT_CODES = frozenset(
     {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}
 )
+DISCONNECT_REVOKE_PENDING = "GUACAMOLE_REVOKE_PENDING"
 
 
-def _unknown_event_result_code(
-    last_error_class: str | None, last_error_code: str | None
+def _event_retry_review_code(
+    event_type: str,
+    last_error_class: str | None,
+    last_error_code: str | None,
+    last_error_http_status: int | None,
 ) -> str | None:
     for code in (last_error_code, last_error_class):
-        if code in _UNKNOWN_EVENT_RESULT_CODES:
+        if code in _UNKNOWN_EVENT_RESULT_CODES or (
+            event_type == "disconnect"
+            and code == DISCONNECT_REVOKE_PENDING
+            and last_error_http_status == 409
+        ):
             return code
     return None
 
@@ -921,8 +929,9 @@ class MemoryStore:
                 if event.status == EventState.IN_FLIGHT:
                     if not expired_owner:
                         continue
-                    unknown_code = _unknown_event_result_code(
-                        event.last_error_class, event.last_error_code
+                    unknown_code = _event_retry_review_code(
+                        event.event_type, event.last_error_class, event.last_error_code,
+                        event.last_error_http_status,
                     )
                     if _event_retry_budget_exhausted(
                         created_at=event.created_at,
@@ -951,8 +960,9 @@ class MemoryStore:
                     event.lease_expires_at = None
                 elif event.status not in {EventState.READY, EventState.RETRYABLE}:
                     continue
-                unknown_code = _unknown_event_result_code(
-                    event.last_error_class, event.last_error_code
+                unknown_code = _event_retry_review_code(
+                    event.event_type, event.last_error_class, event.last_error_code,
+                    event.last_error_http_status,
                 )
                 if unknown_code is not None and _event_retry_budget_exhausted(
                     created_at=event.created_at,
@@ -1071,6 +1081,7 @@ class MemoryStore:
         next_attempt: datetime,
         error_class: str,
         owner: str,
+        error_http_status: int | None = None,
     ) -> None:
         with self.lock:
             event = next((item for item in self.events.values() if item.event_id == event_id), None)
@@ -1079,6 +1090,8 @@ class MemoryStore:
                 event.next_attempt_at = next_attempt
                 event.last_error_class = error_class
                 event.last_error_code = error_class
+                if error_http_status is not None:
+                    event.last_error_http_status = error_http_status
                 event.lease_owner = None
                 event.lease_expires_at = None
 

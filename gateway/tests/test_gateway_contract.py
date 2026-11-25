@@ -934,6 +934,33 @@ def test_control_client_preserves_only_scoped_transfer_start_presence() -> None:
     assert unrelated.value.code == "CONTROL_API_UNAVAILABLE"
 
 
+@pytest.mark.parametrize(
+    "event_type,version,status,backend_code,expected_code",
+    [
+        ("disconnect", "v1", 409, "GUACAMOLE_REVOKE_PENDING", "GUACAMOLE_REVOKE_PENDING"),
+        ("disconnect", None, 409, "GUACAMOLE_REVOKE_PENDING", "CONTROL_API_UNAVAILABLE"),
+        ("connect", "v1", 409, "GUACAMOLE_REVOKE_PENDING", "CONTROL_API_UNAVAILABLE"),
+        ("disconnect", "v1", 404, "GUACAMOLE_REVOKE_PENDING", "CONTROL_API_UNAVAILABLE"),
+        ("disconnect", "v1", 409, "EVENT_PAYLOAD_CONFLICT", "EVENT_PAYLOAD_CONFLICT"),
+    ],
+)
+def test_control_client_preserves_only_exact_v1_disconnect_revoke_pending(
+    event_type, version, status, backend_code, expected_code,
+) -> None:
+    service, _, _ = make_service()
+
+    def opener(request: Request, **kwargs: object) -> NoReturn:
+        del kwargs
+        body = json.dumps({"error": {"code": backend_code}}).encode()
+        raise HTTPError(request.full_url, status, "control reply", Message(), io.BytesIO(body))
+
+    payload = {"canonicalization_version": version} if version else {}
+    client = ControlClient(service.settings, opener=opener)
+    with pytest.raises(GatewayError) as error:
+        client.send_event(event_type=event_type, payload=payload)
+    assert (error.value.code, error.value.status_code) == (expected_code, status)
+
+
 def test_sql_outbox_restart_sends_the_persisted_canonical_bytes(tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway.db').as_posix()}"
     settings = make_service()[0].settings

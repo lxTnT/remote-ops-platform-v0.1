@@ -28,6 +28,7 @@ from app.schemas import (
 )
 from app.security import derived_opaque, digest
 from app.store import (
+    DISCONNECT_REVOKE_PENDING,
     BrowserSession,
     BrowserTicket,
     ClaimRecord,
@@ -36,7 +37,8 @@ from app.store import (
     MemoryStore,
     OutboxEvent,
     TicketState,
-    _unknown_event_result_code,
+    _event_retry_budget_exhausted,
+    _event_retry_review_code,
     pending_connect_key,
     utcnow,
 )
@@ -149,6 +151,7 @@ class GatewayStore(Protocol):
         next_attempt: datetime,
         error_class: str,
         owner: str,
+        error_http_status: int | None = None,
     ) -> None: ...
 
     def mark_dead_letter(self, event_id: UUID, *, error_class: str, owner: str) -> bool: ...
@@ -1243,6 +1246,34 @@ class EventWorker:
         self.control = control
         self.owner = str(uuid4())
 
+    def _retry_or_hold_reviewable_event(
+        self, event: OutboxEvent, *, error_code: str, status_code: int, now: datetime
+    ) -> None:
+        try:
+            if _event_retry_budget_exhausted(
+                created_at=event.created_at,
+                attempts=event.attempts,
+                now=now,
+                deadline_seconds=self.settings.event_retry_deadline_seconds,
+                max_attempts=self.settings.max_event_attempts,
+            ):
+                self.store.mark_manual_hold(
+                    event.event_id, error_code=error_code, error_http_status=status_code,
+                    owner=self.owner, now=now,
+                )
+                return
+            index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
+            self.store.mark_retryable(
+                event.event_id,
+                now=now,
+                next_attempt=now + timedelta(seconds=self.settings.backoff_seconds[index]),
+                error_class=error_code,
+                owner=self.owner,
+                error_http_status=409 if error_code == DISCONNECT_REVOKE_PENDING else None,
+            )
+        except Exception:
+            logger.exception("gateway event reviewable failure state update failed")
+
     def run_once(self, *, now: datetime | None = None) -> OutboxEvent | None:
         current = now if now is not None else utcnow()
         try:
@@ -1261,10 +1292,11 @@ class EventWorker:
             return None
         if event is None:
             return None
-        unknown_code = _unknown_event_result_code(
-            event.last_error_class, event.last_error_code
+        review_code = _event_retry_review_code(
+            event.event_type, event.last_error_class, event.last_error_code,
+            event.last_error_http_status,
         )
-        if unknown_code is not None:
+        if review_code is not None:
             send_time = current if now is not None else utcnow()
             if (
                 send_time - event.created_at
@@ -1274,7 +1306,7 @@ class EventWorker:
                 try:
                     self.store.mark_manual_hold(
                         event.event_id,
-                        error_code=unknown_code,
+                        error_code=review_code,
                         error_http_status=event.last_error_http_status,
                         owner=self.owner,
                         now=send_time,
@@ -1303,39 +1335,27 @@ class EventWorker:
                 except Exception:
                     logger.exception("gateway transfer audit presence update failed")
                 return event
-            if exc.code in {
+            retryable = exc.status_code in {408, 429} or exc.status_code >= 500
+            deferred_disconnect = (
+                event.event_type == "disconnect"
+                and event.body.get("canonicalization_version") == "v1"
+                and (
+                    (exc.code == DISCONNECT_REVOKE_PENDING and exc.status_code == 409)
+                    or (review_code == DISCONNECT_REVOKE_PENDING and retryable)
+                )
+            )
+            if deferred_disconnect or exc.code in {
                 "EVENT_STATE_UNKNOWN",
                 "COMMIT_RESULT_UNKNOWN",
                 "HOSPITAL_ACCESS_RELEASE_PENDING",
             }:
-                failure_time = current if now is not None else utcnow()
-                try:
-                    if (
-                        failure_time - event.created_at
-                        >= timedelta(seconds=self.settings.event_retry_deadline_seconds)
-                        or event.attempts >= self.settings.max_event_attempts
-                    ):
-                        self.store.mark_manual_hold(
-                            event.event_id,
-                            error_code=exc.code,
-                            error_http_status=exc.status_code,
-                            owner=self.owner,
-                            now=failure_time,
-                        )
-                    else:
-                        index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
-                        self.store.mark_retryable(
-                            event.event_id,
-                            now=failure_time,
-                            next_attempt=failure_time
-                            + timedelta(seconds=self.settings.backoff_seconds[index]),
-                            error_class=exc.code,
-                            owner=self.owner,
-                        )
-                except Exception:
-                    logger.exception("gateway event unknown-state update failed")
+                self._retry_or_hold_reviewable_event(
+                    event,
+                    error_code=DISCONNECT_REVOKE_PENDING if deferred_disconnect else exc.code,
+                    status_code=409 if deferred_disconnect else exc.status_code,
+                    now=current if now is not None else utcnow(),
+                )
                 return event
-            retryable = exc.status_code in {408, 429} or exc.status_code >= 500
             if (
                 retryable
                 and current - event.created_at
@@ -1382,6 +1402,12 @@ class EventWorker:
         except Exception:
             # Treat an unexpected transport/provider exception like a transient
             # 503.  This keeps the worker alive and preserves retry semantics.
+            if review_code == DISCONNECT_REVOKE_PENDING:
+                self._retry_or_hold_reviewable_event(
+                    event, error_code=review_code, status_code=409,
+                    now=current if now is not None else utcnow(),
+                )
+                return event
             try:
                 if (
                     current - event.created_at
