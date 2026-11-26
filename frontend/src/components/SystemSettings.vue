@@ -1,0 +1,194 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import type { CurrentUser, PlatformApi } from '@/api/platform'
+import type { IntegrationSettings } from '@/api/settings'
+import { formatApiDateTime } from '@/dateTime'
+import { navigate } from '@/router'
+import StatePanel from './StatePanel.vue'
+import WorkspaceDurationSettings from './WorkspaceDurationSettings.vue'
+
+const props = defineProps<{ api: PlatformApi; user: CurrentUser }>()
+const allowed = computed(
+  () =>
+    props.user.role === 'ADMIN' &&
+    props.user.status === 'ACTIVE' &&
+    !props.user.password_change_required,
+)
+const integrations = ref<IntegrationSettings | null>(null)
+const error = ref('')
+const revision = ref(0)
+watch(
+  [() => props.api, () => props.user.id, allowed, revision],
+  async ([api, , authorized], _, cleanup) => {
+    const request = new AbortController()
+    cleanup(() => request.abort())
+    integrations.value = null
+    error.value = ''
+    if (!authorized) return
+    try {
+      if (!api.getIntegrationSettings) throw new Error()
+      const data = await api.getIntegrationSettings(request.signal)
+      if (!request.signal.aborted) integrations.value = data
+    } catch {
+      if (!request.signal.aborted) error.value = '接入摘要暂不可用。'
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
+function observed(value: string | null) {
+  return value ? formatApiDateTime(value) : '暂无核验记录'
+}
+</script>
+
+<template>
+  <StatePanel
+    v-if="!allowed"
+    title="无权查看系统设置"
+    message="请使用已启用的管理员账号。"
+  />
+  <section v-else class="content-section settings-page" aria-labelledby="settings-title">
+    <div class="section-heading"><h1 id="settings-title">系统设置</h1></div>
+    <WorkspaceDurationSettings :key="user.id" :api="api" :user-id="user.id" />
+    <section class="panel" aria-labelledby="integrations-heading">
+      <div class="panel-heading">
+        <h2 id="integrations-heading">接入摘要</h2>
+        <button class="secondary-button" type="button" @click="revision++">
+          刷新摘要
+        </button>
+      </div>
+      <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+      <p v-else-if="!integrations" class="muted" role="status">正在读取配置…</p>
+      <dl v-else class="integration-details">
+        <div>
+          <dt>域账号登录</dt>
+          <dd>
+            {{ integrations.ldap.enabled ? '已启用' : '已关闭' }} ·
+            {{
+              integrations.ldap.configured ? '接入参数已配置' : '接入参数未就绪'
+            }}
+            <template v-if="integrations.ldap.transport">
+              ·
+              {{
+                integrations.ldap.transport === 'plain'
+                  ? '内网 LDAP'
+                  : 'StartTLS'
+              }}
+            </template>
+            · 自助开通{{
+              integrations.ldap.self_service_enabled ? '已启用' : '已关闭'
+            }}
+            <small>最近成功身份核验：{{
+              observed(integrations.ldap.last_verified_at)
+            }}</small>
+          </dd>
+        </div>
+        <div>
+          <dt>PVE 运行状态采样</dt>
+          <dd>
+            {{
+              integrations.pve.configured ? '接入参数已配置' : '接入参数未就绪'
+            }}
+            · 后台控制{{
+              integrations.pve.control_enabled === null
+                ? '待确认'
+                : integrations.pve.control_enabled
+                  ? '已启用'
+                  : '已关闭'
+            }}
+            <small>最近成功观测：{{
+              observed(integrations.pve.last_success_at)
+            }}</small>
+          </dd>
+        </div>
+        <div>
+          <dt>飞书医院目录</dt>
+          <dd>
+            最近成功同步：{{ observed(integrations.feishu.last_success_at) }}
+          </dd>
+        </div>
+        <div>
+          <dt>浏览器入口</dt>
+          <dd>
+            {{ integrations.browser.transport.toUpperCase() }}
+            <small>证书最近核验：{{
+              observed(integrations.browser.certificate_observed_at)
+            }}</small>
+            <small v-if="integrations.browser.certificate_expires_at">该次核验证书到期：{{
+              observed(integrations.browser.certificate_expires_at)
+            }}</small>
+          </dd>
+        </div>
+      </dl>
+    </section>
+    <section class="panel" aria-label="配置入口">
+      <h2>配置入口</h2>
+      <div class="settings-links">
+        <button
+          class="secondary-button"
+          type="button"
+          @click="navigate({ name: 'sync' })"
+        >
+          飞书同步设置与状态
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          @click="navigate({ name: 'admin-ops-health' })"
+        >
+          系统健康总览
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          @click="navigate({ name: 'admin-access' })"
+        >
+          医院授权
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          @click="navigate({ name: 'admin-resources' })"
+        >
+          Windows 资产与医院环境
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          @click="
+            navigate({ name: 'admin-dashboard', showTransferSettings: true })
+          "
+        >
+          文件中转紧急开关
+        </button>
+      </div>
+    </section>
+  </section>
+</template>
+<style scoped>
+.settings-page > .panel + .panel { margin-top: 1rem; }
+.integration-details {
+  margin: 0;
+}
+.integration-details > div {
+  display: grid;
+  grid-template-columns: minmax(7rem, 0.33fr) 1fr;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--fe-border);
+}
+.integration-details dt {
+  font-weight: 600;
+}
+.integration-details dd {
+  margin: 0;
+}
+.integration-details small {
+  display: block;
+  color: var(--fe-muted);
+}
+.settings-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+</style>

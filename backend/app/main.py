@@ -14,6 +14,7 @@ from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
 from app.api.collaboration import router as collaboration_router
 from app.api.domain_auth import router as domain_auth_router
 from app.api.errors import error_response, register_error_handlers
+from app.api.feishu_sync_settings import router as feishu_sync_settings_router
 from app.api.file_transfer_audit import router as file_transfer_audit_router
 from app.api.file_transfers import router as file_transfers_router
 from app.api.health import router as health_router
@@ -24,8 +25,10 @@ from app.api.p2_003e_acceptance import router as p2_003e_acceptance_router
 from app.api.proxmox_refresh import router as proxmox_refresh_router
 from app.api.remote_environments import router as remote_environments_router
 from app.api.resource_onboarding import router as resource_onboarding_router
+from app.api.settings_integrations import router as settings_integrations_router
 from app.api.sync import router as sync_router
 from app.api.task_audit import router as task_audit_router
+from app.api.workspace_duration import router as workspace_duration_router
 from app.api.workspaces import router as workspaces_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -89,10 +92,13 @@ def create_app() -> FastAPI:
     application.include_router(ops_health_router)
     application.include_router(domain_auth_router)
     application.include_router(sync_router)
+    application.include_router(feishu_sync_settings_router)
+    application.include_router(settings_integrations_router)
     application.include_router(remote_environments_router)
     application.include_router(file_transfers_router)
     application.include_router(file_transfer_audit_router)
     application.include_router(workspaces_router)
+    application.include_router(workspace_duration_router)
     application.include_router(hospital_access_control_router)
     application.include_router(collaboration_router)
     application.include_router(admin_access_router)

@@ -12,6 +12,12 @@ type RouteMeta = {
 }
 
 export const routeMetadata = {
+  'admin-settings': {
+    name: 'admin-settings',
+    label: '系统设置',
+    activeName: 'admin-settings',
+    icon: 'sliders',
+  },
   directory: {
     name: 'directory',
     label: '医院目录',
@@ -105,6 +111,7 @@ const adminGroups = [
   {
     label: '系统管理',
     items: [
+      routeMetadata['admin-settings'],
       routeMetadata['admin-ops-health'],
       routeMetadata.sync,
       routeMetadata['admin-audit'],

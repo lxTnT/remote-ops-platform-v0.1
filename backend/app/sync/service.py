@@ -7,11 +7,12 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, overload
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -22,6 +23,7 @@ from app.sync.provider import (
     FeishuBaseProviderError,
     FeishuBaseRecord,
 )
+from app.sync.schedule import effective_interval, locked_schedule, prepare_worker_run
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,8 @@ class _SyncExecutionLock:
 
     def __init__(self, session: Session) -> None:
         self._session = session
-        self._mysql_lock = False
+        self._lock_connection: Connection | None = None
+        self._uses_session_connection = False
         self._local_acquired = False
 
     def acquire(self) -> bool:
@@ -83,14 +86,20 @@ class _SyncExecutionLock:
         self._local_acquired = True
         try:
             if self._session.get_bind().dialect.name == "mysql":
-                result = self._session.execute(
-                    select(text("GET_LOCK(:lock_name, 0)")),
-                    {"lock_name": self._name},
-                ).scalar()
+                bound = self._session.get_bind()
+                statement = select(text("GET_LOCK(:lock_name, 0)"))
+                params = {"lock_name": self._name}
+                if isinstance(bound, Connection):
+                    # The worker pins this physical connection across publication
+                    # of RUNNING and the final data commit.
+                    self._uses_session_connection = True
+                    result = self._session.scalar(statement, params)
+                else:
+                    self._lock_connection = bound.engine.connect()
+                    result = self._lock_connection.scalar(statement, params)
                 if result != 1:
                     self.release()
                     return False
-                self._mysql_lock = True
             return True
         except Exception:
             self.release()
@@ -98,14 +107,33 @@ class _SyncExecutionLock:
 
     def release(self) -> None:
         try:
-            if self._mysql_lock:
-                self._session.execute(
-                    select(text("RELEASE_LOCK(:lock_name)")),
-                    {"lock_name": self._name},
-                )
-                self._session.commit()
+            if self._uses_session_connection:
+                bound = self._session.get_bind()
+                assert isinstance(bound, Connection)
+                try:
+                    self._session.rollback()
+                    self._session.execute(
+                        select(text("RELEASE_LOCK(:lock_name)")), {"lock_name": self._name}
+                    )
+                    self._session.commit()
+                except SQLAlchemyError:
+                    bound.invalidate()
+                    raise
+            if self._lock_connection is not None:
+                try:
+                    self._lock_connection.execute(
+                        select(text("RELEASE_LOCK(:lock_name)")),
+                        {"lock_name": self._name},
+                    )
+                except SQLAlchemyError:
+                    # Never put an uncertain named lock back in the pool.
+                    self._lock_connection.invalidate()
+                    raise
+                finally:
+                    self._lock_connection.close()
         finally:
-            self._mysql_lock = False
+            self._lock_connection = None
+            self._uses_session_connection = False
             if self._local_acquired:
                 self._local_acquired = False
                 self._local_lock.release()
@@ -124,17 +152,23 @@ class FeishuHospitalSyncService:
         self.session = session
         self.provider = provider
         self.settings = settings or get_settings()
-        self.mapping = FeishuHospitalFieldMapping.from_settings(self.settings)
+        self.mapping: FeishuHospitalFieldMapping
 
     @overload
     def sync(
-        self, *, trigger: str = "manual", actor_user_id: Any = None,
+        self,
+        *,
+        trigger: str = "manual",
+        actor_user_id: Any = None,
         stop_requested: None = None,
     ) -> SyncResult: ...
 
     @overload
     def sync(
-        self, *, trigger: str = "manual", actor_user_id: Any = None,
+        self,
+        *,
+        trigger: str = "manual",
+        actor_user_id: Any = None,
         stop_requested: Callable[[], bool],
     ) -> SyncResult | None: ...
 
@@ -145,6 +179,20 @@ class FeishuHospitalSyncService:
         actor_user_id: Any = None,
         stop_requested: Callable[[], bool] | None = None,
     ) -> SyncResult | None:
+        return self._execute(trigger, actor_user_id, stop_requested, dispatch_schedule=False)
+
+    def run_due(self, stop_requested: Callable[[], bool]) -> SyncResult | None:
+        """Poll persisted work, then perform at most one run under the execution lock."""
+        return self._execute("scheduled", None, stop_requested, dispatch_schedule=True)
+
+    def _execute(
+        self,
+        trigger: str,
+        actor_user_id: Any,
+        stop_requested: Callable[[], bool] | None,
+        *,
+        dispatch_schedule: bool,
+    ) -> SyncResult | None:
         if stop_requested is not None:
             if stop_requested():
                 return None
@@ -154,18 +202,55 @@ class FeishuHospitalSyncService:
         if not lock.acquire():
             raise SyncAlreadyRunning()
         run: SyncRun | None = None
+        published = False
         try:
             if stop_requested is not None and stop_requested():
                 self.session.rollback()  # Only this stop-aware call's new transaction.
                 return None
+            schedule = locked_schedule(self.session) if dispatch_schedule else None
             active_run = self.session.scalar(
                 select(SyncRun.id).where(SyncRun.status == SyncRunStatus.RUNNING).limit(1)
             )
             if active_run is not None:
+                if schedule is not None and active_run == schedule.last_run_id:
+                    # The same exclusive lock proves the former worker cannot still
+                    # own this batch. Its data transaction committed atomically with
+                    # its terminal status, so a remaining RUNNING row is interrupted.
+                    interrupted = self.session.get(SyncRun, active_run)
+                    assert interrupted is not None
+                    interrupted.status = SyncRunStatus.FAILED
+                    interrupted.error_code = "SYNC_WORKER_INTERRUPTED"
+                    interrupted.finished_at = utcnow()
+                    self.session.add(
+                        SyncError(
+                            sync_run_id=interrupted.id,
+                            error_code="SYNC_WORKER_INTERRUPTED",
+                            message="Worker stopped before recording a terminal result",
+                        )
+                    )
+                    self._audit(
+                        interrupted, None, result="FAILED", reason="SYNC_WORKER_INTERRUPTED"
+                    )
+                    schedule.next_run_at = interrupted.finished_at + timedelta(
+                        seconds=effective_interval(
+                            schedule, self.settings.feishu_sync_interval_seconds
+                        )
+                    )
+                    self.session.commit()
+                    return None
                 raise SyncAlreadyRunning()
-            run = SyncRun(
-                provider=self.provider_name, trigger=trigger, status=SyncRunStatus.RUNNING
-            )
+            if schedule is not None:
+                actor_user_id = schedule.pending_actor_id
+                run = prepare_worker_run(
+                    schedule, self.settings.feishu_sync_interval_seconds, utcnow()
+                )
+                if run is None:
+                    self.session.commit()
+                    return None
+            else:
+                run = SyncRun(
+                    provider=self.provider_name, trigger=trigger, status=SyncRunStatus.RUNNING
+                )
             self.session.add(run)
             if stop_requested is not None:
                 self.session.flush()
@@ -173,7 +258,9 @@ class FeishuHospitalSyncService:
                     self.session.rollback()
                     return None
             self.session.commit()
+            published = True
             try:
+                self.mapping = FeishuHospitalFieldMapping.from_settings(self.settings)
                 records = self._read_all_pages(run)
             except FeishuBaseProviderError as exc:
                 self._finish_source_unavailable(run, exc.reason, actor_user_id)
@@ -213,7 +300,7 @@ class FeishuHospitalSyncService:
         except (SyncAlreadyRunning, SyncSourceUnavailable):
             raise
         except Exception as exc:
-            if run is not None:
+            if run is not None and (published or not dispatch_schedule):
                 self._finish_failed(run, actor_user_id, _sync_failure_code(exc))
             raise
         finally:

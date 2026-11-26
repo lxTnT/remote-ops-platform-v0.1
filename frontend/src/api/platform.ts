@@ -1,3 +1,4 @@
+import type { SettingsApi } from './settings'
 import type {
   AccessManagementApi,
   AdminAuditLogPage,
@@ -1279,7 +1280,7 @@ async function requestBrowserRedirect(
   )
 }
 
-export interface PlatformApi {
+export interface PlatformApi extends SettingsApi {
   collaboration?: CollaborationApi
   getAuthMethods?(): Promise<AuthMethods>
   loginDomain?(username: string, password: string): Promise<CurrentUser>
@@ -1437,6 +1438,18 @@ function adminAccessGroupPath(groupId: string): string {
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi = {
+  getWorkspaceDurationPolicy: (signal) =>
+    request('/api/v1/workspace-duration-policy', { signal, cache: 'no-store' }),
+  updateWorkspaceDurationPolicy: (input, signal) =>
+    request('/api/v1/admin/workspace-duration-policy', { method: 'PUT', body: JSON.stringify(input), signal }),
+  getFeishuSyncSchedule: (signal) =>
+    request('/api/v1/admin/settings/feishu-sync', { signal, cache: 'no-store' }),
+  getIntegrationSettings: (signal) =>
+    request('/api/v1/admin/settings/integrations', { signal, cache: 'no-store' }),
+  updateFeishuSyncSchedule: (input, signal) =>
+    request('/api/v1/admin/settings/feishu-sync', { method: 'PATCH', body: JSON.stringify(input), signal }),
+  requestFeishuSync: (input, signal) =>
+    request('/api/v1/admin/settings/feishu-sync/requests', { method: 'POST', body: JSON.stringify(input), signal }),
   collaboration: {
     pendingInvitationCount: (signal) =>
       request('/api/v1/me/collaborations/pending-count', { signal, cache: 'no-store' }),

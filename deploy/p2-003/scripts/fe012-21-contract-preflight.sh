@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -340,10 +340,11 @@ known_reasons = {
     "CONTROL_SCHEMA_UNAVAILABLE",
     "COLLABORATION_SCHEMA_INVALID",
     "ASSET_LIST_SCHEMA_INVALID",
+    "SETTINGS_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -391,6 +392,77 @@ _ONBOARDING_UNIQUES = {
 }
 
 
+def require_settings_schema(inspector, revision):
+    if revision != "20261126_0032":
+        return
+    from sqlalchemy import types
+
+    shapes = {
+        "workspace_duration_policy": {
+            "id": "int",
+            "revision": "int",
+            "options_minutes": "json",
+            "default_request_minutes": "int",
+            "default_renew_minutes": "int",
+            "max_minutes": "int",
+        },
+        "feishu_sync_schedule": {
+            "id": "int",
+            "revision": "int",
+            "interval_seconds": "?int",
+            "worker_default_seconds": "?int",
+            "next_run_at": "?datetime",
+            "pending_request_id": "?uuid",
+            "pending_requested_at": "?datetime",
+            "pending_actor_id": "?uuid",
+            "last_run_id": "?uuid",
+        },
+        "browser_certificate_observations": {
+            "id": "int",
+            "observed_at": "datetime",
+            "expires_at": "datetime",
+        },
+    }
+    mysql = inspector.bind.dialect.name == "mysql"
+    for name, shape in shapes.items():
+        if not inspector.has_table(name) or inspector.get_pk_constraint(name)[
+            "constrained_columns"
+        ] != ["id"]:
+            raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+        columns = {column["name"]: column for column in inspector.get_columns(name)}
+        if columns.keys() != shape.keys():
+            raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+        for key, spec in shape.items():
+            column = columns[key]
+            kind = column["type"]
+            family = spec.lstrip("?")
+            if (
+                column["nullable"] != spec.startswith("?")
+                or (family == "int" and not isinstance(kind, types.Integer))
+                or (family == "json" and not isinstance(kind, types.JSON))
+                or (
+                    family == "uuid"
+                    and not (
+                        isinstance(kind, types.BINARY) and kind.length == 16
+                        if mysql
+                        else isinstance(kind, types.LargeBinary)
+                    )
+                )
+                or (
+                    family == "datetime"
+                    and not (
+                        isinstance(kind, types.DateTime)
+                        and (not mysql or getattr(kind, "fsp", None) == 6)
+                    )
+                )
+            ):
+                raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+            default = column.get("default")
+            zero = name == "feishu_sync_schedule" and key == "revision"
+            if (zero and str(default).strip("'") != "0") or (not zero and default is not None):
+                raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+
+
 def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027"):
     from sqlalchemy import text, types
     from sqlalchemy.dialects import mysql
@@ -413,7 +485,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision == "20261126_0031":
+    if revision in {"20261126_0031", "20261126_0032"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -800,6 +872,7 @@ def require_backend_control_schema(
                 raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection)
     require_ldap_schema(inspector, connection, revision=revision)
+    require_settings_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -836,7 +909,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -852,7 +925,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1056,10 +1129,11 @@ known_reasons = {
     "CONTROL_SCHEMA_UNAVAILABLE",
     "COLLABORATION_SCHEMA_INVALID",
     "ASSET_LIST_SCHEMA_INVALID",
+    "SETTINGS_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1107,6 +1181,77 @@ _ONBOARDING_UNIQUES = {
 }
 
 
+def require_settings_schema(inspector, revision):
+    if revision != "20261126_0032":
+        return
+    from sqlalchemy import types
+
+    shapes = {
+        "workspace_duration_policy": {
+            "id": "int",
+            "revision": "int",
+            "options_minutes": "json",
+            "default_request_minutes": "int",
+            "default_renew_minutes": "int",
+            "max_minutes": "int",
+        },
+        "feishu_sync_schedule": {
+            "id": "int",
+            "revision": "int",
+            "interval_seconds": "?int",
+            "worker_default_seconds": "?int",
+            "next_run_at": "?datetime",
+            "pending_request_id": "?uuid",
+            "pending_requested_at": "?datetime",
+            "pending_actor_id": "?uuid",
+            "last_run_id": "?uuid",
+        },
+        "browser_certificate_observations": {
+            "id": "int",
+            "observed_at": "datetime",
+            "expires_at": "datetime",
+        },
+    }
+    mysql = inspector.bind.dialect.name == "mysql"
+    for name, shape in shapes.items():
+        if not inspector.has_table(name) or inspector.get_pk_constraint(name)[
+            "constrained_columns"
+        ] != ["id"]:
+            raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+        columns = {column["name"]: column for column in inspector.get_columns(name)}
+        if columns.keys() != shape.keys():
+            raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+        for key, spec in shape.items():
+            column = columns[key]
+            kind = column["type"]
+            family = spec.lstrip("?")
+            if (
+                column["nullable"] != spec.startswith("?")
+                or (family == "int" and not isinstance(kind, types.Integer))
+                or (family == "json" and not isinstance(kind, types.JSON))
+                or (
+                    family == "uuid"
+                    and not (
+                        isinstance(kind, types.BINARY) and kind.length == 16
+                        if mysql
+                        else isinstance(kind, types.LargeBinary)
+                    )
+                )
+                or (
+                    family == "datetime"
+                    and not (
+                        isinstance(kind, types.DateTime)
+                        and (not mysql or getattr(kind, "fsp", None) == 6)
+                    )
+                )
+            ):
+                raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+            default = column.get("default")
+            zero = name == "feishu_sync_schedule" and key == "revision"
+            if (zero and str(default).strip("'") != "0") or (not zero and default is not None):
+                raise RuntimeError("SETTINGS_SCHEMA_INVALID")
+
+
 def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027"):
     from sqlalchemy import text, types
     from sqlalchemy.dialects import mysql
@@ -1129,7 +1274,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision == "20261126_0031":
+    if revision in {"20261126_0031", "20261126_0032"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -1516,6 +1661,7 @@ def require_backend_control_schema(
                 raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection)
     require_ldap_schema(inspector, connection, revision=revision)
+    require_settings_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -1552,7 +1698,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1568,7 +1714,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1643,7 +1789,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
     required = (
         {
             "gateway_event_outbox": {

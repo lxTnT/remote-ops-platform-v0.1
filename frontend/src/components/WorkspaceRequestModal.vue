@@ -25,10 +25,7 @@ import {
 import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
 import type { WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
-import {
-  DEFAULT_WORKSPACE_DURATION_MINUTES,
-  WORKSPACE_DURATION_OPTIONS,
-} from '@/workspaceRequestDuration'
+import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
@@ -59,11 +56,15 @@ type RequestState =
   | 'CONNECT_FAILED'
   | 'RELEASING'
 
+const { policy, error: durationError, reload: reloadDuration, options: durationOptions } = useWorkspaceDuration(
+  () => props.api, () => props.userId,
+)
 const form = reactive({
   reason: '',
   ticketNo: '',
-  durationMinutes: DEFAULT_WORKSPACE_DURATION_MINUTES,
+  durationMinutes: 0,
 })
+watch(policy, value => { form.durationMinutes = value?.default_request_minutes ?? 0 }, { immediate: true })
 let acquireKey = createIdempotencyKey('lease-acquire')
 let launchKey = createUuid()
 let requestRevision = 0
@@ -119,6 +120,13 @@ function recordFailure(
   supportReport.value = createWorkspaceSupportReport(action, error, leaseId)
 }
 
+function retryDurationSelection(): void {
+  if (requestState.value !== 'EDITING' || !supportReport.value || supportReport.value.outcome !== 'rejected' || supportReport.value.code !== 'LEASE_DURATION_INVALID') return
+  acquireKey = createIdempotencyKey('lease-acquire')
+  clearFailure()
+  reloadDuration()
+}
+
 async function connect(): Promise<void> {
   const confirmed = lease.value
   if (!confirmed) return
@@ -149,6 +157,7 @@ async function submit(): Promise<void> {
     await connect()
     return
   }
+  if (!policy.value || !policy.value.options_minutes.includes(form.durationMinutes)) return
   const reason = form.reason.trim()
   if (!reason) {
     errorMessage.value = '请填写使用原因。'
@@ -273,7 +282,7 @@ watch(
     Object.assign(form, {
       reason: '',
       ticketNo: '',
-      durationMinutes: DEFAULT_WORKSPACE_DURATION_MINUTES,
+      durationMinutes: policy.value?.default_request_minutes ?? 0,
     })
     clearFailure()
   },
@@ -372,7 +381,7 @@ onMounted(async () => {
             :disabled="requestState !== 'EDITING'"
           >
             <option
-              v-for="option in WORKSPACE_DURATION_OPTIONS"
+              v-for="option in durationOptions"
               :key="option.minutes"
               :value="option.minutes"
             >
@@ -380,6 +389,10 @@ onMounted(async () => {
             </option>
           </select>
         </label>
+        <p v-if="!policy" class="full-width muted" role="status">
+          {{ durationError || '正在读取申请时长…' }}
+          <button v-if="durationError" type="button" class="secondary-button" @click="reloadDuration">重试</button>
+        </p>
         <p
           v-if="errorMessage"
           class="form-error"
@@ -387,6 +400,12 @@ onMounted(async () => {
           data-testid="workspace-connection-failure"
         >
           {{ busyRejected && busyReadback ? '提交申请时暂无可用工作空间。' : errorMessage }}
+          <button
+            v-if="supportReport?.code === 'LEASE_DURATION_INVALID' && supportReport.outcome === 'rejected'"
+            type="button" class="secondary-button" @click="retryDurationSelection"
+          >
+            重新读取可选时长
+          </button>
         </p>
         <div v-if="busyRejected && busyReadback" class="full-width" aria-live="polite" data-testid="request-occupancy-readback">
           <p v-if="busyReadback.status === 'loading'" class="muted">正在刷新占用情况…</p>
@@ -445,7 +464,7 @@ onMounted(async () => {
           >
             前往我的会话
           </button>
-          <button class="primary-button" type="submit" :disabled="submitting || busyRejected">
+          <button class="primary-button" type="submit" :disabled="submitting || busyRejected || (!lease && !policy)">
             {{
               requestState === 'CONNECT_FAILED'
                 ? '重试连接'

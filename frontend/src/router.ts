@@ -12,6 +12,7 @@ export type Route =
   | { name: 'admin-access'; userId?: string; groupId?: string }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
   | { name: 'admin-ops-health' }
+  | { name: 'admin-settings' }
   | {
       name: 'admin-audit'
       leaseObjectId?: string
@@ -65,6 +66,7 @@ export function parseRoute(
     return groupId ? { name: 'admin-access', groupId } : { name: 'admin-access' }
   }
   if (normalized === '/admin/ops-health') return { name: 'admin-ops-health' }
+  if (normalized === '/admin/settings') return { name: 'admin-settings' }
   if (normalized === '/admin/workspaces') {
     const params = new URLSearchParams(queryString)
     const initialLeaseId = params.get('lease_id')
@@ -161,7 +163,9 @@ function sessionsPath(route: Extract<Route, { name: 'sessions' }>): string {
 
 export function navigate(route: Route): void {
   const path =
-    route.name === 'directory'
+    route.name === 'admin-settings'
+      ? '/admin/settings'
+      : route.name === 'directory'
       ? '/'
       : route.name === 'sync'
         ? `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`

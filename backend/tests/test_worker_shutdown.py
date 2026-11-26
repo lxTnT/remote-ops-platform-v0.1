@@ -36,7 +36,8 @@ settings=SimpleNamespace(feishu_sync_interval_seconds=.01 if phase=='active' els
     workspace_expiry_scan_interval_seconds=30,file_transfer_enabled=False)
 module.get_settings=lambda:settings
 if kind=='sync':
-    sync.run_scheduled_feishu_sync=work
+    sync.POLL_SECONDS=settings.feishu_sync_interval_seconds
+    sync.poll_feishu_schedule=work
     result=sync.main()
     assert result==0
 else:

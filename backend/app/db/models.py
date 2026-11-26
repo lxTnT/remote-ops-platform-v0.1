@@ -445,6 +445,21 @@ class HospitalAccessGrant(Base):
     )
 
 
+class FeishuSyncSchedule(Base):
+    __tablename__ = "feishu_sync_schedule"
+    __table_args__ = table_args()
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    worker_default_seconds: Mapped[int | None] = mapped_column(Integer)
+    next_run_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    pending_request_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    pending_requested_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    pending_actor_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    last_run_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+
+
 class SyncRun(Base):
     __tablename__ = "sync_runs"
     __table_args__ = table_args(
@@ -1076,6 +1091,18 @@ class WorkspaceLease(TimestampMixin, Base):
     transfer_records: Mapped[list[FileTransferRecord]] = relationship(
         back_populates="lease", cascade="all, delete-orphan"
     )
+
+
+class WorkspaceDurationPolicy(Base):
+    __tablename__ = "workspace_duration_policy"
+    __table_args__ = table_args()
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    options_minutes: Mapped[list[int]] = mapped_column(JSON, nullable=False)
+    default_request_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    default_renew_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class FileTransferSetting(Base):
@@ -1804,6 +1831,7 @@ __all__ = [
     "ResourceOnboardingStage",
     "ResourceOnboardingStatus",
     "SyncError",
+    "FeishuSyncSchedule",
     "SyncRun",
     "SyncRunStatus",
     "TransferDirection",

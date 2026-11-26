@@ -33,6 +33,7 @@ import {
   workspaceEntryAction,
 } from '@/workspaceSupportReport'
 import LeaseSupportReference from './LeaseSupportReference.vue'
+import { durationLabel, useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 const props = defineProps<{
   api: PlatformApi
@@ -42,6 +43,9 @@ const props = defineProps<{
   sectionNavigationId?: number
 }>()
 const emit = defineEmits<{ invitationsChanged: [] }>()
+const { policy: durationPolicy, error: durationError, reload: reloadDuration } = useWorkspaceDuration(
+  () => props.api, () => props.user.status === 'ACTIVE' && props.user.id,
+)
 const isActiveOperator = computed(
   () => props.user.role === 'OPERATOR' &&
     props.user.status === 'ACTIVE' && !props.user.password_change_required,
@@ -562,6 +566,8 @@ async function enter(lease: WorkspaceLease) {
 }
 
 async function renew(lease: WorkspaceLease) {
+  const minutes = durationPolicy.value?.default_renew_minutes
+  if (!minutes || !props.api.getWorkspaceDurationPolicy) return
   if (
     lease.user_id !== props.user.id ||
     !canRenew(lease) ||
@@ -570,15 +576,22 @@ async function renew(lease: WorkspaceLease) {
   const action = beginLeaseAction(lease.id)
   let operationError = ''
   try {
+    const current = await props.api.getWorkspaceDurationPolicy()
+    if (!action.viewStillCurrent()) return
+    if (current.default_renew_minutes !== minutes) {
+      durationPolicy.value = current
+      operationError = '续用时长已更新，请核对后再次续用。'
+      return
+    }
     const updated = await props.api.renewLease(lease.id, {
-      duration_minutes: 240,
+      duration_minutes: minutes,
       idempotency_key: createIdempotencyKey('lease-renew'),
     })
     if (!action.viewStillCurrent()) return
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (action.resultStillCurrent()) actionNotice.value = '工作空间租约已续用 4 小时。'
+    if (action.resultStillCurrent()) actionNotice.value = `工作空间租约已续用 ${durationLabel(minutes)}。`
   } catch (error) {
     operationError = workspaceErrorMessage(error)
   } finally {
@@ -931,6 +944,9 @@ onBeforeUnmount(() => {
       </span>
     </p>
 
+    <p v-if="durationError && leases.some(canRenew)" class="notice" role="status">
+      {{ durationError }} <button class="secondary-button" type="button" @click="reloadDuration">重新读取续用时长</button>
+    </p>
     <div v-if="actionNotice" class="notice" role="status">
       {{ actionNotice }}
     </div>
@@ -1194,10 +1210,10 @@ onBeforeUnmount(() => {
             v-if="canRenew(lease)"
             class="secondary-button"
             type="button"
-            :disabled="working.has(lease.id)"
+            :disabled="working.has(lease.id) || !durationPolicy"
             @click="renew(lease)"
           >
-            续用 4 小时
+            续用{{ durationPolicy ? ' ' + durationLabel(durationPolicy.default_renew_minutes) : '' }}
           </button>
           <button
             v-if="canDisconnect(lease)"

@@ -17,7 +17,7 @@ import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
-import { WORKSPACE_DURATION_OPTIONS } from '@/workspaceRequestDuration'
+import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
@@ -34,7 +34,10 @@ const props = defineProps<{
 const canUseOperatorGuidance = computed(
   () => props.user.role === 'OPERATOR' && props.user.status === 'ACTIVE',
 )
-const workspaceDurationLabels = WORKSPACE_DURATION_OPTIONS.map(({ label }) => label).join('、')
+const { options: durationOptions } = useWorkspaceDuration(
+  () => props.api, () => canUseOperatorGuidance.value && props.user.id,
+)
+const workspaceDurationLabels = computed(() => durationOptions.value.map(({ label }) => label).join('、'))
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const freshness = ref<ApiFreshness | null>(null)
@@ -808,7 +811,7 @@ onBeforeUnmount(() => {
                 class="muted"
                 data-testid="workspace-request-guidance"
               >
-                可选时长：{{ workspaceDurationLabels }}。到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
+                <template v-if="workspaceDurationLabels">可选时长：{{ workspaceDurationLabels }}。</template>到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
               </p>
               <button
                 v-if="user.role === 'ADMIN'"

@@ -525,10 +525,20 @@ class WorkspaceBindingHistoryResponse(ApiModel):
     total: int
 
 
-class LeaseAcquireRequest(ApiModel):
+class _LeaseDurationRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    duration_minutes: int = Field(default=240, ge=1, le=2880)
+    duration_minutes: int | None = Field(default=None, ge=1, le=2880)
+
+    @field_validator("duration_minutes")
+    @classmethod
+    def validate_duration_when_supplied(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("duration_minutes must be a number when supplied")
+        return value
+
+
+class LeaseAcquireRequest(_LeaseDurationRequest):
     idempotency_key: str = Field(min_length=1, max_length=128)
     reason: str = Field(min_length=1, max_length=500)
     ticket_no: str | None = Field(default=None, max_length=128)
@@ -550,10 +560,7 @@ class LeaseAcquireRequest(ApiModel):
         return value
 
 
-class LeaseRenewRequest(ApiModel):
-    model_config = ConfigDict(extra="forbid")
-
-    duration_minutes: int = Field(default=240, ge=1, le=2880)
+class LeaseRenewRequest(_LeaseDurationRequest):
     idempotency_key: str = Field(min_length=1, max_length=128)
     expected_end_at: datetime | None = None
 

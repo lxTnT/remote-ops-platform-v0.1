@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { durationFixture } from './settingsTestFixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
@@ -28,6 +29,7 @@ const environment: RemoteEnvironment = {
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    getWorkspaceDurationPolicy: vi.fn().mockResolvedValue(durationFixture()),
     logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
@@ -83,6 +85,25 @@ describe('WorkspaceRequestModal', () => {
     window.history.replaceState({}, '', '/')
     vi.unstubAllGlobals()
   })
+  it('uses the server choices and request default, and blocks until the policy is known', async () => {
+    const api = apiWith({getWorkspaceDurationPolicy:vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue({
+      options_minutes:[15,90],default_request_minutes:90,default_renew_minutes:15,max_minutes:180,revision:2,
+    })})
+    const wrapper=mount(WorkspaceRequestModal,{props:{api,environment,userId}})
+    await flushPromises()
+    expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find(button=>button.text()==='重试')!.trigger('click')
+    await flushPromises()
+    const select=wrapper.get<HTMLSelectElement>('select')
+    expect(select.element.value).toBe('90')
+    expect(select.findAll('option').map(option=>option.attributes('value'))).toEqual(['15','90'])
+    await wrapper.get('textarea').setValue('测试申请变更后的策略')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(api.acquireLease).mock.calls[0][1].duration_minutes).toBe(90)
+    wrapper.unmount()
+  })
+
   it('reuses its idempotency keys and completes the product handoff', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
@@ -93,6 +114,7 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.get('.request-progress').text()).toContain('取得租约')
     expect(wrapper.get('.request-progress').text()).toContain('连接远程桌面')
     expect(wrapper.get('.request-progress').text()).toContain('完成或恢复')
+    await flushPromises()
     const duration = wrapper.get<HTMLSelectElement>('select')
     expect(duration.findAll('option').map((option) => option.attributes('value'))).toEqual([
       '30', '60', '120', '240', '480',

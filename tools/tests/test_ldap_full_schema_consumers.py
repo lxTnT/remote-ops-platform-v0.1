@@ -98,7 +98,7 @@ class Inspector:
                 if (
                     name != "ldap_identity_states"
                     or column.name != "self_enrolled_at"
-                    or revision == DOMAIN_SELF_SERVICE_REVISION
+                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032"}
                 )
             ]
         self.missing_unique = False
@@ -450,10 +450,32 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
-        DOMAIN_SELF_SERVICE_REVISION,
+        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032",
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("drift", [False, True])
+def test_complete_business_settings_schema_consumers(mode, drift, tmp_path, monkeypatch):
+    from app.integration_observation import BrowserCertificateObservation
+
+    assert BrowserCertificateObservation.__tablename__ == "browser_certificate_observations"
+    inspector, connection = Inspector(revision="20261126_0032"), Connection()
+    connection.revision = "20261126_0032"
+    monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    if drift:
+        inspector.columns["workspace_duration_policy"].pop()
+    code, _, stderr, *_ = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection,
+    )
+    if drift:
+        assert code == 1 and "SETTINGS_SCHEMA_INVALID" in stderr
+    else:
+        assert code == 0 and not stderr, stderr
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])

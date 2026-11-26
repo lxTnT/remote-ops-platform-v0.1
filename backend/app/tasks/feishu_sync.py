@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import overload
 
 from app.core.config import get_settings
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.sync.provider import HttpFeishuBaseProvider
 from app.sync.service import (
     FeishuHospitalSyncService,
@@ -36,7 +36,7 @@ def _run_feishu_sync(
 ) -> str | None:
     """Run one non-overlapping sync and return its persisted run ID."""
 
-    with SessionLocal() as session:
+    with engine.connect() as connection, SessionLocal(bind=connection) as session:
         service = FeishuHospitalSyncService(
             session, HttpFeishuBaseProvider(get_settings()), settings=get_settings()
         )
@@ -59,6 +59,20 @@ def run_scheduled_feishu_sync(*, stop_requested: Callable[[], bool] | None = Non
     if stop_requested is None:
         return _run_feishu_sync(trigger="scheduled")
     return _run_feishu_sync(trigger="scheduled", stop_requested=stop_requested)
+
+
+def poll_feishu_schedule(*, stop_requested: Callable[[], bool]) -> None:
+    settings = get_settings()
+    with engine.connect() as connection, SessionLocal(bind=connection) as session:
+        service = FeishuHospitalSyncService(
+            session, HttpFeishuBaseProvider(settings), settings=settings
+        )
+        try:
+            service.run_due(stop_requested)
+        except SyncAlreadyRunning:
+            # A controlled one-shot or another worker owns the batch.
+            # The pending request and due time remain in the database.
+            return
 
 
 def run_controlled_manual_feishu_sync() -> str:

@@ -25,6 +25,7 @@ from runtime_release.schema_versions import (
     BACKEND_0029,
     BACKEND_0030,
     BACKEND_0031,
+    BACKEND_0032,
     SOURCE_0025_COMMIT,
     require_schema_source_commit,
     schema_pair,
@@ -42,6 +43,7 @@ def test_finite_schema_pairs_and_0025_source_commit_are_exact():
             (BACKEND_0028, BACKEND_0029),
             (BACKEND_0029, BACKEND_0030),
             (BACKEND_0030, BACKEND_0031),
+            (BACKEND_0031, BACKEND_0032),
         }
     )
     assert schema_pair(BACKEND_0024, BACKEND_0025) == (BACKEND_0024, BACKEND_0025)

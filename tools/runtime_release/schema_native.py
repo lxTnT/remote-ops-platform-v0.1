@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, BACKEND_0031, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, BACKEND_0032, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -47,6 +47,7 @@ FE010_BACKEND_HEAD = "20261121_0028"
 FE010_GATEWAY_SOURCE = "0003_fe01221_event_contract"
 FE010_GATEWAY_HEAD = "0004_fe010_collaboration"
 HOSPITAL_ACCESS_TABLES = ("access_groups", "access_group_memberships", "hospital_access_grants")
+_SETTINGS_TABLE_SQL = "'workspace_duration_policy','feishu_sync_schedule','browser_certificate_observations'"
 _HOSPITAL_ACCESS_TABLE_SQL = ",".join(f"'{table}'" for table in HOSPITAL_ACCESS_TABLES)
 _HOSPITAL_ACCESS_BASELINE_GROUP = uuid.uuid5(uuid.NAMESPACE_URL, "urn:remote-ops:legacy-hospital-access:v1")
 _HOSPITAL_ACCESS_BASELINE_NAME_KEY = sha256("迁移前运维访问范围".encode())
@@ -580,22 +581,22 @@ class NativeSchemaTransition:
             return {"head": BACKEND_0024, "marker": None}
         if rows[0] in {
             BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
-            BACKEND_0029, BACKEND_0030, BACKEND_0031,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032,
         } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema()
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032}:
                 self._validate_ldap_schema(revision=rows[0])
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032}:
                 self._validate_asset_lists_layout()
-            if rows[0] in {BACKEND_0030, BACKEND_0031}:
+            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032}:
                 self._validate_hospital_access_layout()
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
@@ -604,8 +605,40 @@ class NativeSchemaTransition:
                 ).strip()
                 if existing != b"0":
                     fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
+            if rows[0] == BACKEND_0032:
+                self._validate_settings_layout()
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
+
+    def _validate_settings_layout(self):
+        columns = self.sql(
+            "SELECT CONCAT_WS(':',TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,"
+            "IF(COLUMN_KEY='','-',COLUMN_KEY),COALESCE(COLUMN_DEFAULT,'-')) "
+            "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ("
+            + _SETTINGS_TABLE_SQL + ");"
+        ).decode().splitlines()
+        expected = {
+            "workspace_duration_policy:id:int:NO:PRI:-",
+            "workspace_duration_policy:revision:int:NO:-:-",
+            "workspace_duration_policy:options_minutes:json:NO:-:-",
+            "workspace_duration_policy:default_request_minutes:int:NO:-:-",
+            "workspace_duration_policy:default_renew_minutes:int:NO:-:-",
+            "workspace_duration_policy:max_minutes:int:NO:-:-",
+            "feishu_sync_schedule:id:int:NO:PRI:-",
+            "feishu_sync_schedule:revision:int:NO:-:0",
+            "feishu_sync_schedule:interval_seconds:int:YES:-:-",
+            "feishu_sync_schedule:worker_default_seconds:int:YES:-:-",
+            "feishu_sync_schedule:next_run_at:datetime(6):YES:-:-",
+            "feishu_sync_schedule:pending_request_id:binary(16):YES:-:-",
+            "feishu_sync_schedule:pending_requested_at:datetime(6):YES:-:-",
+            "feishu_sync_schedule:pending_actor_id:binary(16):YES:-:-",
+            "feishu_sync_schedule:last_run_id:binary(16):YES:-:-",
+            "browser_certificate_observations:id:int:NO:PRI:-",
+            "browser_certificate_observations:observed_at:datetime(6):NO:-:-",
+            "browser_certificate_observations:expires_at:datetime(6):NO:-:-",
+        }
+        if set(columns) != expected:
+            fail("SETTINGS_SCHEMA_INVALID")
 
     def _validate_asset_lists_layout(self):
         view = self.sql(
@@ -912,7 +945,7 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
-        if revision == BACKEND_0031:
+        if revision in {BACKEND_0031, BACKEND_0032}:
             expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
@@ -1009,7 +1042,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         if getattr(self, "source_head", SOURCE_HEAD) in {
-            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031,
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032,
         }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
@@ -1063,6 +1096,8 @@ class NativeSchemaTransition:
             )
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        if (source_head, self.target_head) == (BACKEND_0031, BACKEND_0032):
+            return " AND TABLE_NAME NOT IN (" + _SETTINGS_TABLE_SQL + ")"
         if (source_head, self.target_head) == (BACKEND_0030, BACKEND_0031):
             return " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='self_enrolled_at')"
         return ""
@@ -2446,7 +2481,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session

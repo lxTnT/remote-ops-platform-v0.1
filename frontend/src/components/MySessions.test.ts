@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { durationFixture } from './settingsTestFixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -43,6 +44,7 @@ const activeLease: WorkspaceLease = {
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    getWorkspaceDurationPolicy: vi.fn().mockResolvedValue(durationFixture()),
     logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),

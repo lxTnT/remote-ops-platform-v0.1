@@ -333,7 +333,8 @@ _LDAP_REVISION = "20261029_0027"
 _COLLABORATION_REVISION = "20261121_0028"
 _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
-_BACKEND_HEAD = "20261126_0031"
+_DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
+_BACKEND_HEAD = "20261126_0032"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1142,11 +1143,11 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
                     text("ALTER TABLE ldap_identity_states ADD COLUMN self_enrolled_at DATETIME")
                 )
 
-        command.upgrade(config, "head")
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        command.upgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
+        _assert_migration_revision(engine, _DOMAIN_SELF_SERVICE_REVISION)
         with engine.connect() as connection:
             inspector = inspect(connection)
-            require_ldap_schema(inspector, connection, revision=_BACKEND_HEAD)
+            require_ldap_schema(inspector, connection, revision=_DOMAIN_SELF_SERVICE_REVISION)
             marker = next(
                 col
                 for col in inspector.get_columns("ldap_identity_states")
@@ -1163,7 +1164,7 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
         _assert_migration_revision(engine, _ACCESS_GROUP_REVISION)
         with engine.connect() as connection:
             require_ldap_schema(inspect(connection), connection, revision=_ACCESS_GROUP_REVISION)
-        command.upgrade(config, "head")
+        command.upgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
         with Session(engine) as session:
             state = session.get(models.LdapIdentityState, user_id)
             assert state is not None and state.directory_id == directory_id
@@ -1171,9 +1172,39 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
             session.commit()
         with pytest.raises(RuntimeError, match="Self-service domain users"):
             command.downgrade(config, _ACCESS_GROUP_REVISION)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _DOMAIN_SELF_SERVICE_REVISION)
         with Session(engine) as session:
             assert session.get(models.LdapIdentityState, user_id).self_enrolled_at == enrolled_at
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_settings_upgrade_resumes_after_partial_ddl_and_preserves_policy(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'settings-migration.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    try:
+        command.upgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
+        models.WorkspaceDurationPolicy.__table__.create(engine)
+        command.upgrade(config, _BACKEND_HEAD)
+        from app.settings_schema import require_settings_schema
+
+        require_settings_schema(inspect(engine), _BACKEND_HEAD)
+        command.downgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
+        command.upgrade(config, _BACKEND_HEAD)
+        with engine.begin() as conn:
+            conn.execute(models.WorkspaceDurationPolicy.__table__.insert().values(
+                id=1, revision=1, options_minutes=[60], default_request_minutes=60,
+                default_renew_minutes=60, max_minutes=60,
+            ))
+        with pytest.raises(RuntimeError, match="Stored workspace duration policy"):
+            command.downgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT revision FROM workspace_duration_policy")) == 1
     finally:
         engine.dispose()
         get_settings.cache_clear()

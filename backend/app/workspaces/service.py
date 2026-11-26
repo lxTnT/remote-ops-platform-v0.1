@@ -55,6 +55,7 @@ from app.db.models import (
 from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.asset_membership import asset_is_member, modern_environment_ids
+from app.workspaces.duration_policy import read_duration_policy
 from app.workspaces.file_transfer import (
     cancel_lease_transfers,
     new_lease_directory_name,
@@ -167,7 +168,7 @@ def _hash_idempotency_key(value: str) -> str:
 
 
 def _acquisition_fingerprint(
-    *, environment_id: UUID, duration_minutes: int, reason: str, ticket_no: str | None
+    *, environment_id: UUID, duration_minutes: int | None, reason: str, ticket_no: str | None
 ) -> str:
     payload = {
         "duration_minutes": duration_minutes,
@@ -177,6 +178,23 @@ def _acquisition_fingerprint(
     }
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return _hash_idempotency_key(canonical)
+
+
+def _request_fingerprints(
+    environment_id: UUID, duration: int | None, reason: str, ticket_no: str | None
+) -> tuple[str, str]:
+    """New requests fingerprint the original input independently of changing defaults."""
+    def digest(minutes: int | None) -> str:
+        return _acquisition_fingerprint(
+            environment_id=environment_id,
+            duration_minutes=minutes,
+            reason=reason,
+            ticket_no=ticket_no,
+        )
+
+    current = _hash_idempotency_key("workspace-duration-v2:" + digest(duration))
+    # Before policy support the public API supplied 240 when the field was omitted.
+    return current, digest(240 if duration is None else duration)
 
 
 def _acquisition_error(record: WorkspaceLeaseAcquisition) -> AppError:
@@ -382,9 +400,9 @@ def _is_lease_slot_conflict(error: IntegrityError) -> bool:
 def _replay_acquisition(
     session: Session,
     record: WorkspaceLeaseAcquisition,
-    request_fingerprint: str,
+    fingerprints: tuple[str, str],
 ) -> WorkspaceLease:
-    if record.request_fingerprint != request_fingerprint:
+    if record.request_fingerprint not in fingerprints:
         raise AppError(
             "LEASE_ACQUISITION_IDEMPOTENCY_KEY_REUSED",
             "Acquisition idempotency key was used with different parameters",
@@ -529,20 +547,11 @@ def acquire_lease_with_on_demand_refresh(
             .with_for_update()
         )
         if existing is not None:
-            settings = get_settings()
-            minutes = (
-                settings.workspace_lease_ttl_seconds // 60
-                if duration_minutes is None
-                else duration_minutes
-            )
-            request_fingerprint = _acquisition_fingerprint(
-                environment_id=environment_id,
-                duration_minutes=minutes,
-                reason=(reason or "").strip(),
-                ticket_no=ticket_no,
+            fingerprints = _request_fingerprints(
+                environment_id, duration_minutes, (reason or "").strip(), ticket_no
             )
             if (
-                existing.request_fingerprint == request_fingerprint
+                existing.request_fingerprint in fingerprints
                 and existing.lease_id is None
                 and existing.result_error_code in RETRYABLE_ACQUISITION_ERRORS
             ):
@@ -987,9 +996,6 @@ def acquire_lease(
 
     now = _now()
     settings = get_settings()
-    minutes = (
-        settings.workspace_lease_ttl_seconds // 60 if duration_minutes is None else duration_minutes
-    )
     acquisition_record: WorkspaceLeaseAcquisition | None = None
     acquisition_record_new = False
     acquisition_outcome_committed = False
@@ -1025,8 +1031,6 @@ def acquire_lease(
                 "Acquisition idempotency key is required",
                 status_code=422,
             )
-        if minutes < 1 or minutes * 60 > settings.workspace_renewal_max_seconds:
-            raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
         # Acquire is a final activity transaction.  Lock the singleton fence
         # before the acquisition idempotency row and all environment/
         # instance/slot locks.  The held-fence check intentionally happens
@@ -1036,12 +1040,7 @@ def acquire_lease(
         maintenance_fence = lock_maintenance_fence(session)
         _require_environment_hospital_access(session, user_id, environment_id, locked=True)
         key_hash = _hash_idempotency_key(idempotency_key)
-        request_fingerprint = _acquisition_fingerprint(
-            environment_id=environment_id,
-            duration_minutes=minutes,
-            reason=reason,
-            ticket_no=ticket_no,
-        )
+        fingerprints = _request_fingerprints(environment_id, duration_minutes, reason, ticket_no)
         acquisition_record = session.scalar(
             select(WorkspaceLeaseAcquisition)
             .where(
@@ -1056,19 +1055,23 @@ def acquire_lease(
                 or acquisition_record.id != _retry_acquisition_id
                 or acquisition_record.result_error_code != ACQUISITION_RETRY_IN_PROGRESS
             ):
-                return _replay_acquisition(session, acquisition_record, request_fingerprint)
-            if acquisition_record.request_fingerprint != request_fingerprint:
-                return _replay_acquisition(session, acquisition_record, request_fingerprint)
+                return _replay_acquisition(session, acquisition_record, fingerprints)
+            if acquisition_record.request_fingerprint not in fingerprints:
+                return _replay_acquisition(session, acquisition_record, fingerprints)
             acquisition_record_new = True
         elif _retry_acquisition_id is not None:
             raise AppError(
                 "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", status_code=503
             )
-        else:
+        policy = read_duration_policy(session)
+        minutes = policy.default_request_minutes if duration_minutes is None else duration_minutes
+        if not 1 <= minutes <= policy.max_minutes:
+            raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
+        if acquisition_record is None:
             acquisition_record = WorkspaceLeaseAcquisition(
                 user_id=user_id,
                 idempotency_key_hash=key_hash,
-                request_fingerprint=request_fingerprint,
+                request_fingerprint=fingerprints[0],
             )
             session.add(acquisition_record)
             try:
@@ -1091,7 +1094,7 @@ def acquire_lease(
                     raise AppError(
                         "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503
                     ) from exc
-                return _replay_acquisition(session, existing, request_fingerprint)
+                return _replay_acquisition(session, existing, fingerprints)
             acquisition_record_new = True
         if maintenance_fence.phase != "IDLE":
             raise AppError(
@@ -1367,7 +1370,7 @@ def renew_lease(
     *,
     lease_id: UUID,
     user_id: UUID,
-    duration_minutes: int,
+    duration_minutes: int | None,
     idempotency_key: str,
     expected_end_at: datetime | None = None,
     source_ip: str | None = None,
@@ -1385,19 +1388,25 @@ def renew_lease(
                 "Renewal idempotency key is required",
                 status_code=422,
             )
-        key_hash = _hash_idempotency_key(idempotency_key)
+        legacy_key = _hash_idempotency_key(idempotency_key)
+        # Use a marker outside UTF-8 so legacy keys cannot collide with the new namespace.
+        key_hash = hashlib.sha256(b"\xff" + idempotency_key.encode("utf-8")).hexdigest()
         existing = session.scalar(
             select(WorkspaceLeaseRenewal)
             .where(
                 WorkspaceLeaseRenewal.lease_id == lease.id,
-                WorkspaceLeaseRenewal.idempotency_key_hash == key_hash,
+                WorkspaceLeaseRenewal.idempotency_key_hash.in_((key_hash, legacy_key)),
             )
             .with_for_update()
         )
         requested_end = _normalize_end(expected_end_at) if expected_end_at is not None else None
         if existing is not None:
+            requested_minutes = (
+                240 if duration_minutes is None and existing.idempotency_key_hash == legacy_key
+                else duration_minutes
+            )
             if (
-                existing.requested_duration_minutes != duration_minutes
+                existing.requested_duration_minutes != requested_minutes
                 or existing.requested_end_at != requested_end
             ):
                 raise AppError(
@@ -1428,14 +1437,15 @@ def renew_lease(
                     "Workspace session state requires administrator review",
                     409,
                 )
-        settings = get_settings()
-        if duration_minutes < 1 or duration_minutes * 60 > settings.workspace_renewal_max_seconds:
+        policy = read_duration_policy(session)
+        minutes = policy.default_renew_minutes if duration_minutes is None else duration_minutes
+        if not 1 <= minutes <= policy.max_minutes:
             raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
         now = _now()
         if expected_end_at is not None:
             assert requested_end is not None
             if requested_end <= now or requested_end > now + timedelta(
-                seconds=settings.workspace_renewal_max_seconds
+                minutes=policy.max_minutes
             ):
                 raise AppError(
                     "LEASE_DURATION_INVALID", "Lease end time is invalid", status_code=422
@@ -1444,7 +1454,7 @@ def renew_lease(
             lease.expected_end_at = max(lease.expected_end_at, requested_end)
         else:
             lease.expected_end_at = max(lease.expected_end_at, now) + timedelta(
-                minutes=duration_minutes
+                minutes=minutes
             )
         lease.last_activity_at = now
         lease.version += 1

@@ -234,7 +234,7 @@ describe('SyncAdmin', () => {
     expect(wrapper.get('[data-testid="sync-freshness"]').text()).toContain(
       '最近成功刷新',
     )
-    expect(wrapper.text()).toContain('服务端数据时间：进行中')
+    expect(wrapper.text()).toContain('服务端数据时间：暂无记录')
   })
 
   it('does not render admin operations for an operator on a direct admin route', async () => {
@@ -248,14 +248,14 @@ describe('SyncAdmin', () => {
     expect(api.triggerSync).not.toHaveBeenCalled()
   })
 
-  it('keeps synchronization worker-only and hides the manual trigger', async () => {
+  it('queues through the worker control API and never calls the retired direct trigger', async () => {
     const api = baseApi()
     const wrapper = mount(SyncAdmin, { props: { api, user: admin } })
     await flushPromises()
 
     expect(wrapper.text()).toContain('受控 sync-worker')
     expect(wrapper.text()).not.toContain('手动触发同步')
-    expect(wrapper.find('button.primary-button').exists()).toBe(false)
+    expect(wrapper.get('#schedule-title').text()).toBe('飞书同步计划')
     expect(api.triggerSync).not.toHaveBeenCalled()
   })
 

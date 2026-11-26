@@ -17,6 +17,7 @@ import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 
 import PveRefreshStatus from './PveRefreshStatus.vue'
+import FeishuSchedule from './FeishuSchedule.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -26,6 +27,11 @@ const props = defineProps<{
 }>()
 
 const runs = ref<SyncRun[]>([])
+const schedule = ref<InstanceType<typeof FeishuSchedule> | null>(null)
+function refreshPage() {
+  void polling.refreshManually()
+  void schedule.value?.refresh()
+}
 const errors = ref<SyncError[]>([])
 const runOffset = ref(0)
 const runPageSize = 20
@@ -332,7 +338,7 @@ onBeforeUnmount(() => {
         class="secondary-button"
         type="button"
         :disabled="refreshing || requestInFlight"
-        @click="polling.refreshManually"
+        @click="refreshPage"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
@@ -353,13 +359,16 @@ onBeforeUnmount(() => {
         最近成功刷新：{{
           formatDate(freshness?.last_successful_refresh_at ?? null)
         }}； 服务端数据时间：{{
-          formatDate(freshness?.data_updated_at ?? null)
+          freshness?.data_updated_at ? formatDate(freshness.data_updated_at) : '暂无记录'
         }}
         <span v-if="freshnessIsStale" class="form-error">
           状态可能陈旧，请点击“刷新状态”重试。
         </span>
       </p>
 
+      <FeishuSchedule
+v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required"
+        ref="schedule" :key="user.id" :api="api" :user-id="user.id" @completed="load()" />
       <PveRefreshStatus :api="api" :user="user" />
 
       <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
@@ -425,7 +434,7 @@ onBeforeUnmount(() => {
               <tbody>
                 <tr v-for="run in runs" :key="run.id">
                   <td>{{ formatDate(run.started_at) }}</td>
-                  <td>{{ run.trigger === 'manual' ? '手动' : '定时' }}</td>
+                  <td>{{ run.trigger === 'scheduled' ? '定时' : ['manual', 'controlled_manual', 'admin_request'].includes(run.trigger) ? '手动' : '其他' }}</td>
                   <td>
                     <span class="status-pill">{{
                       statusLabels[run.status]

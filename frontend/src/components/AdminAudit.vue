@@ -120,6 +120,9 @@ const classifiedActions: Record<string, string> = {
   LEASE_RELEASE_RETRY_REQUESTED: '请求重试释放',
   FILE_TRANSFER_KILL_SWITCH_UPDATED: '更新文件中转紧急开关',
   FILE_TRANSFER_AUDIT_EXPORTED: '导出文件传输审计',
+  FEISHU_SYNC_INTERVAL_UPDATED: '调整飞书同步周期',
+  WORKSPACE_DURATION_POLICY_UPDATED: '更新工作空间时长策略',
+  FEISHU_SYNC_REQUESTED: '请求飞书同步',
 }
 const loginActionCodes = [
   'AUTH_LOGIN_STARTED',
@@ -168,6 +171,9 @@ const objectTypeLabels: Record<string, string> = {
   ACCESS_GROUP: '用户组',
   HOSPITAL_ACCESS_GRANT: '医院授权',
   FILE_TRANSFER_AUDIT: '文件传输审计',
+  FEISHU_SYNC_SCHEDULE: '飞书同步计划',
+  WORKSPACE_DURATION_POLICY: '工作空间时长策略',
+  FEISHU_SYNC_REQUEST: '飞书同步请求',
 }
 
 function actionLabel(value: string): string {

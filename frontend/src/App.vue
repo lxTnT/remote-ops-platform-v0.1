@@ -23,6 +23,7 @@ import OpsHealth from '@/components/OpsHealth.vue'
 import WorkspaceResources from '@/components/WorkspaceResources.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
+import SystemSettings from '@/components/SystemSettings.vue'
 import MySessions from '@/components/MySessions.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import { useInvitationBadge } from '@/invitationBadge'
@@ -438,6 +439,12 @@ onBeforeUnmount(() => {
           :api="platformApi"
           :user="user"
           @invitations-changed="refreshInvitationCount"
+        />
+        <SystemSettings
+          v-else-if="user && route.name === 'admin-settings'"
+          :key="user.id"
+          :api="platformApi"
+          :user="user"
         />
         <SyncAdmin
           v-else-if="user && route.name === 'sync'"
