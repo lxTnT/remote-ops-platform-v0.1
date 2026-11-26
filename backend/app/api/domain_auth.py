@@ -1,4 +1,4 @@
-"""Domain login and administrator-approved or group-based enrollment."""
+"""Domain login and administrator-approved or self-service enrollment."""
 
 import hashlib
 import secrets
