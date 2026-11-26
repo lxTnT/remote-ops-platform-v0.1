@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.api.sync import hospital_detail_visibility
 from app.auth.admin_guard import lock_admin_guard
+from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
     Hospital,
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
 LEGACY_HEAD = "20261124_0029"
 GRANTS_HEAD = "20261125_0030"
+GRANT_SCHEMA_HEADS = frozenset({GRANTS_HEAD, "20261126_0031"})
 GROUP_NAME = "迁移前运维访问范围"
 GROUP_ID = uuid5(NAMESPACE_URL, "urn:remote-ops:legacy-hospital-access:v1")
 ACTION = "HOSPITAL_ACCESS_BASELINE_IMPORTED"
@@ -69,10 +71,8 @@ class LegacyAccessSnapshot:
 
 def _schema(session: Session) -> str:
     heads = session.scalars(text("SELECT version_num FROM alembic_version")).all()
-    if heads == [LEGACY_HEAD]:
-        return LEGACY_HEAD
-    if heads == [GRANTS_HEAD]:
-        return GRANTS_HEAD
+    if len(heads) == 1 and (heads[0] == LEGACY_HEAD or heads[0] in GRANT_SCHEMA_HEADS):
+        return heads[0]
     raise AccessMigrationBlocked("ACCESS_BASELINE_SCHEMA_UNSUPPORTED")
 
 
@@ -125,13 +125,16 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
     """Import exactly the previewed scope in a drained, pre-enforcement window."""
 
     lock_admin_guard(session)
-    if _schema(session) != GRANTS_HEAD:
+    if _schema(session) not in GRANT_SCHEMA_HEADS:
         raise AccessMigrationBlocked("ACCESS_BASELINE_MIGRATION_REQUIRED")
-    from app.auth.hospital_access import access_group_name_key, hospital_access_enforced
+    from app.auth.hospital_access import access_group_name_key
     from app.db.models import AccessGroup, AccessGroupMember, HospitalAccessGrant
 
-    if hospital_access_enforced():
+    settings = get_settings()
+    if settings.hospital_access_enforced:
         raise AccessMigrationBlocked("ACCESS_BASELINE_ENFORCEMENT_ACTIVE")
+    if settings.ldap_self_service_enabled:
+        raise AccessMigrationBlocked("ACCESS_BASELINE_DOMAIN_SELF_SERVICE_ACTIVE")
     active = session.scalar(
         select(WorkspaceLease.id)
         .where(

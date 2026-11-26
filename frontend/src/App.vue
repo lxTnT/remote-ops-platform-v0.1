@@ -9,6 +9,7 @@ import {
   isPermissionError,
   platformApi,
   safeErrorMessage,
+  setAccessPendingHandler,
   setSessionExpiredHandler,
   type CurrentUser,
 } from '@/api/platform'
@@ -71,11 +72,13 @@ function switchLoginProvider() {
   localLoginSelected.value = !localLoginSelected.value
   resetLoginCredentials()
 }
+const accessPending = computed(() => user.value?.access_pending === true)
 const sidebarVisible = computed(
   () =>
     authState.value === 'ready' &&
     user.value !== null &&
-    !user.value.password_change_required,
+    !user.value.password_change_required &&
+    !accessPending.value,
 )
 const { count: pendingInvitationCount, refresh: refreshInvitationCount } = useInvitationBadge(
   () => sidebarVisible.value && user.value?.role === 'OPERATOR' && user.value.status === 'ACTIVE'
@@ -118,6 +121,12 @@ function handleSessionExpired() {
   resetLoginCredentials()
 }
 
+function handleAccessPending() {
+  if (authState.value === 'ready' && user.value?.auth_provider === 'LDAP') {
+    user.value = { ...user.value, access_pending: true }
+  }
+}
+
 async function submitLogin() {
   if (loginSubmitting.value) return
   const provider = loginProvider.value
@@ -131,7 +140,10 @@ async function submitLogin() {
     await loadSession()
   } catch (error) {
     if (error instanceof ApiError && error.code === 'AUTHENTICATION_FAILED') {
-      loginError.value = '登录失败，请确认账号和密码。'
+      loginError.value =
+        provider === 'LDAP'
+          ? '域账号登录失败。请核对账号和密码。如尚未开通 RemoteOps，请联系平台管理员。'
+          : '登录失败，请确认账号和密码。'
     } else if (
       provider === 'LDAP' &&
       error instanceof ApiError &&
@@ -183,6 +195,7 @@ function routeLabel(): string {
 
 function pageTitle(): string {
   if (authState.value === 'signed-out') return '登录'
+  if (authState.value === 'ready' && accessPending.value) return '等待授权'
   if (authState.value === 'ready' && user.value?.password_change_required) {
     return '修改密码'
   }
@@ -194,6 +207,7 @@ watch(
   [
     () => route.value.name,
     authState,
+    accessPending,
     () => user.value?.password_change_required,
   ],
   () => {
@@ -213,7 +227,11 @@ onMounted(async () => {
   await loadSession()
 })
 setSessionExpiredHandler(handleSessionExpired)
-onBeforeUnmount(() => setSessionExpiredHandler(null))
+setAccessPendingHandler(handleAccessPending)
+onBeforeUnmount(() => {
+  setSessionExpiredHandler(null)
+  setAccessPendingHandler(null)
+})
 </script>
 
 <template>
@@ -254,7 +272,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         class="main-content"
         :class="{ 'without-sidebar': !sidebarVisible }"
       >
-        <div v-if="authState === 'ready' && user" class="breadcrumb">
+        <div v-if="authState === 'ready' && user && !accessPending" class="breadcrumb">
           远程运维平台 <span>/</span> {{ routeLabel() }}
         </div>
         <p v-if="logoutError" class="form-error" role="alert">
@@ -293,7 +311,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           </p>
           <h1>进入远程运维平台</h1>
           <p class="muted">
-            {{ loginProvider === 'LDAP' ? '使用已开通的公司域账号登录。' : '使用已开通的本地账号登录。' }}
+            {{ loginProvider === 'LDAP' ? '使用公司域账号登录。' : '使用已开通的本地账号登录。' }}
           </p>
           <form
             class="environment-form"
@@ -346,6 +364,13 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
             {{ loginProvider === 'LDAP' ? '本地账号登录' : '域账号登录' }}
           </button>
         </section>
+        <StatePanel
+          v-else-if="authState === 'ready' && accessPending"
+          title="已登录，等待授权"
+          message="尚未分配医院访问权限，请联系管理员。"
+          action-label="刷新权限"
+          @retry="loadSession"
+        />
         <section
           v-else-if="
             authState === 'ready' && user && user.password_change_required

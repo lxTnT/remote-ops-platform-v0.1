@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     ldap_recheck_seconds: int = 300
     ldap_login_max_attempts: int = 5
     ldap_login_lock_seconds: int = 900
+    ldap_self_service_enabled: bool = False
+    ldap_admission_group_guid: str = ""
     local_password_min_length: int = Field(default=12, ge=12, le=128)
     local_login_max_attempts: int = Field(default=5, ge=1, le=20)
     local_login_lock_seconds: int = Field(default=900, ge=60, le=86_400)

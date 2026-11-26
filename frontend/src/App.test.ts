@@ -70,6 +70,79 @@ describe('App', () => {
     ).toHaveLength(2)
   })
 
+  it('keeps direct links restricted until a refresh verifies the domain account grant', async () => {
+    let accessPending = true
+    let authenticated = true
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) {
+        return authenticated
+          ? response({ ...testUser, auth_provider: 'LDAP', access_pending: accessPending })
+          : authFailure('AUTHENTICATION_REQUIRED')
+      }
+      if (url.endsWith('/auth/logout')) {
+        authenticated = false
+        return response({ logged_out: true })
+      }
+      if (accessPending) return authFailure('ACCESS_PENDING', 403)
+      if (url.endsWith('/hospitals/hospital-redacted')) {
+        return response({
+          id: 'hospital-redacted',
+          name: '测试医院',
+          enabled: true,
+          remote_status: 'UNCONFIGURED',
+          source_status: 'ACTIVE',
+          external_hospital_id: 'synthetic-hospital',
+          remote_environments: [],
+        })
+      }
+      if (url.endsWith('/me/collaborations/pending-count')) return response({ pending_count: 0 })
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState({}, '', '/hospitals/hospital-redacted')
+    const wrapper = mount(App)
+    const button = (label: string) =>
+      wrapper.findAll('button').find((item) => item.text() === label)!
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('测试运维')
+      expect(wrapper.text()).toContain('尚未分配医院访问权限，请联系管理员。')
+      expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
+      expect(wrapper.find('.breadcrumb').exists()).toBe(false)
+      expect(document.title).toBe('等待授权 · 医院远程运维')
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
+        '/api/v1/auth/methods',
+        '/api/v1/auth/me',
+      ])
+
+      accessPending = false
+      await button('刷新权限').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(true)
+      expect(wrapper.text()).toContain('测试医院')
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toContain(
+        '/api/v1/hospitals/hospital-redacted',
+      )
+
+      accessPending = true
+      await wrapper.get('button.brand').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('尚未分配医院访问权限，请联系管理员。')
+      expect(wrapper.text()).not.toContain('测试医院')
+      expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
+
+      await button('退出登录').trigger('click')
+      await flushPromises()
+      expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toContain('/api/v1/auth/logout')
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
   it('reads only the invitation count outside sessions and enters the invitation area from the badge', async () => {
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -291,7 +364,7 @@ describe('App', () => {
   })
 
   it.each([
-    ['AUTHENTICATION_FAILED', 401, '登录失败，请确认账号和密码。'],
+    ['AUTHENTICATION_FAILED', 401, '域账号登录失败。请核对账号和密码。如尚未开通 RemoteOps，请联系平台管理员。'],
     ['DIRECTORY_UNAVAILABLE', 503, '域账号登录暂不可用，请稍后重试或使用本地账号。'],
   ])('keeps the selected provider after %s and allows explicit local login', async (code, status, message) => {
     let authenticated = false

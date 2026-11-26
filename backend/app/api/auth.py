@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.auth.hospital_access import hospital_grant_predicate, operator_hospital_visibility
 from app.auth.provider import (
     FeishuIdentity,
     FeishuProvider,
@@ -26,6 +27,8 @@ from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
     AuthSession,
+    Hospital,
+    LdapIdentityState,
     OAuthState,
     User,
     UserIdentity,
@@ -50,6 +53,7 @@ class CurrentUserResponse(BaseModel):
     status: UserStatus
     auth_provider: UserIdentityProvider | None = None
     password_change_required: bool = False
+    access_pending: bool = False
 
 
 class LogoutResponse(BaseModel):
@@ -168,7 +172,10 @@ def _delete_auth_cookie(response: Response, name: str, settings: Settings) -> No
 
 
 def _user_response(
-    user: User, *, auth_provider: UserIdentityProvider | None = None
+    user: User,
+    *,
+    auth_provider: UserIdentityProvider | None = None,
+    access_pending: bool = False,
 ) -> CurrentUserResponse:
     return CurrentUserResponse(
         id=str(user.id),
@@ -179,7 +186,31 @@ def _user_response(
         password_change_required=bool(
             user.local_credentials is not None and user.local_credentials.password_must_change
         ),
+        access_pending=access_pending,
     )
+
+
+def domain_access_pending(session: Session, user: User, settings: Settings) -> bool:
+    """Check the current eligibility of a self-enrolled LDAP identity."""
+
+    identity = session.get(LdapIdentityState, user.id)
+    if identity is None or identity.admission_group_guid is None:
+        return False
+    if not settings.hospital_access_enforced:
+        return True
+    if user.role == UserRole.ADMIN:
+        return False
+
+    # Enforcement was checked above. The grant predicate always applies scope.
+    eligible = (
+        select(Hospital.id)
+        .where(
+            *operator_hospital_visibility(),
+            hospital_grant_predicate(user.id, Hospital.id, _now()),
+        )
+        .exists()
+    )
+    return not bool(session.scalar(select(eligible)))
 
 
 @router.get("/feishu/login", summary="Start Feishu OAuth login")
@@ -441,6 +472,11 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
     if auth_session.provider == UserIdentityProvider.LDAP:
         from app.auth.domain_sessions import verify_domain_session
         verify_domain_session(session, request, auth_session, user)
+        if (
+            (request.method, request.url.path) != ("GET", "/api/v1/auth/me")
+            and domain_access_pending(session, user, get_settings())
+        ):
+            raise AppError("ACCESS_PENDING", "Hospital access has not been granted", 403)
     return auth_session, user
 
 
@@ -480,9 +516,17 @@ def require_admin(request: Request, session: DBSession) -> User:
 
 
 @router.get("/me", response_model=CurrentUserResponse, summary="Get current platform user")
-def current_user(request: Request, session: DBSession) -> CurrentUserResponse:
+def current_user(request: Request, response: Response, session: DBSession) -> CurrentUserResponse:
     auth_session, user = _current_user(session, request)
-    return _user_response(user, auth_provider=auth_session.provider)
+    response.headers["Cache-Control"] = "no-store"
+    return _user_response(
+        user,
+        auth_provider=auth_session.provider,
+        access_pending=(
+            auth_session.provider == UserIdentityProvider.LDAP
+            and domain_access_pending(session, user, get_settings())
+        ),
+    )
 
 
 @router.post("/logout", response_model=LogoutResponse, summary="End current platform session")

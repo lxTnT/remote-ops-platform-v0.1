@@ -52,7 +52,7 @@ from .config import (
     service_effective_config,
 )
 from .material import verify_release
-from .schema_versions import BACKEND_0030
+from .schema_versions import BACKEND_0030, BACKEND_0031
 from .locks import HighMutex
 from .layout import resolve_layout
 from .core import (
@@ -1381,7 +1381,10 @@ class RuntimeApplication:
         runtime_root=Path(active.source.version_root)
         material=self.material_verifier(self.version_root)
         schema={x['service']:x['heads'] for x in material.version_record['required_db_schemas']}
-        if schema.get('backend') not in (['20261019_0026'], ['20261029_0027'], ['20261121_0028'], ['20261124_0029'], [BACKEND_0030]):
+        if schema.get('backend') not in (
+            ['20261019_0026'], ['20261029_0027'], ['20261121_0028'], ['20261124_0029'],
+            [BACKEND_0030], [BACKEND_0031],
+        ):
             _fail('REGISTRATION_TARGET_SCHEMA_UNSUPPORTED')
         if state=='ACTIVE' and (runtime_root!=self.version_root or active.source.source_commit!=material.layout.source_commit):
             _fail('REGISTRATION_ACTIVATION_TARGET_NOT_RUNNING')

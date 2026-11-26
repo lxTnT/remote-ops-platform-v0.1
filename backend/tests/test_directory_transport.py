@@ -9,6 +9,8 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -19,6 +21,7 @@ from app.auth.directory import (
     Outcome,
     _Stop,
     configuration,
+    self_service_group,
 )
 from app.auth.directory_check import check_config
 from app.core.config import Settings
@@ -598,3 +601,231 @@ def test_invalid_inputs_reject_before_even_query_bind(username, password):
         Transport(value, time.monotonic() + 20).execute("login", username, password).code
         == "INVALID_INPUT"
     )
+
+
+@pytest.fixture
+def admission_settings(tmp_path):
+    password = tmp_path / "query"
+    password.write_bytes(b" synthetic service password ")
+    password.chmod(0o600)
+    return Settings(
+        database_url="sqlite://",
+        ldap_enabled=True,
+        ldap_transport="plain",
+        ldap_host="directory.synthetic.invalid",
+        ldap_upn_suffix="synthetic.invalid",
+        ldap_base_dn="OU=Users,DC=synthetic,DC=invalid",
+        ldap_directory_id="00000000-0000-0000-0000-000000000001",
+        ldap_query_username="synthetic-query",
+        ldap_query_password_file=str(password),
+        ldap_self_service_enabled=True,
+        ldap_admission_group_guid="12345678-9abc-def0-1234-56789abcdef0",
+        hospital_access_enforced=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("ldap_self_service_enabled", False),
+        ("hospital_access_enforced", False),
+        ("ldap_enabled", False),
+        ("ldap_directory_id", ""),
+        ("ldap_admission_group_guid", "not-a-guid"),
+        ("ldap_admission_group_guid", "12345678-9ABC-DEF0-1234-56789ABCDEF0"),
+        ("ldap_admission_group_guid", "00000000-0000-0000-0000-000000000000"),
+    ],
+)
+def test_admission_requires_safe_config_before_starting_worker(admission_settings, setting, value):
+    def factory(*args):
+        pytest.fail("unconfigured admission started a directory worker")
+
+    assert self_service_group(admission_settings) == UUID(
+        admission_settings.ldap_admission_group_guid
+    )
+    settings = admission_settings.model_copy(update={setting: value})
+    directory = Directory(transport_factory=factory)
+    try:
+        assert self_service_group(settings) is None
+        assert directory.perform(settings, "admission_login", "Alice", "fixture") == Outcome(
+            "UNAVAILABLE"
+        )
+    finally:
+        directory._pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize(
+    "condition,code,attempted",
+    [
+        ("approved", "OK", True),
+        ("group_renamed", "OK", True),
+        ("group_missing", "ADMISSION_NOT_ALLOWED", False),
+        ("distribution_group", "ADMISSION_NOT_ALLOWED", False),
+        ("nested_or_primary_only", "ADMISSION_NOT_ALLOWED", False),
+        ("member_removed", "ADMISSION_NOT_ALLOWED", True),
+        ("group_changed", "ADMISSION_NOT_ALLOWED", True),
+        ("directory_changed", "UNAVAILABLE", True),
+        ("duplicate_upn", "UNAVAILABLE", False),
+        ("user_disabled", "ACCOUNT_DISABLED", False),
+        ("user_recreated", "IDENTITY_CHANGED", True),
+        ("bad_password", "INVALID_CREDENTIALS", True),
+    ],
+)
+def test_admission_rechecks_direct_membership_for_the_exact_user_on_one_bind(
+    admission_settings, condition, code, attempted
+):
+    from ldap3 import BASE, SUBTREE
+
+    naming_context = "DC=synthetic,DC=invalid"
+    group_dn = r"CN=Ops (first)\, North *,OU=Groups," + naming_context
+    escaped_group_dn = r"CN=Ops \28first\29\5c, North \2a,OU=Groups," + naming_context
+    renamed_dn = "CN=Ops (renamed),OU=Groups," + naming_context
+    escaped_renamed_dn = r"CN=Ops \28renamed\29,OU=Groups," + naming_context
+    group_guid = UUID(admission_settings.ldap_admission_group_guid)
+    group_filter = (
+        r"(&(objectClass=group)(objectGUID=\78\56\34\12\bc\9a\f0\de\12\34\56\78\9a\bc\de\f0))"
+    )
+    user_guid = UUID("00000000-0000-0000-0000-000000000002")
+    user_guid_filter = r"(objectGUID=\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\02)"
+    upn_filter = "(userPrincipalName=Alice@synthetic.invalid)"
+    directory_guid = UUID(admission_settings.ldap_directory_id)
+    other_guid = UUID("00000000-0000-0000-0000-000000000003")
+    connections = []
+
+    class Connection:
+        def __init__(self, user):
+            self.is_employee = user == "Alice@synthetic.invalid"
+            self.password = None
+            self.closed = False
+            self.bound = False
+            self.entries = []
+            self.result = {}
+            self.binds = []
+            self.searches = []
+
+        def bind(self):
+            self.binds.append(self.password)
+            self.bound = not (self.is_employee and condition == "bad_password")
+            self.result = {"result": 0} if self.bound else {"result": 49, "message": "data 52e"}
+            return self.bound
+
+        def search(self, base, query, *, search_scope, attributes, size_limit, time_limit):
+            self.searches.append((base, query, search_scope))
+            if attributes == ["defaultNamingContext"]:
+                self.entries = [
+                    SimpleNamespace(
+                        entry_attributes_as_dict={"defaultNamingContext": [naming_context]}
+                    )
+                ]
+            elif query == "(objectClass=domainDNS)":
+                guid = (
+                    other_guid
+                    if self.is_employee and condition == "directory_changed"
+                    else directory_guid
+                )
+                self.entries = [
+                    SimpleNamespace(entry_raw_attributes={"objectGUID": [guid.bytes_le]})
+                ]
+            elif query == group_filter:
+                if condition == "group_missing" or (
+                    self.is_employee and condition == "group_changed"
+                ):
+                    self.entries = []
+                else:
+                    self.entries = [
+                        SimpleNamespace(
+                            entry_dn=renamed_dn
+                            if self.is_employee and condition == "group_renamed"
+                            else group_dn,
+                            entry_raw_attributes={
+                                "objectGUID": [group_guid.bytes_le],
+                                "groupType": [
+                                    b"2" if condition == "distribution_group" else b"-2147483646"
+                                ],
+                            },
+                        )
+                    ]
+            else:
+                guid = (
+                    other_guid if self.is_employee and condition == "user_recreated" else user_guid
+                )
+                employee = SimpleNamespace(
+                    entry_attributes_as_dict={
+                        "userPrincipalName": ["Alice@synthetic.invalid"],
+                        "displayName": ["Synthetic Employee"],
+                    },
+                    entry_raw_attributes={
+                        "objectGUID": [guid.bytes_le],
+                        "userAccountControl": [b"514" if condition == "user_disabled" else b"512"],
+                        "accountExpires": [b"0"],
+                    },
+                )
+                if query.endswith(upn_filter + ")") and "memberOf" not in query:
+                    self.entries = (
+                        [employee, employee] if condition == "duplicate_upn" else [employee]
+                    )
+                else:
+                    member_dn = (
+                        escaped_renamed_dn
+                        if self.is_employee and condition == "group_renamed"
+                        else escaped_group_dn
+                    )
+                    expected = (
+                        "(&(objectClass=user)"
+                        + user_guid_filter
+                        + upn_filter
+                        + "(memberOf="
+                        + member_dn
+                        + "))"
+                    )
+                    if query != expected:
+                        pytest.fail("admission sent an unexpected membership filter")
+                    forbidden = condition == "nested_or_primary_only" or (
+                        self.is_employee and condition == "member_removed"
+                    )
+                    self.entries = [] if forbidden else [employee]
+            self.result = {"result": 0}
+            return bool(self.entries)
+
+    class Transport(LdapTransport):
+        def connect(self, username):
+            connection = Connection(username)
+            connections.append(connection)
+            return connection
+
+        @staticmethod
+        def close(connection):
+            if connection is not None:
+                connection.closed = True
+                connection.password = None
+
+    directory = Directory(transport_factory=Transport)
+    try:
+        result = directory.perform(
+            admission_settings,
+            "admission_login",
+            "Alice",
+            " synthetic employee password ",
+            expected_key=str(directory_guid) + ":" + str(user_guid),
+        )
+    finally:
+        directory._pool.shutdown(wait=True)
+    assert result.code == code and result.credential_attempted is attempted
+    assert len(connections) == (2 if attempted else 1)
+    assert connections[0].binds == [" synthetic service password "]
+    assert all(connection.closed and connection.password is None for connection in connections)
+    if attempted:
+        assert connections[1].binds == [" synthetic employee password "]
+    if code == "OK":
+        assert result.subject.object_guid == str(user_guid)
+        for connection in connections:
+            root, domain, subject, group, membership = connection.searches
+            assert root == ("", "(objectClass=*)", BASE)
+            assert domain == (naming_context, "(objectClass=domainDNS)", BASE)
+            assert subject[0::2] == (admission_settings.ldap_base_dn, SUBTREE)
+            assert group == (naming_context, group_filter, SUBTREE)
+            assert membership[0::2] == (admission_settings.ldap_base_dn, SUBTREE)
+    else:
+        assert result.subject is None
+    if condition == "bad_password":
+        assert connections[1].searches == []

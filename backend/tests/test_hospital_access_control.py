@@ -11,8 +11,12 @@ from app.db.models import (
     GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
+    Hospital,
     HospitalAccessGrant,
+    LdapIdentityState,
     RemoteSession,
+    User,
+    UserRole,
     WorkspaceLease,
     WorkspaceLeaseStatus,
     utcnow,
@@ -128,7 +132,29 @@ def test_control_checks_exact_live_launch_and_current_hospital_access(workspace_
         wrong_ticket = {**body, "ticket_digest": "4" * 64}
         assert client.post(path, json=wrong_ticket, headers=header).json()["permitted"] is False
 
+        with workspace_db.begin() as db:
+            db.get(Hospital, env.hospital_id).enabled = False
+        assert client.post(path, json=body, headers=header).json()["permitted"] is True
+
+        with workspace_db.begin() as db:
+            db.add(
+                LdapIdentityState(
+                    user_id=operator.id,
+                    directory_id=str(uuid4()),
+                    object_guid=uuid4(),
+                    admission_group_guid=uuid4(),
+                    login_name="operator@synthetic.invalid",
+                )
+            )
+        assert client.post(path, json=body, headers=header).json()["permitted"] is False
+
+        with workspace_db.begin() as db:
+            db.get(User, operator.id).role = UserRole.ADMIN
+        assert client.post(path, json=body, headers=header).json()["permitted"] is True
+
         with workspace_db() as db:
+            db.get(User, operator.id).role = UserRole.OPERATOR
+            db.get(Hospital, env.hospital_id).enabled = True
             db.delete(db.get(HospitalAccessGrant, ids[2]))
             db.add(HospitalAccessGrant(user_id=other.id, hospital_id=env.hospital_id))
             db.commit()

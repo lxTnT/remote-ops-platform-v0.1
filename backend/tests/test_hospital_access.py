@@ -14,6 +14,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateTable
 
 from alembic import command
+from app.auth.access_migration import (
+    ACTION,
+    GROUP_ID,
+    AccessMigrationBlocked,
+    apply_legacy_scope,
+    read_legacy_scope,
+)
 from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
@@ -25,6 +32,7 @@ from app.db.base import Base
 from app.db.models import (
     AccessGroup,
     AccessGroupMember,
+    AuditLog,
     Hospital,
     HospitalAccessGrant,
     User,
@@ -303,3 +311,42 @@ def test_mysql_grant_ddl_keeps_check_columns_free_of_explicit_foreign_key_action
         assert "FOREIGN KEY(user_id) REFERENCES users (id)," in statement
         assert "FOREIGN KEY(group_id) REFERENCES access_groups (id)" in statement
         assert "REFERENCES access_groups (id) ON DELETE" not in statement
+
+
+def test_clean_domain_schema_records_an_empty_baseline_before_enforcement(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'clean-domain.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "false")
+    monkeypatch.setenv("APP_LDAP_SELF_SERVICE_ENABLED", "true")
+    get_settings.cache_clear()
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    engine = create_engine(url)
+    try:
+        command.upgrade(config, "20261126_0031")
+        with Session(engine) as session:
+            snapshot = read_legacy_scope(session)
+            assert snapshot.user_ids == snapshot.hospital_ids == ()
+            with pytest.raises(
+                AccessMigrationBlocked, match="ACCESS_BASELINE_DOMAIN_SELF_SERVICE_ACTIVE"
+            ):
+                apply_legacy_scope(session, expected_snapshot=snapshot.sha256)
+            session.rollback()
+            assert session.get(AccessGroup, GROUP_ID) is None
+
+            monkeypatch.setattr(get_settings(), "ldap_self_service_enabled", False)
+            assert apply_legacy_scope(session, expected_snapshot=snapshot.sha256) == {
+                "status": "IMPORTED",
+                **snapshot.receipt(),
+            }
+            assert apply_legacy_scope(session, expected_snapshot=snapshot.sha256)["status"] == (
+                "ALREADY_IMPORTED"
+            )
+            group = session.get(AccessGroup, GROUP_ID)
+            assert group is not None and group.enabled
+            (audit,) = session.scalars(select(AuditLog).where(AuditLog.action == ACTION)).all()
+            assert audit.object_id == GROUP_ID and audit.change_summary == snapshot.receipt()
+            assert session.scalars(select(AccessGroupMember)).all() == []
+            assert session.scalars(select(HospitalAccessGrant)).all() == []
+    finally:
+        get_settings.cache_clear()
+        engine.dispose()

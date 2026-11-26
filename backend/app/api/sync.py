@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import ConfigDict, Field
-from sqlalchemy import case, exists, func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -23,10 +23,13 @@ from app.api.remote_environments import (
     visible_environments,
 )
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
-from app.auth.hospital_access import hospital_scope_filter
+from app.auth.hospital_access import (
+    hospital_has_remote_environment,
+    hospital_scope_filter,
+    operator_hospital_visibility,
+)
 from app.db.models import (
     Hospital,
-    RemoteEnvironment,
     RemoteEnvironmentStatus,
     SyncError,
     SyncRun,
@@ -122,30 +125,16 @@ def _sync_run_response(run: SyncRun, *, now: datetime | None = None) -> SyncRunR
     return SyncRunResponse.model_validate(run).model_copy(update={"freshness": freshness})
 
 
-def _has_remote_environment(
-    status: RemoteEnvironmentStatus | None = None,
-) -> ColumnElement[bool]:
-    predicates = [RemoteEnvironment.hospital_id == Hospital.id]
-    if status is not None:
-        predicates.append(RemoteEnvironment.status == status)
-    return exists(select(RemoteEnvironment.id).where(*predicates))
-
-
 def hospital_detail_visibility(role: UserRole) -> tuple[ColumnElement[bool], ...]:
-    synced = Hospital.feishu_record_id.is_not(None)
     if role == UserRole.ADMIN:
-        return (synced,)
-    return (
-        synced,
-        Hospital.enabled.is_(True),
-        _has_remote_environment(RemoteEnvironmentStatus.ENABLED),
-    )
+        return (Hospital.feishu_record_id.is_not(None),)
+    return operator_hospital_visibility()
 
 
 def _remote_status_expression() -> ColumnElement[str]:
-    enabled = _has_remote_environment(RemoteEnvironmentStatus.ENABLED)
-    configuring = _has_remote_environment(RemoteEnvironmentStatus.CONFIGURING)
-    any_environment = _has_remote_environment()
+    enabled = hospital_has_remote_environment(RemoteEnvironmentStatus.ENABLED)
+    configuring = hospital_has_remote_environment(RemoteEnvironmentStatus.CONFIGURING)
+    any_environment = hospital_has_remote_environment()
     return case(
         (enabled, DirectoryRemoteStatus.ENABLED.value),
         (configuring, DirectoryRemoteStatus.CONFIGURING.value),

@@ -98,6 +98,7 @@ const classifiedActions: Record<string, string> = {
   USER_UPDATED: '更新用户',
   USER_UNLOCKED: '解锁用户',
   LDAP_USER_APPROVED: '开通域账号',
+  AUTH_USER_SELF_ENROLLED: '域账号首次自助开通',
   LDAP_SESSIONS_REVOKED: '撤销域账号登录会话',
   ACCESS_GROUP_CREATED: '创建用户组',
   HOSPITAL_ACCESS_BASELINE_IMPORTED: '导入原有运维医院范围',

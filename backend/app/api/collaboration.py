@@ -261,10 +261,16 @@ def _member_scope_filters() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
     at = utcnow()
     return (
         hospital_scope_filter(
-            WorkspaceCollaboration.owner_user_id, RemoteEnvironment.hospital_id, at=at
+            WorkspaceCollaboration.owner_user_id,
+            RemoteEnvironment.hospital_id,
+            at=at,
+            for_lease=True,
         ),
         hospital_scope_filter(
-            WorkspaceCollaboration.guest_user_id, RemoteEnvironment.hospital_id, at=at
+            WorkspaceCollaboration.guest_user_id,
+            RemoteEnvironment.hospital_id,
+            at=at,
+            for_lease=True,
         ),
     )
 

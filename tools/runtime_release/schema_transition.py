@@ -28,6 +28,7 @@ from .schema_versions import (
     BACKEND_0028,
     BACKEND_0029,
     BACKEND_0030,
+    BACKEND_0031,
     GATEWAY_0003,
     GATEWAY_0004,
     RETAINED_SCHEMA_PAIRS,
@@ -182,16 +183,21 @@ def fe010_schema_mode(source, target, services):
     new = ((BACKEND_0028,), (GATEWAY_0004,))
     asset_lists = ((BACKEND_0029,), (GATEWAY_0004,))
     hospital_access = ((BACKEND_0030,), (GATEWAY_0004,))
+    domain_admission = ((BACKEND_0031,), (GATEWAY_0004,))
+    recent = {new, asset_lists, hospital_access, domain_admission}
     if not any(
-        set(pair[0]) & {BACKEND_0028, BACKEND_0029, BACKEND_0030} or GATEWAY_0004 in pair[1]
+        set(pair[0]) & {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031}
+        or GATEWAY_0004 in pair[1]
         for pair in (source_heads, target_heads)
     ):
         return None
     if (source_heads, target_heads) == (old, new):
         return "dual_upgrade"
-    if (source_heads, target_heads) in {(new, asset_lists), (asset_lists, hospital_access)}:
+    if (source_heads, target_heads) in {
+        (new, asset_lists), (asset_lists, hospital_access), (hospital_access, domain_admission)
+    }:
         return "app_upgrade"
-    if source_heads != target_heads or source_heads not in {new, asset_lists, hospital_access}:
+    if source_heads != target_heads or source_heads not in recent:
         fail("SCHEMA_TRANSITION_UNSUPPORTED")
     if set(services) & (set(FE010_WRITERS) | set(DATA) | {"app-migrate", "gateway-migrate"}):
         return "retained_rollback"
@@ -206,9 +212,20 @@ def require_hospital_access_transition(source_head, target_head, source_values, 
         fail("SCHEMA_HOSPITAL_ACCESS_SETTING_INVALID")
     if source == "true" and target != "true":
         fail("SCHEMA_HOSPITAL_ACCESS_DOWNGRADE_FORBIDDEN")
-    if target == "true" and (source_head, target_head) != (BACKEND_0030, BACKEND_0030):
+    domain_upgrade = (source_head, target_head) == (BACKEND_0030, BACKEND_0031)
+    same_grant_schema = source_head == target_head and source_head in {BACKEND_0030, BACKEND_0031}
+    if (domain_upgrade and source != "true") or (
+        target == "true" and not (domain_upgrade or same_grant_schema)
+    ):
         fail("SCHEMA_HOSPITAL_ACCESS_MUST_BE_STAGED")
-    return source == "false" and target == "true"
+    activating_access = source == "false" and target == "true"
+    admission_flag = "APP_LDAP_SELF_SERVICE_ENABLED"
+    if (
+        (domain_upgrade or activating_access)
+        and target_values.get(admission_flag, "false") != "false"
+    ) or (activating_access and source_values.get(admission_flag, "false") != "false"):
+        fail("SCHEMA_DOMAIN_SELF_SERVICE_MUST_BE_STAGED")
+    return activating_access
 
 
 def _migration_graph(contract, source_head, target_head):
@@ -351,7 +368,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
     app_upgrade = mode == "app_upgrade"
     source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
     activates_hospital_access = False
-    if BACKEND_0030 in (source_head, target_head):
+    if {BACKEND_0030, BACKEND_0031}.intersection((source_head, target_head)):
         activates_hospital_access = require_hospital_access_transition(
             source_head, target_head,
             parse_env(read_ordinary(source_root / ".env", private=True).decode()),
@@ -514,7 +531,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         spec["guacd_replacement"] = _guacd_replacement(
             plan, native, old, new, source_root, target_root, target_env
         )
-    if source_head == BACKEND_0030:
+    if source_head in {BACKEND_0030, BACKEND_0031}:
         native.assert_hospital_access_source()
     if target_env.get(HOSPITAL_ACCESS_KEY) == "true":
         native.assert_hospital_access_target()
@@ -1451,7 +1468,9 @@ class SchemaTransition:
                     if paired and name == ".env" and (axis == "target" or retained or app_upgrade):
                         if parse_env(raw.decode()).get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
                             fail("SCHEMA_FE010_MUST_BE_DISABLED")
-                    if name == ".env" and BACKEND_0030 in (self.source_head, self.target_head):
+                    if name == ".env" and {BACKEND_0030, BACKEND_0031}.intersection(
+                        (self.source_head, self.target_head)
+                    ):
                         access_values[axis] = parse_env(raw.decode())
                     if sha256(raw) != spec[axis][key]:
                         values = parse_env(raw.decode()) if name == ".env" else {}
@@ -1484,7 +1503,7 @@ class SchemaTransition:
             if restore_source:
                 return self.restore_source(context, high, native, plan)
             if phase == "PREPARED":
-                if self.source_head == BACKEND_0030:
+                if self.source_head in {BACKEND_0030, BACKEND_0031}:
                     native.assert_hospital_access_source()
                 if access_values and access_values["target"].get(HOSPITAL_ACCESS_KEY) == "true":
                     native.assert_hospital_access_target()

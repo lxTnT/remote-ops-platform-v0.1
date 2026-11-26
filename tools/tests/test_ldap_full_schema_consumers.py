@@ -30,6 +30,7 @@ REVISION = "20261029_0027"
 COLLABORATION_REVISION = "20261121_0028"
 ASSET_LIST_REVISION = "20261124_0029"
 ACCESS_GROUP_REVISION = "20261125_0030"
+DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 CONSTANTS = ("BACKEND_SCHEMA_REVISIONS", "_ONBOARDING_COLUMNS", "_ONBOARDING_UNIQUES")
 
 
@@ -73,7 +74,7 @@ def reflected_type(kind):
 class Inspector:
     """MySQL reflection shapes from independently declared application models."""
 
-    def __init__(self, tables=None):
+    def __init__(self, tables=None, *, revision=REVISION):
         self.bind = SimpleNamespace(dialect=mysql.dialect())
         self.tables = tables if tables is not None else Base.metadata.tables
         self.columns = {}
@@ -94,6 +95,11 @@ class Inspector:
                     else None,
                 }
                 for column in table.columns
+                if (
+                    name != "ldap_identity_states"
+                    or column.name != "admission_group_guid"
+                    or revision == DOMAIN_SELF_SERVICE_REVISION
+                )
             ]
         self.missing_unique = False
 
@@ -444,6 +450,7 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
+        DOMAIN_SELF_SERVICE_REVISION,
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
@@ -451,9 +458,11 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
 
 @pytest.mark.parametrize("mode", ["host", "service"])
 @pytest.mark.parametrize("missing_table", [False, True])
-@pytest.mark.parametrize("revision", [ASSET_LIST_REVISION, ACCESS_GROUP_REVISION])
+@pytest.mark.parametrize(
+    "revision", [ASSET_LIST_REVISION, ACCESS_GROUP_REVISION, DOMAIN_SELF_SERVICE_REVISION]
+)
 def test_asset_list_revision_requires_the_membership_table(mode, missing_table, revision, tmp_path, monkeypatch):
-    inspector, connection = Inspector(), Connection()
+    inspector, connection = Inspector(revision=revision), Connection()
     connection.revision = revision
     monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
     monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
@@ -467,3 +476,44 @@ def test_asset_list_revision_requires_the_membership_table(mode, missing_table, 
         assert code == 1 and "ASSET_LIST_SCHEMA_INVALID" in stderr
     else:
         assert code == 0 and not stderr, stderr
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize(
+    "drift",
+    ["none", "missing", "wrong_width", "not_nullable", "unexpected_default", "wrong_head"],
+)
+def test_complete_backend31_consumers_validate_admission_provenance(
+    mode, drift, tmp_path, monkeypatch
+):
+    inspector = Inspector(revision=DOMAIN_SELF_SERVICE_REVISION)
+    connection = Connection()
+    connection.revision = (
+        ACCESS_GROUP_REVISION if drift == "wrong_head" else DOMAIN_SELF_SERVICE_REVISION
+    )
+    monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    columns = inspector.columns["ldap_identity_states"]
+    marker = next(column for column in columns if column["name"] == "admission_group_guid")
+    if drift == "missing":
+        columns.remove(marker)
+    elif drift == "wrong_width":
+        marker["type"] = mysql.BINARY(15)
+    elif drift == "not_nullable":
+        marker["nullable"] = False
+    elif drift == "unexpected_default":
+        marker["default"] = "0x1234"
+    code, stdout, stderr, _, _, _, marker_file = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"),
+        mode,
+        tmp_path,
+        monkeypatch,
+        inspector=inspector,
+        connection=connection,
+    )
+    if drift == "none":
+        assert code == 0 and not stderr, stderr
+        assert marker_file.exists() is (mode == "service")
+    else:
+        assert code == 1 and "REASON=SCHEMA_PREFLIGHT_UNAVAILABLE" in stderr
+        assert not stdout and not marker_file.exists()

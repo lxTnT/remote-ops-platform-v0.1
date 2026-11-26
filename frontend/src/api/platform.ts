@@ -170,6 +170,7 @@ export interface CurrentUser {
   status: UserStatus
   auth_provider?: 'LOCAL' | 'FEISHU' | 'LDAP' | null
   password_change_required?: boolean
+  access_pending?: boolean
 }
 
 export interface LocalUser {
@@ -1118,9 +1119,14 @@ export class ApiError extends Error {
 // must stay relative so cookies and CSRF Origin checks use the approved origin.
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? ''
 let sessionExpiredHandler: (() => void) | null = null
+let accessPendingHandler: (() => void) | null = null
 
 export function setSessionExpiredHandler(handler: (() => void) | null): void {
   sessionExpiredHandler = handler
+}
+
+export function setAccessPendingHandler(handler: (() => void) | null): void {
+  accessPendingHandler = handler
 }
 
 function pathWithQuery(
@@ -1164,6 +1170,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const error = payload as {
       error?: { code?: string; message?: string; details?: unknown }
     } | null
+    if (
+      response.status === 403 &&
+      error?.error?.code === 'ACCESS_PENDING' &&
+      !init.signal?.aborted
+    ) {
+      accessPendingHandler?.()
+    }
     throw new ApiError(
       response.status,
       error?.error?.code ?? 'HTTP_ERROR',
@@ -1426,7 +1439,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  getCurrentUser: () => request<CurrentUser>('/api/v1/auth/me'),
+  getCurrentUser: () => request<CurrentUser>('/api/v1/auth/me', { cache: 'no-store' }),
 
   loginLocal: async (username, password) => {
     const result = await request<{ authenticated: boolean; user: CurrentUser }>(

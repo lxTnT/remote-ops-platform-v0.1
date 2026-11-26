@@ -25,7 +25,9 @@ from app.db.models import (
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     GuacamoleRevokeOutbox,
+    Hospital,
     HospitalAccessGrant,
+    LdapIdentityState,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -291,9 +293,21 @@ def test_revoke_scan_only_fences_lease_without_remaining_grant(scoped_db, lost_s
         assert not session.in_transaction()
 
 
-def test_claim_and_launch_replays_deny_revoked_access(scoped_db):
+@pytest.mark.parametrize("loss", ["grant", "disabled_hospital", "unsynced_hospital", "environment"])
+def test_claim_and_launch_replays_deny_revoked_access(scoped_db, loss):
     operator, _other, _admin, environment, _instance = _seed(scoped_db)
     _grant(scoped_db, user_id=operator.id, hospital_id=environment.hospital_id)
+    if loss != "grant":
+        with scoped_db.begin() as session:
+            session.add(
+                LdapIdentityState(
+                    user_id=operator.id,
+                    directory_id=str(uuid4()),
+                    object_guid=uuid4(),
+                    admission_group_guid=uuid4(),
+                    login_name="operator@synthetic.invalid",
+                )
+            )
     provider = FakeGuacamoleProvider()
     attempt_id = uuid4()
     with scoped_db() as session:
@@ -320,7 +334,18 @@ def test_claim_and_launch_replays_deny_revoked_access(scoped_db):
             "browser_session_digest": "b" * 64,
         }
 
-    _revoke(scoped_db, operator.id)
+    if loss == "grant":
+        _revoke(scoped_db, operator.id)
+    else:
+        with scoped_db.begin() as session:
+            if loss == "disabled_hospital":
+                session.get(Hospital, environment.hospital_id).enabled = False
+            elif loss == "unsynced_hospital":
+                session.get(Hospital, environment.hospital_id).feishu_record_id = None
+            else:
+                remote = session.get(RemoteEnvironment, environment.id)
+                remote.status = RemoteEnvironmentStatus.MAINTENANCE
+
     for action, arguments in (
         (launch_lease, launch_args),
         (authorize_launch_claim, authorize_args),
@@ -333,6 +358,9 @@ def test_claim_and_launch_replays_deny_revoked_access(scoped_db):
         claim = session.scalar(select(GuacamoleLaunchClaim))
         assert claim is not None and claim.state == "AUTHORIZED"
         assert session.scalar(select(RemoteSession)) is None
+        assert revoke_unscoped_leases(session, settings=get_settings(), now=utcnow()) == 1
+        assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.RELEASING
+        assert session.scalars(select(GuacamoleRevokeOutbox.lease_id)).all() == [lease_id]
     assert len(provider.calls) == 1
 
 

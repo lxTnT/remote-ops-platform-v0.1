@@ -17,8 +17,16 @@ from app.db.models import (
 )
 
 
-def lock_admin_guard(session: Session) -> None:
+def lock_admin_guard(session: Session, *, nowait: bool = False) -> None:
     if session.get_bind().dialect.name == "mysql":
+        if nowait:
+            # The migration seeds the row. An upsert here would wait for its lock.
+            row = session.scalar(
+                select(AuthAdminGuard).where(AuthAdminGuard.id == 1).with_for_update(nowait=True)
+            )
+            if row is None:
+                raise AppError("AUTH_STORAGE_UNAVAILABLE", "User management unavailable", 503)
+            return
         from sqlalchemy.dialects.mysql import insert
 
         query = insert(AuthAdminGuard).values(id=1).on_duplicate_key_update(id=1)

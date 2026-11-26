@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateColumn
 
 from alembic import command
+from app.auth_schema import require_ldap_schema
 from app.core.config import get_settings
 from app.db import models
 from app.db.models import WorkspaceLeaseReleaseRetry
@@ -331,7 +332,8 @@ _EVENT_CONTRACT_REVISION = "20260913_0023"
 _LDAP_REVISION = "20261029_0027"
 _COLLABORATION_REVISION = "20261121_0028"
 _ASSET_LIST_REVISION = "20261124_0029"
-_BACKEND_HEAD = "20261125_0030"
+_ACCESS_GROUP_REVISION = "20261125_0030"
+_BACKEND_HEAD = "20261126_0031"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1098,6 +1100,79 @@ def test_collaboration_migration_preserves_existing_workspaces_and_audit(tmp_pat
             assert connection.execute(text("SELECT kind FROM collaboration_operations")).all() == [
                 ("end",),
             ]
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgrade(
+    tmp_path, monkeypatch, interrupted
+):
+    database_url = f"sqlite:///{(tmp_path / 'domain-self-service.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    user_id, object_guid, group_guid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    directory_id = str(uuid.uuid4())
+    provenance = "admission_group_guid"
+    try:
+        command.upgrade(config, _ACCESS_GROUP_REVISION)
+        with engine.begin() as connection:
+            require_ldap_schema(inspect(connection), connection, revision=_ACCESS_GROUP_REVISION)
+            connection.execute(
+                models.User.__table__.insert().values(
+                    id=user_id, name="Synthetic Domain Operator", role=models.UserRole.OPERATOR
+                )
+            )
+            states = Table("ldap_identity_states", MetaData(), autoload_with=connection)
+            connection.execute(
+                states.insert().values(
+                    user_id=user_id.bytes,
+                    directory_id=directory_id,
+                    object_guid=object_guid.bytes,
+                    login_name="operator@synthetic.invalid",
+                    failed_attempts=2,
+                )
+            )
+            if interrupted:
+                connection.execute(
+                    text("ALTER TABLE ldap_identity_states ADD COLUMN admission_group_guid BLOB")
+                )
+
+        command.upgrade(config, "head")
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.connect() as connection:
+            inspector = inspect(connection)
+            require_ldap_schema(inspector, connection, revision=_BACKEND_HEAD)
+            marker = next(
+                col
+                for col in inspector.get_columns("ldap_identity_states")
+                if col["name"] == provenance
+            )
+            assert marker["nullable"] and marker["default"] is None
+        with Session(engine) as session:
+            state = session.get(models.LdapIdentityState, user_id)
+            assert state is not None
+            assert state.object_guid == object_guid and state.failed_attempts == 2
+            assert state.admission_group_guid is None
+
+        command.downgrade(config, _ACCESS_GROUP_REVISION)
+        _assert_migration_revision(engine, _ACCESS_GROUP_REVISION)
+        with engine.connect() as connection:
+            require_ldap_schema(inspect(connection), connection, revision=_ACCESS_GROUP_REVISION)
+        command.upgrade(config, "head")
+        with Session(engine) as session:
+            state = session.get(models.LdapIdentityState, user_id)
+            assert state is not None and state.directory_id == directory_id
+            state.admission_group_guid = group_guid
+            session.commit()
+        with pytest.raises(RuntimeError, match="Self-service domain users"):
+            command.downgrade(config, _ACCESS_GROUP_REVISION)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with Session(engine) as session:
+            assert session.get(models.LdapIdentityState, user_id).admission_group_guid == group_guid
     finally:
         engine.dispose()
         get_settings.cache_clear()

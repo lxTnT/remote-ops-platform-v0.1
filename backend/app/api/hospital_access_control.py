@@ -114,7 +114,9 @@ def hospital_access_status(
                     committed,
                 ),
             ),
-            hospital_scope_filter(lease.user_id, RemoteEnvironment.hospital_id, at=current),
+            hospital_scope_filter(
+                lease.user_id, RemoteEnvironment.hospital_id, at=current, for_lease=True
+            ),
         )
     )
     return HospitalAccessStatusResponse(enforced=True, permitted=permitted is not None)

@@ -84,7 +84,9 @@ def _revoke_unscoped_batch(
                 )
             ),
             RemoteEnvironment.id.is_(None)
-            | ~hospital_scope_filter(lease.user_id, RemoteEnvironment.hospital_id, at=now),
+            | ~hospital_scope_filter(
+                lease.user_id, RemoteEnvironment.hospital_id, at=now, for_lease=True
+            ),
         )
     )
     if after is not None:

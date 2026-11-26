@@ -16,7 +16,10 @@ from runtime_release.config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEY
 from runtime_release.core import ReleaseError
 from runtime_release.schema_native import NativeSchemaTransition
 from runtime_release.schema_transition import fe010_schema_mode, require_hospital_access_transition
-from runtime_release.schema_versions import BACKEND_0029, BACKEND_0030, GATEWAY_0004
+from runtime_release.schema_versions import (
+    BACKEND_0029, BACKEND_0030, BACKEND_0031, DOMAIN_SELF_SERVICE_SOURCE_COMMIT, GATEWAY_0004,
+    require_schema_source_commit, spec_schema_pair,
+)
 
 
 def test_scoped_hospital_access_cannot_activate_during_ddl_or_be_unwound():
@@ -40,6 +43,58 @@ def test_scoped_hospital_access_cannot_activate_during_ddl_or_be_unwound():
     assert fe010_schema_mode(current, current, ("api",)) == "retained_rollback"
     with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
         fe010_schema_mode(current, previous, ("api",))
+
+
+def test_domain_self_service_migration_retains_active_scope_and_stages_admission():
+    on = {HOSPITAL_ACCESS_KEY: "true"}
+    app_upgrade = {
+        "version": 2, "mode": "app_upgrade",
+        "source": {"head": BACKEND_0030}, "target": {"head": BACKEND_0031},
+        "gateway": {"source": {"head": GATEWAY_0004}, "target": {"head": GATEWAY_0004}},
+    }
+    assert spec_schema_pair(app_upgrade) == (BACKEND_0030, BACKEND_0031)
+    source = {"backend": {"heads": [BACKEND_0030]}, "gateway": {"heads": [GATEWAY_0004]}}
+    target = {**source, "backend": {"heads": [BACKEND_0031]}}
+    assert fe010_schema_mode(source, target, ("api",)) == "app_upgrade"
+    assert fe010_schema_mode(target, target, ("api",)) == "retained_rollback"
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        fe010_schema_mode(target, source, ("api",))
+    assert not require_hospital_access_transition(BACKEND_0030, BACKEND_0031, on, on)
+    with pytest.raises(ReleaseError, match="SCHEMA_HOSPITAL_ACCESS_MUST_BE_STAGED"):
+        require_hospital_access_transition(BACKEND_0030, BACKEND_0031, {}, {})
+    with pytest.raises(ReleaseError, match="SCHEMA_DOMAIN_SELF_SERVICE_MUST_BE_STAGED"):
+        require_hospital_access_transition(
+            BACKEND_0030, BACKEND_0031, on, {**on, "APP_LDAP_SELF_SERVICE_ENABLED": "true"}
+        )
+    require_schema_source_commit(BACKEND_0030, BACKEND_0031, DOMAIN_SELF_SERVICE_SOURCE_COMMIT)
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0030, BACKEND_0031, "0" * 40)
+
+
+def test_domain_self_service_upgrade_preserves_all_existing_columns_and_checks_only_new_marker():
+    native = object.__new__(NativeSchemaTransition)
+    native.source_head, native.target_head = BACKEND_0030, BACKEND_0031
+    assert native.data_projection_exclusions() == (
+        " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='admission_group_guid')"
+    )
+    native.sql = lambda query: b"0"
+    native.assert_empty_domain_admission()
+    native.sql = lambda query: b"1"
+    with pytest.raises(ReleaseError, match="SCHEMA_DOMAIN_ADMISSION_INITIAL_STATE_INVALID"):
+        native.assert_empty_domain_admission()
+
+
+def test_fresh_domain_schema_stages_hospital_access_before_admission():
+    access = {HOSPITAL_ACCESS_KEY: "true"}
+    admission = {"APP_LDAP_SELF_SERVICE_ENABLED": "true"}
+    assert require_hospital_access_transition(BACKEND_0031, BACKEND_0031, {}, access)
+    for source, target in ((admission, access), ({}, {**access, **admission})):
+        with pytest.raises(ReleaseError, match="SCHEMA_DOMAIN_SELF_SERVICE_MUST_BE_STAGED"):
+            require_hospital_access_transition(BACKEND_0031, BACKEND_0031, source, target)
+    for source, target in ((access, {**access, **admission}), ({**access, **admission}, access)):
+        assert not require_hospital_access_transition(BACKEND_0031, BACKEND_0031, source, target)
+    with pytest.raises(ReleaseError, match="SCHEMA_HOSPITAL_ACCESS_DOWNGRADE_FORBIDDEN"):
+        require_hospital_access_transition(BACKEND_0031, BACKEND_0031, access, {})
 
 
 @pytest.mark.parametrize("drift_role", [None, *HOSPITAL_ACCESS_ROLE_KEYS])

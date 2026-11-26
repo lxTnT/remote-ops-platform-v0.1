@@ -8,7 +8,7 @@ from typing import cast
 from unicodedata import normalize
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, or_, select, true
+from sqlalchemy import ColumnElement, Select, and_, or_, select, true
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from app.api.errors import AppError
@@ -17,8 +17,11 @@ from app.core.config import get_settings
 from app.db.models import (
     AccessGroup,
     AccessGroupMember,
+    Hospital,
     HospitalAccessGrant,
+    LdapIdentityState,
     RemoteEnvironment,
+    RemoteEnvironmentStatus,
     User,
     UserRole,
     UserStatus,
@@ -94,11 +97,58 @@ def hospital_access_enforced() -> bool:
     return get_settings().hospital_access_enforced
 
 
+def hospital_has_remote_environment(
+    status: RemoteEnvironmentStatus | None = None, *, locked: bool = False
+) -> ColumnElement[bool]:
+    environments = select(RemoteEnvironment.id).where(RemoteEnvironment.hospital_id == Hospital.id)
+    if status is not None:
+        environments = environments.where(RemoteEnvironment.status == status)
+    if locked:
+        environments = environments.with_for_update(read=True)
+    return environments.correlate(Hospital).exists()
+
+
+def operator_hospital_visibility(*, locked: bool = False) -> tuple[ColumnElement[bool], ...]:
+    return (
+        Hospital.feishu_record_id.is_not(None),
+        Hospital.enabled.is_(True),
+        hospital_has_remote_environment(RemoteEnvironmentStatus.ENABLED, locked=locked),
+    )
+
+
+def _lease_hospital_eligibility(
+    user_id: ScopeId, hospital_id: ScopeId, *, locked: bool = False
+) -> ColumnElement[bool]:
+    """Self-enrolled operators can only retain access to directory-eligible hospitals."""
+
+    actor = aliased(User)
+    self_enrolled = (
+        select(LdapIdentityState.user_id)
+        .join(actor, actor.id == LdapIdentityState.user_id)
+        .where(
+            LdapIdentityState.user_id == user_id,
+            LdapIdentityState.admission_group_guid.is_not(None),
+            actor.role == UserRole.OPERATOR,
+        )
+        .correlate_except(LdapIdentityState, actor)
+    )
+    eligible = (
+        select(Hospital.id)
+        .where(Hospital.id == hospital_id, *operator_hospital_visibility(locked=locked))
+        .correlate_except(Hospital)
+    )
+    if locked:
+        self_enrolled = self_enrolled.with_for_update(read=True)
+        eligible = eligible.with_for_update(read=True)
+    return or_(~self_enrolled.exists(), eligible.exists())
+
+
 def hospital_scope_filter(
     user_id: ScopeId,
     hospital_id: ScopeId,
     *,
     at: datetime | None = None,
+    for_lease: bool = False,
 ) -> ColumnElement[bool]:
     """Filter scoped data with the same eligibility used at action boundaries."""
 
@@ -111,7 +161,8 @@ def hospital_scope_filter(
         .correlate_except(user)
         .exists()
     )
-    return or_(admin, hospital_grant_predicate(user_id, hospital_id, at or utcnow()))
+    scope = or_(admin, hospital_grant_predicate(user_id, hospital_id, at or utcnow()))
+    return and_(scope, _lease_hospital_eligibility(user_id, hospital_id)) if for_lease else scope
 
 
 def has_hospital_access(
@@ -179,4 +230,14 @@ def require_lease_hospital_access(
     hospital_id = session.scalar(scope.with_for_update(read=True) if locked else scope)
     if hospital_id is None:
         raise AppError("HOSPITAL_ACCESS_DENIED", "Hospital or environment unavailable", 404)
-    require_hospital_access(session, user_id or lease.user_id, hospital_id, locked=locked)
+    actor_id = user_id or lease.user_id
+    if locked:
+        permitted = _has_locked_access(session, actor_id, hospital_id) and session.scalar(
+            select(_lease_hospital_eligibility(actor_id, hospital_id, locked=True))
+        )
+    else:
+        permitted = session.scalar(
+            select(hospital_scope_filter(actor_id, hospital_id, for_lease=True))
+        )
+    if not permitted:
+        raise AppError("HOSPITAL_ACCESS_DENIED", "Hospital or environment unavailable", 404)

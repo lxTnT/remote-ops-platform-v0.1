@@ -56,11 +56,11 @@ def validate_native_and_host_schema(connection):
     host = (root / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh").read_text(
         encoding="utf-8"
     )
-    for block in host.split("def require_ldap_schema(inspector, connection):")[1:]:
-        source = (
-            "def require_ldap_schema(inspector, connection):"
-            + block.split("def require_onboarding_schema", 1)[0]
-        )
+    prefix = "def require_ldap_schema("
+    blocks = host.split(prefix)[1:]
+    assert len(blocks) == 2
+    for block in blocks:
+        source = prefix + block.split("def require_onboarding_schema", 1)[0]
         namespace = {}
         exec(compile(source, "owned-host-schema-consumer", "exec"), namespace)
         namespace["require_ldap_schema"](inspect(connection), connection)

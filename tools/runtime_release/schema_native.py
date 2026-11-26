@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -578,21 +578,24 @@ class NativeSchemaTransition:
             fail("SCHEMA_HEAD_UNAVAILABLE")
         if rows[0] == BACKEND_0024 and len(rows) == 1:
             return {"head": BACKEND_0024, "marker": None}
-        if rows[0] in {BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030} and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
+        if rows[0] in {
+            BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031,
+        } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema()
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
-                self._validate_ldap_schema()
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031}:
+                self._validate_ldap_schema(revision=rows[0])
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031}:
                 self._validate_asset_lists_layout()
-            if rows[0] == BACKEND_0030:
+            if rows[0] in {BACKEND_0030, BACKEND_0031}:
                 self._validate_hospital_access_layout()
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
@@ -886,7 +889,7 @@ class NativeSchemaTransition:
         if valid != ["1", "1"]:
             fail("SCHEMA_ONBOARDING_FENCE_INVALID")
 
-    def _validate_ldap_schema(self):
+    def _validate_ldap_schema(self, *, revision=BACKEND_0027):
         expected = {
             "ldap_identity_states": {
                 "user_id": ("binary(16)", "NO"),
@@ -909,6 +912,8 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
+        if revision == BACKEND_0031:
+            expected["ldap_identity_states"]["admission_group_guid"] = ("binary(16)", "YES")
         raw = (
             self.sql(
                 "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE FROM information_schema.COLUMNS "
@@ -1003,7 +1008,9 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM file_transfer_outbox WHERE status IS NULL OR BINARY status<>'DELIVERED'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030}:
+        if getattr(self, "source_head", SOURCE_HEAD) in {
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031,
+        }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
             # a terminal owning lease and the independent global session,
@@ -1056,6 +1063,8 @@ class NativeSchemaTransition:
             )
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        if (source_head, self.target_head) == (BACKEND_0030, BACKEND_0031):
+            return " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='admission_group_guid')"
         return ""
 
     def data_digest(self):
@@ -2090,6 +2099,10 @@ class NativeSchemaTransition:
             if known is None:
                 self.assert_empty_hospital_access()
             receipt["hospital_access_initial_state"] = "EMPTY"
+        if (self.source_head, self.target_head) == (BACKEND_0030, BACKEND_0031):
+            if known is None:
+                self.assert_empty_domain_admission()
+            receipt["domain_admission_initial_state"] = "EMPTY"
         if known is not None:
             receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
             if known != receipt or read_ordinary(output_path, private=True) != output:
@@ -2117,6 +2130,16 @@ class NativeSchemaTransition:
         if (self.source_head, self.target_head) == (BACKEND_0029, BACKEND_0030):
             if self.schema()["head"] == BACKEND_0030:
                 self.assert_empty_hospital_access()
+        if (self.source_head, self.target_head) == (BACKEND_0030, BACKEND_0031):
+            if self.schema()["head"] == BACKEND_0031:
+                self.assert_empty_domain_admission()
+
+    def assert_empty_domain_admission(self):
+        count = self.sql(
+            "SELECT COUNT(*) FROM ldap_identity_states WHERE admission_group_guid IS NOT NULL;"
+        ).strip()
+        if count != b"0":
+            fail("SCHEMA_DOMAIN_ADMISSION_INITIAL_STATE_INVALID")
 
     def _assert_guacd_replacement(self, baseline, row, replacement, target_required):
         old = baseline["data_objects"]["guacd"]
@@ -2423,7 +2446,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session

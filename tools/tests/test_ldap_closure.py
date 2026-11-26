@@ -59,12 +59,12 @@ def test_host_and_backend_use_identical_ldap_schema_contract():
     host = (ROOT / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh").read_text(
         encoding="utf-8"
     )
-    blocks = host.split("def require_ldap_schema(inspector, connection):")[1:]
+    prefix = "def require_ldap_schema("
+    blocks = host.split(prefix)[1:]
     assert len(blocks) == 2
     for block in blocks:
         raw = (
-            "def require_ldap_schema(inspector, connection):"
-            + block.split("def require_onboarding_schema", 1)[0]
+            prefix + block.split("def require_onboarding_schema", 1)[0]
         )
         assert ast.dump(ast.parse(raw).body[0], include_attributes=False) == ast.dump(
             expected, include_attributes=False

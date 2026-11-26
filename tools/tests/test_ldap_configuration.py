@@ -47,6 +47,13 @@ def selected(tmp_path, transport=None):
     return config.bind_ldap_source_fingerprints(value)
 
 
+def without_self_service_declarations(template):
+    return "".join(
+        line for line in template.splitlines(keepends=True)
+        if not any(line.lstrip().startswith(key + ":") for key in config.LDAP_SELF_SERVICE_KEYS)
+    )
+
+
 def test_old_disabled_snapshot_retains_exact_roles_and_needs_no_files():
     draft = actual_draft()
     assert not set(draft.values) & set(config.LDAP_DEFAULTS)
@@ -99,7 +106,33 @@ def test_enabled_old_facts_derive_exact_api_env_and_only_api_secrets(tmp_path, t
     assert ("APP_LDAP_TRANSPORT:" in rendered) == (transport is not None)
     assert ("ldap_ca:" in rendered) == (transport != "plain")
     assert ("APP_LDAP_CA_FILE:" in rendered) == (transport != "plain")
-    assert config._ldap_compose(text, base) == text
+    assert config._ldap_compose(text, base) == without_self_service_declarations(text)
+
+
+def test_self_service_configuration_requires_enforced_scope_and_qualified_material(tmp_path):
+    target = {
+        **selected(tmp_path, "plain"),
+        "APP_LDAP_SELF_SERVICE_ENABLED": "true",
+        "APP_LDAP_ADMISSION_GROUP_GUID": str(uuid4()),
+        config.HOSPITAL_ACCESS_KEY: "true",
+    }
+    for change in (
+        {config.HOSPITAL_ACCESS_KEY: "false"}, {"APP_LDAP_ENABLED": "false"},
+        {"APP_LDAP_ADMISSION_GROUP_GUID": ""}, {"APP_LDAP_ADMISSION_GROUP_GUID": str(uuid4()).upper()},
+    ):
+        with pytest.raises(ReleaseError, match="CONFIG_LDAP_ADMISSION_INVALID"):
+            config.validate_ldap_configuration({**target, **change}, check_files=False)
+    config.validate_ldap_configuration(target, check_files=True)
+    roles = config._ldap_roles(role_snapshots(), target)
+    for key in config.LDAP_SELF_SERVICE_KEYS:
+        assert roles["api"].environment[key] == target[key]
+        assert all(key not in v.environment for role, v in roles.items() if role != "api")
+    template = Path(__file__).parents[2].joinpath("deploy/p2-003/docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "APP_LDAP_SELF_SERVICE_ENABLED:" in config._ldap_compose(template, target)
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_ADMISSION_MATERIAL_UNSUPPORTED"):
+        config._ldap_compose(without_self_service_declarations(template), target)
 
 
 def test_global_field_authorization_still_required_and_old_role_identity_not_rewritten(
@@ -269,14 +302,14 @@ def test_worker_policy_is_full_and_explicit_in_the_versioned_template():
         Path(__file__).parents[2] / "deploy/p2-003/docker-compose.yml"
     ).read_text(encoding="utf-8")
     assert config._ldap_worker_template_policy(template)
-    assert config._ldap_compose(template, {}) == template
+    assert config._ldap_compose(template, {}) == without_self_service_declarations(template)
 
     # Remove exactly the three explicit opt-in fields to model an old release.
     worker_declarations = [
         line for line in template.splitlines(keepends=True)
-        if line.startswith("      APP_LDAP_")
+        if line.strip().split(":", 1)[0] in config.LDAP_WORKER_POLICY_KEYS
     ]
-    historical = template
+    historical = without_self_service_declarations(template)
     for declaration in worker_declarations:
         historical = historical.replace(declaration, "", 1)
     assert not config._ldap_worker_template_policy(historical)
