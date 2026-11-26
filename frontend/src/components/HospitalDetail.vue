@@ -703,12 +703,37 @@ onBeforeUnmount(() => {
                   </template>
                 </span>
               </div>
-              <h3>{{ environment.name }}</h3>
-              <WorkspaceAssetCapacity
-                v-if="canUseOperatorGuidance"
-                :environment="environment"
-                :current="poolDetailsCurrent"
-              />
+              <div v-if="canUseOperatorGuidance" class="environment-overview">
+                <div class="environment-overview-title">
+                  <h3>{{ environment.name }}</h3>
+                  <WorkspaceAssetCapacity
+                    :environment="environment"
+                    :current="poolDetailsCurrent"
+                  />
+                </div>
+                <div class="workspace-actions">
+                  <button
+                    class="primary-button"
+                    type="button"
+                    :disabled="!canRequest(environment)"
+                    @click="openRequest(environment, $event.currentTarget as HTMLElement)"
+                  >
+                    {{
+                      environmentAvailability(environment) === 'available'
+                        ? '申请工作空间'
+                        : availabilityLabels[environmentAvailability(environment)]
+                    }}
+                  </button>
+                  <button
+                    class="secondary-button"
+                    type="button"
+                    @click="navigate({ name: 'sessions' })"
+                  >
+                    我的会话
+                  </button>
+                </div>
+              </div>
+              <h3 v-else>{{ environment.name }}</h3>
               <p
                 v-if="user.role !== 'ADMIN' && environment.availability_message"
                 class="muted availability-message"
@@ -785,27 +810,6 @@ onBeforeUnmount(() => {
               >
                 可选时长：{{ workspaceDurationLabels }}。到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
               </p>
-              <div v-if="canUseOperatorGuidance" class="workspace-actions">
-                <button
-                  class="primary-button"
-                  type="button"
-                  :disabled="!canRequest(environment)"
-                  @click="openRequest(environment, $event.currentTarget as HTMLElement)"
-                >
-                  {{
-                    environmentAvailability(environment) === 'available'
-                      ? '申请工作空间'
-                      : availabilityLabels[environmentAvailability(environment)]
-                  }}
-                </button>
-                <button
-                  class="secondary-button"
-                  type="button"
-                  @click="navigate({ name: 'sessions' })"
-                >
-                  我的会话
-                </button>
-              </div>
               <button
                 v-if="user.role === 'ADMIN'"
                 class="secondary-button"
@@ -886,3 +890,36 @@ onBeforeUnmount(() => {
     </template>
   </section>
 </template>
+
+<style scoped>
+.environment-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.environment-overview-title {
+  min-width: 0;
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+
+.environment-overview-title h3 {
+  margin-bottom: 0.25rem;
+}
+
+.environment-overview .workspace-actions {
+  max-width: 100%;
+  margin-top: 0;
+}
+
+.environment-overview .workspace-actions > button {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: normal;
+}
+</style>

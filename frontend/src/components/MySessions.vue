@@ -807,8 +807,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="sessionSection" class="content-section" aria-labelledby="sessions-title">
-    <div class="section-heading">
-      <div>
+    <div class="section-heading sessions-heading">
+      <div class="sessions-heading-copy">
         <p class="eyebrow">工作空间</p>
         <h1 id="sessions-title">我的会话</h1>
         <p class="muted">
@@ -816,39 +816,43 @@ onBeforeUnmount(() => {
           管理，不会显示在页面或地址栏。
         </p>
       </div>
-      <div class="session-scope-tabs" role="tablist" aria-label="会话范围">
-        <button
-          class="secondary-button"
-          :class="{ 'active-tab': scope === 'current' }"
-          type="button"
-          role="tab"
-          data-testid="scope-current"
-          :aria-selected="scope === 'current'"
-          @click="changeScope('current')"
-        >
-          当前会话
-        </button>
-        <button
-          class="secondary-button"
-          :class="{ 'active-tab': scope === 'history' }"
-          type="button"
-          role="tab"
-          data-testid="scope-history"
-          :aria-selected="scope === 'history'"
-          @click="changeScope('history')"
-        >
-          历史记录
-        </button>
+      <div class="session-toolbar">
+        <div class="session-scope-tabs" role="tablist" aria-label="会话范围">
+          <button
+            class="secondary-button"
+            :class="{ 'active-tab': scope === 'current' }"
+            type="button"
+            role="tab"
+            data-testid="scope-current"
+            :aria-selected="scope === 'current'"
+            @click="changeScope('current')"
+          >
+            当前会话
+          </button>
+          <button
+            class="secondary-button"
+            :class="{ 'active-tab': scope === 'history' }"
+            type="button"
+            role="tab"
+            data-testid="scope-history"
+            :aria-selected="scope === 'history'"
+            @click="changeScope('history')"
+          >
+            历史记录
+          </button>
+        </div>
+        <div class="session-toolbar-actions">
+          <span v-if="hasActiveLeases" class="status-pill session-activity">存在活动会话</span>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="requestInFlight"
+            @click="refreshSessions"
+          >
+            {{ refreshing ? '刷新中…' : '刷新状态' }}
+          </button>
+        </div>
       </div>
-      <span v-if="hasActiveLeases" class="status-pill">存在活动会话</span>
-      <button
-        class="secondary-button"
-        type="button"
-        :disabled="requestInFlight"
-        @click="refreshSessions"
-      >
-        {{ refreshing ? '刷新中…' : '刷新状态' }}
-      </button>
     </div>
 
     <section
@@ -956,11 +960,11 @@ onBeforeUnmount(() => {
 
     <form
       v-if="scope === 'history'"
-      class="session-history-filters"
+      class="session-history-filters control-grid"
       data-testid="history-filters"
       @submit.prevent="applyHistoryFilters"
     >
-      <label>
+      <label class="control-field">
         <span>终态</span>
         <select v-model="historyStatus" data-testid="history-status-filter">
           <option value="">全部终态</option>
@@ -969,7 +973,7 @@ onBeforeUnmount(() => {
           <option value="FORCE_RELEASED">已被管理员释放</option>
         </select>
       </label>
-      <label>
+      <label class="control-field">
         <span>实际结束时间从</span>
         <input
           v-model="historyFrom"
@@ -979,7 +983,7 @@ onBeforeUnmount(() => {
           data-testid="history-from-filter"
         />
       </label>
-      <label>
+      <label class="control-field">
         <span>实际结束时间至</span>
         <input
           v-model="historyTo"
@@ -989,16 +993,16 @@ onBeforeUnmount(() => {
           data-testid="history-to-filter"
         />
       </label>
-      <div class="session-history-filter-actions">
+      <div class="filter-actions">
         <button
-          class="primary-button compact-button"
+          class="primary-button"
           type="submit"
           data-testid="history-apply-filters"
         >
           筛选
         </button>
         <button
-          class="secondary-button compact-button"
+          class="secondary-button"
           type="button"
           :disabled="!historyHasFilters && !historyFilterError"
           data-testid="history-clear-filters"
@@ -1493,6 +1497,43 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.sessions-heading {
+  flex-wrap: wrap;
+  gap: 1rem 1.5rem;
+}
+.sessions-heading-copy {
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+.session-toolbar,
+.session-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.session-scope-tabs {
+  flex-wrap: nowrap;
+}
+.session-scope-tabs .active-tab {
+  background: var(--fe-brand-soft);
+}
+.session-toolbar button,
+.session-activity {
+  white-space: nowrap;
+}
+.session-activity {
+  font-size: 0.75rem;
+}
+.session-history-filter-help,
+.session-history-filters .form-error {
+  grid-column: 1 / -1;
+}
+@media (max-width: 760px) {
+  .sessions-heading-copy {
+    flex-basis: auto;
+  }
+}
 .action-failure-notice {
   flex-wrap: wrap;
 }

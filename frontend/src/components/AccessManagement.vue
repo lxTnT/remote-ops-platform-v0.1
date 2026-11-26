@@ -78,6 +78,7 @@ const selectedGroup = computed(() =>
   groups.value.find((group) => group.id === selectedGroupId.value),
 )
 const editGroup = reactive({ id: '', name: '', description: '' })
+const groupNameInput = ref<HTMLInputElement | null>(null)
 const memberId = ref('')
 const members = ref<AccessPage<AccessGroupMember> | null>(null)
 const memberOffset = ref(0)
@@ -145,6 +146,11 @@ function setSection(next: Section): void {
 
 function resetGroupEditor(): void {
   Object.assign(editGroup, { id: '', name: '', description: '' })
+}
+
+function clearGroupDraft(): void {
+  resetGroupEditor()
+  groupNameInput.value?.focus()
 }
 
 function selectGroup(group: AccessGroup): void {
@@ -556,7 +562,11 @@ onBeforeUnmount(() => session.value?.abort())
     <p v-if="scopeEnforced !== null" class="notice">
       {{ scopeEnforced ? '医院访问授权已生效。' : '当前配置用于预览，尚未应用到实际访问。' }}
     </p>
-    <div class="access-actions" role="group" aria-label="访问授权栏目">
+    <div
+      class="access-actions access-sections"
+      role="group"
+      aria-label="访问授权栏目"
+    >
       <button
         v-for="(label, key) in sections"
         :key="key"
@@ -585,44 +595,48 @@ onBeforeUnmount(() => session.value?.abort())
       <section class="panel" aria-labelledby="access-group-title">
         <div class="panel-heading">
           <h2 id="access-group-title">用户组</h2>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="saving"
-            @click="resetGroupEditor"
-          >
-            新建用户组
-          </button>
         </div>
         <form
-          class="access-form"
+          class="access-form access-group-form"
           data-testid="access-group-form"
           @submit.prevent="saveGroup"
         >
-          <label>
-            用户组名称
+          <label class="control-field">
+            <span>用户组名称</span>
             <input
+              ref="groupNameInput"
               v-model="editGroup.name"
               maxlength="120"
               required
               :disabled="saving"
             >
           </label>
-          <label>
-            说明
+          <label class="control-field">
+            <span>说明</span>
             <input
               v-model="editGroup.description"
               maxlength="500"
               :disabled="saving"
             >
           </label>
-          <button
-            class="primary-button"
-            type="submit"
-            :disabled="saving || optionsLoading"
-          >
-            {{ editGroup.id ? '保存修改' : '创建用户组' }}
-          </button>
+          <div class="filter-actions">
+            <button
+              v-if="editGroup.id || editGroup.name || editGroup.description"
+              class="secondary-button"
+              type="button"
+              :disabled="saving"
+              @click="clearGroupDraft"
+            >
+              {{ editGroup.id ? '取消编辑' : '清空输入' }}
+            </button>
+            <button
+              class="primary-button"
+              type="submit"
+              :disabled="saving || optionsLoading"
+            >
+              {{ editGroup.id ? '保存修改' : '创建用户组' }}
+            </button>
+          </div>
         </form>
         <p v-if="shownGroups.length === 0 && !optionsLoading" class="muted">
           暂无用户组。
@@ -690,8 +704,8 @@ onBeforeUnmount(() => session.value?.abort())
           data-testid="access-member-form"
           @submit.prevent="changeMember(memberId, true)"
         >
-          <label>
-            运维账号
+          <label class="control-field">
+            <span>运维账号</span>
             <select v-model="memberId" :disabled="saving" required>
               <option disabled value="">请选择运维账号</option>
               <option
@@ -743,8 +757,8 @@ onBeforeUnmount(() => session.value?.abort())
       <section class="panel" aria-labelledby="hospital-grant-title">
         <h2 id="hospital-grant-title">新增医院授权</h2>
         <form class="access-form" @submit.prevent="searchHospitals">
-          <label>
-            搜索医院
+          <label class="control-field">
+            <span>搜索医院</span>
             <input
               v-model="hospitalInput"
               type="search"
@@ -803,8 +817,8 @@ onBeforeUnmount(() => session.value?.abort())
           data-testid="hospital-grant-form"
           @submit.prevent="saveGrant"
         >
-          <label>
-            授权对象类型
+          <label class="control-field">
+            <span>授权对象类型</span>
             <select
               v-model="principalType"
               :disabled="saving"
@@ -814,8 +828,8 @@ onBeforeUnmount(() => session.value?.abort())
               <option value="user">个人运维账号</option>
             </select>
           </label>
-          <label>
-            授权对象
+          <label class="control-field">
+            <span>授权对象</span>
             <select v-model="principalId" :disabled="saving" required>
               <option disabled value="">请选择授权对象</option>
               <template v-if="principalType === 'group'">
@@ -838,16 +852,16 @@ onBeforeUnmount(() => session.value?.abort())
               </template>
             </select>
           </label>
-          <label>
-            生效时间（本地时间）
+          <label class="control-field">
+            <span>生效时间（本地时间）</span>
             <input
               v-model="startsAt"
               type="datetime-local"
               :disabled="saving"
             >
           </label>
-          <label>
-            到期时间（本地时间）
+          <label class="control-field">
+            <span>到期时间（本地时间）</span>
             <input
               v-model="expiresAt"
               type="datetime-local"
@@ -869,8 +883,8 @@ onBeforeUnmount(() => session.value?.abort())
       <section class="panel" aria-labelledby="grant-list-title">
         <div class="panel-heading">
           <h2 id="grant-list-title">已配置的授权</h2>
-          <label>
-            按对象筛选
+          <label class="control-field access-list-filter">
+            <span>按对象筛选</span>
             <select
               v-model="grantFilter"
               :disabled="saving"
@@ -965,9 +979,9 @@ onBeforeUnmount(() => session.value?.abort())
 
     <section v-else class="panel" aria-labelledby="access-preview-title">
       <h2 id="access-preview-title">按用户预览</h2>
-      <div class="access-form">
-        <label>
-          用户
+      <div class="access-form access-preview-form">
+        <label class="control-field">
+          <span>用户</span>
           <select
             v-model="previewUserId"
             data-testid="preview-user"
@@ -1046,6 +1060,10 @@ onBeforeUnmount(() => session.value?.abort())
   gap: 8px;
 }
 
+.access-sections {
+  margin-bottom: 14px;
+}
+
 .access-form {
   display: flex;
   flex-wrap: wrap;
@@ -1054,11 +1072,27 @@ onBeforeUnmount(() => session.value?.abort())
   margin: 14px 0;
 }
 
-.access-form label {
-  display: grid;
-  gap: 5px;
+.access-form .control-field {
   flex: 1 1 180px;
-  min-width: 0;
+}
+
+.access-group-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.access-group-form .filter-actions {
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+
+.access-preview-form {
+  max-width: 28rem;
+}
+
+.access-list-filter {
+  flex: 0 1 16rem;
+  max-width: 100%;
 }
 
 .access-description {
@@ -1083,5 +1117,11 @@ onBeforeUnmount(() => session.value?.abort())
 .hospital-picker {
   max-height: 260px;
   overflow-y: auto;
+}
+
+@media (max-width: 560px) {
+  .access-group-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

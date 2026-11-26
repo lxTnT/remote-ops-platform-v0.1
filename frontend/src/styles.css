@@ -3,7 +3,7 @@
   --fe-brand-strong: #075e59;
   --fe-brand-soft: #e5f3f0;
   --fe-ink: #142a3b;
-  --fe-muted: #687985;
+  --fe-muted: #586b78;
   --fe-subtle: #5f707b;
   --fe-diagnostic: #536873;
   --fe-border: #dfe8eb;
@@ -15,6 +15,8 @@
   --fe-danger: #c24646;
   --fe-radius: 12px;
   --fe-shadow: 0 8px 24px rgb(20 42 59 / 5%);
+  --fe-control-height: 38px;
+  --fe-control-radius: 8px;
   font-family: Inter, 'Microsoft YaHei', system-ui, sans-serif;
   color: var(--fe-ink);
   background: var(--fe-page);
@@ -146,8 +148,9 @@ button:disabled {
   font-size: 0.72rem;
 }
 .user-chip .secondary-button {
+  min-height: 32px;
   margin-left: 4px;
-  padding: 7px 10px;
+  padding: 5px 10px;
 }
 .main-content {
   width: auto;
@@ -221,13 +224,28 @@ h3 {
 .toolbar {
   display: flex;
   align-items: end;
-  gap: 10px;
-  margin-bottom: 24px;
+  gap: 12px;
+  margin-bottom: 16px;
   padding: 14px;
   border: 1px solid var(--fe-border);
   border-radius: var(--fe-radius);
   background: var(--fe-surface);
-  box-shadow: var(--fe-shadow);
+}
+
+.control-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+  align-items: end;
+  gap: 12px;
+}
+
+.control-field {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  color: #405767;
+  font-size: 0.8rem;
+  font-weight: 650;
 }
 
 .dashboard-filters {
@@ -253,7 +271,6 @@ h3 {
 
 .dashboard-filters > button {
   min-width: 92px;
-  min-height: 40px;
 }
 .search-field {
   flex: 1;
@@ -265,59 +282,94 @@ h3 {
 .filter-field span,
 .environment-form label {
   display: block;
-  color: #49606d;
-  font-size: 0.75rem;
-  font-weight: 700;
+  color: #405767;
+  font-size: 0.8rem;
+  font-weight: 650;
 }
-.search-field input,
-.filter-field select,
-.environment-form input,
-.environment-form select,
-.environment-form textarea {
+
+:where(
+  .control-field,
+  .search-field,
+  .filter-field,
+  .toolbar,
+  .environment-form,
+  .session-history-filters,
+  .onboarding-form,
+  .resource-form-grid,
+  .modal-card form > label
+) :is(input:not([type='checkbox'], [type='radio'], [type='file']), select, textarea) {
   width: 100%;
-  margin-top: 7px;
-  padding: 11px 12px;
+  min-width: 0;
+  min-height: var(--fe-control-height);
+  padding: 7px 10px;
   border: 1px solid var(--fe-border-strong);
-  border-radius: 8px;
+  border-radius: var(--fe-control-radius);
   color: var(--fe-ink);
   background: var(--fe-surface);
   font-size: 0.84rem;
+  font-weight: 400;
+  line-height: 1.4;
 }
-.search-field input:focus,
-.filter-field select:focus,
-.environment-form input:focus,
-.environment-form select:focus,
-.environment-form textarea:focus {
-  outline: 3px solid rgb(20 115 107 / 16%);
+
+:where(.search-field, .filter-field, .environment-form, .resource-form-grid, .modal-card form > label)
+  :is(input:not([type='checkbox'], [type='radio'], [type='file']), select, textarea) {
+  margin-top: 6px;
+}
+
+.control-field > :is(input, select, textarea) {
+  margin-top: 0;
+}
+
+:where(
+  .control-field,
+  .search-field,
+  .filter-field,
+  .toolbar,
+  .environment-form,
+  .session-history-filters,
+  .onboarding-form,
+  .resource-form-grid,
+  .modal-card form > label
+) :is(input:not([type='checkbox'], [type='radio'], [type='file']), select, textarea):focus {
   border-color: var(--fe-brand);
 }
+
 .primary-button,
 .secondary-button,
+.danger-button,
 .back-link,
 .icon-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
-  font-size: 0.8rem;
-  font-weight: 700;
-  transition: background 0.15s ease;
+  gap: 6px;
+  border-radius: var(--fe-control-radius);
+  font-size: 0.84rem;
+  font-weight: 650;
+  line-height: 1.35;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.primary-button,
+.secondary-button,
+.danger-button {
+  min-height: var(--fe-control-height);
+  padding: 7px 13px;
+  border: 1px solid transparent;
+  text-align: center;
+  text-decoration: none;
 }
 .primary-button {
-  padding: 11px 16px;
-  border: 1px solid var(--fe-brand);
+  border-color: var(--fe-brand);
   color: white;
   background: var(--fe-brand);
-  text-decoration: none;
 }
 .primary-button:hover:not(:disabled) {
   border-color: var(--fe-brand-strong);
   background: var(--fe-brand-strong);
 }
 .secondary-button {
-  padding: 9px 13px;
-  border: 1px solid var(--fe-border-strong);
-  color: #345666;
+  border-color: var(--fe-border-strong);
+  color: #314b5b;
   background: var(--fe-surface);
 }
 .secondary-button:hover:not(:disabled) {
@@ -326,10 +378,7 @@ h3 {
   background: var(--fe-surface-soft);
 }
 .danger-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid #e5c0bc;
+  border-color: #e5c0bc;
   color: #8f3c35;
   background: var(--fe-surface);
 }
@@ -347,8 +396,9 @@ h3 {
   background: #8f3c35;
 }
 .compact-button {
-  padding: 9px 12px;
-  font-size: 0.84rem;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 0.8rem;
 }
 .hospital-grid {
   display: grid;
@@ -409,7 +459,7 @@ h3 {
 }
 .status-unconfigured,
 .status-disabled {
-  color: #6e7b79;
+  color: #52635f;
   background: #edf0ef;
 }
 .status-configuring {
@@ -452,6 +502,8 @@ h3 {
 }
 .filter-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 .resource-page-summary {
@@ -589,21 +641,34 @@ h3 {
 }
 .state-panel {
   display: grid;
-  min-height: 160px;
+  min-height: 144px;
   place-items: center;
-  padding: 30px;
-  border: 1px dashed #cbdcd8;
-  border-radius: 14px;
-  color: #5e726e;
-  background: rgb(255 255 255 / 66%);
+  align-content: center;
+  gap: 8px;
+  padding: 24px;
+  border: 1px solid var(--fe-border);
+  border-radius: var(--fe-radius);
+  color: var(--fe-muted);
+  background: var(--fe-surface);
   text-align: center;
 }
 .state-panel h2 {
-  margin-bottom: 5px;
-  color: #2c4541;
+  margin: 0;
+  color: var(--fe-ink);
 }
 .state-panel p {
-  margin-bottom: 16px;
+  max-width: 44ch;
+  margin: 0;
+  line-height: 1.55;
+}
+.state-panel .secondary-button {
+  margin-top: 4px;
+}
+.state-panel--standalone {
+  width: min(100%, 490px);
+  margin: clamp(24px, 9vh, 84px) auto 0;
+  padding: clamp(24px, 4vw, 40px);
+  box-shadow: var(--fe-shadow);
 }
 .back-link {
   margin-bottom: 20px;
@@ -687,46 +752,16 @@ h3 {
   font-weight: 700;
 }
 .session-history-filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 10px;
   margin-bottom: 16px;
   padding: 14px;
   border: 1px solid var(--fe-border);
   border-radius: var(--fe-radius);
   background: var(--fe-surface);
-  box-shadow: var(--fe-shadow);
-}
-.session-history-filters label {
-  display: grid;
-  min-width: 150px;
-  gap: 6px;
-  color: #49606d;
-  font-size: 0.75rem;
-  font-weight: 700;
-}
-.session-history-filters select,
-.session-history-filters input {
-  min-height: 38px;
-  padding: 8px 10px;
-  border: 1px solid var(--fe-border-strong);
-  border-radius: 8px;
-  color: var(--fe-ink);
-  background: var(--fe-surface);
-  font-size: 0.8rem;
-}
-.session-history-filter-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
 }
 .session-history-filter-help {
-  flex-basis: 100%;
   margin: 0;
 }
 .session-history-filters .form-error {
-  flex-basis: 100%;
   margin: 0;
 }
 .session-history-table-wrap {
@@ -917,25 +952,6 @@ h3 {
   font-weight: 700;
 }
 
-.onboarding-form input,
-.onboarding-form select {
-  width: 100%;
-  min-height: 40px;
-  padding: 9px 11px;
-  border: 1px solid var(--fe-border-strong);
-  border-radius: 8px;
-  color: var(--fe-ink);
-  background: var(--fe-surface);
-  font: inherit;
-  font-weight: 400;
-}
-
-.onboarding-form input:focus,
-.onboarding-form select:focus {
-  outline: 3px solid rgb(20 115 107 / 16%);
-  border-color: var(--fe-brand);
-}
-
 .onboarding-security-note {
   margin: 0;
   padding: 10px 12px;
@@ -979,28 +995,6 @@ h3 {
   color: #49606d;
   font-size: 0.8rem;
   font-weight: 700;
-}
-.resource-form-grid input,
-.resource-form-grid select,
-.modal-card form > label input,
-.modal-card form > label select {
-  display: block;
-  width: 100%;
-  margin-top: 7px;
-  padding: 10px 11px;
-  border: 1px solid var(--fe-border-strong);
-  border-radius: 8px;
-  color: var(--fe-ink);
-  background: var(--fe-surface);
-  font: inherit;
-  font-weight: 400;
-}
-.resource-form-grid input:focus,
-.resource-form-grid select:focus,
-.modal-card form > label input:focus,
-.modal-card form > label select:focus {
-  outline: 3px solid rgb(20 115 107 / 16%);
-  border-color: var(--fe-brand);
 }
 .transfer-policy-fieldset {
   border: 1px solid var(--fe-border);
@@ -1046,12 +1040,15 @@ h3 {
   width: fit-content;
 }
 .signed-out-panel {
-  width: min(650px, 100%);
-  margin: 12vh auto;
-  padding: clamp(28px, 6vw, 56px);
+  width: min(490px, 100%);
+  margin: clamp(20px, 7vh, 68px) auto;
+  padding: clamp(24px, 4vw, 40px);
 }
 .signed-out-panel h1 {
-  font-size: clamp(1.55rem, 2.6vw, 2.15rem);
+  font-size: clamp(1.55rem, 2.6vw, 1.9rem);
+}
+.signed-out-panel .environment-form {
+  margin-top: 20px;
 }
 .table-wrap {
   max-width: 100%;
@@ -1074,7 +1071,7 @@ td {
   white-space: nowrap;
 }
 th {
-  color: #637783;
+  color: #506672;
   background: var(--fe-surface-soft);
   font-size: 0.7rem;
   font-weight: 700;
@@ -1130,7 +1127,7 @@ html {
 }
 
 :focus-visible {
-  outline: 3px solid rgb(11 119 109 / 38%);
+  outline: 2px solid var(--fe-brand);
   outline-offset: 2px;
 }
 
@@ -1240,24 +1237,9 @@ html {
 }
 
 .toolbar label {
-  color: #49606d;
-  font-size: 0.75rem;
-  font-weight: 700;
-}
-
-.toolbar input,
-.toolbar select {
-  border-color: var(--fe-border-strong);
-  border-radius: 8px;
-  color: var(--fe-ink);
-  background: var(--fe-surface);
-  font-size: 0.84rem;
-}
-
-.toolbar input:focus,
-.toolbar select:focus {
-  outline: 3px solid rgb(11 119 109 / 16%);
-  border-color: var(--fe-brand);
+  color: #405767;
+  font-size: 0.8rem;
+  font-weight: 650;
 }
 
 .status-pill::before {
@@ -1439,10 +1421,6 @@ tbody tr:hover {
   line-height: 1;
 }
 
-.state-panel {
-  border-radius: 10px;
-}
-
 @media (max-width: 1100px) {
   .app-layout {
     grid-template-columns: 196px minmax(0, 1fr);
@@ -1580,15 +1558,6 @@ tbody tr:hover {
 
   .detail-grid {
     grid-template-columns: 1fr;
-  }
-
-  .session-history-filters {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .session-history-filters label {
-    min-width: 0;
   }
 
   .session-list,

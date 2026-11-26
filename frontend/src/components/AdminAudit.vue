@@ -480,19 +480,22 @@ onBeforeUnmount(() => {
           { label: '任务审计', items: taskViews },
         ]"
         :key="group.label"
+        class="audit-navigation-group"
       >
         <strong>{{ group.label }}</strong>
-        <button
-          v-for="view in group.items"
-          :key="view.id"
-          type="button"
-          :class="view.id === auditView ? 'primary-button' : 'secondary-button'"
-          :aria-current="view.id === auditView ? 'page' : undefined"
-          :data-testid="`audit-view-${view.id}`"
-          @click="openView(view.id)"
-        >
-          {{ view.label }}
-        </button>
+        <div class="audit-view-actions">
+          <button
+            v-for="view in group.items"
+            :key="view.id"
+            type="button"
+            class="secondary-button compact-button audit-nav-link"
+            :aria-current="view.id === auditView ? 'page' : undefined"
+            :data-testid="`audit-view-${view.id}`"
+            @click="openView(view.id)"
+          >
+            {{ view.label }}
+          </button>
+        </div>
       </div>
     </nav>
     <AuditLeasePanel
@@ -539,25 +542,30 @@ onBeforeUnmount(() => {
       <p v-if="filterError" class="form-error" role="alert">
         {{ filterError }}
       </p>
-      <div class="form-actions audit-shortcuts" aria-label="常用时间">
-        <button
-          v-for="range in [
-            { days: 1, label: '今天' },
-            { days: 7, label: '近 7 天' },
-            { days: 30, label: '近 30 天' },
-          ]"
-          :key="range.days"
-          type="button"
-          class="secondary-button"
-          :disabled="requestInFlight"
-          @click="selectTimeRange(range.days)"
-        >
-          {{ range.label }}
-        </button>
-      </div>
       <form class="toolbar dashboard-filters" @submit.prevent="search">
-        <label
-          >动作<input
+        <div
+          class="form-actions filter-actions audit-shortcuts"
+          role="group"
+          aria-label="常用时间"
+        >
+          <button
+            v-for="range in [
+              { days: 1, label: '今天' },
+              { days: 7, label: '近 7 天' },
+              { days: 30, label: '近 30 天' },
+            ]"
+            :key="range.days"
+            type="button"
+            class="secondary-button compact-button"
+            :disabled="requestInFlight"
+            @click="selectTimeRange(range.days)"
+          >
+            {{ range.label }}
+          </button>
+        </div>
+        <label class="control-field">
+          <span>动作</span>
+          <input
             v-model="action"
             data-testid="audit-action-filter"
             list="audit-action-options"
@@ -569,56 +577,65 @@ onBeforeUnmount(() => {
             </option>
           </datalist>
         </label>
-        <label
-          >结果<select v-model="result">
+        <label class="control-field">
+          <span>结果</span>
+          <select v-model="result">
             <option value="">全部</option>
             <option value="SUCCESS">成功</option>
             <option value="FAILURE">失败</option>
             <option value="DISCARDED">未采用</option>
-          </select></label
-        >
-        <label
-          >对象类型<input
+          </select>
+        </label>
+        <label class="control-field">
+          <span>对象类型</span>
+          <input
             v-model="objectType"
             maxlength="128"
             placeholder="例如 WORKSPACE_LEASE"
-        /></label>
-        <label
-          >操作者<select v-model="actorUserId" data-testid="audit-actor-filter">
+          />
+        </label>
+        <label class="control-field">
+          <span>操作者</span>
+          <select v-model="actorUserId" data-testid="audit-actor-filter">
             <option value="">全部用户</option>
             <option v-for="item in users" :key="item.id" :value="item.id">
               {{ item.name }}（{{ item.username }}）
             </option>
-          </select></label
-        >
-        <label
-          >对象 ID<input
+          </select>
+        </label>
+        <label class="control-field">
+          <span>对象 ID</span>
+          <input
             v-model="objectId"
             maxlength="64"
             placeholder="对象 ID"
           />
         </label>
-        <label
-          >开始时间<input v-model="occurredFrom" type="datetime-local"
-        /></label>
-        <label
-          >结束时间<input v-model="occurredTo" type="datetime-local"
-        /></label>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="requestInFlight"
-          @click="clearFilters"
-        >
-          清空筛选
-        </button>
-        <button
-          class="primary-button"
-          type="submit"
-          :disabled="requestInFlight"
-        >
-          查询
-        </button>
+        <label class="control-field">
+          <span>开始时间</span>
+          <input v-model="occurredFrom" type="datetime-local" />
+        </label>
+        <label class="control-field">
+          <span>结束时间</span>
+          <input v-model="occurredTo" type="datetime-local" />
+        </label>
+        <div class="form-actions filter-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="requestInFlight"
+            @click="clearFilters"
+          >
+            清空筛选
+          </button>
+          <button
+            class="primary-button"
+            type="submit"
+            :disabled="requestInFlight"
+          >
+            查询
+          </button>
+        </div>
       </form>
       <StatePanel
         v-if="logs.length === 0"
@@ -643,12 +660,25 @@ onBeforeUnmount(() => {
                 <td>{{ formatDate(log.occurred_at) }}</td>
                 <td>{{ log.actor_name || '未记录' }}</td>
                 <td>
-                  <span>{{ actionLabel(log.action) }}</span>
-                  <small class="status-code">{{ log.action }}</small>
+                  {{ actionLabel(log.action) }}
+                  <small
+                    v-if="
+                      !Object.hasOwn(actionLabels, log.action) &&
+                      !Object.hasOwn(classifiedActions, log.action)
+                    "
+                    class="status-code"
+                  >
+                    {{ log.action }}
+                  </small>
                 </td>
                 <td>
-                  <span>{{ objectTypeLabel(log.object_type) }}</span>
-                  <small class="status-code">{{ log.object_type }}</small>
+                  {{ objectTypeLabel(log.object_type) }}
+                  <small
+                    v-if="!Object.hasOwn(objectTypeLabels, log.object_type)"
+                    class="status-code"
+                  >
+                    {{ log.object_type }}
+                  </small>
                 </td>
                 <td>{{ log.object_name || log.object_id || '—' }}</td>
                 <td>
@@ -669,7 +699,7 @@ onBeforeUnmount(() => {
                   </small>
                   <button
                     type="button"
-                    class="secondary-button audit-detail-button"
+                    class="secondary-button compact-button audit-detail-button"
                     :aria-expanded="expandedLogId === log.id"
                     :aria-controls="`audit-record-${log.id}`"
                     @click="
@@ -686,6 +716,14 @@ onBeforeUnmount(() => {
               >
                 <td colspan="6" class="audit-record-detail">
                   <dl class="compact-details">
+                    <div>
+                      <dt>动作码</dt>
+                      <dd><code>{{ log.action }}</code></dd>
+                    </div>
+                    <div>
+                      <dt>对象类型码</dt>
+                      <dd><code>{{ log.object_type }}</code></dd>
+                    </div>
                     <div>
                       <dt>对象编号</dt>
                       <dd>{{ log.object_id || '未记录' }}</dd>
@@ -778,18 +816,40 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .audit-navigation,
-.audit-navigation > div {
+.audit-view-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 8px;
 }
 .audit-navigation {
-  gap: 12px 22px;
-  margin-block: 12px 20px;
+  gap: 14px 24px;
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--fe-border);
+  border-radius: var(--fe-radius);
+  background: var(--fe-surface);
 }
-.audit-shortcuts {
+.audit-navigation-group {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 8px;
+}
+.audit-navigation-group strong {
+  color: var(--fe-subtle);
+  font-size: 0.75rem;
+}
+.audit-nav-link {
+  white-space: nowrap;
+}
+.audit-nav-link[aria-current='page'] {
+  border-color: var(--fe-brand);
+  color: var(--fe-brand-strong);
+  background: var(--fe-brand-soft);
+}
+.dashboard-filters > .audit-shortcuts {
   justify-content: flex-start;
+  margin-top: 0;
 }
 .audit-table table {
   table-layout: fixed;

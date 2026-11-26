@@ -252,18 +252,18 @@ onBeforeUnmount(() => {
         {{ loading ? '读取中…' : '刷新' }}
       </button>
     </div>
-    <form class="toolbar dashboard-filters" @submit.prevent="submitFilters">
-      <label>医院<input
+    <form class="toolbar control-grid" @submit.prevent="submitFilters">
+      <label class="control-field">医院<input
         v-model="filters.hospital_name"
         maxlength="120"
         data-testid="file-transfer-audit-hospital"
       ></label>
-      <label>发起人<input
+      <label class="control-field">发起人<input
         v-model="filters.operator_name"
         maxlength="120"
         data-testid="file-transfer-audit-operator"
       ></label>
-      <label>
+      <label class="control-field">
         方向
         <select
           v-model="filters.direction"
@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>
+      <label class="control-field">
         状态
         <select
           v-model="filters.status"
@@ -295,36 +295,38 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>开始时间<input
+      <label class="control-field">开始时间<input
         v-model="filters.started_from"
         type="datetime-local"
         data-testid="file-transfer-audit-started-from"
       ></label>
-      <label>结束时间<input
+      <label class="control-field">结束时间<input
         v-model="filters.started_to"
         type="datetime-local"
         data-testid="file-transfer-audit-started-to"
       ></label>
-      <label>租约编号<input
+      <label class="control-field">租约编号<input
         v-model="filters.lease_id"
         maxlength="36"
         data-testid="file-transfer-audit-lease-id"
       ></label>
-      <button
-        type="button"
-        class="secondary-button"
-        data-testid="file-transfer-audit-clear"
-        @click="clearFilters"
-      >
-        清空筛选
-      </button>
-      <button
-        type="submit"
-        class="primary-button"
-        data-testid="file-transfer-audit-search"
-      >
-        查询
-      </button>
+      <div class="form-actions filter-actions">
+        <button
+          type="button"
+          class="secondary-button"
+          data-testid="file-transfer-audit-clear"
+          @click="clearFilters"
+        >
+          清空筛选
+        </button>
+        <button
+          type="submit"
+          class="primary-button"
+          data-testid="file-transfer-audit-search"
+        >
+          查询
+        </button>
+      </div>
     </form>
     <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
     <StatePanel v-if="loading" title="正在查询文件传输记录" />

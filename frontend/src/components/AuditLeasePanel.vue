@@ -519,11 +519,11 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <form
-      class="toolbar dashboard-filters"
+      class="toolbar control-grid"
       data-testid="lease-audit-filters"
       @submit.prevent="submitFilters"
     >
-      <label>
+      <label class="control-field">
         使用人
         <select v-model="filters.user_id">
           <option value="">全部用户</option>
@@ -541,7 +541,7 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>
+      <label class="control-field">
         医院
         <input
           v-model="filters.hospital_id"
@@ -555,9 +555,9 @@ onBeforeUnmount(() => {
           </option>
         </datalist>
       </label>
-      <label>环境 ID<input v-model="filters.remote_environment_id" maxlength="64"></label>
-      <label>资产 ID<input v-model="filters.workspace_instance_id" maxlength="64"></label>
-      <label>
+      <label class="control-field">环境 ID<input v-model="filters.remote_environment_id" maxlength="64"></label>
+      <label class="control-field">资产 ID<input v-model="filters.workspace_instance_id" maxlength="64"></label>
+      <label class="control-field">
         租约状态
         <select v-model="filters.status">
           <option value="">全部状态</option>
@@ -566,12 +566,9 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>开始时间从<input v-model="filters.started_from" type="datetime-local"></label>
-      <label>开始时间至<input v-model="filters.started_to" type="datetime-local"></label>
-      <div class="form-actions">
-        <button class="primary-button" type="submit" :disabled="loading">
-          查询
-        </button>
+      <label class="control-field">开始时间从<input v-model="filters.started_from" type="datetime-local"></label>
+      <label class="control-field">开始时间至<input v-model="filters.started_to" type="datetime-local"></label>
+      <div class="form-actions filter-actions">
         <button
           class="secondary-button"
           type="button"
@@ -579,6 +576,9 @@ onBeforeUnmount(() => {
           @click="resetFilters"
         >
           清空筛选
+        </button>
+        <button class="primary-button" type="submit" :disabled="loading">
+          查询
         </button>
       </div>
     </form>

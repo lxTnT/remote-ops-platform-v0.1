@@ -314,8 +314,8 @@ onBeforeUnmount(() => {
         {{ loading ? '读取中…' : '刷新' }}
       </button>
     </div>
-    <form class="toolbar dashboard-filters" @submit.prevent="submitFilters">
-      <label>
+    <form class="toolbar control-grid" @submit.prevent="submitFilters">
+      <label class="control-field">
         任务类型
         <select
           v-model="filters.task_kind"
@@ -327,7 +327,7 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>
+      <label class="control-field">
         结果
         <select v-model="filters.task_result" data-testid="task-audit-result">
           <option value="">全部</option>
@@ -336,7 +336,7 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
-      <label>
+      <label class="control-field">
         开始时间
         <input
           v-model="filters.task_from"
@@ -345,7 +345,7 @@ onBeforeUnmount(() => {
           data-testid="task-audit-from"
         />
       </label>
-      <label>
+      <label class="control-field">
         结束时间
         <input
           v-model="filters.task_to"
@@ -354,7 +354,7 @@ onBeforeUnmount(() => {
           data-testid="task-audit-to"
         />
       </label>
-      <label>
+      <label class="control-field">
         {{ label(targetLabels, filters.task_kind, '对象编号') }}
         <input
           v-model="filters.task_target_id"
@@ -362,21 +362,23 @@ onBeforeUnmount(() => {
           data-testid="task-audit-target-id"
         />
       </label>
-      <button
-        type="button"
-        class="secondary-button"
-        data-testid="task-audit-clear"
-        @click="clearFilters"
-      >
-        清空筛选
-      </button>
-      <button
-        type="submit"
-        class="primary-button"
-        data-testid="task-audit-search"
-      >
-        查询
-      </button>
+      <div class="form-actions filter-actions">
+        <button
+          type="button"
+          class="secondary-button"
+          data-testid="task-audit-clear"
+          @click="clearFilters"
+        >
+          清空筛选
+        </button>
+        <button
+          type="submit"
+          class="primary-button"
+          data-testid="task-audit-search"
+        >
+          查询
+        </button>
+      </div>
     </form>
     <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
     <StatePanel v-if="loading" title="正在查询后台任务记录" />

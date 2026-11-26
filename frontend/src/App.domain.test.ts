@@ -49,13 +49,13 @@ describe('explicit directory login', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('本地账号登录')
-    await wrapper.get('select').setValue('LDAP')
+    expect(wrapper.get('[data-testid="login-form"]').attributes('data-provider')).toBe('LDAP')
     await wrapper.get('input[type="text"]').setValue('Alice')
     await wrapper
       .get('input[type="password"]')
       .setValue(' synthetic secret with spaces ')
-    await wrapper.get('form').trigger('submit')
-    await wrapper.get('form').trigger('submit')
+    const form = wrapper.get('[data-testid="login-form"]')
+    await Promise.all([form.trigger('submit'), form.trigger('submit')])
     await flushPromises()
     const directoryCalls = calls.filter((c) =>
       c.url.endsWith('/auth/ldap/login'),
@@ -97,12 +97,10 @@ describe('explicit directory login', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('本地账号登录')
-    expect(
-      wrapper.get('option[value="LOCAL"]').attributes('disabled'),
-    ).toBeUndefined()
-    expect(
-      wrapper.get('option[value="LDAP"]').attributes('disabled'),
-    ).toBeDefined()
+    const form = wrapper.get('[data-testid="login-form"]')
+    expect(form.attributes('data-provider')).toBe('LOCAL')
+    expect(form.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="login-provider-switch"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

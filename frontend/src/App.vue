@@ -280,11 +280,13 @@ onBeforeUnmount(() => {
         </p>
         <StatePanel
           v-if="authState === 'loading'"
+          class="state-panel--standalone"
           title="正在确认登录状态"
           message="请稍候，正在读取平台登录态。"
         />
         <StatePanel
           v-else-if="authState === 'error'"
+          class="state-panel--standalone"
           title="登录态读取失败"
           :message="authError"
           action-label="重试"
@@ -292,11 +294,13 @@ onBeforeUnmount(() => {
         />
         <StatePanel
           v-else-if="authState === 'disabled'"
+          class="state-panel--standalone"
           title="账号已被禁用"
           message="当前飞书账号已被平台禁用，请联系管理员处理。"
         />
         <StatePanel
           v-else-if="authState === 'forbidden'"
+          class="state-panel--standalone"
           title="当前账号无访问权限"
           message="登录身份已确认，但平台拒绝了当前账号的访问请求。"
           action-label="重试"
@@ -345,7 +349,7 @@ onBeforeUnmount(() => {
             </p>
             <div class="form-actions">
               <button
-                class="primary-button"
+                class="primary-button login-submit"
                 type="submit"
                 :disabled="loginSubmitting"
               >
@@ -366,6 +370,7 @@ onBeforeUnmount(() => {
         </section>
         <StatePanel
           v-else-if="authState === 'ready' && accessPending"
+          class="state-panel--standalone"
           title="已登录，等待授权"
           message="尚未分配医院访问权限，请联系管理员。"
           action-label="刷新权限"
@@ -481,14 +486,25 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.login-submit {
+  width: 100%;
+}
+
 .login-provider-switch {
-  margin-top: 14px;
-  padding: 4px 0;
+  display: block;
+  min-height: 32px;
+  margin: 10px auto 0;
+  padding: 5px 8px;
   border: 0;
+  border-radius: var(--fe-control-radius);
   color: var(--fe-brand-strong);
   background: transparent;
   font: inherit;
   font-size: 0.85rem;
-  text-decoration: underline;
+  font-weight: 600;
+}
+
+.login-provider-switch:hover:not(:disabled) {
+  background: var(--fe-brand-soft);
 }
 </style>

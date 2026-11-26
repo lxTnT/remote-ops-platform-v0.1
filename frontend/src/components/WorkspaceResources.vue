@@ -2843,7 +2843,10 @@ onBeforeUnmount(() => {
     :class="{ 'has-hospital-resource-action': hospitalResourceAction }"
     aria-labelledby="workspace-resources-title"
   >
-    <div class="section-heading">
+    <div
+      class="section-heading"
+      :class="{ 'asset-page-heading': inventoryPage }"
+    >
       <div>
         <p class="eyebrow">管理员资源管理</p>
         <h1 id="workspace-resources-title">{{ inventoryPage ? 'Windows 资产库' : '工作空间资源' }}</h1>
@@ -2855,7 +2858,7 @@ onBeforeUnmount(() => {
           }}
         </p>
       </div>
-      <div class="page-actions">
+      <div class="page-actions" :class="{ 'asset-page-actions': inventoryPage }">
         <ResourceOnboardingWizard
           ref="onboardingWizard"
           :key="onboardingWizardGeneration"
@@ -2872,7 +2875,7 @@ onBeforeUnmount(() => {
         />
         <button
           v-if="isAdmin && !hospitalResourceAction"
-          class="primary-button"
+          :class="inventoryPage ? 'secondary-button' : 'primary-button'"
           type="button"
           :disabled="requestInFlight"
           data-testid="open-hospital-remote-access"
@@ -3577,48 +3580,76 @@ onBeforeUnmount(() => {
               : ''
           }}</span>
         </div>
-        <form v-if="inventoryPage && instances.length" class="toolbar dashboard-filters" @submit.prevent>
-          <label>
-            资产名称或 VM 编号
-            <input
-              v-model="assetFilters.query"
-              type="search"
-              data-testid="asset-inventory-search"
-              placeholder="例如 VM 112"
-            />
-          </label>
-          <label>
-            资产状态
-            <select v-model="assetFilters.status" data-testid="asset-inventory-status">
-              <option value="">全部状态</option>
-              <option v-for="(label, status) in instanceStatusLabels" :key="status" :value="status">
-                {{ label }}
-              </option>
-            </select>
-          </label>
-          <label>
-            分配状态
-            <select v-model="assetFilters.assignment" data-testid="asset-inventory-assignment">
-              <option value="">不限</option>
-              <option value="assigned">已分配</option>
-              <option value="unassigned">未分配</option>
-            </select>
-          </label>
-          <label>
-            复用状态
-            <select v-model="assetFilters.reuse" data-testid="asset-inventory-reuse">
-              <option value="">不限</option>
-              <option v-for="(label, status) in reuseLabels" :key="status" :value="status">
-                {{ label }}
-              </option>
-            </select>
-          </label>
-          <button
-            class="secondary-button"
-            type="button"
-            data-testid="asset-inventory-clear"
-            @click="Object.assign(assetFilters, emptyAssetFilters)"
-          >清除筛选</button>
+        <form
+          v-if="inventoryPage && instances.length"
+          class="toolbar asset-filters"
+          aria-label="资产筛选"
+          @submit.prevent
+        >
+          <div class="control-grid">
+            <label class="control-field">
+              <span>资产名称或 VM 编号</span>
+              <input
+                v-model="assetFilters.query"
+                type="search"
+                data-testid="asset-inventory-search"
+                placeholder="例如 VM 112"
+              />
+            </label>
+            <label class="control-field">
+              <span>资产状态</span>
+              <select
+                v-model="assetFilters.status"
+                data-testid="asset-inventory-status"
+              >
+                <option value="">全部状态</option>
+                <option
+                  v-for="(label, status) in instanceStatusLabels"
+                  :key="status"
+                  :value="status"
+                >
+                  {{ label }}
+                </option>
+              </select>
+            </label>
+            <label class="control-field">
+              <span>分配状态</span>
+              <select
+                v-model="assetFilters.assignment"
+                data-testid="asset-inventory-assignment"
+              >
+                <option value="">不限</option>
+                <option value="assigned">已分配</option>
+                <option value="unassigned">未分配</option>
+              </select>
+            </label>
+            <label class="control-field">
+              <span>复用状态</span>
+              <select
+                v-model="assetFilters.reuse"
+                data-testid="asset-inventory-reuse"
+              >
+                <option value="">不限</option>
+                <option
+                  v-for="(label, status) in reuseLabels"
+                  :key="status"
+                  :value="status"
+                >
+                  {{ label }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <div class="filter-actions asset-filter-actions">
+            <button
+              class="secondary-button compact-button"
+              type="button"
+              data-testid="asset-inventory-clear"
+              @click="Object.assign(assetFilters, emptyAssetFilters)"
+            >
+              清除筛选
+            </button>
+          </div>
         </form>
         <StatePanel
           v-if="!displayedInstances.length"
@@ -4641,6 +4672,50 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.asset-page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: min(100%, 34rem);
+}
+
+.asset-page-actions :deep(.onboarding-entry) {
+  display: contents;
+}
+
+.asset-page-actions :deep(.onboarding-capability-note) {
+  order: 1;
+  margin: 0;
+  line-height: 1.5;
+  text-align: right;
+}
+
+.asset-filters {
+  display: grid;
+  align-items: stretch;
+}
+
+.asset-filter-actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 1100px) {
+  .asset-page-heading {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .asset-page-actions {
+    justify-content: flex-start;
+  }
+
+  .asset-page-actions :deep(.onboarding-capability-note) {
+    text-align: left;
+  }
+}
+
 .has-hospital-resource-action :deep(.onboarding-entry) {
   display: none;
 }

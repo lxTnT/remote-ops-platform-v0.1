@@ -15,6 +15,7 @@ const emit = defineEmits<{ retry: [] }>()
     <p v-if="message">{{ message }}</p>
     <button
       v-if="actionLabel"
+      class="secondary-button"
       type="button"
       :disabled="actionDisabled"
       @click="emit('retry')"

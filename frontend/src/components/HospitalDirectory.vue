@@ -472,7 +472,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="content-section" aria-labelledby="directory-title">
-    <div class="section-heading">
+    <div class="section-heading directory-heading">
       <div>
         <p class="eyebrow">医院目录</p>
         <h1 id="directory-title">选择远程运维医院</h1>
@@ -484,6 +484,73 @@ onBeforeUnmount(() => {
         user.role === 'ADMIN' ? '管理员视图' : '运维人员视图'
       }}</span>
     </div>
+
+    <div class="directory-scope" role="group" aria-label="医院目录范围">
+      <button
+        type="button"
+        :class="scope === 'all' ? 'primary-button' : 'secondary-button'"
+        :aria-pressed="scope === 'all'"
+        data-testid="all-hospitals-tab"
+        @click="changeScope('all')"
+      >
+        全部医院
+      </button>
+      <button
+        type="button"
+        :class="scope === 'favorites' ? 'primary-button' : 'secondary-button'"
+        :aria-pressed="scope === 'favorites'"
+        data-testid="favorite-hospitals-tab"
+        @click="changeScope('favorites')"
+      >
+        常用医院
+      </button>
+    </div>
+    <p v-if="favoriteNotice" class="notice" role="status">{{ favoriteNotice }}</p>
+
+    <form class="toolbar directory-toolbar" @submit.prevent="search">
+      <label class="search-field control-field">
+        <span>搜索医院名称</span>
+        <input
+          ref="directorySearch"
+          v-model="query"
+          :disabled="pageLoading"
+          type="search"
+          placeholder="输入关键词"
+          maxlength="128"
+        />
+      </label>
+      <label v-if="user.role === 'ADMIN'" class="filter-field control-field">
+        <span>远程接入状态</span>
+        <select
+          v-model="selectedStatus"
+          :disabled="pageLoading"
+          @change="search"
+        >
+          <option value="">全部状态</option>
+          <option
+            v-for="(label, status) in statusLabels"
+            :key="status"
+            :value="status"
+          >
+            {{ label }}
+          </option>
+        </select>
+      </label>
+      <div class="filter-actions">
+        <button class="primary-button" type="submit" :disabled="pageLoading">
+          {{ pageLoading ? '搜索中…' : '搜索' }}
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="pageLoading"
+          data-testid="refresh-directory"
+          @click="refreshDirectory"
+        >
+          {{ pageLoading ? '刷新中…' : '刷新状态' }}
+        </button>
+      </div>
+    </form>
 
     <div v-if="canUsePersonalShortcuts" class="shortcut-panels">
       <section
@@ -521,7 +588,7 @@ onBeforeUnmount(() => {
               </div>
               <button
                 v-if="section.key === 'current' || hasRequestTarget(lease)"
-                class="secondary-button"
+                class="secondary-button compact-button"
                 type="button"
                 @click="openShortcut(section.key, lease)"
               >
@@ -559,71 +626,6 @@ onBeforeUnmount(() => {
         </template>
       </section>
     </div>
-
-    <div class="directory-scope" role="group" aria-label="医院目录范围">
-      <button
-        type="button"
-        :class="scope === 'all' ? 'primary-button' : 'secondary-button'"
-        :aria-pressed="scope === 'all'"
-        data-testid="all-hospitals-tab"
-        @click="changeScope('all')"
-      >
-        全部医院
-      </button>
-      <button
-        type="button"
-        :class="scope === 'favorites' ? 'primary-button' : 'secondary-button'"
-        :aria-pressed="scope === 'favorites'"
-        data-testid="favorite-hospitals-tab"
-        @click="changeScope('favorites')"
-      >
-        常用医院
-      </button>
-    </div>
-    <p v-if="favoriteNotice" class="notice" role="status">{{ favoriteNotice }}</p>
-
-    <form class="toolbar" @submit.prevent="search">
-      <label class="search-field">
-        <span>搜索医院名称</span>
-        <input
-          ref="directorySearch"
-          v-model="query"
-          :disabled="pageLoading"
-          type="search"
-          placeholder="输入关键词"
-          maxlength="128"
-        />
-      </label>
-      <label v-if="user.role === 'ADMIN'" class="filter-field">
-        <span>远程接入状态</span>
-        <select
-          v-model="selectedStatus"
-          :disabled="pageLoading"
-          @change="search"
-        >
-          <option value="">全部状态</option>
-          <option
-            v-for="(label, status) in statusLabels"
-            :key="status"
-            :value="status"
-          >
-            {{ label }}
-          </option>
-        </select>
-      </label>
-      <button class="primary-button" type="submit" :disabled="pageLoading">
-        {{ pageLoading ? '搜索中…' : '搜索' }}
-      </button>
-      <button
-        class="secondary-button"
-        type="button"
-        :disabled="pageLoading"
-        data-testid="refresh-directory"
-        @click="refreshDirectory"
-      >
-        {{ pageLoading ? '刷新中…' : '刷新状态' }}
-      </button>
-    </form>
 
     <p
       v-if="state === 'ready' && (freshness || freshnessIsStale)"
@@ -780,11 +782,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.directory-heading {
+  margin-bottom: 0.875rem;
+}
 .directory-scope {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin-block: 0.75rem;
+  margin-bottom: 0.625rem;
+}
+.directory-toolbar {
+  margin-bottom: 0.75rem;
 }
 
 .directory-actions {
@@ -814,20 +822,20 @@ onBeforeUnmount(() => {
 .shortcut-panels {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
-  gap: 1rem;
-  margin-block: 1rem;
+  gap: 0.625rem;
+  margin-block: 0.75rem;
 }
 
 .shortcut-panel {
-  padding: 1rem;
-  border: 1px solid var(--border, #d4e1e6);
-  border-radius: 0.75rem;
-  background: var(--surface, #fff);
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--fe-border);
+  border-radius: var(--fe-radius);
+  background: var(--fe-surface);
 }
 
 .shortcut-panel h2 {
-  margin-block: 0 0.625rem;
-  font-size: 1rem;
+  margin: 0 0 0.25rem;
+  font-size: 0.875rem;
 }
 
 .shortcut-list {
@@ -842,11 +850,24 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding-block: 0.5rem;
+  padding-block: 0.25rem;
+  font-size: 0.875rem;
 }
 
-.shortcut-item p {
-  margin-block: 0.2rem 0;
+.shortcut-item + .shortcut-item {
+  border-top: 1px solid var(--fe-border);
+}
+
+.shortcut-item > div:first-child {
+  min-width: 0;
+  flex: 1 1 10rem;
+  overflow-wrap: anywhere;
+}
+
+.shortcut-item p,
+.shortcut-panel > .muted {
+  margin-block: 0;
+  font-size: 0.8125rem;
 }
 
 .shortcut-recovery {
