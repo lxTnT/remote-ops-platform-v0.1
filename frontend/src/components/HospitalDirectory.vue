@@ -21,6 +21,7 @@ import {
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 
+import HospitalDirectoryActions from './HospitalDirectoryActions.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -32,6 +33,32 @@ const canUsePersonalShortcuts = computed(
   () => props.user.role === 'OPERATOR' && props.user.status === 'ACTIVE',
 )
 const directorySearch = ref<HTMLInputElement | null>(null)
+
+type DirectoryLayout = 'table' | 'cards'
+const layout = ref<DirectoryLayout>('table')
+const layoutPreferenceKey = computed(() => props.user.role === 'ADMIN'
+  ? `remote-ops:hospital-directory-layout:${props.user.id}`
+  : null)
+watch(layoutPreferenceKey, (key) => {
+  layout.value = 'table'
+  if (!key) return
+  try {
+    if (window.localStorage.getItem(key) === 'cards') layout.value = 'cards'
+  } catch {
+    // The default layout also works when browser storage is unavailable.
+  }
+}, { immediate: true })
+
+function changeLayout(next: DirectoryLayout): void {
+  const key = layoutPreferenceKey.value
+  if (!key) return
+  layout.value = next
+  try {
+    window.localStorage.setItem(key, next)
+  } catch {
+    // Keep the selection for this visit if it cannot be persisted.
+  }
+}
 
 const shortcutSections = [
   { key: 'current', title: '当前会话', empty: '暂无当前会话' },
@@ -164,15 +191,30 @@ function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
   }
 }
 
-const pageSize = 20
+const pageSizes = [20, 50, 100] as const
+type PageSize = (typeof pageSizes)[number]
+type DirectoryPage = {
+  query: string
+  status: DirectoryRemoteStatus | ''
+  limit: PageSize
+  offset: number
+}
+const maxOffset = 100_000
+const firstPage: DirectoryPage = { query: '', status: '', limit: 20, offset: 0 }
+const applied = ref<DirectoryPage>(firstPage)
+const jumpInput = ref<number | string>('')
+const pageNumber = computed(() => Math.floor(applied.value.offset / applied.value.limit) + 1)
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / applied.value.limit)))
+const lastSelectablePage = computed(() =>
+  Math.min(totalPages.value, Math.floor(maxOffset / applied.value.limit) + 1),
+)
 const scope = ref<'all' | 'favorites'>('all')
 const favoriteIds = ref<string[]>([])
 const favoriteNotice = ref('')
 const favoriteReadFailed = ref(false)
 const query = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
-const offset = ref(0)
-const lastRequestedOffset = ref(0)
+let lastRequest = { page: firstPage, push: false }
 const hospitals = ref<Hospital[]>([])
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
@@ -192,33 +234,42 @@ const statusLabels: Record<DirectoryRemoteStatus, string> = {
   PAUSED: '已暂停',
 }
 
+function parsePageSize(value: string | null): PageSize {
+  return pageSizes.find((size) => String(size) === value) ?? 20
+}
+
 function readUrlState(): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams(window.location.search)
   scope.value = params.get('view') === 'favorites' ? 'favorites' : 'all'
   query.value = params.get('q') ?? ''
   const status = params.get('remote_status') as DirectoryRemoteStatus | null
-  selectedStatus.value = status && status in statusLabels ? status : ''
-  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
-  offset.value =
-    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+  selectedStatus.value =
+    props.user.role === 'ADMIN' && status && Object.hasOwn(statusLabels, status) ? status : ''
+  const limit = parsePageSize(params.get('limit'))
+  const rawOffset = params.get('offset') ?? '0'
+  const parsedOffset = /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0
+  applied.value = {
+    query: query.value.trim(),
+    status: selectedStatus.value,
+    limit,
+    offset: parsedOffset <= maxOffset ? Math.floor(parsedOffset / limit) * limit : 0,
+  }
 }
 
-function writeUrlState(nextOffset: number, replace = false): void {
-  if (typeof window === 'undefined') return
+function writeUrlState(page: DirectoryPage, push: boolean): void {
+  if (typeof window === 'undefined' || window.location.pathname !== '/') return
   const params = new URLSearchParams()
   if (scope.value === 'favorites') params.set('view', 'favorites')
-  if (query.value.trim()) params.set('q', query.value.trim())
-  if (props.user.role === 'ADMIN' && selectedStatus.value) {
-    params.set('remote_status', selectedStatus.value)
-  }
-  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  if (page.query) params.set('q', page.query)
+  if (props.user.role === 'ADMIN' && page.status) params.set('remote_status', page.status)
+  if (page.offset > 0) params.set('offset', String(page.offset))
+  if (page.limit !== firstPage.limit) params.set('limit', String(page.limit))
   const search = params.toString()
-  window.history[replace ? 'replaceState' : 'pushState'](
-    {},
-    '',
-    `${window.location.pathname}${search ? `?${search}` : ''}`,
-  )
+  const target = search ? `?${search}` : ''
+  if (window.location.search !== target) {
+    window.history[push ? 'pushState' : 'replaceState']({}, '', `/${target}`)
+  }
 }
 
 function formatDate(value: string | null): string {
@@ -256,8 +307,7 @@ function changeScope(next: 'all' | 'favorites'): void {
   if (scope.value === next) return
   scope.value = next
   clearDirectoryResults()
-  writeUrlState(0)
-  void load(0, true)
+  void load({ ...applied.value, offset: 0 }, true, true)
 }
 
 function toggleFavorite(hospitalId: string): void {
@@ -281,12 +331,13 @@ function toggleFavorite(hospitalId: string): void {
   }
   if (scope.value === 'favorites') {
     hospitals.value = hospitals.value.filter((hospital) => favoriteIds.value.includes(hospital.id))
-    void load(offset.value, true)
+    void load(applied.value, false, true)
   }
 }
 
 async function load(
-  requestedOffset = offset.value,
+  page = applied.value,
+  push = false,
   allowConcurrent = false,
 ): Promise<boolean> {
   if (pageLoading.value && !allowConcurrent) return false
@@ -304,61 +355,52 @@ async function load(
     props.user.status === status &&
     props.api === api &&
     scope.value === view
-  lastRequestedOffset.value = requestedOffset
-  const hasVisiblePage = hospitals.value.length > 0
-  if (!hasVisiblePage && requestedOffset === 0) state.value = 'loading'
+  lastRequest = { page, push }
+  if (!hospitals.value.length) state.value = 'loading'
   pageLoading.value = true
   pageError.value = ''
   pageNotice.value = ''
-  const requestQuery = query.value.trim() || undefined
-  const requestStatus =
-    role === 'ADMIN' && selectedStatus.value
-      ? selectedStatus.value
-      : undefined
   try {
     if (view === 'favorites' && favoriteIds.value.length === 0) {
-      if (requestedOffset > 0) writeUrlState(0, true)
       clearDirectoryResults()
-      offset.value = 0
+      applied.value = { ...page, offset: 0 }
+      writeUrlState(applied.value, push)
       state.value = 'ready'
       return true
     }
     const result = await api.listHospitals(
       {
-        q: requestQuery,
-        remoteStatus: requestStatus,
-        offset: requestedOffset,
-        limit: pageSize,
+        q: page.query || undefined,
+        remoteStatus: role === 'ADMIN' ? page.status || undefined : undefined,
+        offset: page.offset,
+        limit: page.limit,
         ...(view === 'favorites' ? { hospitalIds: [...favoriteIds.value] } : {}),
       },
       request.signal,
     )
     if (!isCurrent()) return false
-    if (requestedOffset > 0 && result.items.length === 0) {
-      if (view === 'favorites') {
-        writeUrlState(0, true)
-        return await load(0, true)
-      }
-      total.value = result.total
-      freshness.value = result.freshness ?? null
-      freshnessReceivedAt.value = freshness.value ? Date.now() : null
-      pageNotice.value = '已到目录最后一页，当前页数据已保留。'
-      state.value = 'ready'
-      return true
+    if (page.offset > 0 && !result.items.length && result.total > 0) {
+      // The server invalidated this page. Discard its rows before requesting a successor.
+      clearDirectoryResults()
+      const lastOffset = Math.floor((result.total - 1) / page.limit) * page.limit
+      const offset = lastOffset < page.offset ? lastOffset : 0
+      return await load({ ...page, offset }, push, true)
     }
-    offset.value = requestedOffset
+    applied.value = result.total === 0 ? { ...page, offset: 0 } : page
     hospitals.value = result.items
     total.value = result.total
     freshness.value = result.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
+    jumpInput.value = ''
+    writeUrlState(applied.value, push)
     return true
   } catch (error) {
     if (!isCurrent()) return false
     if (isPermissionError(error)) {
       clearDirectoryResults()
       state.value = 'forbidden'
-    } else if (hasVisiblePage) {
+    } else if (hospitals.value.length) {
       pageError.value = safeErrorMessage(error, '医院目录加载失败')
       state.value = 'ready'
     } else {
@@ -375,6 +417,10 @@ async function load(
   }
 }
 
+function retryPage(): void {
+  void load(lastRequest.page, lastRequest.push)
+}
+
 const hasDirectoryTransition = computed(() =>
   hospitals.value.some((hospital) => hospital.remote_status === 'CONFIGURING'),
 )
@@ -382,7 +428,7 @@ const hasDirectoryTransition = computed(() =>
 const polling = createBoundedPolling({
   isActive: () => hasDirectoryTransition.value && !pageLoading.value,
   intervalMs: () => 5_000,
-  refresh: async () => load(offset.value, false),
+  refresh: async () => load(),
 })
 
 const freshnessIsStale = computed(() => {
@@ -392,33 +438,40 @@ const freshnessIsStale = computed(() => {
 })
 
 function search() {
-  if (pageLoading.value) return
-  writeUrlState(0)
-  void load(0)
+  void load({
+    query: query.value.trim(), status: selectedStatus.value, offset: 0, limit: applied.value.limit,
+  }, true)
 }
 
-function changePage(delta: number) {
-  if (pageLoading.value) return
-  const nextOffset = Math.max(0, offset.value + delta * pageSize)
-  writeUrlState(nextOffset)
-  void load(nextOffset)
+function goToPage(number: number) {
+  if (!Number.isInteger(number) || number < 1 || number > lastSelectablePage.value) {
+    pageNotice.value = `请输入 1 至 ${lastSelectablePage.value} 之间的整数页码。`
+    return
+  }
+  if (number !== pageNumber.value) {
+    void load({ ...applied.value, offset: (number - 1) * applied.value.limit }, true)
+  }
+}
+
+function changePageSize(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const limit = parsePageSize(select.value)
+  select.value = String(applied.value.limit)
+  void load({ ...applied.value, limit, offset: 0 }, true)
 }
 
 function clearSearch(): void {
   if (pageLoading.value) return
   query.value = ''
   selectedStatus.value = ''
-  writeUrlState(0)
-  void load(0)
+  search()
 }
 
-const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
-
 function handlePopState() {
-  const previousScope = scope.value
+  if (window.location.pathname !== '/') return
   readUrlState()
-  if (scope.value !== previousScope) clearDirectoryResults()
-  void load(offset.value, true)
+  clearDirectoryResults()
+  void load(applied.value, false, true)
 }
 
 function loadPersonalShortcuts(): void {
@@ -443,12 +496,12 @@ watch(
     if (props.user.id !== previous[1]) {
       query.value = ''
       selectedStatus.value = ''
-      offset.value = 0
-      writeUrlState(0, true)
+      applied.value = firstPage
+      writeUrlState(firstPage, false)
     }
     restoreFavorites()
     clearDirectoryResults()
-    void load(offset.value, true)
+    void load(applied.value, false, true)
   },
 )
 
@@ -458,7 +511,7 @@ onMounted(() => {
   restoreFavorites()
   readUrlState()
   polling.start()
-  void load(offset.value)
+  void load()
   window.addEventListener('popstate', handlePopState)
 })
 onBeforeUnmount(() => {
@@ -480,9 +533,25 @@ onBeforeUnmount(() => {
           目录与可见性由服务端决定，页面不复制或改写远程接入规则。
         </p>
       </div>
-      <span class="role-note">{{
-        user.role === 'ADMIN' ? '管理员视图' : '运维人员视图'
-      }}</span>
+      <div v-if="user.role === 'ADMIN'" class="layout-options" role="group" aria-label="目录显示方式">
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          :aria-pressed="layout === 'table'"
+          @click="changeLayout('table')"
+        >
+          表格
+        </button>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          :aria-pressed="layout === 'cards'"
+          @click="changeLayout('cards')"
+        >
+          卡片
+        </button>
+      </div>
+      <span v-else class="role-note">运维人员视图</span>
     </div>
 
     <div class="directory-scope" role="group" aria-label="医院目录范围">
@@ -645,7 +714,7 @@ onBeforeUnmount(() => {
         class="secondary-button"
         type="button"
         :disabled="pageLoading"
-        @click="load(lastRequestedOffset)"
+        @click="retryPage"
       >
         重试当前页
       </button>
@@ -662,14 +731,14 @@ onBeforeUnmount(() => {
       title="暂无目录权限"
       message="当前账号没有访问医院目录的权限。"
       action-label="重试"
-      @retry="load"
+      @retry="retryPage"
     />
     <StatePanel
       v-else-if="state === 'error'"
       title="医院目录加载失败"
       :message="errorMessage"
       action-label="重试"
-      @retry="load"
+      @retry="retryPage"
     />
     <StatePanel
       v-else-if="scope === 'favorites' && favoriteReadFailed"
@@ -692,6 +761,43 @@ onBeforeUnmount(() => {
       @retry="query || selectedStatus ? clearSearch() : load()"
     />
 
+    <div v-else-if="user.role === 'ADMIN' && layout === 'table'" class="table-wrap">
+      <table class="directory-table" aria-label="医院搜索结果">
+        <thead>
+          <tr>
+            <th scope="col">医院名称及编号</th>
+            <th scope="col">接入状态</th>
+            <th scope="col">主数据</th>
+            <th scope="col">最近同步</th>
+            <th scope="col">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="hospital in hospitals" :key="hospital.id">
+            <th scope="row" class="hospital-name">
+              {{ hospital.name }}
+              <span class="directory-id">{{ hospital.external_hospital_id }}</span>
+            </th>
+            <td>
+              <span :class="['status-pill', `status-${hospital.remote_status.toLowerCase()}`]">
+                {{ statusLabel(hospital.remote_status) }}
+              </span>
+            </td>
+            <td>{{ hospital.enabled ? '启用' : '停用' }}</td>
+            <td>{{ formatDate(hospital.last_synced_at) }}</td>
+            <td>
+              <HospitalDirectoryActions
+                class="table-actions"
+                :hospital="hospital"
+                :favorite="favoriteIds.includes(hospital.id)"
+                :admin="true"
+                @favorite="toggleFavorite"
+              />
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
     <div v-else class="hospital-grid" aria-label="医院搜索结果">
       <article
         v-for="hospital in hospitals"
@@ -727,61 +833,93 @@ onBeforeUnmount(() => {
           <strong>{{ formatDate(hospital.last_synced_at) }}</strong>
           <small>{{ hospital.enabled ? '主数据启用' : '主数据停用' }}</small>
         </div>
-        <div class="directory-actions">
-          <button
-            class="secondary-button"
-            type="button"
-            data-testid="hospital-favorite-toggle"
-            :data-hospital-id="hospital.id"
-            :aria-pressed="favoriteIds.includes(hospital.id)"
-            :aria-label="'收藏 ' + hospital.name"
-            @click="toggleFavorite(hospital.id)"
-          >
-            {{ favoriteIds.includes(hospital.id) ? '已收藏' : '收藏' }}
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            @click="navigate({ name: 'hospital', id: hospital.id })"
-          >
-            查看医院详情
-          </button>
-        </div>
+        <HospitalDirectoryActions
+          class="directory-actions"
+          :hospital="hospital"
+          :favorite="favoriteIds.includes(hospital.id)"
+          :admin="user.role === 'ADMIN'"
+          @favorite="toggleFavorite"
+        />
       </article>
     </div>
 
     <nav
       v-if="state === 'ready' && hospitals.length > 0"
-      class="pagination"
+      class="pagination directory-pagination"
       aria-label="医院目录分页"
     >
       <span>
-        第 {{ Math.floor(offset / pageSize) + 1 }} / {{ totalPages() }} 页， 共
+        第 {{ pageNumber }} / {{ totalPages }} 页， 共
         {{ total }} 条
       </span>
       <div>
         <button
           class="secondary-button"
           type="button"
-          :disabled="offset === 0 || pageLoading"
-          @click="changePage(-1)"
+          :disabled="pageNumber <= 1 || pageLoading"
+          @click="goToPage(pageNumber - 1)"
         >
           上一页
         </button>
         <button
           class="secondary-button"
           type="button"
-          :disabled="offset + pageSize >= total || pageLoading"
-          @click="changePage(1)"
+          :disabled="pageNumber >= lastSelectablePage || pageLoading"
+          @click="goToPage(pageNumber + 1)"
         >
           下一页
         </button>
       </div>
+      <label>
+        每页
+        <select
+          aria-label="每页条数"
+          :value="applied.limit"
+          :disabled="pageLoading"
+          @change="changePageSize"
+        >
+          <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} 条</option>
+        </select>
+      </label>
+      <form @submit.prevent="goToPage(Number(jumpInput))">
+        <label>
+          跳至
+          <input
+            v-model="jumpInput"
+            aria-label="目标页码"
+            type="number"
+            inputmode="numeric"
+            min="1"
+            :max="lastSelectablePage"
+            required
+            :disabled="pageLoading"
+          />
+          页
+        </label>
+        <button class="secondary-button" type="submit" :disabled="pageLoading">跳转</button>
+      </form>
     </nav>
   </section>
 </template>
 
 <style scoped>
+.directory-pagination {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 0.75rem;
+}
+.directory-pagination form,
+.directory-pagination label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+.directory-pagination input {
+  width: 5rem;
+}
+.directory-pagination select {
+  width: auto;
+}
 .directory-heading {
   margin-bottom: 0.875rem;
 }
@@ -800,9 +938,29 @@ onBeforeUnmount(() => {
   gap: 0.375rem;
 }
 
-.directory-actions button[aria-pressed='true'] {
+.layout-options {
+  display: flex;
+  gap: 0.25rem;
+}
+.layout-options button[aria-pressed='true'] {
   border-color: var(--fe-brand);
   color: var(--fe-brand-strong);
+  background-color: var(--fe-surface-soft);
+}
+.directory-table :is(td, th) {
+  padding-block: 0.45rem;
+}
+.directory-table .hospital-name {
+  min-width: 8rem;
+  max-width: 24rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background-color: transparent;
+  font-size: inherit;
+}
+.directory-table .directory-id {
+  display: block;
+  font-weight: normal;
 }
 
 @media (max-width: 900px) {

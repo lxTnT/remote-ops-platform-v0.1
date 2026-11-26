@@ -573,35 +573,116 @@ describe('HospitalDirectory', () => {
     expect(wrapper.text()).not.toContain('区域')
   })
 
-  it('keeps a full last page when the next-page probe returns an empty array', async () => {
-    const page = Array.from({ length: 20 }, (_, index) => ({
-      id: `hospital-redacted-${index}`,
-      external_hospital_id: `external-redacted-${index}`,
-      feishu_record_id: `record-redacted-${index}`,
-      name: `脱敏医院-${index}`,
-      source_status: 'ACTIVE',
-      enabled: true,
-      remote_status: 'ENABLED' as const,
-      source_updated_at: null,
-      last_synced_at: null,
-    }))
-    const listHospitals = vi
-      .fn()
-      .mockResolvedValueOnce(hospitalPage(page, 40))
-      .mockResolvedValueOnce(hospitalPage([], 20))
+  it('jumps directly to a selected page and starts a new page size with the applied filters', async () => {
+    window.history.replaceState({}, '', '/?q=合成')
+    const items = Array.from({ length: 101 }, (_, index) => favoriteFixture(index + 1))
+    const listHospitals = vi.fn().mockImplementation(({ offset, limit }) =>
+      Promise.resolve(hospitalPage(items.slice(offset, offset + limit), items.length)),
+    )
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },
     })
     await flushPromises()
 
-    await wrapper.get('.pagination button:last-child').trigger('click')
+    await wrapper.get('input[type="search"]').setValue('尚未查询')
+    await wrapper.get('input[aria-label="目标页码"]').setValue(5)
+    await wrapper.get('.pagination form').trigger('submit')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('已到目录最后一页')
-    expect(wrapper.text()).toContain('脱敏医院-0')
-    expect(
-      wrapper.get('.pagination button:last-child').attributes('disabled'),
-    ).toBeDefined()
+    expect(listHospitals.mock.calls.map(([criteria]) => criteria.offset)).toEqual([0, 80])
+    expect(wrapper.text()).toContain('第 5 / 6 页')
+    expect(wrapper.text()).toContain(items[80].name)
+    expect(new URLSearchParams(window.location.search).get('offset')).toBe('80')
+    await wrapper.get('select[aria-label="每页条数"]').setValue('50')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
+      offset: 0, limit: 50, q: '合成',
+    }), expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('第 1 / 3 页')
+    expect(new URLSearchParams(window.location.search).get('limit')).toBe('50')
+    wrapper.unmount()
+  })
+
+  it('clears invalid last-page results before correcting the page and handles a zero total', async () => {
+    window.history.replaceState({}, '', '/?offset=100')
+    let finishCorrection!: (page: ReturnType<typeof hospitalPage>) => void
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(hospitalPage([favoriteFixture(101)], 101))
+      .mockResolvedValueOnce(hospitalPage([], 100))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishCorrection = resolve }))
+      .mockResolvedValueOnce(hospitalPage([], 0))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 6 / 6 页')
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('合成医院 101')
+    expect(listHospitals.mock.calls.map(([criteria]) => criteria.offset)).toEqual([100, 100, 80])
+    finishCorrection(hospitalPage([favoriteFixture(81)], 100))
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 5 / 5 页')
+    expect(window.location.search).toBe('?offset=80')
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有匹配的医院')
+    expect(wrapper.text()).not.toContain('合成医院 81')
+    expect(window.location.search).toBe('')
+    wrapper.unmount()
+  })
+
+  it('keeps failed navigation on the confirmed page and retries the requested target', async () => {
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(hospitalPage([favoriteFixture(1)], 101))
+      .mockRejectedValueOnce(new Error('synthetic failure'))
+      .mockResolvedValueOnce(hospitalPage([favoriteFixture(101)], 101))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    const input = wrapper.get('input[aria-label="目标页码"]')
+    await input.setValue('9')
+    await wrapper.get('.pagination form').trigger('submit')
+    expect(listHospitals).toHaveBeenCalledTimes(1)
+    await input.setValue('6')
+    await wrapper.get('.pagination form').trigger('submit')
+    await flushPromises()
+    expect(window.location.search).toBe('')
+    expect(wrapper.text()).toContain('第 1 / 6 页')
+    expect(wrapper.text()).not.toContain('合成医院 101')
+    await wrapper.get('.error-notice button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 6 / 6 页')
+    expect(window.location.search).toBe('?offset=100')
+    wrapper.unmount()
+  })
+
+  it('restores a favorites page and normalizes invalid pagination on browser navigation', async () => {
+    const items = Array.from({ length: 42 }, (_, index) => favoriteFixture(index + 1))
+    writeFavoriteHospitals(user.id, items.map((item) => item.id))
+    window.history.replaceState({}, '', '/?view=favorites&offset=40')
+    const listHospitals = vi.fn().mockImplementation(({ offset, limit }) =>
+      Promise.resolve(hospitalPage(items.slice(offset, offset + limit), items.length)),
+    )
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 3 / 3 页')
+    expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
+      offset: 40, limit: 20, hospitalIds: items.map((item) => item.id),
+    }), expect.any(AbortSignal))
+
+    for (const invalid of ['offset=100020&limit=22', 'offset=40junk', 'offset=-20']) {
+      window.history.replaceState({}, '', '/?view=favorites&' + invalid)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('第 1 / 3 页')
+      expect(window.location.search).toBe('?view=favorites')
+    }
+    window.history.replaceState({}, '', '/?view=favorites&limit=100')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 1 / 1 页')
+    expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
+      offset: 0, limit: 100, hospitalIds: items.map((item) => item.id),
+    }), expect.any(AbortSignal))
+    wrapper.unmount()
   })
 
   it('shows empty, error, and permission states with retry', async () => {
