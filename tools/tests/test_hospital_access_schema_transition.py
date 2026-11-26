@@ -75,7 +75,7 @@ def test_domain_self_service_upgrade_preserves_all_existing_columns_and_checks_o
     native = object.__new__(NativeSchemaTransition)
     native.source_head, native.target_head = BACKEND_0030, BACKEND_0031
     assert native.data_projection_exclusions() == (
-        " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='admission_group_guid')"
+        " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='self_enrolled_at')"
     )
     native.sql = lambda query: b"0"
     native.assert_empty_domain_admission()

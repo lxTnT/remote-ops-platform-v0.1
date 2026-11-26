@@ -1,21 +1,21 @@
 """Store the admission provenance of domain self-service users."""
 
-from uuid import UUID
+from datetime import datetime
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.mysql import DATETIME
 
 from alembic import op
-from app.db.types import UUIDBinary
 
 revision = "20261126_0031"
 down_revision = "20261125_0030"
 branch_labels = depends_on = None
 TABLE = "ldap_identity_states"
-COLUMN = "admission_group_guid"
+COLUMN = "self_enrolled_at"
 
 
 def upgrade() -> None:
-    column: sa.Column[UUID] = sa.Column(COLUMN, UUIDBinary(), nullable=True)
+    column: sa.Column[datetime] = sa.Column(COLUMN, DATETIME(fsp=6), nullable=True)
     if op.get_context().as_sql:
         op.add_column(TABLE, column)
         return

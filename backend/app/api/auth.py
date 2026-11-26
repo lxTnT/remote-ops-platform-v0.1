@@ -194,7 +194,7 @@ def domain_access_pending(session: Session, user: User, settings: Settings) -> b
     """Check the current eligibility of a self-enrolled LDAP identity."""
 
     identity = session.get(LdapIdentityState, user.id)
-    if identity is None or identity.admission_group_guid is None:
+    if identity is None or identity.self_enrolled_at is None:
         return False
     if not settings.hospital_access_enforced:
         return True

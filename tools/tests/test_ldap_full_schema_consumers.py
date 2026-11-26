@@ -97,7 +97,7 @@ class Inspector:
                 for column in table.columns
                 if (
                     name != "ldap_identity_states"
-                    or column.name != "admission_group_guid"
+                    or column.name != "self_enrolled_at"
                     or revision == DOMAIN_SELF_SERVICE_REVISION
                 )
             ]
@@ -481,7 +481,7 @@ def test_asset_list_revision_requires_the_membership_table(mode, missing_table, 
 @pytest.mark.parametrize("mode", ["host", "service"])
 @pytest.mark.parametrize(
     "drift",
-    ["none", "missing", "wrong_width", "not_nullable", "unexpected_default", "wrong_head"],
+    ["none", "missing", "wrong_precision", "not_nullable", "unexpected_default", "wrong_head"],
 )
 def test_complete_backend31_consumers_validate_admission_provenance(
     mode, drift, tmp_path, monkeypatch
@@ -494,15 +494,15 @@ def test_complete_backend31_consumers_validate_admission_provenance(
     monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
     monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
     columns = inspector.columns["ldap_identity_states"]
-    marker = next(column for column in columns if column["name"] == "admission_group_guid")
+    marker = next(column for column in columns if column["name"] == "self_enrolled_at")
     if drift == "missing":
         columns.remove(marker)
-    elif drift == "wrong_width":
-        marker["type"] = mysql.BINARY(15)
+    elif drift == "wrong_precision":
+        marker["type"] = mysql.DATETIME(fsp=3)
     elif drift == "not_nullable":
         marker["nullable"] = False
     elif drift == "unexpected_default":
-        marker["default"] = "0x1234"
+        marker["default"] = "CURRENT_TIMESTAMP(6)"
     code, stdout, stderr, _, _, _, marker_file = execute_consumer(
         (ROOT / SCRIPT).read_text(encoding="utf-8"),
         mode,

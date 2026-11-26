@@ -127,7 +127,7 @@ def _lease_hospital_eligibility(
         .join(actor, actor.id == LdapIdentityState.user_id)
         .where(
             LdapIdentityState.user_id == user_id,
-            LdapIdentityState.admission_group_guid.is_not(None),
+            LdapIdentityState.self_enrolled_at.is_not(None),
             actor.role == UserRole.OPERATOR,
         )
         .correlate_except(LdapIdentityState, actor)

@@ -33,7 +33,6 @@ from app.auth.directory import (
     Subject,
     configuration,
     password_valid,
-    self_service_group,
 )
 from app.auth.domain_sessions import directory_for, revoke_subject
 from app.core.config import Settings, get_settings
@@ -201,7 +200,6 @@ def _verification_reason(outcome: Outcome) -> str:
         "IDENTITY_CHANGED",
         "NOT_FOUND",
         "UNAVAILABLE",
-        "ADMISSION_NOT_ALLOWED",
     }:
         return outcome.code
     return "verification_failed"
@@ -256,8 +254,9 @@ def _accept_self_service(
     subject: Subject,
     deadline: float,
 ) -> tuple[User, LdapIdentityState, Subject]:
-    group = self_service_group(settings)
-    if group is None or not subject.active:
+    if not (
+        settings.ldap_self_service_enabled and settings.hospital_access_enforced and subject.active
+    ):
         raise failure(session, request, "not_approved")
 
     # Persist a reservation before attempting the password. A timed-out or
@@ -272,7 +271,7 @@ def _accept_self_service(
         raise failure(session, request, "limited")
     outcome = provider.perform(
         settings,
-        "admission_login",
+        "login",
         payload.username,
         payload.password.get_secret_value(),
         deadline=deadline,
@@ -309,7 +308,7 @@ def _accept_self_service(
         user_id=user.id,
         directory_id=verified.directory_id,
         object_guid=UUID(verified.object_guid),
-        admission_group_guid=group,
+        self_enrolled_at=_now(),
         login_name=verified.login_name,
     )
     session.add(state)

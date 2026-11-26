@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -58,7 +58,6 @@ class DirectoryConfig:
     receive_timeout: int
     budget: int
     transport: str = "starttls"
-    admission_group: UUID | None = None
 
 
 def configuration(settings: Settings, *, discover: bool = False) -> DirectoryConfig | None:
@@ -125,23 +124,6 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
         return None
 
 
-def _admission_group_guid(settings: Settings) -> UUID | None:
-    if not settings.ldap_self_service_enabled or not settings.hospital_access_enforced:
-        return None
-    try:
-        value = settings.ldap_admission_group_guid
-        group = UUID(value)
-    except (AttributeError, TypeError, ValueError):
-        return None
-    return group if group.int and str(group) == value else None
-
-
-def self_service_group(settings: Settings) -> UUID | None:
-    """Return the configured admission group when directory admission can be attempted."""
-    group = _admission_group_guid(settings)
-    return group if group is not None and configuration(settings) is not None else None
-
-
 def normalize_login(value: str, suffix: str) -> str | None:
     if not isinstance(value, str) or len(value) > 320:
         return None
@@ -206,17 +188,6 @@ class _Stop(Exception):
 
 class _Missing(_Stop):
     pass
-
-
-def _guid_filter(guid: UUID) -> str:
-    return "(objectGUID=" + "".join(f"\\{byte:02x}" for byte in guid.bytes_le) + ")"
-
-
-def _raw_integer(entry, key: str) -> int:
-    items = entry.entry_raw_attributes.get(key, [])
-    if len(items) != 1 or not isinstance(items[0], bytes):
-        raise _Stop()
-    return int(items[0].decode("ascii"))
 
 
 def _private_bytes(name: str) -> bytes:
@@ -384,7 +355,7 @@ class LdapTransport:
             raise _Stop()
         return str(UUID(bytes_le=values[0]))
 
-    def directory_context(self, connection) -> tuple[str, str]:
+    def directory_id(self, connection) -> str:
         root = self.search(
             connection, "", "(objectClass=*)", ["defaultNamingContext"], base_scope=True
         )
@@ -397,58 +368,7 @@ class LdapTransport:
         identity = self.guid(domain)
         if self.config.expected_id and identity != self.config.expected_id:
             raise _Stop()
-        return identity, naming[0]
-
-    def directory_id(self, connection) -> str:
-        return self.directory_context(connection)[0]
-
-    def admission_allowed(self, connection, naming_context: str, subject: Subject) -> bool:
-        from ldap3.utils.conv import escape_filter_chars
-
-        group_guid = self.config.admission_group
-        if group_guid is None:
-            raise _Stop()
-        try:
-            group = self.search(
-                connection,
-                naming_context,
-                "(&(objectClass=group)" + _guid_filter(group_guid) + ")",
-                ["objectGUID", "groupType"],
-                allow_missing=True,
-            )
-            if self.guid(group) != str(group_guid):
-                raise _Stop()
-            group_type = _raw_integer(group, "groupType")
-            if not -(1 << 31) <= group_type <= 0xFFFFFFFF:
-                raise _Stop()
-            if not group_type & 0x80000000:  # GROUP_TYPE_SECURITY_ENABLED
-                return False
-            group_dn = group.entry_dn
-            if not isinstance(group_dn, str) or not group_dn.strip():
-                raise _Stop()
-
-            # Use plain memberOf equality to require direct membership. The
-            # exact UPN and GUID have already been looked up without this
-            # filter, so duplicate UPNs cannot be hidden by a membership match.
-            member = self.search(
-                connection,
-                self.config.base_dn,
-                "(&(objectClass=user)"
-                + _guid_filter(UUID(subject.object_guid))
-                + "(userPrincipalName="
-                + escape_filter_chars(subject.login_name)
-                + ")"
-                + "(memberOf="
-                + escape_filter_chars(group_dn)
-                + "))",
-                ["objectGUID"],
-                allow_missing=True,
-            )
-            if self.guid(member) != subject.object_guid:
-                raise _Stop()
-        except _Missing:
-            return False
-        return True
+        return identity
 
     def subject(self, connection, query: str, directory_id: str) -> Subject:
         entry = self.search(
@@ -477,8 +397,14 @@ class LdapTransport:
         if normalized is None:
             raise _Stop()
 
-        flags = _raw_integer(entry, "userAccountControl")
-        expires = _raw_integer(entry, "accountExpires")
+        def raw_integer(key):
+            items = entry.entry_raw_attributes.get(key, [])
+            if len(items) != 1 or not isinstance(items[0], bytes):
+                raise _Stop()
+            return int(items[0].decode("ascii"))
+
+        flags = raw_integer("userAccountControl")
+        expires = raw_integer("accountExpires")
         if not 0 <= expires <= 9223372036854775807 or not 0 <= flags <= 0xFFFFFFFF:
             raise _Stop()
         now_filetime = int((datetime.now(timezone.utc).timestamp() + 11644473600) * 10000000)
@@ -497,16 +423,10 @@ class LdapTransport:
     ) -> Outcome:
         from ldap3.utils.conv import escape_filter_chars
 
-        admission = mode == "admission_login"
-        login_required = mode == "login" or admission
-        if (login_required or mode == "lookup") and (
-            normalize_login(identifier, self.config.suffix) is None
-        ):
+        if mode in {"login", "lookup"} and normalize_login(identifier, self.config.suffix) is None:
             return Outcome("INVALID_INPUT")
-        if login_required and not password_valid(password):
+        if mode == "login" and not password_valid(password):
             return Outcome("INVALID_INPUT")
-        if admission and (self.config.admission_group is None or not self.config.expected_id):
-            return Outcome("UNAVAILABLE")
 
         service = user = None
         attempted = False
@@ -520,14 +440,12 @@ class LdapTransport:
             if not service.bind() or not service.bound:
                 raise _Stop()
             service.password = None
-            if admission:
-                directory_id, naming_context = self.directory_context(service)
-            else:
-                directory_id = self.directory_id(service)
+            directory_id = self.directory_id(service)
             if mode == "discover":
                 return Outcome("OK", directory_id=directory_id)
             if mode == "guid":
-                clause = _guid_filter(UUID(identifier))
+                guid = UUID(identifier)
+                clause = "(objectGUID=" + "".join(f"\\{b:02x}" for b in guid.bytes_le) + ")"
             else:
                 login = normalize_login(identifier, self.config.suffix)
                 if login is None:
@@ -536,14 +454,12 @@ class LdapTransport:
             subject = self.subject(
                 service, "(&(objectCategory=person)(objectClass=user)" + clause + ")", directory_id
             )
-            if not login_required:
+            if mode != "login":
                 return Outcome("OK", subject)
             if expected_key is not None and subject.key != expected_key:
                 return Outcome("IDENTITY_CHANGED")
             if not subject.active:
                 return Outcome("ACCOUNT_DISABLED")
-            if admission and not self.admission_allowed(service, naming_context, subject):
-                return Outcome("ADMISSION_NOT_ALLOWED")
             self.close(service)
             service = None
             user = self.connect(subject.login_name)
@@ -557,11 +473,7 @@ class LdapTransport:
                 return Outcome(bind_failure(user.result), credential_attempted=True)
             user.password = None
             self.remaining()
-            if admission:
-                verified_directory, naming_context = self.directory_context(user)
-            else:
-                verified_directory = self.directory_id(user)
-            if verified_directory != subject.directory_id:
+            if self.directory_id(user) != subject.directory_id:
                 raise _Stop()
             # Re-read the exact server-canonical UPN after the successful UPN
             # bind, not just the old GUID. A rename/recreate race must not
@@ -577,8 +489,6 @@ class LdapTransport:
                 return Outcome("IDENTITY_CHANGED", credential_attempted=True)
             if not verified.active:
                 return Outcome("ACCOUNT_DISABLED", credential_attempted=True)
-            if admission and not self.admission_allowed(user, naming_context, verified):
-                return Outcome("ADMISSION_NOT_ALLOWED", credential_attempted=True)
             outcome = Outcome("OK", verified, credential_attempted=True)
         except _Missing:
             outcome = Outcome("NOT_FOUND", credential_attempted=attempted)
@@ -615,17 +525,9 @@ class Directory:
         config = configuration(settings, discover=mode == "discover")
         if config is None:
             return Outcome("UNAVAILABLE")
-        if mode == "admission_login":
-            group = _admission_group_guid(settings)
-            if group is None:
-                return Outcome("UNAVAILABLE")
-            config = replace(config, admission_group=group)
-        login_required = mode in {"login", "admission_login"}
-        if (login_required or mode == "lookup") and normalize_login(
-            identifier, config.suffix
-        ) is None:
+        if mode in {"login", "lookup"} and normalize_login(identifier, config.suffix) is None:
             return Outcome("INVALID_INPUT")
-        if login_required and not password_valid(password):
+        if mode == "login" and not password_valid(password):
             return Outcome("INVALID_INPUT")
         if not self._slots.acquire(blocking=False):
             return Outcome("UNAVAILABLE")

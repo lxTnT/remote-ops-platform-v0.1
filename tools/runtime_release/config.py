@@ -221,10 +221,10 @@ LDAP_DEFAULTS = {
     'APP_LDAP_CONNECT_TIMEOUT_SECONDS': '5', 'APP_LDAP_RECEIVE_TIMEOUT_SECONDS': '5',
     'APP_LDAP_REQUEST_TIMEOUT_SECONDS': '20', 'APP_LDAP_RECHECK_SECONDS': '300',
     'APP_LDAP_LOGIN_MAX_ATTEMPTS': '5', 'APP_LDAP_LOGIN_LOCK_SECONDS': '900',
-    'APP_LDAP_SELF_SERVICE_ENABLED': 'false', 'APP_LDAP_ADMISSION_GROUP_GUID': '',
+    'APP_LDAP_SELF_SERVICE_ENABLED': 'false',
     'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256': '', 'APP_LDAP_CA_SOURCE_SHA256': '',
 }
-LDAP_SELF_SERVICE_KEYS = frozenset({"APP_LDAP_SELF_SERVICE_ENABLED", "APP_LDAP_ADMISSION_GROUP_GUID"})
+LDAP_SELF_SERVICE_KEY = "APP_LDAP_SELF_SERVICE_ENABLED"
 LDAP_REVOKE_POLICY_FIELD = "APP_LDAP_RECHECK_SECONDS"
 LDAP_REVOKE_COMPAT_SOURCE = "fa9799421524673b67e7417d0a8308d00725ec64"
 LDAP_REVOKE_COMPAT_VERSION = "v0.18.1-rc.1"
@@ -3738,22 +3738,12 @@ def _active_ldap_secrets(values):
     enabled = values.get("APP_LDAP_ENABLED", "false")
     if type(enabled) is not bool and enabled not in ("true", "false"):
         raise _error("CONFIG_LDAP_INVALID")
-    self_service = values.get("APP_LDAP_SELF_SERVICE_ENABLED", "false")
+    self_service = values.get(LDAP_SELF_SERVICE_KEY, "false")
     if type(self_service) is not bool and self_service not in ("true", "false"):
-        raise _error("CONFIG_LDAP_ADMISSION_INVALID")
-    admission_group = values.get("APP_LDAP_ADMISSION_GROUP_GUID", "")
-    if not isinstance(admission_group, str) or (
-        admission_group
-        and (
-            re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", admission_group) is None
-            or uuid.UUID(admission_group).int == 0
-        )
-    ):
         raise _error("CONFIG_LDAP_ADMISSION_INVALID")
     if str(self_service).lower() == "true" and (
         str(enabled).lower() != "true"
         or str(values.get(HOSPITAL_ACCESS_KEY, "false")).lower() != "true"
-        or not admission_group
     ):
         raise _error("CONFIG_LDAP_ADMISSION_INVALID")
     transport = values.get("APP_LDAP_TRANSPORT", LDAP_DEFAULTS["APP_LDAP_TRANSPORT"])
@@ -3843,8 +3833,8 @@ def _ldap_environment(values):
     # Preserve the environment projection of revisions predating the setting.
     if "APP_LDAP_TRANSPORT" not in values:
         result.pop("APP_LDAP_TRANSPORT")
-    for key in LDAP_SELF_SERVICE_KEYS - values.keys():
-        result.pop(key)
+    if LDAP_SELF_SERVICE_KEY not in values:
+        result.pop(LDAP_SELF_SERVICE_KEY)
     for name, (key, target) in LDAP_SECRET_TARGETS.items():
         if name in required_secrets:
             result[key] = target
@@ -3962,7 +3952,7 @@ def _ldap_compose(text, values, *, worker_policy=None):
     in_services = False
     role = None
     added = set()
-    admission_template_keys = set()
+    self_service_declared = False
     for line in text.splitlines(keepends=True):
         if line and not line[0].isspace() and not line.startswith("#"):
             in_services = line.strip() == "services:"
@@ -3978,10 +3968,10 @@ def _ldap_compose(text, values, *, worker_policy=None):
             if role != "api" or ldap_env[1] not in LDAP_DEFAULTS:
                 raise _error("CONFIG_LDAP_INVALID")
             key = ldap_env[1]
-            if key in LDAP_SELF_SERVICE_KEYS and line.strip() == (
-                key + ": ${" + key + ":-" + LDAP_DEFAULTS[key] + "}"
-            ):
-                admission_template_keys.add(key)
+            if key == LDAP_SELF_SERVICE_KEY:
+                self_service_declared = line.strip() == (
+                    key + ": ${" + key + ":-" + LDAP_DEFAULTS[key] + "}"
+                )
             continue
         if re.match(r"  ldap_(?:ca|query_password):", line):
             continue
@@ -4015,8 +4005,8 @@ def _ldap_compose(text, values, *, worker_policy=None):
     ):
         raise _error("CONFIG_LDAP_INVALID")
     if (
-        str(values.get("APP_LDAP_SELF_SERVICE_ENABLED", "false")).lower() == "true"
-        and admission_template_keys != LDAP_SELF_SERVICE_KEYS
+        str(values.get(LDAP_SELF_SERVICE_KEY, "false")).lower() == "true"
+        and not self_service_declared
     ):
         raise _error("CONFIG_LDAP_ADMISSION_MATERIAL_UNSUPPORTED")
     return "".join(result)

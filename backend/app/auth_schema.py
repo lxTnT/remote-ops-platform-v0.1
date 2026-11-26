@@ -24,7 +24,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         "auth_admin_guard": {"id": ("int", False)},
     }
     if revision == "20261126_0031":
-        expected["ldap_identity_states"]["admission_group_guid"] = ("uuid", True)
+        expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
 
@@ -58,7 +58,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
             not valid(columns[name], *kind) for name, kind in fields.items()
         ):
             raise RuntimeError("LDAP_SCHEMA_UNAVAILABLE")
-        if "admission_group_guid" in fields and "default" not in columns["admission_group_guid"]:
+        if "self_enrolled_at" in fields and "default" not in columns["self_enrolled_at"]:
             raise RuntimeError("LDAP_SCHEMA_UNAVAILABLE")
         pk = {
             "ldap_identity_states": ["user_id"],

@@ -913,7 +913,7 @@ class NativeSchemaTransition:
             },
         }
         if revision == BACKEND_0031:
-            expected["ldap_identity_states"]["admission_group_guid"] = ("binary(16)", "YES")
+            expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
                 "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE FROM information_schema.COLUMNS "
@@ -1064,7 +1064,7 @@ class NativeSchemaTransition:
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
         if (source_head, self.target_head) == (BACKEND_0030, BACKEND_0031):
-            return " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='admission_group_guid')"
+            return " AND NOT (TABLE_NAME='ldap_identity_states' AND COLUMN_NAME='self_enrolled_at')"
         return ""
 
     def data_digest(self):
@@ -2136,7 +2136,7 @@ class NativeSchemaTransition:
 
     def assert_empty_domain_admission(self):
         count = self.sql(
-            "SELECT COUNT(*) FROM ldap_identity_states WHERE admission_group_guid IS NOT NULL;"
+            "SELECT COUNT(*) FROM ldap_identity_states WHERE self_enrolled_at IS NOT NULL;"
         ).strip()
         if count != b"0":
             fail("SCHEMA_DOMAIN_ADMISSION_INITIAL_STATE_INVALID")

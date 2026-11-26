@@ -142,7 +142,7 @@ def test_control_checks_exact_live_launch_and_current_hospital_access(workspace_
                     user_id=operator.id,
                     directory_id=str(uuid4()),
                     object_guid=uuid4(),
-                    admission_group_guid=uuid4(),
+                    self_enrolled_at=utcnow(),
                     login_name="operator@synthetic.invalid",
                 )
             )

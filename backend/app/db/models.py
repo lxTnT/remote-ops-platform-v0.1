@@ -285,7 +285,7 @@ class LdapIdentityState(TimestampMixin, Base):
     )
     directory_id: Mapped[str] = mapped_column(String(36), nullable=False)
     object_guid: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
-    admission_group_guid: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary(), nullable=True)
+    self_enrolled_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6), nullable=True)
     login_name: Mapped[str] = mapped_column(String(320), nullable=False)
     failed_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"

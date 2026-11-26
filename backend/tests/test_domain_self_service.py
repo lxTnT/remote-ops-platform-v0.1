@@ -31,17 +31,16 @@ from app.db.models import (
     User,
     UserIdentity,
     UserIdentityProvider,
+    utcnow,
 )
 
 
 @pytest.fixture
 def self_service_env(monkeypatch):
-    group = uuid4()
     monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "true")
     monkeypatch.setenv("APP_LDAP_SELF_SERVICE_ENABLED", "true")
-    monkeypatch.setenv("APP_LDAP_ADMISSION_GROUP_GUID", str(group))
     get_settings.cache_clear()
-    yield group
+    yield
     get_settings.cache_clear()
 
 
@@ -69,30 +68,34 @@ def test_provision_once_stable_guid_preserves_local_and_creates_no_permissions(
     original = provider.perform
 
     def perform(settings, mode, identifier, password="", **kwargs):
-        if mode in {"admission_login", "login"}:
+        if mode == "login":
             assert kwargs["expected_key"] == subject.key
             assert password == " synthetic credential "
         return original(settings, mode, identifier, password, **kwargs)
 
     monkeypatch.setattr(provider, "perform", perform)
+    start = utcnow()
     first = _login_with_subject(client, "admin")
     assert first.status_code == 200, first.text
     user = first.json()["user"]
     assert user["id"] != str(admin.id)
     assert user["role"] == "OPERATOR" and user["access_pending"] is True
+    state = session.scalars(sa.select(LdapIdentityState)).one()
+    enrolled_at = state.self_enrolled_at
+    assert enrolled_at is not None and start <= enrolled_at <= utcnow()
 
     provider.subject = replace(subject, login_name="different@synthetic.invalid")
     second = _login_with_subject(client, "different")
     assert second.status_code == 200 and second.json()["user"]["id"] == user["id"]
     assert [mode for mode, _, _ in provider.calls] == [
         "lookup",
-        "admission_login",
+        "login",
         "lookup",
         "login",
     ]
 
-    state = session.scalars(sa.select(LdapIdentityState)).one()
-    assert state.admission_group_guid == self_service_env
+    session.refresh(state)
+    assert state.self_enrolled_at == enrolled_at
     assert state.login_name == provider.subject.login_name
     identity = session.scalars(
         sa.select(UserIdentity).where(UserIdentity.user_id == state.user_id)
@@ -105,7 +108,7 @@ def test_provision_once_stable_guid_preserves_local_and_creates_no_permissions(
     admissions = _admissions(session)
     assert len(admissions) == 1 and admissions[0].actor_user_id == state.user_id
     assert admissions[0].change_summary == {"provider": "ldap"}
-    assert str(self_service_env) not in first.text and subject.key not in first.text
+    assert "self_enrolled_at" not in first.text and subject.key not in first.text
 
 
 def test_reused_domain_login_name_has_a_distinct_unprivileged_user(domain, self_service_env):
@@ -123,8 +126,6 @@ def test_reused_domain_login_name_has_a_distinct_unprivileged_user(domain, self_
     [
         ("LDAP_SELF_SERVICE_ENABLED", "false"),
         ("HOSPITAL_ACCESS_ENFORCED", "false"),
-        ("LDAP_ADMISSION_GROUP_GUID", ""),
-        ("LDAP_ADMISSION_GROUP_GUID", "00000000-0000-0000-0000-000000000000"),
     ],
 )
 def test_invalid_admission_configuration_stays_manual(
@@ -142,7 +143,7 @@ def test_invalid_admission_configuration_stays_manual(
 @pytest.mark.parametrize(
     "outcome,replace_guid,active,status",
     [
-        ("ADMISSION_NOT_ALLOWED", False, True, 401),
+        ("INVALID_CREDENTIALS", False, True, 401),
         ("OK", True, True, 401),
         ("OK", False, False, 401),
         ("UNAVAILABLE", False, True, 503),
@@ -159,7 +160,7 @@ def test_unproven_admission_never_writes_identity_or_session(
     original = provider.perform
 
     def perform(settings, mode, *args, **kwargs):
-        if mode == "admission_login":
+        if mode == "login":
             return Outcome(outcome, verified if outcome == "OK" else None)
         return original(settings, mode, *args, **kwargs)
 
@@ -167,6 +168,34 @@ def test_unproven_admission_never_writes_identity_or_session(
     result = login(client)
     assert result.status_code == status
     assert "platform_session" not in result.cookies
+    assert session.scalar(sa.select(LdapIdentityState)) is None
+    assert session.scalar(sa.select(AuthSession)) is None
+    assert _admissions(session) == []
+
+
+@pytest.mark.parametrize(
+    "lookup_code, active, wrong_directory, status",
+    [
+        ("NOT_FOUND", True, False, 401),
+        ("OK", False, False, 401),
+        ("OK", True, True, 503),
+    ],
+)
+def test_lookup_boundaries_prevent_bind_and_registration(
+    domain, self_service_env, lookup_code, active, wrong_directory, status
+):
+    client, session, _, provider = domain
+    subject = provider.subject
+    provider.lookup_code = lookup_code
+    provider.subject = replace(
+        subject,
+        active=active,
+        directory_id=str(uuid4()) if wrong_directory else subject.directory_id,
+    )
+    response = login(client)
+    assert response.status_code == status
+    assert [mode for mode, _, _ in provider.calls] == ["lookup"]
+    assert "platform_session" not in response.cookies
     assert session.scalar(sa.select(LdapIdentityState)) is None
     assert session.scalar(sa.select(AuthSession)) is None
     assert _admissions(session) == []
@@ -182,7 +211,7 @@ def test_reserved_attempts_are_durable_and_bound_to_guid_across_sources_and_alia
     original = provider.perform
 
     def perform(settings, mode, identifier, *args, **kwargs):
-        if mode == "admission_login":
+        if mode == "login":
             binds.append(identifier)
             return Outcome("UNAVAILABLE", credential_attempted=True)
         return original(settings, mode, identifier, *args, **kwargs)
@@ -227,7 +256,7 @@ def test_current_manual_role_and_status_win_during_admission(
     original = provider.perform
 
     def perform(settings, mode, *args, **kwargs):
-        if mode == "admission_login":
+        if mode == "login":
             # Publish the administrator's transaction while LDAP I/O is in flight.
             with TestClient(client.app) as admin_client:
                 user_id = approve(admin_client, provider, role="ADMIN")
@@ -243,7 +272,7 @@ def test_current_manual_role_and_status_win_during_admission(
     result = login(client)
     state = session.scalars(sa.select(LdapIdentityState)).one()
     assert explicit == [str(state.user_id)]
-    assert state.admission_group_guid is None and _admissions(session) == []
+    assert state.self_enrolled_at is None and _admissions(session) == []
     if disabled:
         assert result.status_code == 401
         assert (
@@ -266,7 +295,7 @@ def test_two_in_flight_logins_publish_one_identity(domain, self_service_env, mon
 
     def perform(settings, mode, *args, **kwargs):
         nonlocal started
-        if mode == "admission_login" and not started:
+        if mode == "login" and not started:
             started = True
             with TestClient(client.app) as next_client:
                 results.append(login(next_client))
@@ -277,7 +306,7 @@ def test_two_in_flight_logins_publish_one_identity(domain, self_service_env, mon
     assert [result.status_code for result in results] == [200, 200]
     state = session.scalars(sa.select(LdapIdentityState)).one()
     assert {result.json()["user"]["id"] for result in results} == {str(state.user_id)}
-    assert state.admission_group_guid == self_service_env and len(_admissions(session)) == 1
+    assert state.self_enrolled_at is not None and len(_admissions(session)) == 1
 
 
 def test_admission_expiring_while_acquiring_the_admin_guard_does_not_publish(
@@ -315,7 +344,7 @@ def test_mysql_parallel_successes_provision_exactly_one_identity(mysql_context, 
         session.commit()
 
     def perform(settings, mode, *args, **kwargs):
-        if mode == "admission_login":
+        if mode == "login":
             entered.wait(timeout=10)
         return Outcome("OK", subject)
 
@@ -334,7 +363,7 @@ def test_mysql_parallel_successes_provision_exactly_one_identity(mysql_context, 
             sa.select(LdapIdentityState).where(LdapIdentityState.object_guid == subject.object_guid)
         ).one()
         assert ids == {str(state.user_id)}
-        assert state.admission_group_guid == self_service_env and len(_admissions(session)) == 1
+        assert state.self_enrolled_at is not None and len(_admissions(session)) == 1
 
 
 def test_provenance_migration_is_restartable_and_refuses_unsafe_downgrade():
@@ -350,15 +379,17 @@ def test_provenance_migration_is_restartable_and_refuses_unsafe_downgrade():
         module.upgrade()
         module.upgrade()
         assert connection.execute(sa.text("SELECT * FROM ldap_identity_states")).one() == (42, None)
-        connection.execute(sa.text("UPDATE ldap_identity_states SET admission_group_guid = x'01'"))
+        connection.execute(
+            sa.text("UPDATE ldap_identity_states SET self_enrolled_at = '2026-11-26 05:00:00'")
+        )
         with pytest.raises(RuntimeError, match="forward-compatible release"):
             module.downgrade()
-        connection.execute(sa.text("UPDATE ldap_identity_states SET admission_group_guid = NULL"))
+        connection.execute(sa.text("UPDATE ldap_identity_states SET self_enrolled_at = NULL"))
         module.downgrade()
         module.downgrade()
         assert connection.execute(sa.text("SELECT * FROM ldap_identity_states")).one() == (42,)
         connection.execute(
-            sa.text("ALTER TABLE ldap_identity_states ADD admission_group_guid TEXT")
+            sa.text("ALTER TABLE ldap_identity_states ADD self_enrolled_at TEXT")
         )
         with pytest.raises(RuntimeError, match="unexpected schema"):
             module.upgrade()

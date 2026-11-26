@@ -13,7 +13,6 @@ from app.db.models import (
     EnvironmentType,
     Hospital,
     HospitalAccessGrant,
-    LdapIdentityState,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     User,
@@ -25,14 +24,13 @@ from app.db.models import (
 
 @pytest.fixture
 def enrolled(domain, monkeypatch):
-    client, session, _, provider = domain
+    client, session, _, _ = domain
     monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "true")
+    monkeypatch.setenv("APP_LDAP_SELF_SERVICE_ENABLED", "true")
     get_settings.cache_clear()
-    user_id = UUID(approve(client, provider))
-    identity = session.get(LdapIdentityState, user_id)
-    identity.admission_group_guid = uuid4()
-    session.commit()
-    assert login(client).status_code == 200
+    result = login(client)
+    assert result.status_code == 200
+    user_id = UUID(result.json()["user"]["id"])
     return client, session, user_id
 
 
@@ -149,6 +147,7 @@ def test_eligible_group_grant_unlocks_and_revocation_restricts_same_session(enro
 def test_manual_domain_and_local_sessions_still_have_normal_entry_points(domain, monkeypatch):
     client, _, _, provider = domain
     monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "true")
+    monkeypatch.setenv("APP_LDAP_SELF_SERVICE_ENABLED", "true")
     get_settings.cache_clear()
     approve(client, provider)
     response = login(client)

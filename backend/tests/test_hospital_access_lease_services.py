@@ -304,7 +304,7 @@ def test_claim_and_launch_replays_deny_revoked_access(scoped_db, loss):
                     user_id=operator.id,
                     directory_id=str(uuid4()),
                     object_guid=uuid4(),
-                    admission_group_guid=uuid4(),
+                    self_enrolled_at=utcnow(),
                     login_name="operator@synthetic.invalid",
                 )
             )

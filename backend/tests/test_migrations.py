@@ -1114,9 +1114,10 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
     get_settings.cache_clear()
     config = _alembic_config(database_url)
     engine = create_engine(database_url)
-    user_id, object_guid, group_guid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    user_id, object_guid = uuid.uuid4(), uuid.uuid4()
+    enrolled_at = datetime(2026, 11, 26, 5, 0, 0, 123456)
     directory_id = str(uuid.uuid4())
-    provenance = "admission_group_guid"
+    provenance = "self_enrolled_at"
     try:
         command.upgrade(config, _ACCESS_GROUP_REVISION)
         with engine.begin() as connection:
@@ -1138,7 +1139,7 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
             )
             if interrupted:
                 connection.execute(
-                    text("ALTER TABLE ldap_identity_states ADD COLUMN admission_group_guid BLOB")
+                    text("ALTER TABLE ldap_identity_states ADD COLUMN self_enrolled_at DATETIME")
                 )
 
         command.upgrade(config, "head")
@@ -1156,7 +1157,7 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
             state = session.get(models.LdapIdentityState, user_id)
             assert state is not None
             assert state.object_guid == object_guid and state.failed_attempts == 2
-            assert state.admission_group_guid is None
+            assert state.self_enrolled_at is None
 
         command.downgrade(config, _ACCESS_GROUP_REVISION)
         _assert_migration_revision(engine, _ACCESS_GROUP_REVISION)
@@ -1166,13 +1167,13 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
         with Session(engine) as session:
             state = session.get(models.LdapIdentityState, user_id)
             assert state is not None and state.directory_id == directory_id
-            state.admission_group_guid = group_guid
+            state.self_enrolled_at = enrolled_at
             session.commit()
         with pytest.raises(RuntimeError, match="Self-service domain users"):
             command.downgrade(config, _ACCESS_GROUP_REVISION)
         _assert_migration_revision(engine, _BACKEND_HEAD)
         with Session(engine) as session:
-            assert session.get(models.LdapIdentityState, user_id).admission_group_guid == group_guid
+            assert session.get(models.LdapIdentityState, user_id).self_enrolled_at == enrolled_at
     finally:
         engine.dispose()
         get_settings.cache_clear()

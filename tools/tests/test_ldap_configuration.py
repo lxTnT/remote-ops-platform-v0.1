@@ -50,7 +50,7 @@ def selected(tmp_path, transport=None):
 def without_self_service_declarations(template):
     return "".join(
         line for line in template.splitlines(keepends=True)
-        if not any(line.lstrip().startswith(key + ":") for key in config.LDAP_SELF_SERVICE_KEYS)
+        if not line.lstrip().startswith(config.LDAP_SELF_SERVICE_KEY + ":")
     )
 
 
@@ -113,20 +113,19 @@ def test_self_service_configuration_requires_enforced_scope_and_qualified_materi
     target = {
         **selected(tmp_path, "plain"),
         "APP_LDAP_SELF_SERVICE_ENABLED": "true",
-        "APP_LDAP_ADMISSION_GROUP_GUID": str(uuid4()),
         config.HOSPITAL_ACCESS_KEY: "true",
     }
     for change in (
         {config.HOSPITAL_ACCESS_KEY: "false"}, {"APP_LDAP_ENABLED": "false"},
-        {"APP_LDAP_ADMISSION_GROUP_GUID": ""}, {"APP_LDAP_ADMISSION_GROUP_GUID": str(uuid4()).upper()},
+        {"APP_LDAP_SELF_SERVICE_ENABLED": "unknown"},
     ):
         with pytest.raises(ReleaseError, match="CONFIG_LDAP_ADMISSION_INVALID"):
             config.validate_ldap_configuration({**target, **change}, check_files=False)
     config.validate_ldap_configuration(target, check_files=True)
     roles = config._ldap_roles(role_snapshots(), target)
-    for key in config.LDAP_SELF_SERVICE_KEYS:
-        assert roles["api"].environment[key] == target[key]
-        assert all(key not in v.environment for role, v in roles.items() if role != "api")
+    key = config.LDAP_SELF_SERVICE_KEY
+    assert roles["api"].environment[key] == target[key]
+    assert all(key not in v.environment for role, v in roles.items() if role != "api")
     template = Path(__file__).parents[2].joinpath("deploy/p2-003/docker-compose.yml").read_text(
         encoding="utf-8"
     )
