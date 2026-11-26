@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import AwareDatetime, ConfigDict, StringConstraints, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -20,8 +20,10 @@ from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
+    grant_in_effect_at,
     hospital_access_enforced,
     hospital_grant_predicate,
+    operator_hospital_visibility,
 )
 from app.db.models import (
     AccessGroup,
@@ -29,7 +31,10 @@ from app.db.models import (
     AuditLog,
     Hospital,
     HospitalAccessGrant,
+    LdapIdentityState,
+    LocalCredential,
     User,
+    UserIdentityProvider,
     UserRole,
     UserStatus,
     utcnow,
@@ -39,6 +44,7 @@ DBSession = Annotated[Session, Depends(get_db)]
 AdminUser = Annotated[User, Depends(require_admin)]
 Offset = Annotated[int, Query(ge=0, le=100_000)]
 Limit = Annotated[int, Query(ge=1, le=100)]
+Search = Annotated[str, Query(max_length=320)]
 GroupName = Annotated[str, StringConstraints(min_length=1, max_length=120, strip_whitespace=True)]
 GroupDescription = Annotated[str, StringConstraints(max_length=500)]
 Item = TypeVar("Item")
@@ -77,6 +83,8 @@ class AccessMemberResult(ApiModel):
     name: str
     role: UserRole
     status: UserStatus
+    username: str | None = None
+    auth_provider: UserIdentityProvider | None = None
 
 
 class HospitalGrantResult(ApiModel):
@@ -87,6 +95,14 @@ class HospitalGrantResult(ApiModel):
     group_id: UUID | None
     starts_at: datetime | None
     expires_at: datetime | None
+
+
+class ListedHospitalGrant(HospitalGrantResult):
+    principal_name: str
+    principal_username: str | None
+    principal_provider: UserIdentityProvider | None
+    effective_now: bool
+    hospital_ready: bool
 
 
 class AccessGroupSource(ApiModel):
@@ -289,7 +305,12 @@ def _duplicate_flush(session: Session, code: str, message: str) -> None:
 
 @router.get("/access-groups", response_model=AccessGroupPage)
 def list_groups(
-    session: DBSession, _admin: AdminUser, offset: Offset = 0, limit: Limit = 50
+    session: DBSession,
+    _admin: AdminUser,
+    offset: Offset = 0,
+    limit: Limit = 50,
+    q: Search = "",
+    group_id: UUID | None = None,
 ) -> AccessGroupPage:
     counts = (
         select(func.count())
@@ -297,13 +318,18 @@ def list_groups(
         .where(AccessGroupMember.group_id == AccessGroup.id)
         .scalar_subquery()
     )
+    base = select(AccessGroup)
+    if q.strip():
+        base = base.where(AccessGroup.name.icontains(q.strip(), autoescape=True))
+    if group_id is not None:
+        base = base.where(AccessGroup.id == group_id)
     groups = session.execute(
-        select(AccessGroup, counts)
+        base.add_columns(counts)
         .order_by(AccessGroup.name, AccessGroup.id)
         .offset(offset)
         .limit(limit)
     ).all()
-    total = session.scalar(select(func.count()).select_from(AccessGroup))
+    total = session.scalar(select(func.count()).select_from(base.subquery()))
     return AccessGroupPage(
         items=[_group_response(group, count) for group, count in groups],
         total=total or 0,
@@ -387,9 +413,26 @@ def list_members(
         .where(AccessGroupMember.group_id == group_id)
     )
     total = session.scalar(select(func.count()).select_from(base.subquery()))
-    users = session.scalars(base.order_by(User.name, User.id).offset(offset).limit(limit)).all()
+    rows = session.execute(
+        base.outerjoin(LocalCredential, LocalCredential.user_id == User.id)
+        .outerjoin(LdapIdentityState, LdapIdentityState.user_id == User.id)
+        .add_columns(LocalCredential.username, LdapIdentityState.login_name)
+        .order_by(User.name, User.id)
+        .offset(offset)
+        .limit(limit)
+    )
     return AccessPage(
-        items=[AccessMemberResult.model_validate(user) for user in users],
+        items=[
+            AccessMemberResult(
+                id=user.id,
+                name=user.name,
+                role=user.role,
+                status=user.status,
+                username=local or ldap,
+                auth_provider=_provider(local, ldap),
+            )
+            for user, local, ldap in rows
+        ],
         total=total or 0,
         offset=offset,
         limit=limit,
@@ -439,7 +482,13 @@ def remove_member(
     return ChangeResult(changed=True)
 
 
-@router.get("/hospital-grants", response_model=AccessPage[HospitalGrantResult])
+def _provider(local: str | None, ldap: str | None) -> UserIdentityProvider | None:
+    if local is not None:
+        return UserIdentityProvider.LOCAL
+    return UserIdentityProvider.LDAP if ldap is not None else None
+
+
+@router.get("/hospital-grants", response_model=AccessPage[ListedHospitalGrant])
 def list_grants(
     session: DBSession,
     _admin: AdminUser,
@@ -448,7 +497,7 @@ def list_grants(
     hospital_id: UUID | None = None,
     offset: Offset = 0,
     limit: Limit = 50,
-) -> AccessPage[HospitalGrantResult]:
+) -> AccessPage[ListedHospitalGrant]:
     base = select(HospitalAccessGrant, Hospital.name).join(
         Hospital, Hospital.id == HospitalAccessGrant.hospital_id
     )
@@ -460,12 +509,36 @@ def list_grants(
         base = base.where(HospitalAccessGrant.hospital_id == hospital_id)
     total = session.scalar(select(func.count()).select_from(base.subquery()))
     rows = session.execute(
-        base.order_by(Hospital.name, Hospital.id, HospitalAccessGrant.id)
+        base.outerjoin(User, User.id == HospitalAccessGrant.user_id)
+        .outerjoin(AccessGroup, AccessGroup.id == HospitalAccessGrant.group_id)
+        .outerjoin(LocalCredential, LocalCredential.user_id == User.id)
+        .outerjoin(LdapIdentityState, LdapIdentityState.user_id == User.id)
+        .add_columns(
+            func.coalesce(User.name, AccessGroup.name),
+            LocalCredential.username,
+            LdapIdentityState.login_name,
+            and_(
+                grant_in_effect_at(utcnow()),
+                or_(User.status == UserStatus.ACTIVE, AccessGroup.enabled.is_(True)),
+            ),
+            and_(*operator_hospital_visibility()),
+        )
+        .order_by(Hospital.name, Hospital.id, HospitalAccessGrant.id)
         .offset(offset)
         .limit(limit)
     ).all()
     return AccessPage(
-        items=[_grant_response(grant, name) for grant, name in rows],
+        items=[
+            ListedHospitalGrant(
+                **_grant_response(grant, name).model_dump(),
+                principal_name=principal,
+                principal_username=local or ldap,
+                principal_provider=_provider(local, ldap),
+                effective_now=bool(effective),
+                hospital_ready=bool(ready),
+            )
+            for grant, name, principal, local, ldap, effective, ready in rows
+        ],
         total=total or 0,
         offset=offset,
         limit=limit,

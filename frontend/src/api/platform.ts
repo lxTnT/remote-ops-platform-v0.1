@@ -186,6 +186,26 @@ export interface LocalUser {
   auth_provider?: 'LOCAL' | 'LDAP'
 }
 
+export interface AccessUser extends LocalUser {
+  access_pending: boolean
+}
+
+export interface AccessUserQuery {
+  q?: string
+  pendingOnly?: boolean
+  activeOperatorsOnly?: boolean
+  userId?: string
+  offset?: number
+  limit?: number
+}
+
+export interface AccessUserPage {
+  items: AccessUser[]
+  total: number
+  offset: number
+  limit: number
+}
+
 export interface AuthMethods {
   local_enabled: boolean
   ldap_enabled: boolean
@@ -1275,6 +1295,7 @@ export interface PlatformApi {
   logout(): Promise<void>
   changePassword(currentPassword: string, newPassword: string): Promise<void>
   listLocalUsers(signal?: AbortSignal): Promise<LocalUser[]>
+  listAccessUsers?(query: AccessUserQuery, signal?: AbortSignal): Promise<AccessUserPage>
   createLocalUser(input: CreateLocalUserInput): Promise<LocalUser>
   updateLocalUser(id: string, input: UpdateLocalUserInput): Promise<LocalUser>
   resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
@@ -1494,6 +1515,16 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     const result = await request<{ items: LocalUser[] }>('/api/v1/users', { signal })
     return result.items
   },
+
+  listAccessUsers: (query, signal) =>
+    request<AccessUserPage>(pathWithQuery('/api/v1/admin/access-users', {
+      q: query.q,
+      pending_only: query.pendingOnly,
+      active_operators_only: query.activeOperatorsOnly,
+      user_id: query.userId,
+      offset: query.offset,
+      limit: query.limit,
+    }), { signal }),
 
   createLocalUser: (input) =>
     request<LocalUser>('/api/v1/users', {
@@ -1904,6 +1935,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         `/api/v1/admin/users/${encodeURIComponent(userId)}/hospital-access-preview`,
         { ...query },
       ),
+      { signal },
+    ),
+
+  diagnoseHospitalAccess: (userId, query = {}, signal) =>
+    request(
+      pathWithQuery(`/api/v1/admin/users/${encodeURIComponent(userId)}/hospital-access-diagnostics`, { ...query }),
       { signal },
     ),
 

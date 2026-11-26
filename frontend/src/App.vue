@@ -372,7 +372,7 @@ onBeforeUnmount(() => {
           v-else-if="authState === 'ready' && accessPending"
           class="state-panel--standalone"
           title="已登录，等待授权"
-          message="尚未分配医院访问权限，请联系管理员。"
+          message="当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。"
           action-label="刷新权限"
           @retry="loadSession"
         />
@@ -451,9 +451,13 @@ onBeforeUnmount(() => {
           :user="user"
         />
         <AccessManagement
-          v-else-if="user && route.name === 'admin-access'"
+          v-else-if="user && (route.name === 'admin-access' || route.name === 'admin-groups')"
+          :key="JSON.stringify([user.id, user.role, user.status, route])"
           :api="platformApi"
           :user="user"
+          :module="route.name === 'admin-groups' ? 'groups' : 'grants'"
+          :user-id="route.name === 'admin-access' ? route.userId : undefined"
+          :group-id="route.groupId"
         />
         <AdminDashboard
           v-else-if="user && route.name === 'admin-dashboard'"

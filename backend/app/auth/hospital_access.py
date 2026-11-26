@@ -39,14 +39,20 @@ def access_group_name_key(name: str) -> str:
     return sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def grant_in_effect_at(at: datetime) -> ColumnElement[bool]:
+    if at.tzinfo is not None:
+        at = at.astimezone(timezone.utc).replace(tzinfo=None)
+    grant = HospitalAccessGrant
+    return and_(
+        or_(grant.starts_at.is_(None), grant.starts_at <= at),
+        or_(grant.expires_at.is_(None), grant.expires_at > at),
+    )
+
+
 def active_hospital_grants(
     user_id: ScopeId, at: datetime, *, locked: bool = False
 ) -> Select[tuple[HospitalAccessGrant, str | None]]:
     """Select the active grant sources for one user at the same UTC instant."""
-
-    if at.tzinfo is not None:
-        at = at.astimezone(timezone.utc).replace(tzinfo=None)
-
     grant = HospitalAccessGrant
     user = aliased(User)
     active_user = (
@@ -70,8 +76,7 @@ def active_hospital_grants(
         .outerjoin(AccessGroup, grant.group_id == AccessGroup.id)
         .where(
             active_user.exists(),
-            or_(grant.starts_at.is_(None), grant.starts_at <= at),
-            or_(grant.expires_at.is_(None), grant.expires_at > at),
+            grant_in_effect_at(at),
             or_(grant.user_id == user_id, AccessGroup.enabled.is_(True) & group_member.exists()),
         )
         .correlate_except(grant, AccessGroup)
@@ -113,6 +118,16 @@ def operator_hospital_visibility(*, locked: bool = False) -> tuple[ColumnElement
         Hospital.feishu_record_id.is_not(None),
         Hospital.enabled.is_(True),
         hospital_has_remote_environment(RemoteEnvironmentStatus.ENABLED, locked=locked),
+    )
+
+
+def has_visible_granted_hospital(user_id: ScopeId, at: datetime) -> ColumnElement[bool]:
+    """Use the directory eligibility rules both at sign-in and in the admin waiting list."""
+    return (
+        select(Hospital.id)
+        .where(*operator_hospital_visibility(), hospital_grant_predicate(user_id, Hospital.id, at))
+        .correlate_except(Hospital)
+        .exists()
     )
 
 

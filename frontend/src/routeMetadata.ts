@@ -60,9 +60,15 @@ export const routeMetadata = {
     activeName: 'admin-users',
     icon: 'users',
   },
+  'admin-groups': {
+    name: 'admin-groups',
+    label: '用户组管理',
+    activeName: 'admin-groups',
+    icon: 'users',
+  },
   'admin-access': {
     name: 'admin-access',
-    label: '访问授权',
+    label: '授权管理',
     activeName: 'admin-access',
     icon: 'users',
   },
@@ -101,10 +107,12 @@ const adminGroups = [
     items: [
       routeMetadata['admin-ops-health'],
       routeMetadata.sync,
-      routeMetadata['admin-users'],
-      routeMetadata['admin-access'],
       routeMetadata['admin-audit'],
     ],
+  },
+  {
+    label: '用户与权限',
+    items: [routeMetadata['admin-users'], routeMetadata['admin-groups'], routeMetadata['admin-access']],
   },
 ] as const satisfies readonly SidebarGroup[]
 

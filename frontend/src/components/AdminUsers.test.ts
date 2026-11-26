@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type LocalUser, type PlatformApi } from '@/api/platform'
+import { ApiError, type AccessUser, type AccessUserPage, type LocalUser, type PlatformApi } from '@/api/platform'
 
 import AdminUsers from './AdminUsers.vue'
 
@@ -18,10 +18,11 @@ const operator = {
   status: 'ACTIVE' as const,
 }
 
-const users: LocalUser[] = [
+const users: AccessUser[] = [
   {
     id: 'user-redacted-1',
     username: 'operator-one',
+    access_pending: false,
     name: '脱敏运维一',
     role: 'OPERATOR',
     status: 'ACTIVE',
@@ -32,6 +33,7 @@ const users: LocalUser[] = [
   {
     id: 'user-redacted-2',
     username: 'locked-user',
+    access_pending: false,
     name: '脱敏锁定用户',
     role: 'OPERATOR',
     status: 'ACTIVE',
@@ -41,6 +43,10 @@ const users: LocalUser[] = [
   },
 ]
 
+function page(items = users, offset = 0, total = items.length): AccessUserPage {
+  return { items, total, offset, limit: 20 }
+}
+
 function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
@@ -48,6 +54,7 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
     listLocalUsers: vi.fn().mockResolvedValue(users),
+    listAccessUsers: vi.fn().mockResolvedValue(page()),
     createLocalUser: vi.fn().mockResolvedValue(users[0]),
     updateLocalUser: vi.fn().mockResolvedValue(users[0]),
     resetLocalUserPassword: vi.fn().mockResolvedValue(users[0]),
@@ -74,7 +81,10 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   }
 }
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.restoreAllMocks()
+  window.history.replaceState(null, '', '/')
+})
 
 describe('AdminUsers', () => {
   it('blocks operators before calling the admin API', async () => {
@@ -84,6 +94,7 @@ describe('AdminUsers', () => {
 
     expect(wrapper.text()).toContain('无权查看用户管理')
     expect(api.listLocalUsers).not.toHaveBeenCalled()
+    expect(api.listAccessUsers).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('创建用户')
   })
 
@@ -104,11 +115,11 @@ describe('AdminUsers', () => {
 
   it('does not interpret an unzoned lock deadline as browser-local time', async () => {
     const api = baseApi({
-      listLocalUsers: vi
+      listAccessUsers: vi
         .fn()
-        .mockResolvedValue([
+        .mockResolvedValue(page([
           { ...users[1], locked_until: '2099-01-01T00:00:00' },
-        ]),
+        ])),
     })
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
@@ -118,8 +129,7 @@ describe('AdminUsers', () => {
 
   it('validates and clears a temporary password after creating a user', async () => {
     const createLocalUser = vi.fn().mockResolvedValue(users[0])
-    const listLocalUsers = vi.fn().mockResolvedValue(users)
-    const api = baseApi({ createLocalUser, listLocalUsers })
+    const api = baseApi({ createLocalUser })
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -160,7 +170,7 @@ describe('AdminUsers', () => {
         ),
       )
     const api = baseApi({
-      listLocalUsers: vi.fn().mockResolvedValue([
+      listAccessUsers: vi.fn().mockResolvedValue(page([
         {
           ...users[0],
           id: 'admin-redacted-2',
@@ -168,7 +178,7 @@ describe('AdminUsers', () => {
           name: '脱敏管理员二',
           role: 'ADMIN',
         },
-      ]),
+      ])),
       updateLocalUser,
     })
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
@@ -213,8 +223,8 @@ describe('AdminUsers', () => {
 
   it('unlocks only after confirmation and reloads the list', async () => {
     const unlockLocalUser = vi.fn().mockResolvedValue(users[1])
-    const listLocalUsers = vi.fn().mockResolvedValue(users)
-    const api = baseApi({ unlockLocalUser, listLocalUsers })
+    const listAccessUsers = vi.fn().mockResolvedValue(page())
+    const api = baseApi({ unlockLocalUser, listAccessUsers })
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -223,7 +233,7 @@ describe('AdminUsers', () => {
     await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(unlockLocalUser).toHaveBeenCalledWith('user-redacted-2')
-    expect(listLocalUsers).toHaveBeenCalledTimes(2)
+    expect(listAccessUsers).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('用户已解锁')
   })
 
@@ -287,5 +297,73 @@ describe('AdminUsers', () => {
     resolveCreate(users[0])
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('searches on the server, carries the selected stable identity and restores the originating page', async () => {
+    window.history.replaceState(null, '', '/admin/users')
+    const local = { ...users[0], name: '同名同事', username: 'local-one' }
+    const domain = { ...users[1], name: '同名同事', username: 'domain-one', auth_provider: 'LDAP' as const, access_pending: true }
+    const listAccessUsers = vi.fn()
+      .mockResolvedValueOnce(page([local, domain]))
+      .mockResolvedValueOnce(page([domain], 0, 21))
+      .mockResolvedValue(page([domain], 20, 21))
+    const api = baseApi({ listAccessUsers })
+    const wrapper = mount(AdminUsers, { props: { api, user: admin } })
+    await flushPromises()
+    expect(wrapper.get('tbody tr:nth-child(1)').text()).not.toContain('等待授权')
+    expect(wrapper.get('tbody tr:nth-child(2)').text()).toContain('等待授权')
+    await wrapper.get('input[type="search"]').setValue(' 同名 ')
+    await wrapper.get('form[role="search"] select').setValue(true)
+    await flushPromises()
+    expect(listAccessUsers).toHaveBeenLastCalledWith({
+      q: '同名', pendingOnly: true, offset: 0, limit: 20,
+    }, expect.any(AbortSignal))
+    await wrapper.get('nav[aria-label="用户列表分页"] button:last-child').trigger('click')
+    await flushPromises()
+    expect(listAccessUsers).toHaveBeenLastCalledWith({
+      q: '同名', pendingOnly: true, offset: 20, limit: 20,
+    }, expect.any(AbortSignal))
+    const originalState = window.history.state
+    expect(window.location.search).toBe('')
+    await wrapper.get('button[aria-label="查看 domain-one 的医院权限"]').trigger('click')
+    expect(window.location.pathname).toBe('/admin/access')
+    expect(new URLSearchParams(window.location.search).get('user_id')).toBe(domain.id)
+    wrapper.unmount()
+    window.history.replaceState(originalState, '', '/admin/users')
+    const restored = mount(AdminUsers, { props: { api, user: admin } })
+    await flushPromises()
+    expect((restored.get('input[type="search"]').element as HTMLInputElement).value).toBe('同名')
+    expect(listAccessUsers).toHaveBeenLastCalledWith({
+      q: '同名', pendingOnly: true, offset: 20, limit: 20,
+    }, expect.any(AbortSignal))
+    await restored.setProps({ user: { ...admin, id: 'other-admin' } })
+    await flushPromises()
+    expect(listAccessUsers).toHaveBeenLastCalledWith({
+      q: undefined, pendingOnly: undefined, offset: 0, limit: 20,
+    }, expect.any(AbortSignal))
+    restored.unmount()
+  })
+
+  it('retries the same query and drops an outstanding response when administrator access is lost', async () => {
+    let finish: (value: AccessUserPage) => void = () => undefined
+    const listAccessUsers = vi.fn()
+      .mockResolvedValueOnce(page())
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockImplementationOnce(() => new Promise<AccessUserPage>((resolve) => { finish = resolve }))
+    const wrapper = mount(AdminUsers, { props: { api: baseApi({ listAccessUsers }), user: admin } })
+    await flushPromises()
+    await wrapper.get('input[type="search"]').setValue('domain-one')
+    await wrapper.get('form[role="search"]').trigger('submit.prevent')
+    await flushPromises()
+    expect(wrapper.text()).toContain('用户列表加载失败')
+    await wrapper.get('.state-panel button').trigger('click')
+    expect(listAccessUsers.mock.lastCall?.[0]).toEqual(listAccessUsers.mock.calls[1][0])
+    await wrapper.setProps({ user: operator })
+    expect(listAccessUsers.mock.lastCall?.[1].aborted).toBe(true)
+    finish(page())
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权查看用户管理')
+    expect(wrapper.text()).not.toContain('operator-one')
+    wrapper.unmount()
   })
 })

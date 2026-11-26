@@ -104,6 +104,8 @@ def test_access_configuration_requires_admin_on_all_read_and_write_paths(local_c
         ("post", GRANTS, {"hospital_id": hospital, "user_id": actor}),
         ("delete", f"{GRANTS}/{grant}", None),
         ("get", f"{ROOT}/users/{admin.id}/hospital-access-preview", None),
+        ("get", f"{ROOT}/access-users", None),
+        ("get", f"{ROOT}/users/{admin.id}/hospital-access-diagnostics", None),
     ]
     for expected in (401, 403):
         if expected == 403:
@@ -137,7 +139,14 @@ def test_group_and_membership_configuration_is_audited_and_idempotent(local_cont
     response = client.get(f"{GROUPS}/{group}/members")
     assert response.headers["cache-control"] == "no-store"
     assert response.json()["total"] == 1
-    assert set(response.json()["items"][0]) == {"id", "name", "role", "status"}
+    assert set(response.json()["items"][0]) == {
+        "id",
+        "name",
+        "role",
+        "status",
+        "username",
+        "auth_provider",
+    }
     assert response.json()["items"][0]["id"] == user
 
     changed = client.patch(f"{GROUPS}/{group}", json={"description": None, "enabled": False})

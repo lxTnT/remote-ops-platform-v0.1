@@ -89,6 +89,26 @@ describe('administrator environment options API', () => {
   })
 })
 
+describe('administrator user search API', () => {
+  it('passes the server search, access filters, stable identity and pagination', async () => {
+    const page = { items: [], total: 0, offset: 20, limit: 20 }
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => page })
+    vi.stubGlobal('fetch', fetchMock)
+    const signal = new AbortController().signal
+    const result = await platformApi.listAccessUsers?.({
+      q: '甲 & 乙', pendingOnly: true, activeOperatorsOnly: true, userId: 'stable-id', offset: 20, limit: 20,
+    }, signal)
+    const url = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost')
+    expect(url.pathname).toBe('/api/v1/admin/access-users')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      q: '甲 & 乙', pending_only: 'true', active_operators_only: 'true', user_id: 'stable-id',
+      offset: '20', limit: '20',
+    })
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ signal, credentials: 'include' })
+    expect(result).toEqual(page)
+  })
+})
+
 describe('administrator file transfer audit CSV', () => {
   const applied = {
     started_from: '2026-08-11T00:00:00Z',

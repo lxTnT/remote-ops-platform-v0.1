@@ -42,6 +42,9 @@ describe('router query context', () => {
 
   it('opens the access management route directly and from app navigation', () => {
     expect(parseRoute('/admin/access')).toEqual({ name: 'admin-access' })
+    expect(parseRoute('/admin/groups?group_id=group-4')).toEqual({ name: 'admin-groups', groupId: 'group-4' })
+    navigate({ name: 'admin-access', userId: 'user-5' })
+    expect(parseRoute()).toEqual({ name: 'admin-access', userId: 'user-5' })
     navigate({ name: 'admin-access' })
     expect(window.location.pathname).toBe('/admin/access')
   })

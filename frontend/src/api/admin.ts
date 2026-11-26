@@ -339,6 +339,8 @@ export interface AccessGroupMember {
   name: string
   role: UserRole
   status: UserStatus
+  username?: string | null
+  auth_provider?: string | null
 }
 
 export interface HospitalAccessGrant {
@@ -349,6 +351,11 @@ export interface HospitalAccessGrant {
   group_id: string | null
   starts_at: string | null
   expires_at: string | null
+  principal_name?: string | null
+  principal_username?: string | null
+  principal_provider?: string | null
+  effective_now?: boolean
+  hospital_ready?: boolean
 }
 
 export type HospitalGrantInput = Pick<HospitalAccessGrant, 'hospital_id'> &
@@ -377,7 +384,7 @@ export interface HospitalAccessPreview extends AccessPage<{
 
 export interface AccessManagementApi {
   listAccessGroups(
-    query?: AccessPageQuery,
+    query?: AccessPageQuery & { q?: string; group_id?: string },
     signal?: AbortSignal,
   ): Promise<AccessPage<AccessGroup> & { enforced?: boolean }>
   createAccessGroup(
@@ -421,6 +428,33 @@ export interface AccessManagementApi {
     query?: AccessPageQuery,
     signal?: AbortSignal,
   ): Promise<HospitalAccessPreview>
+  diagnoseHospitalAccess(
+    userId: string,
+    query?: AccessPageQuery,
+    signal?: AbortSignal,
+  ): Promise<HospitalAccessDiagnostics>
+}
+
+export interface HospitalAccessDiagnostics extends AccessPage<{
+  hospital_id: string
+  hospital_name: string
+  visible: boolean
+  reason_codes: string[]
+  sources: {
+    grant_id: string
+    group_id: string | null
+    group_name: string | null
+    status: 'ACTIVE' | 'GROUP_DISABLED' | 'NOT_STARTED' | 'EXPIRED'
+    starts_at: string | null
+    expires_at: string | null
+  }[]
+}> {
+  user_id: string
+  global_admin: boolean
+  user_enabled: boolean
+  enforced: boolean
+  access_pending: boolean
+  visible_total: number
 }
 
 export interface AdminPlatformApi {

@@ -143,10 +143,20 @@ def _password_policy(password: str, settings: Settings) -> None:
 
 def _safe_user_response(user: User) -> UserResponse:
     credential = user.local_credentials
+    state = None
     if credential is None:
         from sqlalchemy.orm import object_session
 
-        state = object_session(user).get(LdapIdentityState, user.id)
+        session = object_session(user)
+        if session is not None:
+            state = session.get(LdapIdentityState, user.id)
+    return account_response(user, credential, state)
+
+
+def account_response(
+    user: User, credential: LocalCredential | None, state: LdapIdentityState | None
+) -> UserResponse:
+    if credential is None:
         if state is None:
             raise AppError("USER_NOT_FOUND", "User not found", 404)
         return UserResponse(

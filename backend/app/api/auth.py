@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.dependencies import get_db
 from app.api.errors import AppError
-from app.auth.hospital_access import hospital_grant_predicate, operator_hospital_visibility
+from app.auth.hospital_access import has_visible_granted_hospital
 from app.auth.provider import (
     FeishuIdentity,
     FeishuProvider,
@@ -27,7 +27,6 @@ from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
     AuthSession,
-    Hospital,
     LdapIdentityState,
     OAuthState,
     User,
@@ -190,7 +189,13 @@ def _user_response(
     )
 
 
-def domain_access_pending(session: Session, user: User, settings: Settings) -> bool:
+def domain_access_pending(
+    session: Session,
+    user: User,
+    settings: Settings,
+    *,
+    at: datetime | None = None,
+) -> bool:
     """Check the current eligibility of a self-enrolled LDAP identity."""
 
     identity = session.get(LdapIdentityState, user.id)
@@ -202,14 +207,7 @@ def domain_access_pending(session: Session, user: User, settings: Settings) -> b
         return False
 
     # Enforcement was checked above. The grant predicate always applies scope.
-    eligible = (
-        select(Hospital.id)
-        .where(
-            *operator_hospital_visibility(),
-            hospital_grant_predicate(user.id, Hospital.id, _now()),
-        )
-        .exists()
-    )
+    eligible = has_visible_granted_hospital(user.id, at or _now())
     return not bool(session.scalar(select(eligible)))
 
 

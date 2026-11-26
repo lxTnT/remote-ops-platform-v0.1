@@ -108,7 +108,7 @@ describe('App', () => {
     try {
       await flushPromises()
       expect(wrapper.text()).toContain('测试运维')
-      expect(wrapper.text()).toContain('尚未分配医院访问权限，请联系管理员。')
+      expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
       expect(wrapper.find('.breadcrumb').exists()).toBe(false)
       expect(document.title).toBe('等待授权 · 医院远程运维')
@@ -129,7 +129,7 @@ describe('App', () => {
       accessPending = true
       await wrapper.get('button.brand').trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('尚未分配医院访问权限，请联系管理员。')
+      expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
       expect(wrapper.text()).not.toContain('测试医院')
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
 
@@ -205,7 +205,10 @@ describe('App', () => {
     expect(wrapper.text()).toContain('审计查询')
     expect(
       wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-group'),
-    ).toHaveLength(3)
+    ).toHaveLength(4)
+    expect(wrapper.text()).toContain('用户与权限')
+    expect(wrapper.text()).toContain('用户组管理')
+    expect(wrapper.text()).toContain('授权管理')
     expect(wrapper.text()).not.toContain('password')
     expect(wrapper.text()).not.toContain('token')
   })

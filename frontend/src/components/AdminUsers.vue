@@ -4,6 +4,7 @@ import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
   ApiError,
+  type AccessUser,
   type CreateLocalUserInput,
   type CurrentUser,
   type LocalUser,
@@ -15,7 +16,9 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { navigate } from '@/router'
 
+import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
 import DirectoryEnrollment from './DirectoryEnrollment.vue'
 
@@ -27,7 +30,21 @@ const props = defineProps<{
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
 type DialogMode = 'create' | 'edit' | 'reset' | null
 
-const users = ref<LocalUser[]>([])
+interface UserListQuery {
+  q: string
+  pendingOnly: boolean
+  offset: number
+}
+
+const pageSize = 20
+const firstPage: UserListQuery = { q: '', pendingOnly: false, offset: 0 }
+const users = ref<AccessUser[]>([])
+const total = ref(0)
+const applied = ref(firstPage)
+const searchDraft = ref('')
+const pendingDraft = ref(false)
+let lastRequest = firstPage
+let listRequest: AbortController | null = null
 const state = ref<ViewState>('loading')
 const errorMessage = ref('')
 const noticeMessage = ref('')
@@ -225,20 +242,63 @@ function validateUsername(username: string): string {
   return ''
 }
 
-async function load(): Promise<void> {
-  if (props.user.role !== 'ADMIN') {
+function restoredQuery(): UserListQuery {
+  const saved = window.history.state?.adminUsersList
+  if (
+    window.location.pathname === '/admin/users' && saved?.ownerId === props.user.id &&
+    typeof saved.q === 'string' && saved.q.length <= 128 && typeof saved.pendingOnly === 'boolean' &&
+    Number.isInteger(saved.offset) && saved.offset >= 0 && saved.offset <= 100_000
+  ) {
+    return { q: saved.q, pendingOnly: saved.pendingOnly, offset: saved.offset }
+  }
+  return firstPage
+}
+
+async function load(query: UserListQuery = applied.value): Promise<void> {
+  listRequest?.abort()
+  users.value = []
+  total.value = 0
+  if (props.user.role !== 'ADMIN' || props.user.status !== 'ACTIVE') {
     state.value = 'forbidden'
     return
   }
+  const request = new AbortController()
+  listRequest = request
+  lastRequest = query
   state.value = 'loading'
   errorMessage.value = ''
   try {
-    users.value = await props.api.listLocalUsers()
+    if (!props.api.listAccessUsers) throw new Error('Access user query unavailable')
+    const page = await props.api.listAccessUsers({
+      q: query.q || undefined,
+      pendingOnly: query.pendingOnly || undefined,
+      offset: query.offset,
+      limit: pageSize,
+    }, request.signal)
+    if (request.signal.aborted) return
+    if (query.offset > 0 && !page.items.length && page.total > 0) {
+      await load({ ...query, offset: 0 })
+      return
+    }
+    users.value = page.items
+    total.value = page.total
+    applied.value = { ...query, offset: page.total ? page.offset : 0 }
+    if (window.location.pathname === '/admin/users') {
+      window.history.replaceState({
+        ...window.history.state,
+        adminUsersList: { ...applied.value, ownerId: props.user.id },
+      }, '')
+    }
     state.value = 'ready'
   } catch (error) {
+    if (request.signal.aborted) return
     state.value = isPermissionError(error) ? 'forbidden' : 'error'
     errorMessage.value = errorText(error, '用户列表加载失败。')
   }
+}
+
+function search(): void {
+  void load({ q: searchDraft.value.trim(), pendingOnly: pendingDraft.value, offset: 0 })
 }
 
 async function reloadAfterSuccess(message: string): Promise<void> {
@@ -381,6 +441,7 @@ function closeDialog(): void {
 }
 
 onBeforeUnmount(() => {
+  listRequest?.abort()
   returnFocus = null
   confirmationReturnFocus = null
   clearDialog()
@@ -403,7 +464,20 @@ watch(confirmationAction, (open) => {
     )
   }
 })
-void load()
+watch(
+  () => [props.api, props.user.id, props.user.role, props.user.status] as const,
+  () => {
+    clearDialog()
+    cancelConfirmation()
+    noticeMessage.value = ''
+    const query = restoredQuery()
+    searchDraft.value = query.q
+    pendingDraft.value = query.pendingOnly
+    applied.value = query
+    void load(query)
+  },
+  { immediate: true, flush: 'sync' },
+)
 </script>
 
 <template>
@@ -412,22 +486,8 @@ void load()
     title="无权查看用户管理"
     message="仅管理员可以查看和管理平台用户。"
     :action-label="state === 'forbidden' ? '重试' : undefined"
-    @retry="load"
+    @retry="load(lastRequest)"
   />
-  <section v-else-if="state === 'loading'" class="content-section">
-    <StatePanel
-      title="正在加载用户列表"
-      message="请稍候，正在读取本地账号状态。"
-    />
-  </section>
-  <section v-else-if="state === 'error'" class="content-section">
-    <StatePanel
-      title="用户列表加载失败"
-      :message="errorMessage"
-      action-label="重试"
-      @retry="load"
-    />
-  </section>
   <section v-else class="content-section" aria-labelledby="users-title">
     <div class="section-heading">
       <div>
@@ -445,26 +505,45 @@ void load()
       </button>
     </div>
 
-    <DirectoryEnrollment
-      :api="api"
-      @created="reloadAfterSuccess('域用户已开通。')"
-    />
-
     <p v-if="noticeMessage" class="notice" role="status">{{ noticeMessage }}</p>
-    <p v-if="errorMessage" class="notice error-notice" role="alert">
+    <p v-if="errorMessage && state === 'ready'" class="notice error-notice" role="alert">
       <span>{{ errorMessage }}</span>
-      <button class="secondary-button" type="button" @click="load">重试</button>
+      <button class="secondary-button" type="button" @click="load()">重试</button>
     </p>
 
     <section class="panel" aria-labelledby="user-list-title">
       <div class="panel-heading">
         <h2 id="user-list-title">账号列表</h2>
-        <span class="source-state">共 {{ users.length }} 个账号</span>
+        <span v-if="state === 'ready'" class="source-state">共 {{ total }} 个账号</span>
       </div>
+      <form class="filter-form account-filters" role="search" aria-label="查找平台账号" @submit.prevent="search">
+        <label class="control-field">
+          <span>姓名或登录名</span>
+          <input v-model="searchDraft" type="search" maxlength="128" />
+        </label>
+        <label class="control-field">
+          <span>医院授权筛选</span>
+          <select v-model="pendingDraft" @change="search">
+            <option :value="false">全部账号</option>
+            <option :value="true">等待授权</option>
+          </select>
+        </label>
+        <button class="secondary-button" type="submit">搜索</button>
+      </form>
       <StatePanel
-        v-if="users.length === 0"
-        title="暂无本地用户"
-        message="请使用“创建用户”添加首批受控账号。"
+        v-if="state === 'loading'"
+        title="正在加载用户列表"
+      />
+      <StatePanel
+        v-else-if="state === 'error'"
+        title="用户列表加载失败"
+        :message="errorMessage"
+        action-label="重试"
+        @retry="load(lastRequest)"
+      />
+      <StatePanel
+        v-else-if="users.length === 0"
+        :title="applied.q || applied.pendingOnly ? '没有匹配的账号' : '暂无用户'"
       />
       <div v-else class="table-wrap">
         <table>
@@ -474,7 +553,8 @@ void load()
               <th>来源</th>
               <th>显示名</th>
               <th>角色</th>
-              <th>状态</th>
+              <th>账号状态</th>
+              <th>医院权限</th>
               <th>首次改密</th>
               <th>失败次数</th>
               <th>锁定截止</th>
@@ -497,6 +577,18 @@ void load()
                   ]"
                   >{{ statusLabels[item.status] }}</span
                 >
+              </td>
+              <td>
+                <template v-if="item.role === 'OPERATOR' && item.status === 'ACTIVE'">
+                  <span v-if="item.access_pending" class="pending-label">等待授权</span>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    :aria-label="`查看 ${item.username} 的医院权限`"
+                    @click="navigate({ name: 'admin-access', userId: item.id })"
+                  >医院权限</button>
+                </template>
+                <span v-else>{{ item.status === 'DISABLED' ? '账号已停用' : '全局管理员' }}</span>
               </td>
               <td>{{ item.password_change_required ? '是' : '否' }}</td>
               <td>{{ item.failed_attempts }}</td>
@@ -535,7 +627,24 @@ void load()
           </tbody>
         </table>
       </div>
+      <AccessPagination
+        v-if="state === 'ready'"
+        :offset="applied.offset"
+        :limit="pageSize"
+        :total="total"
+        label="用户列表分页"
+        @update:offset="load({ ...applied, offset: $event })"
+      />
     </section>
+
+    <details class="panel enrollment-options">
+      <summary>预先开通域账号</summary>
+      <DirectoryEnrollment
+        :key="user.id"
+        :api="api"
+        @created="reloadAfterSuccess('域账号已创建，可在账号列表办理医院权限。')"
+      />
+    </details>
 
     <div v-if="dialogMode" class="modal-backdrop" role="presentation">
       <section
@@ -755,3 +864,23 @@ void load()
     </div>
   </section>
 </template>
+
+<style scoped>
+.account-filters {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-block: 12px;
+}
+.account-filters input {
+  width: min(20rem, 100%);
+}
+.pending-label {
+  display: block;
+  margin-bottom: 4px;
+}
+.enrollment-options summary {
+  cursor: pointer;
+}
+</style>

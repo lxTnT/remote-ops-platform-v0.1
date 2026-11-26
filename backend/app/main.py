@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
+from app.api.access_diagnostics import router as access_diagnostics_router
 from app.api.admin_access import router as admin_access_router
 from app.api.admin_workspaces import router as admin_workspaces_router
 from app.api.audit_timeline import router as audit_timeline_router
@@ -95,6 +96,7 @@ def create_app() -> FastAPI:
     application.include_router(hospital_access_control_router)
     application.include_router(collaboration_router)
     application.include_router(admin_access_router)
+    application.include_router(access_diagnostics_router)
     application.include_router(admin_workspaces_router)
     application.include_router(audit_timeline_router)
     application.include_router(task_audit_router)
