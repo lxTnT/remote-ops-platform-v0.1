@@ -119,6 +119,7 @@ const classifiedActions: Record<string, string> = {
   LEASE_ACQUIRE_FAILED: '申请工作空间失败',
   LEASE_RELEASE_RETRY_REQUESTED: '请求重试释放',
   FILE_TRANSFER_KILL_SWITCH_UPDATED: '更新文件中转紧急开关',
+  FILE_TRANSFER_AUDIT_EXPORTED: '导出文件传输审计',
 }
 const loginActionCodes = [
   'AUTH_LOGIN_STARTED',
@@ -166,6 +167,7 @@ const objectTypeLabels: Record<string, string> = {
   WORKSPACE_POOL: '共享池',
   ACCESS_GROUP: '用户组',
   HOSPITAL_ACCESS_GRANT: '医院授权',
+  FILE_TRANSFER_AUDIT: '文件传输审计',
 }
 
 function actionLabel(value: string): string {

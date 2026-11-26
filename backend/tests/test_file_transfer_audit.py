@@ -1,12 +1,15 @@
+import csv
+import io
 from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, insert, select
 from test_p2_004_admin import _client
 from test_p2_004_admin import admin_context as admin_context
 
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     FileTransferRecord,
     Hospital,
@@ -23,7 +26,14 @@ from app.db.models import (
 )
 
 ROUTE = "/api/v1/admin/file-transfer-audit"
+EXPORT_ROUTE = ROUTE + "/export"
+EXPORT_ACTION = "FILE_TRANSFER_AUDIT_EXPORTED"
 ANCHOR = datetime(2026, 11, 25, 3)
+CSV_HEADERS = ["开始时间（UTC）", "方向", "结果", "字节数", "租约编号"]
+CSV_WINDOW = {
+    "started_from": "2026-11-25T10:59:59+08:00",
+    "started_to": "2026-11-24T22:02:00-05:00",
+}
 AUDIT_FIELDS = {
     "id",
     "lease_id",
@@ -254,3 +264,202 @@ def test_file_transfer_audit_only_allows_authenticated_administrators(admin_cont
         ):
             response = client.get(ROUTE, params=params)
             assert response.status_code == 422
+
+
+def _quoted_rows(response) -> list[list[str]]:
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "text/csv; charset=utf-8"
+    assert (
+        response.headers["Content-Disposition"] == 'attachment; filename="file-transfer-audit.csv"'
+    )
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    return list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"), newline="")))
+
+
+def test_export_matches_filtered_list_beyond_one_page_without_leaking_metadata(
+    transfer_audit_context,
+) -> None:
+    factory, admin, _, first_lease, _ = transfer_audit_context
+    filters = {
+        **CSV_WINDOW,
+        "hospital_name": "%_\\",
+        "operator_name": "transfer actor %_\\",
+        "direction": "UPLOAD",
+        "lease_id": str(first_lease),
+    }
+    with _client(factory, admin=admin) as client:
+        pages = [
+            client.get(ROUTE, params={**filters, "offset": n, "limit": 1}).json() for n in range(3)
+        ]
+        assert all(page["total"] == 3 for page in pages)
+        response = client.post(EXPORT_ROUTE, params=filters)
+        rows = _quoted_rows(response)
+        assert rows[0] == CSV_HEADERS
+        assert rows[1:] == [
+            ["2026-11-25T03:01:00Z", "上传", "进行中", "40", str(first_lease)],
+            ["2026-11-25T03:00:00Z", "上传", "已完成", "10", str(first_lease)],
+            ["2026-11-25T02:59:59.999999Z", "上传", "失败", "30", str(first_lease)],
+        ]
+        assert [int(row[3]) for row in rows[1:]] == [p["items"][0]["byte_count"] for p in pages]
+        for private in ("PRIVATE_", "Transfer Actor", "合成医院", "合成环境", "a" * 64):
+            assert private not in response.text
+
+        audits = client.get(
+            "/api/v1/admin/audit-logs", params={"category": "OPERATION", "action": EXPORT_ACTION}
+        ).json()
+        assert audits["total"] == 1
+        assert audits["items"][0]["actor_user_id"] == str(admin.id)
+        assert audits["items"][0]["result"] == "SUCCESS"
+
+    with factory() as db:
+        log = db.scalars(select(AuditLog).where(AuditLog.action == EXPORT_ACTION)).one()
+        assert log.actor_user_id == admin.id
+        assert log.change_summary == {
+            "started_from": "2026-11-25T02:59:59Z",
+            "started_to": "2026-11-25T03:02:00Z",
+            "row_count": 3,
+            "hospital_filter": True,
+            "operator_filter": True,
+            "lease_filter": True,
+            "direction": "UPLOAD",
+            "status": None,
+            "reason_code": None,
+        }
+
+
+def test_export_preserves_order_for_equal_timestamps_and_includes_final_result_filter(
+    transfer_audit_context,
+) -> None:
+    factory, admin, _, first_lease, second_lease = transfer_audit_context
+    filters = {
+        "started_from": "2026-11-25T03:00:00Z",
+        "started_to": "2026-11-25T03:00:01Z",
+    }
+    with _client(factory, admin=admin) as client:
+        response = client.post(EXPORT_ROUTE, params=filters)
+        assert _quoted_rows(response) == [
+            CSV_HEADERS,
+            ["2026-11-25T03:00:00Z", "下载", "已取消", "20", str(second_lease)],
+            ["2026-11-25T03:00:00Z", "上传", "已完成", "10", str(first_lease)],
+        ]
+        response = client.post(EXPORT_ROUTE, params={**filters, "status": "CANCELLED"})
+        assert _quoted_rows(response)[1:] == [
+            ["2026-11-25T03:00:00Z", "下载", "已取消", "20", str(second_lease)]
+        ]
+
+
+def test_export_accepts_exactly_31_days_and_returns_header_for_empty_scope(
+    transfer_audit_context,
+) -> None:
+    factory, admin, _, _, _ = transfer_audit_context
+    with _client(factory, admin=admin) as client:
+        response = client.post(
+            EXPORT_ROUTE,
+            params={"started_from": "2026-10-01T00:00:00Z", "started_to": "2026-11-01T00:00:00Z"},
+        )
+        assert _quoted_rows(response) == [CSV_HEADERS]
+    with factory() as db:
+        log = db.scalars(select(AuditLog).where(AuditLog.action == EXPORT_ACTION)).one()
+        assert log.result == "SUCCESS"
+        assert log.change_summary is not None and log.change_summary["row_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {},
+        {"started_from": "2026-11-25T03:00:00Z"},
+        {"started_to": "2026-11-25T03:00:00Z"},
+        {"started_from": "2026-11-25T11:00:00+08:00", "started_to": "2026-11-25T03:00:00Z"},
+        {"started_from": "2026-11-25T03:00:01Z", "started_to": "2026-11-25T03:00:00Z"},
+        {"started_from": "2026-10-01T00:00:00Z", "started_to": "2026-11-01T00:00:00.000001Z"},
+        {"started_from": "0001-01-01T00:00:00+14:00", "started_to": "0001-01-03T00:00:00Z"},
+    ],
+)
+def test_export_rejects_out_of_contract_time_ranges_and_audits_failure(
+    transfer_audit_context,
+    filters,
+) -> None:
+    factory, admin, _, _, _ = transfer_audit_context
+    with _client(factory, admin=admin) as client:
+        response = client.post(EXPORT_ROUTE, params=filters)
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "AUDIT_EXPORT_TIME_RANGE"
+        assert "Content-Disposition" not in response.headers
+    with factory() as db:
+        log = db.scalars(select(AuditLog).where(AuditLog.action == EXPORT_ACTION)).one()
+        assert log.actor_user_id == admin.id and log.result == "FAILURE"
+        assert log.change_summary is not None and log.change_summary["row_count"] == 0
+        assert log.change_summary["reason_code"] == "AUDIT_EXPORT_TIME_RANGE"
+
+
+def test_export_caps_rows_without_truncating_results(transfer_audit_context) -> None:
+    factory, admin, operator, first_lease, _ = transfer_audit_context
+    new_transfers = [
+        {
+            "id": UUID(int=10_000 + index),
+            "transfer_id": f"csv-boundary-{index}",
+            "lease_id": first_lease,
+            "operator_id": operator.id,
+            "direction": TransferDirection.UPLOAD,
+            "status": TransferStatus.COMPLETED,
+            "extension": "txt",
+            "file_name_digest": "a" * 64,
+            "byte_count": index,
+            "reason_code": "TRANSFER_COMPLETED",
+            "started_at": ANCHOR,
+            "finished_at": ANCHOR + timedelta(seconds=5),
+        }
+        for index in range(4996)
+    ]
+    filters = {
+        "started_from": "2026-11-25T00:00:00Z",
+        "started_to": "2026-11-26T00:00:00Z",
+    }
+    with factory() as db:
+        db.execute(insert(FileTransferRecord), new_transfers[:-1])
+        db.commit()
+    with _client(factory, admin=admin) as client:
+        response = client.post(EXPORT_ROUTE, params=filters)
+        assert len(_quoted_rows(response)) == 5001
+
+    with factory() as db:
+        db.execute(insert(FileTransferRecord), new_transfers[-1:])
+        db.commit()
+    with _client(factory, admin=admin) as client:
+        response = client.post(EXPORT_ROUTE, params=filters)
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "AUDIT_EXPORT_TOO_MANY_ROWS"
+        assert "Content-Disposition" not in response.headers
+        audits = client.get(
+            "/api/v1/admin/audit-logs", params={"category": "OPERATION", "action": EXPORT_ACTION}
+        ).json()
+        assert audits["items"][0]["reason_code"] == "AUDIT_EXPORT_TOO_MANY_ROWS"
+        assert audits["items"][0]["result"] == "FAILURE"
+    with factory() as db:
+        logs = db.scalars(select(AuditLog).where(AuditLog.action == EXPORT_ACTION)).all()
+        assert {log.result: log.change_summary["row_count"] for log in logs} == {
+            "SUCCESS": 5000,
+            "FAILURE": 0,
+        }
+
+
+def test_export_requires_admin_and_enforces_same_origin(transfer_audit_context) -> None:
+    factory, admin, operator, _, _ = transfer_audit_context
+    for credentials, status in (
+        ({"admin": None}, 401),
+        ({"admin": None, "operator": operator}, 403),
+    ):
+        with _client(factory, **credentials) as client:
+            response = client.post(EXPORT_ROUTE, params=CSV_WINDOW)
+            assert response.status_code == status
+            assert "Content-Disposition" not in response.headers
+    with _client(factory, admin=admin) as client:
+        response = client.post(
+            EXPORT_ROUTE, params=CSV_WINDOW, headers={"Origin": "https://outside.example"}
+        )
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "CSRF_ORIGIN_INVALID"
+    with factory() as db:
+        assert db.scalars(select(AuditLog).where(AuditLog.action == EXPORT_ACTION)).first() is None

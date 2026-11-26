@@ -89,6 +89,51 @@ describe('administrator environment options API', () => {
   })
 })
 
+describe('administrator file transfer audit CSV', () => {
+  const applied = {
+    started_from: '2026-08-11T00:00:00Z',
+    started_to: '2026-08-12T00:00:00Z',
+    hospital_name: '脱敏%医院',
+    offset: 20,
+    limit: 20,
+  }
+
+  it('posts only the approved filters and reads CSV bytes without JSON parsing', async () => {
+    const csv = new Blob(['\uFEFF开始时间（UTC）,方向,结果,字节数,租约编号\r\n'], { type: 'text/csv' })
+    const parseJson = vi.fn()
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Type': 'text/csv; charset=utf-8' }),
+      json: parseJson,
+      blob: async () => csv,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const signal = new AbortController().signal
+    await expect(platformApi.exportAdminFileTransferAudit!(applied, signal)).resolves.toBe(csv)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/admin/file-transfer-audit/export?started_from=2026-08-11T00%3A00%3A00Z&started_to=2026-08-12T00%3A00%3A00Z&hospital_name=%E8%84%B1%E6%95%8F%25%E5%8C%BB%E9%99%A2',
+      expect.objectContaining({ method: 'POST', credentials: 'include', headers: { Accept: 'text/csv' }, signal }),
+    )
+    expect(parseJson).not.toHaveBeenCalled()
+  })
+
+  it('preserves session expiry handling for an unauthorized download', async () => {
+    const expired = vi.fn()
+    setSessionExpiredHandler(expired)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { code: 'AUTHENTICATION_REQUIRED' } }),
+    }))
+    await expect(platformApi.exportAdminFileTransferAudit!(applied)).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTHENTICATION_REQUIRED',
+    })
+    expect(expired).toHaveBeenCalledOnce()
+  })
+})
+
 describe('administrator resource onboarding API', () => {
   const operation = {
     id: 'operation-redacted',

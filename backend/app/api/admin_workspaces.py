@@ -97,6 +97,7 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "LEASE_FORCE_RELEASED",
         "LEASE_RELEASE_RETRY_REQUESTED",
         "FILE_TRANSFER_KILL_SWITCH_UPDATED",
+        "FILE_TRANSFER_AUDIT_EXPORTED",
     ),
 }
 
@@ -805,6 +806,17 @@ def _audit_log_details(audit: AuditLog) -> tuple[AuditAuthMethod | None, str | N
         acquisition_code = summary.get("error_code")
         if isinstance(acquisition_code, str) and acquisition_code in ACQUISITION_ERROR_MESSAGES:
             reason_code = acquisition_code
+    elif (
+        audit.action == "FILE_TRANSFER_AUDIT_EXPORTED"
+        and audit.object_type == "FILE_TRANSFER_AUDIT"
+        and audit.result == "FAILURE"
+    ):
+        export_code = summary.get("reason_code")
+        if isinstance(export_code, str) and export_code in (
+            "AUDIT_EXPORT_TIME_RANGE",
+            "AUDIT_EXPORT_TOO_MANY_ROWS",
+        ):
+            reason_code = export_code
     elif AUDIT_FIELD_ACTIONS.get(audit.action) == audit.object_type:
         fields = summary.get("fields")
         if audit.action == "USER_UPDATED" and audit.object_type == "USER":

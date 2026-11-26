@@ -2,19 +2,23 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import type {
+  AdminFileTransferAuditExportQuery,
+  AdminFileTransferAuditFilters,
   AdminFileTransferAuditPage,
-  AdminFileTransferAuditQuery,
   AdminFileTransferDirection,
   AdminFileTransferStatus,
   AdminPlatformApi,
 } from '@/api/admin'
-import { safeErrorMessage, type CurrentUser } from '@/api/platform'
+import { ApiError, safeErrorMessage, type CurrentUser } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
-  api: Pick<AdminPlatformApi, 'listAdminFileTransferAudit'>
+  api: Pick<
+    AdminPlatformApi,
+    'listAdminFileTransferAudit' | 'exportAdminFileTransferAudit'
+  >
   user: CurrentUser
   queryString: string
 }>()
@@ -26,6 +30,7 @@ const emit = defineEmits<{
 const pageSize = 20
 const maxOffset = 100_000
 const nameLimit = 120
+const maxExportRangeMs = 31 * 24 * 60 * 60 * 1000
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const directions: Record<AdminFileTransferDirection, string> = {
   UPLOAD: '上传',
@@ -51,6 +56,9 @@ const page = ref<AdminFileTransferAuditPage | null>(null)
 const loading = ref(false)
 const error = ref('')
 const filterError = ref('')
+const appliedFilters = ref<AdminFileTransferAuditFilters | null>(null)
+const exporting = ref(false)
+const exportError = ref('')
 const canView = computed(
   () =>
     props.user.role === 'ADMIN' &&
@@ -59,6 +67,25 @@ const canView = computed(
 )
 const byteFormat = new Intl.NumberFormat('zh-CN')
 let generation = 0
+let exportController: AbortController | null = null
+
+const exportQuery = computed<AdminFileTransferAuditExportQuery | null>(() => {
+  const applied = appliedFilters.value
+  if (!applied?.started_from || !applied.started_to) return null
+  const range = Date.parse(applied.started_to) - Date.parse(applied.started_from)
+  if (range > maxExportRangeMs) return null
+  return {
+    ...applied,
+    started_from: applied.started_from,
+    started_to: applied.started_to,
+  }
+})
+const exportHint = computed(
+  () =>
+    appliedFilters.value && !exportQuery.value
+      ? '请填写开始和结束时间并点击查询。CSV 导出时间范围最多 31 天。'
+      : '',
+)
 
 function localDateTime(value: string): string {
   if (!value) return ''
@@ -69,9 +96,9 @@ function localDateTime(value: string): string {
     .slice(0, 16)
 }
 
-function readQuery(
+function readAuditFilters(
   params: URLSearchParams,
-): AdminFileTransferAuditQuery | null {
+): AdminFileTransferAuditFilters | null {
   const hospitalName = params.get('hospital_name')?.trim() || undefined
   const operatorName = params.get('operator_name')?.trim() || undefined
   if (
@@ -114,7 +141,6 @@ function readQuery(
     return null
   }
 
-  const offset = Number(params.get('offset') ?? 0)
   return {
     hospital_name: hospitalName,
     operator_name: operatorName,
@@ -123,11 +149,6 @@ function readQuery(
     lease_id: leaseId,
     started_from: start?.toISOString(),
     started_to: end?.toISOString(),
-    offset:
-      Number.isSafeInteger(offset) && offset >= 0 && offset <= maxOffset
-        ? offset
-        : 0,
-    limit: pageSize,
   }
 }
 
@@ -142,14 +163,16 @@ function readFilters(params: URLSearchParams): void {
 async function load(): Promise<void> {
   const current = ++generation
   page.value = null
+  appliedFilters.value = null
   error.value = ''
   filterError.value = ''
   loading.value = false
   if (!canView.value) return
 
   const queryString = props.queryString
-  const query = readQuery(new URLSearchParams(queryString))
-  if (!query) {
+  const params = new URLSearchParams(queryString)
+  const queryFilters = readAuditFilters(params)
+  if (!queryFilters) {
     error.value = filterError.value
     filterError.value = ''
     return
@@ -169,13 +192,79 @@ async function load(): Promise<void> {
     canView.value
   loading.value = true
   try {
-    const data = await api.listAdminFileTransferAudit(query)
-    if (isCurrent()) page.value = data
+    const offset = Number(params.get('offset') ?? 0)
+    const data = await api.listAdminFileTransferAudit({
+      ...queryFilters,
+      offset:
+        Number.isSafeInteger(offset) && offset >= 0 && offset <= maxOffset
+          ? offset
+          : 0,
+      limit: pageSize,
+    })
+    if (isCurrent()) {
+      page.value = data
+      appliedFilters.value = queryFilters
+    }
   } catch (cause) {
     if (isCurrent())
       error.value = safeErrorMessage(cause, '文件传输审计读取失败，请重试。')
   } finally {
     if (isCurrent()) loading.value = false
+  }
+}
+
+function cancelExport(): void {
+  exportController?.abort()
+  exportController = null
+  exporting.value = false
+  exportError.value = ''
+}
+
+async function exportCsv(): Promise<void> {
+  const query = exportQuery.value
+  const api = props.api
+  if (
+    !canView.value ||
+    loading.value ||
+    exporting.value ||
+    !query ||
+    !api.exportAdminFileTransferAudit
+  ) return
+
+  const controller = new AbortController()
+  exportController = controller
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const csv = await api.exportAdminFileTransferAudit(query, controller.signal)
+    if (exportController !== controller || controller.signal.aborted) return
+
+    const link = document.createElement('a')
+    const url = URL.createObjectURL(csv)
+    try {
+      link.href = url
+      link.download = 'file-transfer-audit.csv'
+      link.hidden = true
+      document.body.append(link)
+      link.click()
+    } finally {
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+  } catch (cause) {
+    if (exportController !== controller || controller.signal.aborted) return
+    if (cause instanceof ApiError && cause.code === 'AUDIT_EXPORT_TIME_RANGE') {
+      exportError.value = '请应用有效的开始和结束时间，时间范围最多 31 天。'
+    } else if (cause instanceof ApiError && cause.code === 'AUDIT_EXPORT_TOO_MANY_ROWS') {
+      exportError.value = '最多可导出 5,000 条记录。请缩小筛选范围后重试。'
+    } else {
+      exportError.value = safeErrorMessage(cause, '文件传输审计导出失败，请重试。')
+    }
+  } finally {
+    if (exportController === controller) {
+      exportController = null
+      exporting.value = false
+    }
   }
 }
 
@@ -185,7 +274,7 @@ function submitFilters(): void {
   for (const [key, value] of Object.entries(filters)) {
     if (value.trim()) params.set(key, value.trim())
   }
-  const query = readQuery(params)
+  const query = readAuditFilters(params)
   if (!query) return
   if (query.started_from) params.set('started_from', query.started_from)
   if (query.started_to) params.set('started_to', query.started_to)
@@ -225,6 +314,7 @@ function changePage(step: number): void {
 watch(
   () => [props.api, props.queryString, props.user.id, canView.value] as const,
   () => {
+    cancelExport()
     readFilters(new URLSearchParams(props.queryString))
     void load()
   },
@@ -232,6 +322,7 @@ watch(
 )
 onBeforeUnmount(() => {
   generation += 1
+  cancelExport()
 })
 </script>
 
@@ -243,14 +334,27 @@ onBeforeUnmount(() => {
   >
     <div class="section-heading">
       <h2 id="file-transfer-audit-title">文件传输</h2>
-      <button
-        type="button"
-        class="secondary-button"
-        :disabled="loading"
-        @click="load"
-      >
-        {{ loading ? '读取中…' : '刷新' }}
-      </button>
+      <div class="filter-actions">
+        <button
+          v-if="api.exportAdminFileTransferAudit"
+          type="button"
+          class="secondary-button"
+          data-testid="file-transfer-audit-export"
+          :disabled="loading || exporting || !exportQuery"
+          :aria-describedby="exportHint ? 'file-transfer-audit-export-hint' : undefined"
+          @click="exportCsv"
+        >
+          {{ exporting ? '导出中…' : '导出 CSV' }}
+        </button>
+        <button
+          type="button"
+          class="secondary-button"
+          :disabled="loading"
+          @click="load"
+        >
+          {{ loading ? '读取中…' : '刷新' }}
+        </button>
+      </div>
     </div>
     <form class="toolbar control-grid" @submit.prevent="submitFilters">
       <label class="control-field">医院<input
@@ -329,6 +433,14 @@ onBeforeUnmount(() => {
       </div>
     </form>
     <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
+    <p
+      v-if="api.exportAdminFileTransferAudit && exportHint"
+      id="file-transfer-audit-export-hint"
+      class="muted export-hint"
+    >
+      {{ exportHint }}
+    </p>
+    <p v-if="exportError" class="form-error" role="alert">{{ exportError }}</p>
     <StatePanel v-if="loading" title="正在查询文件传输记录" />
     <StatePanel
       v-else-if="error"
@@ -444,6 +556,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.export-hint {
+  margin-bottom: 12px;
+}
+
 .transfer-audit-table table {
   table-layout: fixed;
   min-width: 680px;

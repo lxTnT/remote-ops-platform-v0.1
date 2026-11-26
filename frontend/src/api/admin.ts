@@ -205,7 +205,7 @@ export interface AdminAuditLogPage {
 export type AdminFileTransferDirection = 'UPLOAD' | 'DOWNLOAD'
 export type AdminFileTransferStatus = 'STARTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
 
-export interface AdminFileTransferAuditQuery {
+export interface AdminFileTransferAuditFilters {
   started_from?: string
   started_to?: string
   hospital_name?: string
@@ -213,8 +213,16 @@ export interface AdminFileTransferAuditQuery {
   direction?: AdminFileTransferDirection
   status?: AdminFileTransferStatus
   lease_id?: string
+}
+
+export interface AdminFileTransferAuditQuery extends AdminFileTransferAuditFilters {
   offset?: number
   limit?: number
+}
+
+export interface AdminFileTransferAuditExportQuery extends AdminFileTransferAuditFilters {
+  started_from: string
+  started_to: string
 }
 
 export interface AdminFileTransferAuditPage {
@@ -425,6 +433,10 @@ export interface AdminPlatformApi {
   listAdminFileTransferAudit?(
     query?: AdminFileTransferAuditQuery,
   ): Promise<AdminFileTransferAuditPage>
+  exportAdminFileTransferAudit?(
+    query: AdminFileTransferAuditExportQuery,
+    signal?: AbortSignal,
+  ): Promise<Blob>
   listAdminTaskAudit?(query: AdminTaskAuditQuery): Promise<AdminTaskAuditPage>
   getAdminLeaseAuditTimeline?(
     leaseId: string,

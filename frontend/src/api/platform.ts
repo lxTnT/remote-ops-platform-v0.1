@@ -1,6 +1,7 @@
 import type {
   AccessManagementApi,
   AdminAuditLogPage,
+  AdminFileTransferAuditFilters,
   AdminFileTransferAuditPage,
   AdminTaskAuditPage,
   AdminLeaseAuditPage,
@@ -1147,7 +1148,18 @@ function pathWithQuery(
   return `${path}${suffix ? `?${suffix}` : ''}`
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json()
+  } catch {
+    return null
+  }
+}
+
+async function requestResponse(
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...init,
     credentials: 'include',
@@ -1158,14 +1170,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     },
   })
 
-  let payload: unknown
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
   if (!response.ok) {
+    const payload = await readJson(response)
     if (response.status === 401 && !init.signal?.aborted) sessionExpiredHandler?.()
     const error = payload as {
       error?: { code?: string; message?: string; details?: unknown }
@@ -1184,7 +1190,23 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       error?.error?.details,
     )
   }
-  return payload as T
+  return response
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return (await readJson(await requestResponse(path, init))) as T
+}
+
+function fileTransferAuditParams(query: AdminFileTransferAuditFilters) {
+  return {
+    started_from: query.started_from,
+    started_to: query.started_to,
+    hospital_name: query.hospital_name,
+    operator_name: query.operator_name,
+    direction: query.direction,
+    status: query.status,
+    lease_id: query.lease_id,
+  }
 }
 
 function collaborationLeasePath(leaseId: string): string {
@@ -1936,17 +1958,40 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   listAdminFileTransferAudit: (query = {}) =>
     request<AdminFileTransferAuditPage>(
       pathWithQuery('/api/v1/admin/file-transfer-audit', {
-        started_from: query.started_from,
-        started_to: query.started_to,
-        hospital_name: query.hospital_name,
-        operator_name: query.operator_name,
-        direction: query.direction,
-        status: query.status,
-        lease_id: query.lease_id,
+        ...fileTransferAuditParams(query),
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),
     ),
+
+  exportAdminFileTransferAudit: async (query, signal) => {
+    const response = await requestResponse(
+      pathWithQuery(
+        '/api/v1/admin/file-transfer-audit/export',
+        fileTransferAuditParams(query),
+      ),
+      {
+        method: 'POST',
+        headers: { Accept: 'text/csv' },
+        cache: 'no-store',
+        redirect: 'error',
+        signal,
+      },
+    )
+    const mediaType = response.headers
+      .get('Content-Type')
+      ?.split(';')[0]
+      ?.trim()
+      .toLowerCase()
+    if (mediaType !== 'text/csv') {
+      throw new ApiError(
+        response.status,
+        'AUDIT_EXPORT_FORMAT_INVALID',
+        '文件传输审计导出格式错误。',
+      )
+    }
+    return response.blob()
+  },
 
   listAdminTaskAudit: (query) =>
     request<AdminTaskAuditPage>(

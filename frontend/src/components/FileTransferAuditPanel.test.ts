@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { AdminFileTransferAuditPage } from '@/api/admin'
+import { ApiError } from '@/api/platform'
 
 import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 
@@ -31,6 +32,17 @@ const result = {
   limit: 20,
   total: 1,
 } satisfies AdminFileTransferAuditPage
+const boundedFilters = new URLSearchParams({
+  view: 'files',
+  hospital_name: '脱敏%医院',
+  operator_name: '实际发起人',
+  direction: 'UPLOAD',
+  status: 'FAILED',
+  started_from: '2026-08-11T08:00:00+08:00',
+  started_to: '2026-08-12T08:00:00+08:00',
+  offset: '20',
+}).toString()
+const exportButton = '[data-testid="file-transfer-audit-export"]'
 
 describe('FileTransferAuditPanel', () => {
   it('keeps query failures distinct from an empty result and retries with the same query', async () => {
@@ -183,5 +195,128 @@ describe('FileTransferAuditPanel', () => {
     )
     expect(listAdminFileTransferAudit).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('downloads the complete applied filter once without draft edits or pagination', async () => {
+    let finishExport!: (blob: Blob) => void
+    const exportAdminFileTransferAudit = vi.fn(
+      () => new Promise<Blob>((resolve) => { finishExport = resolve }),
+    )
+    const createObjectURL = vi.fn(() => 'blob:local-audit-test')
+    const revokeObjectURL = vi.fn()
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      expect(this.href).toBe('blob:local-audit-test')
+      expect(this.download).toBe('file-transfer-audit.csv')
+      expect(this.isConnected).toBe(true)
+    })
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = revokeObjectURL
+    })
+    const wrapper = mount(FileTransferAuditPanel, {
+      props: {
+        api: {
+          listAdminFileTransferAudit: vi.fn().mockResolvedValue({ ...result, offset: 20, total: 41 }),
+          exportAdminFileTransferAudit,
+        },
+        queryString: boundedFilters,
+        user: admin,
+      },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="file-transfer-audit-hospital"]').setValue('未提交')
+      const button = wrapper.get(exportButton)
+      await button.trigger('click')
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+      expect(exportAdminFileTransferAudit).toHaveBeenCalledExactlyOnceWith({
+        hospital_name: '脱敏%医院',
+        operator_name: '实际发起人',
+        direction: 'UPLOAD',
+        status: 'FAILED',
+        started_from: '2026-08-11T00:00:00.000Z',
+        started_to: '2026-08-12T00:00:00.000Z',
+        lease_id: undefined,
+      }, expect.any(AbortSignal))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const csv = new Blob(['\uFEFF开始时间（UTC）,方向,结果,字节数,租约编号\r\n'], { type: 'text/csv' })
+      finishExport(csv)
+      await Promise.resolve()
+      expect(createObjectURL).toHaveBeenCalledExactlyOnceWith(csv)
+      expect(anchorClick).toHaveBeenCalledOnce()
+      expect(document.querySelector('a[download="file-transfer-audit.csv"]')).toBeNull()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:local-audit-test')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+      anchorClick.mockRestore()
+    }
+  })
+
+  it('requires an applied bounded time range and reports over-limit errors without raw details', async () => {
+    const exportAdminFileTransferAudit = vi.fn().mockRejectedValue(
+      new ApiError(422, 'AUDIT_EXPORT_TOO_MANY_ROWS', 'unexposed-provider-payload'),
+    )
+    const wrapper = mount(FileTransferAuditPanel, {
+      props: {
+        api: { listAdminFileTransferAudit: vi.fn().mockResolvedValue(result), exportAdminFileTransferAudit },
+        queryString: 'view=files',
+        user: admin,
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get(exportButton).attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('时间范围最多 31 天')
+    expect(exportAdminFileTransferAudit).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ queryString: 'view=files&started_from=2026-08-01T00%3A00%3A00Z&started_to=2026-09-02T00%3A00%3A00Z' })
+    await flushPromises()
+    expect(wrapper.get(exportButton).attributes('disabled')).toBeDefined()
+
+    await wrapper.setProps({ queryString: boundedFilters })
+    await flushPromises()
+    await wrapper.get(exportButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('最多可导出 5,000 条记录')
+    expect(wrapper.text()).not.toContain('unexposed-provider-payload')
+    expect(wrapper.get(exportButton).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['route', 'identity', 'unmount'])('ignores a late CSV after %s changes', async (change) => {
+    let finishExport!: (blob: Blob) => void
+    let signal: AbortSignal | undefined
+    const exportAdminFileTransferAudit = vi.fn((_query, abort: AbortSignal) => {
+      signal = abort
+      return new Promise<Blob>((resolve) => { finishExport = resolve })
+    })
+    const createObjectURL = vi.fn()
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = createObjectURL })
+    const wrapper = mount(FileTransferAuditPanel, {
+      props: {
+        api: { listAdminFileTransferAudit: vi.fn().mockResolvedValue(result), exportAdminFileTransferAudit },
+        queryString: boundedFilters,
+        user: admin,
+      },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get(exportButton).trigger('click')
+      if (change === 'route') await wrapper.setProps({ queryString: boundedFilters + '&x=1' })
+      else if (change === 'identity') await wrapper.setProps({ user: { ...admin, id: 'different-admin' } })
+      else wrapper.unmount()
+      expect(signal?.aborted).toBe(true)
+      finishExport(new Blob())
+      await flushPromises()
+      expect(createObjectURL).not.toHaveBeenCalled()
+    } finally {
+      if (change !== 'unmount') wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 })
