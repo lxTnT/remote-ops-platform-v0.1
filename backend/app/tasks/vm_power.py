@@ -256,10 +256,7 @@ class PowerWorker:
             self._fail_request(pending)
             return
         if phase == "READY" and pending:
-            from app.workspaces.service import finalize_wake_acquisition
-
-            with self.factory() as db:
-                finalize_wake_acquisition(db, pending)
+            # The API resumes READY with its current admission policy and transfer volume.
             return
         if phase == "REVIEW" and pending:
             self._fail_request(pending)

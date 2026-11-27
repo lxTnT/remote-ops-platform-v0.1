@@ -142,7 +142,7 @@ def _finalize_releasing_leases(
     from app.collaboration.gateway import CollaborationGateway
     from app.collaboration.service import reconcile_workspaces, recover_close_witness
     from app.db.models import RemoteSession
-    from app.workspaces.service import complete_release
+    from app.workspaces.service import finish_observed_release, registered_release_requires_api
 
     finalized = 0
     try:
@@ -159,7 +159,10 @@ def _finalize_releasing_leases(
             refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
         leases = session.scalars(
             select(WorkspaceLease)
-            .where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
+            .where(
+                WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING,
+                ~registered_release_requires_api(),
+            )
             .order_by(WorkspaceLease.expected_end_at, WorkspaceLease.id)
             .limit(effective_settings.workspace_release_finalize_batch_size)
         ).all()
@@ -176,22 +179,13 @@ def _finalize_releasing_leases(
             disconnect_seen = any(
                 remote_session.disconnected_at is not None for remote_session in sessions
             )
-            expiry_no_session_timeout = False
-            if lease.release_reason == "lease_expired":
-                release_started_at = lease.last_activity_at or lease.expected_end_at
-                expiry_no_session_timeout = (
-                    release_started_at
-                    + timedelta(seconds=effective_settings.guacamole_disconnect_alert_seconds)
-                    <= now
-                )
             try:
-                complete_release(
+                completed = finish_observed_release(
                     session,
-                    lease.id,
-                    without_disconnect_witness=not disconnect_seen,
-                    no_session_established=not disconnect_seen,
-                    no_session_started_at=lease.last_activity_at or now,
-                    allow_expiry_no_session=expiry_no_session_timeout,
+                    lease,
+                    disconnect_seen=disconnect_seen,
+                    now=now,
+                    defer_registered_completion=True,
                     proxmox_provider=proxmox_provider,
                     directory_cleaner=directory_cleaner,
                     settings=effective_settings,
@@ -202,7 +196,8 @@ def _finalize_releasing_leases(
                 # or cleanup error remains fail-closed for the next worker pass.
                 session.rollback()
                 continue
-            finalized += 1
+            if completed.status != WorkspaceLeaseStatus.RELEASING:
+                finalized += 1
     except Exception:
         # This helper is called immediately before another ``session.begin``
         # claim transaction.  Never leave an implicit transaction open on an
@@ -472,6 +467,7 @@ def run_worker_iteration(
     )
     expire_due_leases(
         session,
+        defer_registered_completion=True,
         now=now,
         proxmox_provider=proxmox_provider,
         directory_cleaner=directory_cleaner,
@@ -543,6 +539,7 @@ def run_scheduled_revoke_worker() -> None:
                     if should_scan:
                         expire_due_leases(
                             session,
+                            defer_registered_completion=True,
                             now=current,
                             proxmox_provider=proxmox_provider,
                             settings=settings,

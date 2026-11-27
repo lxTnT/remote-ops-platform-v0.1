@@ -227,12 +227,17 @@ def test_release_and_competing_application_during_shutdown(lab):
         assert s.get(VmPowerControl, ids.asset).phase == "STARTING"
     peer.ready = True
     w.tick(t)
+    # A worker restart after observing RDP readiness cannot consume API-only
+    # registration or file policy and must leave the original request pending.
+    PowerWorker(db, peer).tick(t)
     with db() as s:
         ctl = s.get(VmPowerControl, ids.asset)
         asset = s.get(WorkspaceInstance, ids.asset)
         assert ctl.phase == "READY" and asset.proxmox_status == ProxmoxStatus.RUNNING
         assert power_admission(ctl, asset) == "BLOCKED"
         assert power_admission(ctl, asset, rid) == "WARM"
+        assert s.get(WorkspaceLeaseAcquisition, rid).lease_id is None
+        assert ctl.wake_request_id == rid
 
 
 def test_cancel_idle_and_unknown_outcome_recover_only_original(lab):

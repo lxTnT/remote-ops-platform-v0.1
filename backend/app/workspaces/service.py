@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.errors import AppError
 from app.auth.hospital_access import (
@@ -1625,6 +1626,7 @@ def release_lease(
     source_ip: str | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    defer_registered_completion: bool = False,
 ) -> WorkspaceLease:
     try:
         lease = _locked_lease(session, lease_id)
@@ -1770,6 +1772,7 @@ def release_lease(
                 source_ip=source_ip,
                 without_disconnect_witness=failed_handoff_no_session,
                 no_session_established=True,
+                defer_registered_completion=defer_registered_completion,
                 proxmox_provider=proxmox_provider,
                 directory_cleaner=directory_cleaner,
             )
@@ -2241,6 +2244,82 @@ def _release_reuse_decision(
     )
 
 
+def registered_release_requires_api() -> ColumnElement[bool]:
+    """Listed, registered assets must validate their binding against the API's current catalog."""
+    return WorkspaceLease.workspace_instance.has(
+        WorkspaceInstance.registration_source_marker.is_not(None)
+    ) & WorkspaceLease.remote_environment.has(RemoteEnvironment.asset_list_enabled.is_(True))
+
+
+def _api_owns_locked_release(session: Session, lease_id: UUID) -> bool:
+    return session.scalar(
+        select(WorkspaceLease.id).where(
+            WorkspaceLease.id == lease_id, registered_release_requires_api()
+        )
+    ) is not None
+
+
+def finalize_registered_release(
+    session: Session,
+    lease_id: UUID,
+    *,
+    settings: Settings,
+    proxmox_provider: ProxmoxProvider | None = None,
+    proxmox_refresh_deadline: float | None = None,
+) -> bool:
+    """Resume the original committed release with the API's registration and transfer settings."""
+    # Take the same locks as an incoming disconnect before opening the
+    # repeatable-read snapshot used to classify that witness.
+    lease = _locked_lease(session, lease_id)
+    if lease.status != WorkspaceLeaseStatus.RELEASING or not _api_owns_locked_release(
+        session, lease_id
+    ):
+        return False
+    total, closed = session.execute(
+        select(func.count(RemoteSession.id), func.count(RemoteSession.disconnected_at))
+        .where(RemoteSession.lease_id == lease.id)
+    ).one()
+    if total != closed:
+        return False
+    return finish_observed_release(
+        session, lease, disconnect_seen=bool(closed), now=_now(), settings=settings,
+        proxmox_provider=proxmox_provider, proxmox_refresh_deadline=proxmox_refresh_deadline,
+    ).status in TERMINAL_LEASE_STATUSES
+
+
+def finish_observed_release(
+    session: Session,
+    lease: WorkspaceLease,
+    *,
+    disconnect_seen: bool,
+    now: datetime,
+    settings: Settings,
+    proxmox_provider: ProxmoxProvider | None = None,
+    proxmox_refresh_deadline: float | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
+    defer_registered_completion: bool = False,
+) -> WorkspaceLease:
+    """Use the same disconnect and bounded expiry proof on either completion role."""
+    expiry_timeout = (
+        lease.release_reason == "lease_expired"
+        and (lease.last_activity_at or lease.expected_end_at)
+        + timedelta(seconds=settings.guacamole_disconnect_alert_seconds) <= now
+    )
+    return complete_release(
+        session,
+        lease.id,
+        without_disconnect_witness=not disconnect_seen,
+        no_session_established=not disconnect_seen,
+        no_session_started_at=lease.last_activity_at or now,
+        allow_expiry_no_session=expiry_timeout,
+        settings=settings,
+        proxmox_provider=proxmox_provider,
+        proxmox_refresh_deadline=proxmox_refresh_deadline,
+        directory_cleaner=directory_cleaner,
+        defer_registered_completion=defer_registered_completion,
+    )
+
+
 def complete_release(
     session: Session,
     lease_id: UUID,
@@ -2251,6 +2330,7 @@ def complete_release(
     no_session_started_at: datetime | None = None,
     no_session_established: bool = False,
     allow_expiry_no_session: bool = False,
+    defer_registered_completion: bool = False,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
     settings: Settings | None = None,
@@ -2269,6 +2349,10 @@ def complete_release(
         return lease
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+    if defer_registered_completion and _api_owns_locked_release(session, lease_id):
+        # The release fence and revoke delivery were committed before reaching
+        # this point. The API can finish the same row after a process restart.
+        return lease
 
     from app.collaboration.service import admission_fenced
 
@@ -2740,6 +2824,7 @@ def expire_due_leases(
     directory_cleaner: LeaseDirectoryCleaner | None = None,
     settings: Settings | None = None,
     proxmox_refresh_deadline: float | None = None,
+    defer_registered_completion: bool = False,
 ) -> int:
     """Fence every due active lease through the normal release generation.
 
@@ -2754,20 +2839,27 @@ def expire_due_leases(
     refresh_deadline = proxmox_refresh_deadline
     if proxmox_provider is not None and refresh_deadline is None:
         refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
+    due = select(WorkspaceLease.id).where(
+        WorkspaceLease.status.in_((*RENEWABLE_LEASE_STATUSES, WorkspaceLeaseStatus.RELEASING)),
+        WorkspaceLease.expected_end_at <= current,
+    )
+    if defer_registered_completion:
+        # A due API-owned release still needs its expiry fence/revokes once.
+        # After that, a pending witness must not occupy the front of each expiry batch.
+        already_expired = select(AuditLog.id).where(
+            AuditLog.object_id == WorkspaceLease.id,
+            AuditLog.object_type == "WORKSPACE_LEASE",
+            AuditLog.action == "LEASE_EXPIRY_RELEASE_REQUESTED",
+        ).exists()
+        due = due.where(or_(
+            WorkspaceLease.status != WorkspaceLeaseStatus.RELEASING,
+            ~registered_release_requires_api(),
+            (WorkspaceLease.release_generation.is_not(None)
+             & WorkspaceLease.release_binding_fingerprint.is_not(None) & ~already_expired),
+        ))
     lease_ids = list(
         session.scalars(
-            select(WorkspaceLease.id)
-            .where(
-                WorkspaceLease.status.in_(
-                    (
-                        WorkspaceLeaseStatus.LEASED,
-                        WorkspaceLeaseStatus.IN_USE,
-                        WorkspaceLeaseStatus.DISCONNECTED,
-                        WorkspaceLeaseStatus.RELEASING,
-                    )
-                ),
-                WorkspaceLease.expected_end_at <= current,
-            )
+            due
             .order_by(WorkspaceLease.expected_end_at, WorkspaceLease.id)
             .limit(effective_settings.workspace_expiry_scan_batch_size)
         ).all()
@@ -2884,20 +2976,22 @@ def expire_due_leases(
         # revoke worker after its positive disconnect witness.
         if not external_session:
             try:
-                complete_release(
+                completed = complete_release(
                     session,
                     lease.id,
                     without_disconnect_witness=True,
                     no_session_established=True,
                     no_session_started_at=current,
+                    defer_registered_completion=defer_registered_completion,
                     proxmox_provider=proxmox_provider,
                     directory_cleaner=directory_cleaner,
                     settings=effective_settings,
                     proxmox_refresh_deadline=refresh_deadline,
                 )
-                finalized += 1
-                if was_releasing:
-                    finalized_releasing += 1
+                if completed.status in TERMINAL_LEASE_STATUSES:
+                    finalized += 1
+                    if was_releasing:
+                        finalized_releasing += 1
             except AppError:
                 session.rollback()
                 blocked += 1

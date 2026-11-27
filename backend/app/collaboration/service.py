@@ -1221,6 +1221,7 @@ def reconcile_workspaces(
                         session,
                         lease_id=lease.id,
                         user_id=lease.user_id,
+                        defer_registered_completion=True,
                         proxmox_provider=proxmox_provider,
                         directory_cleaner=directory_cleaner,
                     )

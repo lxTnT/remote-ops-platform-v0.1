@@ -2,6 +2,7 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
@@ -33,6 +34,8 @@ from app.api.workspace_duration import router as workspace_duration_router
 from app.api.workspaces import router as workspaces_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.db.session import SessionLocal
+from app.tasks.workspace_finalizer import workspace_lifespan
 
 
 class SameOriginWriteMiddleware(BaseHTTPMiddleware):
@@ -72,11 +75,15 @@ class SameOriginWriteMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-def create_app() -> FastAPI:
+def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
 
-    application = FastAPI(title=settings.name, version=__version__)
+    application = FastAPI(
+        title=settings.name,
+        version=__version__,
+        lifespan=workspace_lifespan(finalizer_sessions, settings) if finalizer_sessions else None,
+    )
     application.add_middleware(ResourceOnboardingBodyLimitMiddleware)
     application.add_middleware(SameOriginWriteMiddleware)
     application.add_middleware(
@@ -114,4 +121,6 @@ def create_app() -> FastAPI:
     return application
 
 
-app = create_app()
+# Embedder-created applications may use a separate, injected database.
+# The deployed ASGI entry uses its own session factory for both durable continuations.
+app = create_app(finalizer_sessions=SessionLocal)
