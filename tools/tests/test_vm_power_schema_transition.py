@@ -20,6 +20,7 @@ from runtime_release.schema_versions import (
     BACKEND_0033,
     BACKEND_0034,
     BACKEND_0035,
+    BACKEND_0036,
     GATEWAY_0004,
     require_schema_source_commit,
     spec_schema_pair,
@@ -255,3 +256,15 @@ def test_snapshot_upgrade_extends_actual_company_head_only():
     assert native.data_projection_exclusions() == " AND TABLE_NAME NOT IN ('vm_snapshot_capabilities','vm_snapshot_operations')"
     native.source_head = BACKEND_0035
     assert not native.data_projection_exclusions()
+
+
+def test_fleet_snapshot_upgrade_retains_original_snapshot_records():
+    graph = {"revisions": {BACKEND_0034: None, BACKEND_0035: BACKEND_0034, BACKEND_0036: BACKEND_0035}}
+    assert _migration_graph(graph, BACKEND_0034, BACKEND_0036)
+    require_schema_source_commit(BACKEND_0034, BACKEND_0036, "36e45aafb1f3f8cefd1203710529ea19fe6bb449")
+    graph["revisions"][BACKEND_0036] = BACKEND_0034
+    with pytest.raises(ReleaseError, match="SCHEMA_MIGRATION_GRAPH_INVALID"):
+        _migration_graph(graph, BACKEND_0034, BACKEND_0036)
+    native = object.__new__(NativeSchemaTransition)
+    native.source_head, native.target_head = BACKEND_0035, BACKEND_0036
+    assert native.data_projection_exclusions() == " AND TABLE_NAME NOT IN ('vm_snapshot_scope_bindings')"

@@ -175,7 +175,7 @@ describe('Windows asset snapshots', () => {
         ...available,
         can_operate: false,
         active_operation_id: operation.id,
-        reason_code: 'SNAPSHOT_DEDICATED_REQUIRED',
+        reason_code: 'SNAPSHOT_TARGET_BUSY',
         operations: [operation],
       })
     const restore = vi.fn()
@@ -185,7 +185,7 @@ describe('Windows asset snapshots', () => {
     await button('刷新记录').trigger('click')
     await flushPromises()
     expect(button('确认恢复').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('独占')
+    expect(wrapper.text()).toContain('关联环境中仍被占用')
     expect(wrapper.text()).toContain('结果待核实')
     expect(wrapper.text()).not.toContain('private provider')
     await wrapper.get('form').trigger('submit')

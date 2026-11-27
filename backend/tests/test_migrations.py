@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261127_0035"
+_BACKEND_HEAD = "20261127_0036"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1876,8 +1876,8 @@ def test_snapshot_migration_resumes_safely_and_downgrade_retains_owned_history(t
             before=conn.execute(text("SELECT id,vm_power_enabled,vm_power_revision FROM workspace_instances")).all()
             # First DDL statement has already committed; emulate retry of this exact upgrade.
             models.VmSnapshotCapability.__table__.create(conn)
-        command.upgrade(config,_BACKEND_HEAD)
-        require_vm_snapshot_schema(inspect(engine),_BACKEND_HEAD)
+        command.upgrade(config,"20261127_0035")
+        require_vm_snapshot_schema(inspect(engine),"20261127_0035")
         with engine.begin() as conn:
             assert before == conn.execute(text("SELECT id,vm_power_enabled,vm_power_revision FROM workspace_instances")).all()
             assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_operations"))==0
@@ -1890,9 +1890,27 @@ def test_snapshot_migration_resumes_safely_and_downgrade_retains_owned_history(t
                 dict(id=key,asset=asset,env=env,actor=actor,digest="d"*64))
         with pytest.raises(RuntimeError,match="snapshot ownership"):
             command.downgrade(config,"20261127_0034")
-        _assert_migration_revision(engine,_BACKEND_HEAD)
+        _assert_migration_revision(engine,"20261127_0035")
         with engine.begin() as conn:
             assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_operations"))==1
+            stored=conn.execute(text("SELECT * FROM vm_snapshot_operations")).all()
+            # MySQL can leave the complete empty DDL from an interrupted upgrade.
+            models.VmSnapshotScopeBinding.__table__.create(conn)
+        command.upgrade(config,_BACKEND_HEAD)
+        from app.vm_snapshot_schema import require_snapshot_scope_schema
+        require_snapshot_scope_schema(inspect(engine),_BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert conn.execute(text("SELECT * FROM vm_snapshot_operations")).all()==stored
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_scope_bindings"))==0
+        command.downgrade(config,"20261127_0035")
+        assert not inspect(engine).has_table("vm_snapshot_scope_bindings")
+        command.upgrade(config,_BACKEND_HEAD)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO vm_snapshot_scope_bindings(operation_id,scope_fingerprint) VALUES(:id,:digest)"),
+                         dict(id=key,digest="c"*64))
+        with pytest.raises(RuntimeError,match="ownership bindings"):
+            command.downgrade(config,"20261127_0035")
+        _assert_migration_revision(engine,_BACKEND_HEAD)
     finally:
         engine.dispose()
         get_settings.cache_clear()

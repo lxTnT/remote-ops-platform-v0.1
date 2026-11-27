@@ -50,7 +50,7 @@ def snapshot_schema_definition() -> tuple[
 
 
 def require_vm_snapshot_schema(inspector: Inspector, revision: str) -> None:
-    if revision != "20261127_0035":
+    if revision not in {"20261127_0035", "20261127_0036"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -116,3 +116,53 @@ def require_vm_snapshot_schema(inspector: Inspector, revision: str) -> None:
             refs[fk["constrained_columns"][0]] = fk["referred_table"]
         if refs != parents[table]:
             raise RuntimeError("VM_SNAPSHOT_SCHEMA_INVALID")
+
+
+def require_snapshot_scope_schema(inspector: Inspector, revision: str) -> None:
+    if revision != "20261127_0036":
+        return
+    from sqlalchemy.dialects import mysql, sqlite
+
+    table = "vm_snapshot_scope_bindings"
+    if not inspector.has_table(table):
+        raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+    is_mysql = inspector.bind.dialect.name == "mysql"
+    dialect = mysql.dialect() if is_mysql else sqlite.dialect()
+    if is_mysql:
+        options = inspector.get_table_options(table)
+        if str(options.get("mysql_engine")).lower() != "innodb" or not str(
+            options.get("mysql_collate", options.get("mysql_charset", ""))
+        ).startswith("utf8mb4"):
+            raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+    columns = {}
+    for item in inspector.get_columns(table):
+        if item["nullable"] or item.get("default") is not None:
+            raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+        columns[item["name"]] = item["type"].compile(dialect=dialect).lower()
+    if columns != {
+        "operation_id": "binary(16)" if is_mysql else "blob",
+        "scope_fingerprint": "varchar(64)",
+    }:
+        raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+    if (
+        inspector.get_pk_constraint(table)["constrained_columns"] != ["operation_id"]
+        or inspector.get_unique_constraints(table)
+        or any(i.get("unique") for i in inspector.get_indexes(table))
+    ):
+        raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+    edges = inspector.get_foreign_keys(table)
+    if len(edges) != 1:
+        raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")
+    edge = edges[0]
+    if (
+        edge["constrained_columns"] != ["operation_id"]
+        or edge["referred_table"] != "vm_snapshot_operations"
+        or edge["referred_columns"] != ["id"]
+        or edge.get("referred_schema")
+        not in {None, getattr(inspector, "default_schema_name", None)}
+        or any(
+            edge.get("options", {}).get(key) not in {None, "RESTRICT", "NO ACTION"}
+            for key in ("ondelete", "onupdate")
+        )
+    ):
+        raise RuntimeError("VM_SNAPSHOT_SCOPE_SCHEMA_INVALID")

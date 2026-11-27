@@ -52,8 +52,8 @@ const states: Record<VmSnapshotOperation['state'], string> = {
 const reasons: Record<string, string> = {
   SNAPSHOT_WORKER_UNAVAILABLE:
     '快照执行器不可用，请核对该资产是否已启用快照及执行器状态。',
-  SNAPSHOT_DEDICATED_REQUIRED: '快照操作需要当前资产由一个已启用的环境独占。',
-  SNAPSHOT_TARGET_BUSY: '资产仍被占用或有任务正在执行，待释放完成后刷新。',
+  SNAPSHOT_TARGET_BUSY: '此资产在关联环境中仍被占用或有任务正在执行，待释放完成后刷新。',
+  SNAPSHOT_ASSET_UNREGISTERED: '请核对该 Windows 资产是否已登记，以及当前批准的 RDP 连接是否匹配。',
   SNAPSHOT_BINDING_CHANGED: '资产绑定已变化，请管理员重新核对 VM 身份。',
   SNAPSHOT_NOT_AUTHORIZED: '当前账号无法操作此资产的快照。',
   SNAPSHOT_PERMISSION_REQUIRED: '请核对该 VM 的快照创建和回滚权限。',
@@ -361,7 +361,7 @@ onBeforeUnmount(() => {
       </p>
       <label class="snapshot-check">
         <input v-model="confirmed" type="checkbox" :disabled="writing">
-        我已核对资产和快照，确认恢复配置和磁盘
+        我已核对资产与快照，并确认平台外无人使用，可以恢复配置和磁盘
       </label>
       <div class="form-actions">
         <button

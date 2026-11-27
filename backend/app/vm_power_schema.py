@@ -66,7 +66,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector: Inspector, revision: str) -> None:
-    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035"}:
+    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -76,7 +76,7 @@ def require_power_schema(inspector: Inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    if revision in {"20261127_0034", "20261127_0035"}:
+    if revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
         for name, specs in (
             ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
             ("resource_onboarding_operations", {"vm_power_enabled": "1"}),

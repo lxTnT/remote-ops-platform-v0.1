@@ -95,11 +95,11 @@ class Inspector:
                     else None,
                 }
                 for column in table.columns
-                if revision in {"20261127_0034", "20261127_0035"} or column.name not in {"vm_power_enabled", "vm_power_revision"}
+                if revision in {"20261127_0034", "20261127_0035", "20261127_0036"} or column.name not in {"vm_power_enabled", "vm_power_revision"}
                 if (
                     name != "ldap_identity_states"
                     or column.name != "self_enrolled_at"
-                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035"}
+                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}
                 )
             ]
         self.missing_unique = False
@@ -451,7 +451,7 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
-        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035",
+        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036",
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
@@ -459,7 +459,8 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
 
 @pytest.mark.parametrize("mode", ["host", "service"])
 @pytest.mark.parametrize("drift", [None, "reservation", "missing_table"])
-def test_snapshot_schema_in_complete_consumers(mode, drift, tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", ["20261127_0035", "20261127_0036"])
+def test_snapshot_schema_in_complete_consumers(mode, drift, revision, tmp_path, monkeypatch):
     from app.db.models import VmSnapshotOperation
     from app.integration_observation import BrowserCertificateObservation
     from app.workspaces.vm_power import VmPowerControl
@@ -468,7 +469,6 @@ def test_snapshot_schema_in_complete_consumers(mode, drift, tmp_path, monkeypatc
     assert all(m.__table__ is not None for m in (
         VmSnapshotOperation, BrowserCertificateObservation, VmPowerControl, WorkspaceWakeRequest,
     ))
-    revision = "20261127_0035"
     inspector, connection = Inspector(revision=revision), Connection()
     connection.revision = revision
     if drift == "missing_table":

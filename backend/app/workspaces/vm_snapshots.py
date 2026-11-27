@@ -16,6 +16,7 @@ from app.db.models import (
     UserStatus,
     VmSnapshotCapability,
     VmSnapshotOperation,
+    VmSnapshotScopeBinding,
     WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
@@ -27,11 +28,17 @@ from app.workspaces.onboarding import (
     assert_new_activity_allowed,
     lock_maintenance_fence,
 )
+from app.workspaces.snapshot_scope import (
+    SET_SCOPE,
+    SnapshotScope,
+    default_inventory_maintenance,
+    scope_matches,
+    snapshot_scope,
+)
 from app.workspaces.vm_power import (
     VmPowerControl,
     VmPowerOperation,
     cancel_idle,
-    dedicated_scope,
     matches,
     power_control,
 )
@@ -58,13 +65,16 @@ def snapshot_asset(session: Session, instance_id: UUID, *, lock: bool = False) -
     return asset
 
 
-def asset_busy(session: Session, asset: WorkspaceInstance, ctl: VmPowerControl) -> bool:
-    if (
-        asset.status != WorkspaceInstanceStatus.AVAILABLE
-        or asset.reuse_status != WorkspaceReuseStatus.READY
-        or ctl.wake_request_id
-        or ctl.phase not in {"ONLINE", "IDLE", "PARKED"}
-    ):
+def asset_busy(
+    session: Session, asset: WorkspaceInstance, ctl: VmPowerControl, scope: SnapshotScope
+) -> bool:
+    ready = (
+        asset.status == WorkspaceInstanceStatus.AVAILABLE
+        and asset.reuse_status == WorkspaceReuseStatus.READY
+    )
+    if not ready and not default_inventory_maintenance(session, asset, scope):
+        return True
+    if ctl.wake_request_id or ctl.phase not in {"ONLINE", "IDLE", "PARKED"}:
         return True
     if ctl.phase == "PARKED" and not parked_origin(session, ctl):
         return True
@@ -128,21 +138,26 @@ def actor_allowed(session: Session, actor_id: UUID) -> bool:
     )
 
 
-def availability(session: Session, asset: WorkspaceInstance, now: datetime) -> str | None:
-    from app.db.models import RemoteEnvironment
-    from app.workspaces.registration import admission_reason
+def availability(
+    session: Session, asset: WorkspaceInstance, now: datetime, scope: SnapshotScope
+) -> str | None:
+    from app.workspaces.registration import current_source
 
     fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
-    if fence and fence.phase != "IDLE":
+    if (fence and fence.phase != "IDLE") or scope.maintenance_hold:
         return "SNAPSHOT_MAINTENANCE"
     if snapshot_operation(session, asset.id):
         return "SNAPSHOT_IN_PROGRESS"
-    scope_id = dedicated_scope(session, asset)
-    if not scope_id:
-        return "SNAPSHOT_DEDICATED_REQUIRED"
-    env = session.get(RemoteEnvironment, scope_id)
-    if env is None or admission_reason(asset, environment=env):
-        return "SNAPSHOT_BINDING_CHANGED"
+    if not asset.registration_source_marker:
+        return "SNAPSHOT_ASSET_UNREGISTERED"
+    try:
+        source = current_source()
+    except AppError:
+        return "SNAPSHOT_ASSET_UNREGISTERED"
+    if not source.permits(
+        asset.proxmox_node, asset.proxmox_vm_id, asset.guacamole_connection_id or ""
+    ):
+        return "SNAPSHOT_ASSET_UNREGISTERED"
     ctl = power_control(session, asset.id)
     cap = session.get(VmSnapshotCapability, asset.id)
     if not cap or not now - timedelta(seconds=90) <= cap.observed_at <= now:
@@ -151,7 +166,7 @@ def availability(session: Session, asset: WorkspaceInstance, now: datetime) -> s
         return cap.error_code
     if not ctl or not matches(ctl, asset) or ctl.target_digest != cap.target_digest:
         return "SNAPSHOT_BINDING_CHANGED"
-    if asset_busy(session, asset, ctl):
+    if asset_busy(session, asset, ctl, scope):
         return "SNAPSHOT_TARGET_BUSY"
     return None
 
@@ -205,7 +220,8 @@ def request_snapshot(
         ):
             raise AppError("SNAPSHOT_REQUEST_CONFLICT", "Request identifier already used", 409)
         return existing
-    reason = availability(session, asset, utcnow())
+    scope = snapshot_scope(session, asset)
+    reason = availability(session, asset, utcnow(), scope)
     if reason:
         raise AppError(reason, "Snapshot operation unavailable", 409)
     assert_new_activity_allowed(
@@ -216,8 +232,7 @@ def request_snapshot(
         connection_id=asset.guacamole_connection_id,
     )
     cap = session.get(VmSnapshotCapability, asset.id)
-    scope = dedicated_scope(session, asset)
-    assert cap is not None and scope is not None
+    assert cap is not None
     snapshot_time = None
     if restore is not None:
         owner = session.get(VmSnapshotOperation, restore)
@@ -230,7 +245,9 @@ def request_snapshot(
             or not owner.pve_snapshot_time
         ):
             raise AppError("SNAPSHOT_NOT_FOUND", "Snapshot not found on this asset", 404)
-        if owner.target_digest != cap.target_digest or owner.environment_id != scope:
+        if owner.target_digest != cap.target_digest or not scope_matches(
+            session, asset, owner, scope
+        ):
             raise AppError("SNAPSHOT_BINDING_CHANGED", "Snapshot ownership has changed", 409)
         purpose = owner.purpose
         snapshot_time = owner.pve_snapshot_time
@@ -241,7 +258,7 @@ def request_snapshot(
         actor_id=actor_id,
         instance_id=asset.id,
         active_instance_id=asset.id,
-        environment_id=scope,
+        environment_id=SET_SCOPE,
         target_digest=cap.target_digest,
         action=action,
         pve_snapshot_time=snapshot_time,
@@ -249,6 +266,8 @@ def request_snapshot(
         purpose=purpose,
     )
     session.add(op)
+    session.flush()
+    session.add(VmSnapshotScopeBinding(operation_id=op.id, scope_fingerprint=scope.fingerprint))
     ctl = power_control(session, asset.id, lock=True)
     if ctl and ctl.phase == "IDLE":
         cancel_idle(session, asset)

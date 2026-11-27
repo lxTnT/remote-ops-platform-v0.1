@@ -1853,6 +1853,19 @@ class VmSnapshotOperation(Base):
     updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
+
+class VmSnapshotScopeBinding(Base):
+    """The exact ownership set accepted for a snapshot create or restore request."""
+
+    __tablename__ = "vm_snapshot_scope_bindings"
+    __table_args__ = table_args()
+
+    operation_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(), ForeignKey("vm_snapshot_operations.id", ondelete="RESTRICT"), primary_key=True
+    )
+    scope_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 __all__ = [
     "AuditLog",
     "AuthSession",
@@ -1892,6 +1905,7 @@ __all__ = [
     "WorkspaceInstanceStatus",
     "VmSnapshotCapability",
     "VmSnapshotOperation",
+    "VmSnapshotScopeBinding",
     "WorkspaceReuseStatus",
     "WorkspaceLeaseAcquisition",
     "WorkspaceLease",

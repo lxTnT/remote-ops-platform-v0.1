@@ -6,11 +6,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from pydantic import ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.api.admin_access import AccessWriter, AdminUser, DBSession, _no_store
 from app.api.schema import ApiModel
-from app.db.models import VmSnapshotOperation, utcnow
+from app.db.models import VmSnapshotOperation, VmSnapshotScopeBinding, utcnow
+from app.workspaces.snapshot_scope import SET_SCOPE, snapshot_scope
 from app.workspaces.vm_power import dedicated_scope, power_control
 from app.workspaces.vm_snapshots import (
     availability,
@@ -82,20 +83,33 @@ class AssetSnapshots(ApiModel):
 @router.get(PATH)
 def list_snapshots(instance_id: UUID, session: DBSession, _admin: AdminUser) -> AssetSnapshots:
     asset = snapshot_asset(session, instance_id)
-    reason = availability(session, asset, utcnow())
+    scope = snapshot_scope(session, asset)
+    reason = availability(session, asset, utcnow(), scope)
     active = snapshot_operation(session, instance_id)
     q = (
         select(VmSnapshotOperation)
         .where(VmSnapshotOperation.instance_id == instance_id)
         .order_by(VmSnapshotOperation.created_at.desc(), VmSnapshotOperation.id.desc())
     )
-    scope = dedicated_scope(session, asset)
+    legacy_owner = dedicated_scope(session, asset)
     ctl = power_control(session, asset.id)
-    available = q.where(
+    available = q.outerjoin(
+        VmSnapshotScopeBinding, VmSnapshotScopeBinding.operation_id == VmSnapshotOperation.id
+    ).where(
         VmSnapshotOperation.action == "CREATE",
         VmSnapshotOperation.state == "SUCCEEDED",
         VmSnapshotOperation.target_digest == (ctl.target_digest if ctl else ""),
-        VmSnapshotOperation.environment_id == scope,
+        or_(
+            and_(
+                VmSnapshotOperation.environment_id == SET_SCOPE,
+                VmSnapshotScopeBinding.scope_fingerprint == scope.fingerprint,
+            ),
+            and_(
+                VmSnapshotOperation.environment_id == legacy_owner,
+                VmSnapshotOperation.environment_id != SET_SCOPE,
+                VmSnapshotScopeBinding.operation_id.is_(None),
+            ),
+        ),
     )
     return AssetSnapshots(
         snapshots=[

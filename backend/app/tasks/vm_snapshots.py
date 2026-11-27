@@ -14,7 +14,8 @@ from app.proxmox.power import PowerError, PowerProvider, PowerRejected, Target
 from app.proxmox.service import complete_locked_observation, reserve_locked_observation
 from app.proxmox.snapshots import SnapshotProvider
 from app.workspaces.onboarding import assert_new_activity_allowed
-from app.workspaces.vm_power import dedicated_scope, matches, power_control
+from app.workspaces.snapshot_scope import scope_matches, snapshot_scope
+from app.workspaces.vm_power import matches, power_control
 from app.workspaces.vm_snapshots import (
     actor_allowed,
     asset_busy,
@@ -104,13 +105,17 @@ class SnapshotWorker:
     def _business_ready(self, db: Session, target: Target, op: VmSnapshotOperation) -> None:
         asset = snapshot_asset(db, target.instance_id, lock=True)
         ctl = power_control(db, asset.id, lock=True)
+        scope = snapshot_scope(db, asset)
+        if scope.maintenance_hold:
+            raise PowerError("SNAPSHOT_MAINTENANCE")
         if (
-            not ctl
+            not asset.registration_source_marker
+            or not ctl
             or not matches(ctl, asset)
             or ctl.target_digest != op.target_digest
             or (asset.proxmox_node, asset.proxmox_vm_id, asset.guacamole_connection_id)
             != (target.node, target.vm_id, target.connection_id)
-            or dedicated_scope(db, asset) != op.environment_id
+            or not scope_matches(db, asset, op, scope)
         ):
             raise PowerError("SNAPSHOT_BINDING_CHANGED")
         assert_new_activity_allowed(
@@ -121,7 +126,7 @@ class SnapshotWorker:
             connection_id=asset.guacamole_connection_id,
             snapshot_operation_id=op.id,
         )
-        if asset_busy(db, asset, ctl):
+        if asset_busy(db, asset, ctl, scope):
             raise PowerError("SNAPSHOT_TARGET_BUSY")
 
     def _dispatch(self, target: Target, op: VmSnapshotOperation) -> None:

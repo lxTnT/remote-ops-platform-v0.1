@@ -79,8 +79,36 @@ class SnapshotPeer:
 
 
 @pytest.fixture
-def snapshot_lab(lab):
+def snapshot_lab(lab, monkeypatch):
+    import json
+
+    from app.core.config import get_settings
+
     db, ids, target, power_worker, power = lab
+    marker = str(uuid4())
+    monkeypatch.setenv("APP_REGISTRATION_ENABLED", "true")
+    monkeypatch.setenv(
+        "APP_REGISTRATION_SOURCE_JSON",
+        json.dumps(
+            dict(
+                version=1,
+                state="ACTIVE",
+                source_version_marker=marker,
+                declarations=[
+                    dict(
+                        provider="primary",
+                        proxmox_node=target.node,
+                        proxmox_vm_id=target.vm_id,
+                        connection_id=target.connection_id,
+                        certificate_policy="STRICT",
+                    )
+                ],
+            )
+        ),
+    )
+    get_settings.cache_clear()
+    with db.begin() as s:
+        s.get(WorkspaceInstance, ids.asset).registration_source_marker = marker
     power.config = power.config.model_copy(update={"snapshot_vm_ids": [target.vm_id]})
     power.ready = True
     provider = SnapshotPeer(power)
@@ -482,3 +510,262 @@ def test_recreated_same_name_and_description_cannot_be_restored(snapshot_lab):
     t.worker.tick(t.target)
     assert state(t, rid) == ("FAILED", "SNAPSHOT_IDENTITY_INVALID", None)
     assert [kind for kind, _ in t.provider.submissions] == ["CREATE"]
+
+
+def to_inventory(t):
+    from app.db.models import WorkspaceInstanceStatus, WorkspaceReuseStatus
+    from app.workspaces.assets import ensure_windows_asset_inventory
+
+    with t.db.begin() as db:
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        asset.pool_id = ensure_windows_asset_inventory(db).id
+        asset.dedicated_environment_id = None
+        asset.status = WorkspaceInstanceStatus.MAINTENANCE
+        asset.reuse_status = WorkspaceReuseStatus.CLEANUP_REQUIRED
+
+
+def finish_snapshot(t):
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+
+
+def test_unassigned_registered_inventory_round_trip_preserves_original_status_and_no_lease(
+    snapshot_lab,
+):
+    from app.db.models import WorkspaceLease
+    from app.workspaces.assets import WINDOWS_ASSET_INVENTORY_POOL_ID
+
+    t = snapshot_lab
+    to_inventory(t)
+    with t.db() as db:
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+        assert list_snapshots(t.ids.asset, db, db.get(User, t.ids.admin)).can_operate
+    sid, _ = request(t)
+    finish_snapshot(t)
+    t.provider.guest = "B"
+    rid, _ = request(t, restore=sid)
+    finish_snapshot(t)
+    assert state(t, rid) == ("SUCCEEDED", None, None) and t.provider.guest == "A"
+    with t.db() as db:
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        assert (
+            asset.status.value,
+            asset.reuse_status.value,
+            asset.pool_id,
+            asset.dedicated_environment_id,
+        ) == ("MAINTENANCE", "CLEANUP_REQUIRED", WINDOWS_ASSET_INVENTORY_POOL_ID, None)
+        assert db.scalar(select(func.count()).select_from(WorkspaceLease)) == 0
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+
+
+@pytest.mark.parametrize(
+    "condition,code",
+    [
+        ("status-edit", "SNAPSHOT_TARGET_BUSY"),
+        ("unregistered", "SNAPSHOT_ASSET_UNREGISTERED"),
+        ("revoked", "SNAPSHOT_ASSET_UNREGISTERED"),
+        ("failed-release", "SNAPSHOT_TARGET_BUSY"),
+    ],
+)
+def test_inventory_declaration_and_maintenance_exceptions_fail_closed(
+    snapshot_lab, monkeypatch, condition, code
+):
+    from app.core.config import get_settings
+    from app.workspaces.service import release_lease
+
+    t = snapshot_lab
+    if condition == "failed-release":
+        with t.db() as db:
+            lease = acquire_lease(
+                db,
+                environment_id=t.ids.env,
+                user_id=t.ids.user,
+                duration_minutes=30,
+                reason="first",
+                idempotency_key=str(uuid4()),
+            )
+            lease_id = lease.id
+            release_lease(db, lease_id=lease_id, user_id=t.ids.user, force=False)
+        with t.db.begin() as db:
+            audit = db.scalar(
+                select(AuditLog).where(
+                    AuditLog.object_id == lease_id,
+                    AuditLog.action.in_(("LEASE_RELEASED", "LEASE_NO_SESSION_RELEASED")),
+                )
+            )
+            assert audit is not None
+            audit.change_summary = {
+                **audit.change_summary,
+                "reuse_status": "CLEANUP_REQUIRED",
+                "reuse_reason_codes": ["DIRECTORY_CLEANUP_FAILED"],
+            }
+    to_inventory(t)
+    if condition == "status-edit":
+        with t.db.begin() as db:
+            db.add(
+                AuditLog(
+                    actor_user_id=t.ids.admin,
+                    action="WORKSPACE_INSTANCE_UPDATED",
+                    object_type="WORKSPACE_INSTANCE",
+                    object_id=t.ids.asset,
+                    result="SUCCESS",
+                    change_summary={"fields": ["status"]},
+                )
+            )
+    if condition == "unregistered":
+        with t.db.begin() as db:
+            db.get(WorkspaceInstance, t.ids.asset).registration_source_marker = None
+    if condition == "revoked":
+        monkeypatch.setenv("APP_REGISTRATION_ENABLED", "false")
+        get_settings.cache_clear()
+    with pytest.raises(AppError) as error:
+        request(t)
+    assert error.value.code == code
+
+
+def link_shared(t):
+    from app.db.models import (
+        EnvironmentType,
+        Hospital,
+        RemoteEnvironment,
+        RemoteEnvironmentAsset,
+        RemoteEnvironmentStatus,
+        WorkspacePolicy,
+    )
+    from app.workspaces.assets import ensure_windows_asset_inventory
+
+    hospital, second, other = uuid4(), uuid4(), uuid4()
+    with t.db.begin() as db:
+        db.add(
+            Hospital(
+                id=hospital,
+                external_hospital_id="synthetic-shared",
+                feishu_record_id="demo",
+                name="second",
+            )
+        )
+        db.flush()
+        db.add(
+            RemoteEnvironment(
+                id=second,
+                hospital_id=hospital,
+                name="shared",
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                environment_type=EnvironmentType.TEST,
+                status=RemoteEnvironmentStatus.ENABLED,
+                asset_list_enabled=True,
+            )
+        )
+        first = db.get(RemoteEnvironment, t.ids.env)
+        first.asset_list_enabled = True
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        pool = ensure_windows_asset_inventory(db)
+        asset.dedicated_environment_id = None
+        asset.pool_id = pool.id
+        db.add(
+            WorkspaceInstance(
+                id=other,
+                pool_id=asset.pool_id,
+                vm_name="other",
+                proxmox_node="qa",
+                proxmox_vm_id=999,
+                status=asset.status,
+                reuse_status=asset.reuse_status,
+                guacamole_connection_id="other",
+            )
+        )
+        db.flush()
+        db.add_all(
+            [
+                RemoteEnvironmentAsset(remote_environment_id=e, workspace_instance_id=t.ids.asset)
+                for e in (t.ids.env, second)
+            ]
+        )
+    return second, other
+
+
+def test_all_owners_in_claim_and_all_connected_hospitals_share_one_fence(snapshot_lab):
+    from app.db.models import RemoteEnvironmentAsset
+    from app.workspaces.service import release_lease
+
+    t = snapshot_lab
+    old, _ = request(t)
+    finish_snapshot(t)
+    second, other = link_shared(t)
+    with pytest.raises(AppError) as mismatch:
+        request(t, restore=old)
+    assert mismatch.value.code == "SNAPSHOT_BINDING_CHANGED"
+    with t.db() as db:
+        assert not list_snapshots(t.ids.asset, db, db.get(User, t.ids.admin)).snapshots
+        lease = acquire_lease(
+            db,
+            environment_id=second,
+            user_id=t.ids.user,
+            duration_minutes=30,
+            reason="other hospital",
+            idempotency_key=str(uuid4()),
+        )
+        other_lease = lease.id
+    with pytest.raises(AppError) as busy:
+        request(t)
+    assert busy.value.code == "SNAPSHOT_TARGET_BUSY"
+    with t.db() as db:
+        release_lease(db, lease_id=other_lease, user_id=t.ids.user, force=False)
+    sid, _ = request(t)
+    with t.db() as db:
+        for env in (t.ids.env, second):
+            view = evaluate_remote_environment(db, env)
+            assert not view.requestable and "INSTANCE_SNAPSHOT_OPERATION" in view.reason_codes
+        assert_new_activity_allowed(db, target_instance_id=other)
+    finish_snapshot(t)
+    assert state(t, sid) == ("SUCCEEDED", None, None)
+    with t.db.begin() as db:
+        # Membership of another asset in the same environment does not change this asset's owners.
+        db.add(RemoteEnvironmentAsset(remote_environment_id=second, workspace_instance_id=other))
+    rid, _ = request(t, restore=sid)
+    finish_snapshot(t)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+    with t.db.begin() as db:
+        db.delete(db.get(RemoteEnvironmentAsset, (second, t.ids.asset)))
+    with pytest.raises(AppError) as mismatch:
+        request(t, restore=sid)
+    assert mismatch.value.code == "SNAPSHOT_BINDING_CHANGED"
+
+
+def test_recheck_scope_after_enqueue_and_missing_new_binding_never_uses_legacy_fallback(
+    snapshot_lab,
+):
+    from app.db.models import VmSnapshotScopeBinding
+
+    t = snapshot_lab
+    sid, _ = request(t)
+    link_shared(t)
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("FAILED", "SNAPSHOT_BINDING_CHANGED", None)
+    sid, _ = request(t)
+    with t.db.begin() as db:
+        db.delete(db.get(VmSnapshotScopeBinding, sid))
+    t.worker.tick(t.target)
+    assert (
+        state(t, sid) == ("FAILED", "SNAPSHOT_BINDING_CHANGED", None) and not t.provider.submissions
+    )
+
+
+def test_legacy_single_owner_snapshots_only_restore_with_same_exclusive_owner(snapshot_lab):
+    from app.db.models import VmSnapshotScopeBinding
+
+    t = snapshot_lab
+    sid, _ = request(t)
+    finish_snapshot(t)
+    with t.db.begin() as db:
+        owner = db.get(VmSnapshotOperation, sid)
+        owner.environment_id = t.ids.env
+        db.delete(db.get(VmSnapshotScopeBinding, owner.id))
+    rid, _ = request(t, restore=sid)
+    finish_snapshot(t)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+    link_shared(t)
+    with pytest.raises(AppError) as changed:
+        request(t, restore=sid)
+    assert changed.value.code == "SNAPSHOT_BINDING_CHANGED"
