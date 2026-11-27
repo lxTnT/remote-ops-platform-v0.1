@@ -23,6 +23,7 @@ from app.db.models import (
     WorkspaceReuseStatus,
 )
 from app.workspaces.resource_evaluator import evaluate_remote_environment
+from app.workspaces.vm_power import VmPowerControl
 
 
 def _factory() -> sessionmaker[Session]:
@@ -36,6 +37,7 @@ def _factory() -> sessionmaker[Session]:
             WorkspacePool.__table__,
             RemoteEnvironment.__table__,
             WorkspaceInstance.__table__,
+            VmPowerControl.__table__,
         ],
     )
     return sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
@@ -103,6 +105,7 @@ def _dispose_factory(factory: sessionmaker[Session]) -> None:
             RemoteEnvironment.__table__,
             WorkspacePool.__table__,
             Hospital.__table__,
+            VmPowerControl.__table__,
         ],
     )
     factory.kw["bind"].dispose()

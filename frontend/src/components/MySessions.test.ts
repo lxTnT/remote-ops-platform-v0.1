@@ -103,6 +103,21 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
+  it('shows a pending application after navigation and replaces it with the ready lease', async () => {
+    const list = vi.fn().mockResolvedValueOnce({
+      items: [], total: 0, offset: 0, limit: 20,
+      wake_requests: [{ request_id: 'wake-one', environment_name: '演示医院环境', state: 'STARTING' }],
+    }).mockResolvedValue({ items: [{ ...activeLease, status: 'LEASED' }], total: 1, offset: 0, limit: 20, wake_requests: [] })
+    const wrapper = mount(MySessions, { props: { api: apiWith({ listMyLeases: list }), user: operator } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在启动 Windows')
+    expect(wrapper.text()).not.toContain('暂无当前会话')
+    await wrapper.findAll('button').find(button => button.text() === '刷新状态')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('正在启动 Windows')
+    expect(wrapper.text()).toContain('进入工作空间')
+    wrapper.unmount()
+  })
   it('keeps cleanup available when a current lease loses hospital access', async () => {
     const revokedLease: WorkspaceLease = {
       ...activeLease,

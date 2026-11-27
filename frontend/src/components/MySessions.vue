@@ -9,6 +9,7 @@ import type {
   LeaseScope,
   PlatformApi,
   WorkspaceLease,
+  WorkspaceWakeRequest,
 } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
@@ -60,6 +61,12 @@ const historyTo = ref('')
 const historyFilterError = ref('')
 const pageSize = 20
 const offset = ref(0)
+const wakeRequests = ref<WorkspaceWakeRequest[]>([])
+const wakeStatusLabels = {
+  STARTING: '正在启动 Windows，远程桌面就绪后可在此进入。',
+  CHECK_REQUIRED: 'Windows 启动超时，结果待核对，请联系管理员。',
+  FAILED: '工作空间启动未完成，请联系管理员核查。',
+} as const
 const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
@@ -172,7 +179,8 @@ const refreshIntervalMs = computed(() =>
 
 const polling = createBoundedPolling({
   isActive: () =>
-    hasActiveLeases.value && !requestInFlight.value && working.value.size === 0,
+    (hasActiveLeases.value || wakeRequests.value.some(item => item.state !== 'FAILED')) &&
+    !requestInFlight.value && working.value.size === 0,
   intervalMs: () => refreshIntervalMs.value,
   refresh: async () => {
     syncHandoffLeaseIds()
@@ -390,6 +398,7 @@ async function load(
     const ownLeases = page.items.filter((lease) => lease.user_id === owner)
     updateLifecycleNotice(leases.value, ownLeases)
     leases.value = ownLeases
+    wakeRequests.value = requestedScope === 'current' ? page.wake_requests ?? [] : []
     offset.value = page.total === 0 ? 0 : page.offset
     total.value = page.total
     freshness.value = page.freshness ?? null
@@ -787,6 +796,7 @@ watch(
     if (api !== previousApi || owner !== previousOwner || role !== previousRole || operator !== previousOperator) {
       if (mounted) startCollaboration()
       leases.value = []
+      wakeRequests.value = []
       total.value = 0
       freshness.value = null
       freshnessReceivedAt.value = null
@@ -1041,6 +1051,12 @@ onBeforeUnmount(() => {
       </p>
     </form>
 
+    <div v-if="scope === 'current' && state === 'ready' && wakeRequests.length" role="status">
+      <p v-for="item in wakeRequests" :key="item.request_id" class="notice">
+        <strong>{{ item.environment_name }}</strong>
+        {{ wakeStatusLabels[item.state] }}
+      </p>
+    </div>
     <StatePanel
       v-if="state === 'loading'"
       :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"
@@ -1058,7 +1074,7 @@ onBeforeUnmount(() => {
       @retry="load"
     />
     <StatePanel
-      v-else-if="leases.length === 0"
+      v-else-if="leases.length === 0 && !(scope === 'current' && wakeRequests.length)"
       :title="
         scope === 'current'
           ? '暂无当前会话'

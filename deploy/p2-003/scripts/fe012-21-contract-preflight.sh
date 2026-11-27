@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -341,10 +341,11 @@ known_reasons = {
     "COLLABORATION_SCHEMA_INVALID",
     "ASSET_LIST_SCHEMA_INVALID",
     "SETTINGS_SCHEMA_INVALID",
+    "VM_POWER_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -392,8 +393,127 @@ _ONBOARDING_UNIQUES = {
 }
 
 
+def power_schema_definition() -> tuple[
+    dict[str, dict[str, str]], dict[str, dict[str, tuple[str, ...]]], dict[str, dict[str, str]]
+]:
+    # A trailing '?' denotes a nullable column. All four tables start empty.
+    columns = {
+        "vm_power_policy": {"id": "int", "revision": "int", "idle_minutes": "int"},
+        "vm_power_controls": {
+            "instance_id": "binary(16)",
+            "enabled": "tinyint(1)",
+            "revision": "int",
+            "node": "varchar(128)",
+            "vm_id": "int",
+            "connection_id": "varchar(255)",
+            "target_digest": "varchar(64)",
+            "scope_environment_id": "binary(16)?",
+            "capability_observed_at": "datetime(6)",
+            "phase": "varchar(16)",
+            "idle_due_at": "datetime(6)?",
+            "wake_request_id": "binary(16)?",
+            "operation_id": "binary(16)?",
+            "last_error": "varchar(64)?",
+        },
+        "vm_power_operations": {
+            "id": "binary(16)",
+            "instance_id": "binary(16)",
+            "node": "varchar(128)",
+            "vm_id": "int",
+            "target_digest": "varchar(64)",
+            "action": "varchar(8)",
+            "state": "varchar(16)",
+            "issued_at": "datetime(6)",
+            "completed_at": "datetime(6)?",
+            "task_upid": "varchar(255)?",
+            "error": "varchar(64)?",
+        },
+        "workspace_wake_requests": {
+            "id": "binary(16)",
+            "instance_id": "binary(16)",
+            "environment_id": "binary(16)",
+            "duration_minutes": "int",
+            "reason": "varchar(500)",
+            "ticket_no": "varchar(128)?",
+            "deadline_at": "datetime(6)",
+        },
+    }
+    indexes: dict[str, dict[str, tuple[str, ...]]] = {
+        "vm_power_controls": {"ix_vm_power_due": ("phase", "idle_due_at")},
+        "vm_power_operations": {"ix_vm_power_node_running": ("node", "action", "state")},
+    }
+    parents = {
+        "vm_power_controls": {"instance_id": "workspace_instances"},
+        "vm_power_operations": {"instance_id": "workspace_instances"},
+        "workspace_wake_requests": {
+            "id": "workspace_lease_acquisitions",
+            "instance_id": "workspace_instances",
+            "environment_id": "remote_environments",
+        },
+    }
+    return columns, indexes, parents
+
+
+def require_power_schema(inspector, revision: str) -> None:
+    if revision != "20261127_0033":
+        return
+    from sqlalchemy.dialects import mysql, sqlite
+
+    columns, indexes, parents = power_schema_definition()
+    is_mysql = inspector.bind.dialect.name == "mysql"
+    dialect = mysql.dialect() if is_mysql else sqlite.dialect()
+    aliases = {"integer": "int"}
+    if not is_mysql:
+        aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
+    for table, expected in columns.items():
+        if not inspector.has_table(table):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        if is_mysql:
+            options = inspector.get_table_options(table)
+            if str(options.get("mysql_engine")).lower() != "innodb" or not str(
+                options.get("mysql_collate", options.get("mysql_charset", ""))
+            ).startswith("utf8mb4"):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        observed = {}
+        for col in inspector.get_columns(table):
+            kind = col["type"].compile(dialect=dialect).lower()
+            observed[col["name"]] = aliases.get(kind, kind) + ("?" if col["nullable"] else "")
+            if col.get("default") is not None:
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        if observed != expected or inspector.get_pk_constraint(table)["constrained_columns"] != [
+            next(iter(expected))
+        ]:
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        present = {}
+        for index in inspector.get_indexes(table):
+            if index.get("unique") or index.get("dialect_options", {}).get("mysql_length"):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+            present[index["name"]] = tuple(index["column_names"])
+        if (
+            inspector.get_unique_constraints(table)
+            or not indexes.get(table, {}).items() <= present.items()
+        ):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        edges = {}
+        for fk in inspector.get_foreign_keys(table):
+            options = fk.get("options") or {}
+            allowed = {None, "RESTRICT", "NO ACTION"}
+            if (
+                fk["referred_columns"] != ["id"]
+                or len(fk["constrained_columns"]) != 1
+                or fk.get("referred_schema")
+                not in {None, getattr(inspector, "default_schema_name", None)}
+                or options.get("ondelete") not in allowed
+                or options.get("onupdate") not in allowed
+            ):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+            edges[fk["constrained_columns"][0]] = fk["referred_table"]
+        if edges != parents.get(table, {}):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+
+
 def require_settings_schema(inspector, revision):
-    if revision != "20261126_0032":
+    if revision not in {"20261126_0032", "20261127_0033"}:
         return
     from sqlalchemy import types
 
@@ -485,7 +605,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -873,6 +993,7 @@ def require_backend_control_schema(
     require_onboarding_schema(inspector, connection)
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
+    require_power_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -909,7 +1030,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -925,7 +1046,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1130,10 +1251,11 @@ known_reasons = {
     "COLLABORATION_SCHEMA_INVALID",
     "ASSET_LIST_SCHEMA_INVALID",
     "SETTINGS_SCHEMA_INVALID",
+    "VM_POWER_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1181,8 +1303,127 @@ _ONBOARDING_UNIQUES = {
 }
 
 
+def power_schema_definition() -> tuple[
+    dict[str, dict[str, str]], dict[str, dict[str, tuple[str, ...]]], dict[str, dict[str, str]]
+]:
+    # A trailing '?' denotes a nullable column. All four tables start empty.
+    columns = {
+        "vm_power_policy": {"id": "int", "revision": "int", "idle_minutes": "int"},
+        "vm_power_controls": {
+            "instance_id": "binary(16)",
+            "enabled": "tinyint(1)",
+            "revision": "int",
+            "node": "varchar(128)",
+            "vm_id": "int",
+            "connection_id": "varchar(255)",
+            "target_digest": "varchar(64)",
+            "scope_environment_id": "binary(16)?",
+            "capability_observed_at": "datetime(6)",
+            "phase": "varchar(16)",
+            "idle_due_at": "datetime(6)?",
+            "wake_request_id": "binary(16)?",
+            "operation_id": "binary(16)?",
+            "last_error": "varchar(64)?",
+        },
+        "vm_power_operations": {
+            "id": "binary(16)",
+            "instance_id": "binary(16)",
+            "node": "varchar(128)",
+            "vm_id": "int",
+            "target_digest": "varchar(64)",
+            "action": "varchar(8)",
+            "state": "varchar(16)",
+            "issued_at": "datetime(6)",
+            "completed_at": "datetime(6)?",
+            "task_upid": "varchar(255)?",
+            "error": "varchar(64)?",
+        },
+        "workspace_wake_requests": {
+            "id": "binary(16)",
+            "instance_id": "binary(16)",
+            "environment_id": "binary(16)",
+            "duration_minutes": "int",
+            "reason": "varchar(500)",
+            "ticket_no": "varchar(128)?",
+            "deadline_at": "datetime(6)",
+        },
+    }
+    indexes: dict[str, dict[str, tuple[str, ...]]] = {
+        "vm_power_controls": {"ix_vm_power_due": ("phase", "idle_due_at")},
+        "vm_power_operations": {"ix_vm_power_node_running": ("node", "action", "state")},
+    }
+    parents = {
+        "vm_power_controls": {"instance_id": "workspace_instances"},
+        "vm_power_operations": {"instance_id": "workspace_instances"},
+        "workspace_wake_requests": {
+            "id": "workspace_lease_acquisitions",
+            "instance_id": "workspace_instances",
+            "environment_id": "remote_environments",
+        },
+    }
+    return columns, indexes, parents
+
+
+def require_power_schema(inspector, revision: str) -> None:
+    if revision != "20261127_0033":
+        return
+    from sqlalchemy.dialects import mysql, sqlite
+
+    columns, indexes, parents = power_schema_definition()
+    is_mysql = inspector.bind.dialect.name == "mysql"
+    dialect = mysql.dialect() if is_mysql else sqlite.dialect()
+    aliases = {"integer": "int"}
+    if not is_mysql:
+        aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
+    for table, expected in columns.items():
+        if not inspector.has_table(table):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        if is_mysql:
+            options = inspector.get_table_options(table)
+            if str(options.get("mysql_engine")).lower() != "innodb" or not str(
+                options.get("mysql_collate", options.get("mysql_charset", ""))
+            ).startswith("utf8mb4"):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        observed = {}
+        for col in inspector.get_columns(table):
+            kind = col["type"].compile(dialect=dialect).lower()
+            observed[col["name"]] = aliases.get(kind, kind) + ("?" if col["nullable"] else "")
+            if col.get("default") is not None:
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        if observed != expected or inspector.get_pk_constraint(table)["constrained_columns"] != [
+            next(iter(expected))
+        ]:
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        present = {}
+        for index in inspector.get_indexes(table):
+            if index.get("unique") or index.get("dialect_options", {}).get("mysql_length"):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+            present[index["name"]] = tuple(index["column_names"])
+        if (
+            inspector.get_unique_constraints(table)
+            or not indexes.get(table, {}).items() <= present.items()
+        ):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+        edges = {}
+        for fk in inspector.get_foreign_keys(table):
+            options = fk.get("options") or {}
+            allowed = {None, "RESTRICT", "NO ACTION"}
+            if (
+                fk["referred_columns"] != ["id"]
+                or len(fk["constrained_columns"]) != 1
+                or fk.get("referred_schema")
+                not in {None, getattr(inspector, "default_schema_name", None)}
+                or options.get("ondelete") not in allowed
+                or options.get("onupdate") not in allowed
+            ):
+                raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+            edges[fk["constrained_columns"][0]] = fk["referred_table"]
+        if edges != parents.get(table, {}):
+            raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+
+
 def require_settings_schema(inspector, revision):
-    if revision != "20261126_0032":
+    if revision not in {"20261126_0032", "20261127_0033"}:
         return
     from sqlalchemy import types
 
@@ -1274,7 +1515,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -1662,6 +1903,7 @@ def require_backend_control_schema(
     require_onboarding_schema(inspector, connection)
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
+    require_power_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -1698,7 +1940,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1714,7 +1956,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1789,7 +2031,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
     required = (
         {
             "gateway_event_outbox": {

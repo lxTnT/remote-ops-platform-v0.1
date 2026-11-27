@@ -43,7 +43,34 @@ export interface IntegrationSettings {
   }
 }
 
+export interface VmPowerPolicy {
+  idle_minutes: number
+  revision: number
+}
+
+export interface VmPowerAsset {
+  enabled: boolean
+  phase:
+    'ONLINE' | 'IDLE' | 'STOPPING' | 'PARKED' | 'STARTING' | 'READY' | 'REVIEW'
+  revision: number
+  worker_available: boolean
+  target_allowed: boolean
+  idle_due_at: string | null
+  last_error: string | null
+}
+
 export interface SettingsApi {
+  getVmPowerPolicy?(signal?: AbortSignal): Promise<VmPowerPolicy>
+  updateVmPowerPolicy?(
+    input: VmPowerPolicy,
+    signal?: AbortSignal,
+  ): Promise<VmPowerPolicy>
+  getVmPowerAsset?(id: string, signal?: AbortSignal): Promise<VmPowerAsset>
+  updateVmPowerAsset?(
+    id: string,
+    input: { enabled: boolean; revision: number },
+    signal?: AbortSignal,
+  ): Promise<VmPowerAsset>
   getIntegrationSettings?(signal?: AbortSignal): Promise<IntegrationSettings>
   getWorkspaceDurationPolicy?(
     signal?: AbortSignal,

@@ -45,6 +45,7 @@ from app.db.models import (
     WorkspacePolicy,
     WorkspacePool,
     WorkspaceReuseStatus,
+    utcnow,
 )
 from app.guacamole import (
     GuacamoleProvider,
@@ -649,12 +650,20 @@ class WorkspaceLeaseResponse(ApiModel):
     file_transfer_drive_path: str | None = None
 
 
+class WorkspaceWakeResponse(ApiModel):
+    request_id: UUID
+    remote_environment_id: UUID
+    state: Literal["STARTING", "CHECK_REQUIRED", "FAILED"]
+    environment_name: str | None = None
+
+
 class WorkspaceLeaseListResponse(ApiModel):
     items: list[WorkspaceLeaseResponse]
     offset: int
     limit: int
     total: int
     freshness: ApiFreshness
+    wake_requests: list[WorkspaceWakeResponse] = Field(default_factory=list)
 
 
 class GuacamoleLaunchResponse(ApiModel):
@@ -2002,6 +2011,10 @@ def update_workspace_instance(
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     submitted_updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if submitted_updates:
+        from app.workspaces.wake_request import assert_power_edit_allowed
+
+        assert_power_edit_allowed(session, instance.id)
     updates = {
         key: value
         for key, value in submitted_updates.items()
@@ -2269,6 +2282,7 @@ def refresh_proxmox_status(
 @router.post(
     "/remote-environments/{environment_id}/leases",
     response_model=WorkspaceLeaseResponse,
+    responses={202: {"model": WorkspaceWakeResponse}},
     status_code=201,
 )
 def create_lease(
@@ -2278,19 +2292,75 @@ def create_lease(
     session: DBSession,
     user: CurrentUser,
     provider: ProxmoxProviderDependency,
-) -> WorkspaceLeaseResponse:
-    lease = acquire_lease_with_on_demand_refresh(
-        session,
-        environment_id=environment_id,
-        user_id=user.id,
-        duration_minutes=payload.duration_minutes,
-        reason=payload.reason,
-        idempotency_key=payload.idempotency_key,
-        ticket_no=payload.ticket_no,
-        source_ip=_source_ip(request),
-        provider=provider,
-    )
+) -> WorkspaceLeaseResponse | Response:
+    from fastapi.responses import JSONResponse
+
+    from app.workspaces.wake_request import WakeQueued
+
+    try:
+        lease = acquire_lease_with_on_demand_refresh(
+            session,
+            environment_id=environment_id,
+            user_id=user.id,
+            duration_minutes=payload.duration_minutes,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            ticket_no=payload.ticket_no,
+            source_ip=_source_ip(request),
+            provider=provider,
+        )
+    except WakeQueued as pending:
+        receipt = WorkspaceWakeResponse(
+            request_id=pending.request_id, remote_environment_id=environment_id, state="STARTING"
+        )
+        return JSONResponse(
+            receipt.model_dump(mode="json"), status_code=202, headers={"Cache-Control": "no-store"}
+        )
     return _owner_lease_response(session, lease, user.id)
+
+
+def _my_wake_requests(session: Session, user_id: UUID) -> list[WorkspaceWakeResponse]:
+    from app.db.models import WorkspaceLeaseAcquisition
+    from app.workspaces.wake_request import FAILED, STARTING, WorkspaceWakeRequest
+
+    now = utcnow()
+    rows = session.execute(
+        select(
+            WorkspaceWakeRequest.id,
+            WorkspaceWakeRequest.environment_id,
+            RemoteEnvironment.name,
+            WorkspaceWakeRequest.deadline_at,
+            WorkspaceLeaseAcquisition.result_error_code,
+        )
+        .join(WorkspaceLeaseAcquisition, WorkspaceLeaseAcquisition.id == WorkspaceWakeRequest.id)
+        .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceWakeRequest.environment_id)
+        .where(
+            WorkspaceLeaseAcquisition.user_id == user_id,
+            WorkspaceLeaseAcquisition.lease_id.is_(None),
+            or_(
+                WorkspaceLeaseAcquisition.result_error_code == STARTING,
+                and_(
+                    WorkspaceLeaseAcquisition.result_error_code == FAILED,
+                    WorkspaceLeaseAcquisition.created_at >= now - timedelta(days=1),
+                ),
+            ),
+            hospital_scope_filter(user_id, RemoteEnvironment.hospital_id),
+        )
+        .order_by(WorkspaceLeaseAcquisition.created_at.desc())
+        .limit(50)
+    )
+    result = []
+    for request_id, environment_id, name, deadline, code in rows:
+        state: Literal["STARTING", "CHECK_REQUIRED", "FAILED"] = "STARTING"
+        if code == FAILED:
+            state = "FAILED"
+        elif deadline <= now:
+            state = "CHECK_REQUIRED"
+        result.append(WorkspaceWakeResponse(
+            request_id=request_id, remote_environment_id=environment_id,
+            environment_name=name, state=state,
+        ))
+    return result
 
 
 @router.get("/leases/mine", response_model=WorkspaceLeaseListResponse)
@@ -2442,6 +2512,9 @@ def list_my_leases(
     from app.collaboration.service import collaboration_available
 
     return WorkspaceLeaseListResponse(
+        wake_requests=(
+            _my_wake_requests(session, user.id) if scope == "current" and offset == 0 else []
+        ),
         items=[
             _lease_response(
                 lease,

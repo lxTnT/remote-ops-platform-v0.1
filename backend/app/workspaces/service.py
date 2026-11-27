@@ -75,6 +75,13 @@ from app.workspaces.reuse import (
     binding_fingerprint,
     evaluate_reuse,
 )
+from app.workspaces.wake_request import (
+    FAILED,
+    STARTING,
+    WakeQueued,
+    WorkspaceWakeRequest,
+    wake_authorized,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +112,7 @@ ACQUISITION_ERROR_MESSAGES = {
     "WORKSPACE_SESSION_INCONSISTENT": "Workspace session state requires administrator review",
     "LEASE_STORAGE_ERROR": "Lease storage is temporarily unavailable",
     "LEASE_ACQUISITION_IN_PROGRESS": "Lease acquisition is already being retried",
+    FAILED: "The workspace did not become ready; check the original application",
 }
 RETRYABLE_ACQUISITION_ERRORS = frozenset({"VM_EXTERNAL_STATUS_UNSAFE"})
 ACQUISITION_RETRY_IN_PROGRESS = "LEASE_ACQUISITION_IN_PROGRESS"
@@ -414,6 +422,9 @@ def _replay_acquisition(
             raise AppError("LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503)
         session.commit()
         return lease
+    if record.result_error_code == STARTING:
+        session.commit()
+        raise WakeQueued(record.id)
     raise _acquisition_error(record)
 
 
@@ -440,11 +451,13 @@ def _environment_for_acquisition(
     environment_id: UUID,
     *,
     for_update: bool = False,
+    wake_request_id: UUID | None = None,
 ) -> tuple[RemoteEnvironment, RemoteEnvironmentEvaluation]:
     evaluation = evaluate_remote_environment(
         session,
         environment_id,
         for_update=for_update,
+        wake_request_id=wake_request_id,
     )
     hard_error = evaluation.hard_error_code
     if hard_error is not None:
@@ -888,6 +901,9 @@ def verify_workspace_reuse(
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", status_code=404)
     if instance.reuse_verification_key_hash == key_hash and instance.reuse_verified_at is not None:
         return instance
+    from app.workspaces.wake_request import assert_power_edit_allowed
+
+    assert_power_edit_allowed(session, instance.id)
     linked_environments = modern_environment_ids(session, instance.id, for_update=True)
     active_listed_asset = bool(linked_environments) and instance.status in {
         WorkspaceInstanceStatus.LEASED,
@@ -991,6 +1007,7 @@ def acquire_lease(
     source_ip: str | None = None,
     _retry_acquisition_id: UUID | None = None,
     _preflight_error: AppError | None = None,
+    _wake: WorkspaceWakeRequest | None = None,
 ) -> WorkspaceLease:
     """Acquire one candidate in one DB transaction, including its slot."""
 
@@ -1025,7 +1042,7 @@ def acquire_lease(
         if not reason:
             raise AppError("LEASE_REASON_REQUIRED", "Lease reason is required", status_code=422)
         idempotency_key = idempotency_key.strip()
-        if not idempotency_key:
+        if not idempotency_key and _wake is None:
             raise AppError(
                 "LEASE_IDEMPOTENCY_KEY_REQUIRED",
                 "Acquisition idempotency key is required",
@@ -1039,17 +1056,34 @@ def acquire_lease(
         lock_hospital_access(session)
         maintenance_fence = lock_maintenance_fence(session)
         _require_environment_hospital_access(session, user_id, environment_id, locked=True)
-        key_hash = _hash_idempotency_key(idempotency_key)
         fingerprints = _request_fingerprints(environment_id, duration_minutes, reason, ticket_no)
+        key_hash = _hash_idempotency_key(idempotency_key)
+        identity_condition = (
+            WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash
+            if _wake is None
+            else WorkspaceLeaseAcquisition.id == _wake.id
+        )
         acquisition_record = session.scalar(
             select(WorkspaceLeaseAcquisition)
             .where(
                 WorkspaceLeaseAcquisition.user_id == user_id,
-                WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash,
+                identity_condition,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        if acquisition_record is not None:
+        if _wake is not None:
+            if acquisition_record is not None and acquisition_record.lease_id:
+                completed = session.get(WorkspaceLease, acquisition_record.lease_id)
+                if completed is None:
+                    raise AppError("LEASE_STORAGE_ERROR", "Completed lease is unavailable", 503)
+                session.commit()
+                return completed
+            if acquisition_record is None or acquisition_record.result_error_code != STARTING:
+                raise AppError(FAILED, "The wake request is no longer pending", 409)
+            if not wake_authorized(session, _wake.id, _wake.instance_id, now):
+                raise AppError(FAILED, "The wake request is no longer eligible", 409)
+        elif acquisition_record is not None:
             if (
                 _retry_acquisition_id is None
                 or acquisition_record.id != _retry_acquisition_id
@@ -1108,6 +1142,7 @@ def acquire_lease(
             session,
             environment_id,
             for_update=True,
+            wake_request_id=_wake.id if _wake is not None else None,
         )
         candidates = _candidate_instances(
             session,
@@ -1142,6 +1177,7 @@ def acquire_lease(
         safe_instance_ids = set(evaluation.safe_instance_ids)
         safe_candidates = [
             candidate for candidate in candidates if candidate.id in safe_instance_ids
+            and (_wake is None or candidate.id == _wake.instance_id)
         ]
         selected = None
         for candidate in safe_candidates:
@@ -1156,6 +1192,36 @@ def acquire_lease(
                 selected = candidate
                 break
         if selected is None:
+            if _wake is None and evaluation.wakeable_instance_ids:
+                from app.workspaces.vm_power import reserve_wake
+
+                chosen = instances_by_id[evaluation.wakeable_instance_ids[0]]
+                # The same locked asset serializes both its power state and rental reservation.
+                reserve_wake(session, chosen, acquisition_record.id, now)
+                session.add(
+                    WorkspaceWakeRequest(
+                        id=acquisition_record.id,
+                        instance_id=chosen.id,
+                        environment_id=environment.id,
+                        duration_minutes=minutes,
+                        reason=reason,
+                        ticket_no=ticket_no,
+                        deadline_at=now + timedelta(minutes=15),
+                    )
+                )
+                acquisition_record.result_error_code = STARTING
+                acquisition_record.result_status_code = 202
+                _audit(
+                    session,
+                    actor_user_id=user_id,
+                    action="WORKSPACE_WAKE_REQUESTED",
+                    object_type="WORKSPACE_INSTANCE",
+                    object_id=chosen.id,
+                    source_ip=source_ip,
+                    summary={"request_id": str(acquisition_record.id)},
+                )
+                session.commit()
+                raise WakeQueued(acquisition_record.id)
             code = evaluation.acquisition_error_code
             message = ACQUISITION_ERROR_MESSAGES.get(
                 code, "No workspace instance is currently available"
@@ -1163,6 +1229,8 @@ def acquire_lease(
             raise AppError(code, message, status_code=409)
 
         require_hospital_access(session, user_id, environment.hospital_id, locked=True)
+        from app.workspaces.vm_power import cancel_idle, finish_wake
+
         lease = WorkspaceLease(
             workspace_instance_id=selected.id,
             remote_environment_id=environment.id,
@@ -1222,6 +1290,10 @@ def acquire_lease(
                     WorkspaceLeaseSlot(workspace_instance_id=selected.id, lease_id=lease.id)
                 )
                 session.flush()
+                if _wake is None:
+                    cancel_idle(session, selected)
+                else:
+                    finish_wake(session, selected, _wake.id)
         except IntegrityError as exc:
             is_slot_conflict = _is_lease_slot_conflict(exc)
             error_code = "WORKSPACE_BUSY" if is_slot_conflict else "LEASE_STORAGE_ERROR"
@@ -1251,6 +1323,8 @@ def acquire_lease(
             acquisition_outcome_committed = True
             raise error from exc
         acquisition_record.lease_id = lease.id
+        acquisition_record.result_error_code = None
+        acquisition_record.result_status_code = None
         _audit(
             session,
             actor_user_id=user_id,
@@ -1265,6 +1339,8 @@ def acquire_lease(
         )
         session.commit()
         return lease
+    except WakeQueued:
+        raise
     except AppError as error:
         remove_prepared_transfer_directory()
         if acquisition_outcome_committed:
@@ -1342,6 +1418,53 @@ def acquire_lease(
         if _retry_acquisition_id is not None:
             _restore_retryable_acquisition(session, _retry_acquisition_id)
         raise
+
+
+def fail_wake_acquisition(session: Session, request_id: UUID) -> None:
+    """Persist the final outcome; retries and polling refer to the same application."""
+    from app.workspaces.vm_power import release_wake
+
+    record = session.get(
+        WorkspaceLeaseAcquisition, request_id, with_for_update=True, populate_existing=True
+    )
+    request = session.get(WorkspaceWakeRequest, request_id)
+    if record is not None and request is not None and record.lease_id is None:
+        session.get(WorkspaceInstance, request.instance_id, with_for_update=True)
+        if record.result_error_code != FAILED:
+            record.result_error_code, record.result_status_code = FAILED, 409
+            _audit(
+                session,
+                actor_user_id=record.user_id,
+                action="WORKSPACE_WAKE_FAILED",
+                object_type="WORKSPACE_INSTANCE",
+                object_id=request.instance_id,
+                summary={"request_id": str(request_id)},
+            )
+        release_wake(session, request.instance_id, request_id)
+    session.commit()
+
+
+def finalize_wake_acquisition(session: Session, request_id: UUID) -> None:
+    """Issue the lease for the original owner after Windows and its RDP endpoint are ready."""
+    record = session.get(WorkspaceLeaseAcquisition, request_id)
+    request = session.get(WorkspaceWakeRequest, request_id)
+    if record is None or request is None or record.lease_id or record.result_error_code != STARTING:
+        session.rollback()
+        return
+    try:
+        acquire_lease(
+            session,
+            environment_id=request.environment_id,
+            user_id=record.user_id,
+            duration_minutes=request.duration_minutes,
+            reason=request.reason,
+            ticket_no=request.ticket_no,
+            idempotency_key="",
+            _wake=request,
+        )
+    except AppError:
+        session.rollback()
+        fail_wake_acquisition(session, request_id)
 
 
 def _locked_lease(session: Session, lease_id: UUID) -> WorkspaceLease:
@@ -2300,6 +2423,13 @@ def complete_release(
     lease.last_activity_at = now
     lease.version += 1
     _free_instance(session, instance, lease_id=lease.id, reuse_status=decision.status)
+    if (
+        decision.status == WorkspaceReuseStatus.READY
+        and instance.status == WorkspaceInstanceStatus.AVAILABLE
+    ):
+        from app.workspaces.vm_power import mark_released
+
+        mark_released(session, instance, now)
     from app.guacamole.service import cancel_guacamole_facts
 
     cancel_guacamole_facts(

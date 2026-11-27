@@ -143,6 +143,22 @@ describe('WorkspaceRequestModal', () => {
     ).not.toContain('opaque-launch-reference')
   })
 
+  it('follows the one reserved wake application without launching or acquiring twice', async () => {
+    const api = apiWith({ acquireLease: vi.fn().mockResolvedValue({
+      request_id: leaseId, remote_environment_id: environment.id, state: 'STARTING',
+    }) })
+    const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('合成冷启动验收')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(window.location.pathname).toBe('/sessions')
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(wrapper.emitted('acquired')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('closes the request modal after the browser handoff succeeds', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {

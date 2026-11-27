@@ -7,7 +7,7 @@ from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
 BACKEND_SCHEMA_REVISIONS = frozenset(
-    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032"}
+    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
 )
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
@@ -367,6 +367,8 @@ def require_backend_control_schema(
     require_onboarding_schema(inspector, connection)
     from app.auth_schema import require_ldap_schema
     from app.settings_schema import require_settings_schema
+    from app.vm_power_schema import require_power_schema
 
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
+    require_power_schema(inspector, revision)

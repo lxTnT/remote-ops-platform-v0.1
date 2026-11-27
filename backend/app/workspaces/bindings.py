@@ -141,6 +141,9 @@ def _require_declared(
 
 
 def _require_idle(session: Session, instance: WorkspaceInstance) -> None:
+    from app.workspaces.wake_request import assert_power_edit_allowed
+
+    assert_power_edit_allowed(session, instance.id)
     if instance.status != WorkspaceInstanceStatus.MAINTENANCE:
         raise AppError("INSTANCE_NOT_IN_MAINTENANCE", "Resource must remain in maintenance", 409)
     if _activity_reason(session, instance.id) is not None:

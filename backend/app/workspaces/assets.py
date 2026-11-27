@@ -105,6 +105,9 @@ def _has_other_consumers(session: Session, pool_id: UUID, environment_id: UUID) 
 
 
 def _assert_asset_idle(session: Session, instance: WorkspaceInstance) -> None:
+    from app.workspaces.wake_request import assert_power_edit_allowed
+
+    assert_power_edit_allowed(session, instance.id)
     assert_new_activity_allowed(
         session,
         target_instance_id=instance.id,

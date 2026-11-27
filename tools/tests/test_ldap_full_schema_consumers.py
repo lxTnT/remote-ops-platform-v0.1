@@ -98,7 +98,7 @@ class Inspector:
                 if (
                     name != "ldap_identity_states"
                     or column.name != "self_enrolled_at"
-                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032"}
+                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033"}
                 )
             ]
         self.missing_unique = False
@@ -450,7 +450,7 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
-        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032",
+        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033",
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
@@ -476,6 +476,41 @@ def test_complete_business_settings_schema_consumers(mode, drift, tmp_path, monk
         assert code == 1 and "SETTINGS_SCHEMA_INVALID" in stderr
     else:
         assert code == 0 and not stderr, stderr
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("drift", ["none", "power_column", "retained_settings", "index", "fk"])
+def test_complete_backend33_consumers(mode, drift, tmp_path, monkeypatch):
+    from app.integration_observation import BrowserCertificateObservation
+    from app.workspaces.vm_power import VmPowerControl
+    from app.workspaces.wake_request import WorkspaceWakeRequest
+
+    assert all(model.__table__ is not None for model in (
+        BrowserCertificateObservation, VmPowerControl, WorkspaceWakeRequest,
+    ))
+    inspector, connection = Inspector(revision="20261127_0033"), Connection()
+    connection.revision = "20261127_0033"
+    monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
+    monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
+    if drift == "power_column":
+        inspector.columns["vm_power_controls"].pop()
+    elif drift == "retained_settings":
+        inspector.columns.pop("workspace_duration_policy")
+    elif drift == "index":
+        original = inspector.get_indexes
+        monkeypatch.setattr(inspector, "get_indexes", lambda t: [] if t == "vm_power_controls" else original(t))
+    elif drift == "fk":
+        original = inspector.get_foreign_keys
+        monkeypatch.setattr(inspector, "get_foreign_keys", lambda t: [] if t == "workspace_wake_requests" else original(t))
+    code, _, stderr, *_ = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection,
+    )
+    if drift == "none":
+        assert code == 0 and not stderr, stderr
+    else:
+        expected = "SETTINGS_SCHEMA_INVALID" if drift == "retained_settings" else "VM_POWER_SCHEMA_INVALID"
+        assert code == 1 and expected in stderr, stderr
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])

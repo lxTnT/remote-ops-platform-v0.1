@@ -21,6 +21,9 @@ const poolDetails = computed(() =>
 const capacity = computed(() => {
   const summary = props.environment.availability_summary
   if (!summary) return '容量状态待确认'
+  if (summary.capacity_wakeable) {
+    return `可立即连接 ${summary.capacity_confirmed_available} 台，需启动 ${summary.capacity_wakeable} 台`
+  }
   if (summary.capacity_state === 'EXACT') {
     return `已确认可用 ${summary.capacity_confirmed_available}/${summary.capacity_total}`
   }

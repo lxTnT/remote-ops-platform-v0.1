@@ -28,6 +28,7 @@ from app.api.resource_onboarding import router as resource_onboarding_router
 from app.api.settings_integrations import router as settings_integrations_router
 from app.api.sync import router as sync_router
 from app.api.task_audit import router as task_audit_router
+from app.api.vm_power import router as vm_power_router
 from app.api.workspace_duration import router as workspace_duration_router
 from app.api.workspaces import router as workspaces_router
 from app.core.config import get_settings
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     application.include_router(file_transfer_audit_router)
     application.include_router(workspaces_router)
     application.include_router(workspace_duration_router)
+    application.include_router(vm_power_router)
     application.include_router(hospital_access_control_router)
     application.include_router(collaboration_router)
     application.include_router(admin_access_router)

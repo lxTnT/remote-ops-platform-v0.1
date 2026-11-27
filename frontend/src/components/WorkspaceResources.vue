@@ -36,6 +36,7 @@ import type { ApiFreshness } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
+import AssetPowerManagement from './AssetPowerManagement.vue'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
@@ -877,6 +878,7 @@ const availabilitySummaryStateLabels: Record<AvailabilitySummaryState, string> =
     CONFIGURATION_ERROR: '配置异常',
     BUSY_OR_BLOCKED: '忙碌或受阻',
     AVAILABLE: '已确认可用',
+    WAKEABLE: '可申请，需启动',
     CHECK_FAILED: '检查失败',
     PENDING_UPDATE: '待更新',
     NOT_RUNNING: '确定不可用',
@@ -934,7 +936,8 @@ function availabilitySummaryDetail(
   summary: AvailabilitySummary | null | undefined,
 ): string {
   if (!summary) return '状态待确认'
-  return `已确认 ${summary.capacity_confirmed_available}、待确认 ${summary.capacity_unknown}、不可用 ${summary.capacity_unavailable}`
+  const cold = summary.capacity_wakeable ? `、可唤醒 ${summary.capacity_wakeable}` : ''
+  return `已确认 ${summary.capacity_confirmed_available}${cold}、待确认 ${summary.capacity_unknown}、不可用 ${summary.capacity_unavailable}`
 }
 
 const availabilitySummaryNeedsPolling = computed(
@@ -3810,6 +3813,9 @@ onBeforeUnmount(() => {
                   <details v-if="!hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
                     <div class="asset-row-more-actions">
+                      <AssetPowerManagement
+                        v-if="inventoryPage && isAdmin && api.getVmPowerAsset"
+                        :key="user.id + ':' + instance.id" :api="api" :asset-id="instance.id" :name="instance.vm_name" />
                       <button
                         v-if="!isUnassignedAsset(instance)"
                         class="secondary-button compact-button"

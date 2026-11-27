@@ -76,6 +76,7 @@ DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
 AvailabilitySummaryState = Literal[
+    "WAKEABLE",
     "DISABLED",
     "CONFIGURATION_ERROR",
     "BUSY_OR_BLOCKED",
@@ -126,6 +127,7 @@ class AvailabilitySummaryResponse(BaseModel):
     observation_state: str
     reason_codes: list[str]
     capacity_confirmed_available: int
+    capacity_wakeable: int = 0
     capacity_unknown: int
     capacity_unavailable: int
     capacity_total: int
@@ -402,6 +404,7 @@ def _availability_summary_response(
         observation_state=summary.observation_state,
         reason_codes=list(summary.reason_codes),
         capacity_confirmed_available=summary.capacity_confirmed_available,
+        capacity_wakeable=summary.capacity_wakeable,
         capacity_unknown=summary.capacity_unknown,
         capacity_unavailable=summary.capacity_unavailable,
         capacity_total=summary.capacity_total,
@@ -524,6 +527,7 @@ def _blocked_pool_details(
             and evaluation is not None
             and evaluation.members
             and not evaluation.safe_instance_ids
+            and not evaluation.wakeable_instance_ids
             and evaluation.hard_error_code is None
         ):
             memberships[environment.id] = environment, evaluation.members
@@ -774,7 +778,7 @@ def build_occupancy_summaries(
                     observed_at=observed,
                     capacity_total=len(evaluation.members),
                     capacity_available=(
-                        len(evaluation.safe_instance_ids)
+                        len(evaluation.safe_instance_ids) + len(evaluation.wakeable_instance_ids)
                         if not environment.asset_list_enabled or evaluation.requestable
                         else 0
                     ),

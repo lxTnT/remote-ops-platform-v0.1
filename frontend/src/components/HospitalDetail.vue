@@ -94,6 +94,7 @@ const availabilitySummaryLabels: Record<string, string> = {
   CONFIGURATION_ERROR: '配置异常',
   BUSY_OR_BLOCKED: '忙碌或受阻',
   AVAILABLE: '已确认可用',
+  WAKEABLE: '可申请，需启动',
   CHECK_FAILED: '检查失败',
   PENDING_UPDATE: '待更新',
   NOT_RUNNING: '确定不可用',

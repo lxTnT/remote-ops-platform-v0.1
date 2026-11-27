@@ -4,7 +4,7 @@ from sqlalchemy.engine.reflection import Inspector
 
 
 def require_settings_schema(inspector: Inspector, revision: str) -> None:
-    if revision != "20261126_0032":
+    if revision not in {"20261126_0032", "20261127_0033"}:
         return
     from sqlalchemy import types
 

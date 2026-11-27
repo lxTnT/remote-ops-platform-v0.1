@@ -39,6 +39,7 @@ export type RemoteEnvironmentStatusCategory =
   | 'UNKNOWN'
 
 export type AvailabilitySummaryState =
+  | 'WAKEABLE'
   | 'DISABLED'
   | 'CONFIGURATION_ERROR'
   | 'BUSY_OR_BLOCKED'
@@ -57,6 +58,7 @@ const APPLIED_SUMMARY_STATES: readonly AvailabilitySummaryState[] = [
   'CONFIGURATION_ERROR',
   'BUSY_OR_BLOCKED',
   'AVAILABLE',
+  'WAKEABLE',
   'CHECK_FAILED',
   'PENDING_UPDATE',
   'NOT_RUNNING',
@@ -310,6 +312,7 @@ export interface AvailabilitySummary {
   observation_state: AvailabilityObservationState
   reason_codes: string[]
   capacity_confirmed_available: number
+  capacity_wakeable?: number
   capacity_unknown: number
   capacity_unavailable: number
   capacity_total: number
@@ -852,10 +855,18 @@ export interface FileTransferSettings {
 
 export interface WorkspaceLeasePage {
   items: WorkspaceLease[]
+  wake_requests?: WorkspaceWakeRequest[]
   offset: number
   limit: number
   total: number
   freshness?: ApiFreshness
+}
+
+export interface WorkspaceWakeRequest {
+  request_id: string
+  remote_environment_id: string
+  environment_name?: string | null
+  state: 'STARTING' | 'CHECK_REQUIRED' | 'FAILED'
 }
 
 export interface LeaseAcquireInput {
@@ -1408,7 +1419,7 @@ export interface PlatformApi extends SettingsApi {
   acquireLease(
     environmentId: string,
     input: LeaseAcquireInput,
-  ): Promise<WorkspaceLease>
+  ): Promise<WorkspaceLease | WorkspaceWakeRequest>
   listMyLeases(
     offset?: number,
     limit?: number,
@@ -1446,6 +1457,16 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request('/api/v1/admin/settings/feishu-sync', { signal, cache: 'no-store' }),
   getIntegrationSettings: (signal) =>
     request('/api/v1/admin/settings/integrations', { signal, cache: 'no-store' }),
+  getVmPowerPolicy: (signal) =>
+    request('/api/v1/admin/settings/vm-power', { signal, cache: 'no-store' }),
+  updateVmPowerPolicy: (input, signal) =>
+    request('/api/v1/admin/settings/vm-power', { method: 'PUT', body: JSON.stringify(input), signal }),
+  getVmPowerAsset: (id, signal) =>
+    request(`/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/vm-power`, { signal, cache: 'no-store' }),
+  updateVmPowerAsset: (id, input, signal) =>
+    request(`/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/vm-power`, {
+      method: 'PUT', body: JSON.stringify(input), signal,
+    }),
   updateFeishuSyncSchedule: (input, signal) =>
     request('/api/v1/admin/settings/feishu-sync', { method: 'PATCH', body: JSON.stringify(input), signal }),
   requestFeishuSync: (input, signal) =>
@@ -1829,7 +1850,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     ),
 
   acquireLease: (environmentId, input) =>
-    request<WorkspaceLease>(
+    request<WorkspaceLease | WorkspaceWakeRequest>(
       `/api/v1/remote-environments/${encodeURIComponent(environmentId)}/leases`,
       { method: 'POST', body: JSON.stringify(input) },
     ),

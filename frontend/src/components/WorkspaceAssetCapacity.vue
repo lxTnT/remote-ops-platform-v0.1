@@ -25,6 +25,11 @@ const capacity = computed(() => {
       availableText = `至少 ${available} 台`
     }
   }
+  const wakeable = summary?.capacity_wakeable ?? 0
+  if (props.current && isCount(total) && isCount(available) && isCount(wakeable) &&
+      wakeable > 0 && available + wakeable <= total) {
+    availableText = `${available + wakeable} 台（${available} 台可立即连接，${wakeable} 台需启动）`
+  }
   return { available: availableText, configured: configuredText }
 })
 </script>

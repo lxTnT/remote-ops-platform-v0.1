@@ -39,6 +39,7 @@ from app.db.models import (
     WorkspacePool,
     WorkspaceReuseStatus,
 )
+from app.workspaces.vm_power import VmPowerControl, power_admission
 
 
 class ResourceComputedState(str, Enum):
@@ -63,6 +64,7 @@ class ResourceMemberEvaluation:
     observation_state: str = "PENDING_UPDATE"
     last_success_at: datetime | None = None
     last_attempt_at: datetime | None = None
+    wakeable: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class AvailabilitySummary:
     capacity_state: str
     last_success_at: datetime | None
     last_attempt_at: datetime | None
+    capacity_wakeable: int = 0
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,10 @@ class RemoteEnvironmentEvaluation:
     @property
     def member_instance_ids(self) -> tuple[UUID, ...]:
         return tuple(item.instance_id for item in self.members)
+
+    @property
+    def wakeable_instance_ids(self) -> tuple[UUID, ...]:
+        return tuple(item.instance_id for item in self.members if item.wakeable)
 
     @property
     def refreshable_instance_ids(self) -> tuple[UUID, ...]:
@@ -152,6 +159,10 @@ class RemoteEnvironmentEvaluation:
         hard_error = self.hard_error_code
         if hard_error is not None:
             return hard_error
+        if self.members and all(
+            "INSTANCE_POWER_OPERATION" in item.reason_codes for item in self.members
+        ):
+            return "WORKSPACE_BUSY"
         if any(
             reason in self.reason_codes
             for reason in (
@@ -225,6 +236,7 @@ SUMMARY_BUSY_REASONS: Final[frozenset[str]] = frozenset(
         "INSTANCE_OFFLINE",
         "INSTANCE_ACTIVE_FACTS",
         "INSTANCE_REUSE_NOT_READY",
+        "INSTANCE_POWER_OPERATION",
     }
 )
 
@@ -341,6 +353,8 @@ def _member_observation_state(
 
 
 def _summary_member_box(member: ResourceMemberEvaluation) -> str:
+    if member.wakeable:
+        return "wakeable"
     if set(member.reason_codes).intersection(SUMMARY_CONFIGURATION_REASONS | SUMMARY_BUSY_REASONS):
         return "unavailable"
     if member.observation_state in {"CHECK_FAILED", "PENDING_UPDATE"}:
@@ -377,6 +391,7 @@ def _availability_summary(
         else [_summary_member_box(member) for member in members]
     )
     confirmed = boxes.count("confirmed")
+    wakeable = boxes.count("wakeable")
     unknown = boxes.count("unknown")
     unavailable = boxes.count("unavailable")
     total = len(boxes)
@@ -396,6 +411,8 @@ def _availability_summary(
         state = "CONFIGURATION_ERROR"
     elif confirmed:
         state = "AVAILABLE"
+    elif wakeable:
+        state = "WAKEABLE"
     elif unknown:
         state = (
             "CHECK_FAILED"
@@ -419,6 +436,7 @@ def _availability_summary(
         observation_state=observation_state,
         reason_codes=reason_tuple,
         capacity_confirmed_available=confirmed,
+        capacity_wakeable=wakeable,
         capacity_unknown=unknown,
         capacity_unavailable=unavailable,
         capacity_total=total,
@@ -529,6 +547,7 @@ def _member_evaluation(
     now: datetime,
     max_age_seconds: int,
     active_instance_ids: Collection[UUID],
+    power: str = "WARM",
 ) -> ResourceMemberEvaluation:
     reasons: list[str] = []
 
@@ -569,15 +588,19 @@ def _member_evaluation(
         )
     if instance.reuse_status != WorkspaceReuseStatus.READY:
         _append_reason(reasons, "INSTANCE_REUSE_NOT_READY")
-    reasons.extend(
-        proxmox_snapshot_reason_codes(
-            instance,
-            now=now,
-            max_age_seconds=max_age_seconds,
-        )
+    external_reasons = proxmox_snapshot_reason_codes(
+        instance,
+        now=now,
+        max_age_seconds=max_age_seconds,
     )
     if instance.id in active_instance_ids:
         _append_reason(reasons, "INSTANCE_ACTIVE_FACTS")
+    wakeable = (
+        power == "COLD" and not reasons and ("INSTANCE_PROXMOX_ERROR" not in external_reasons)
+    )
+    reasons.extend(external_reasons)
+    if power != "WARM":
+        _append_reason(reasons, "INSTANCE_POWER_OPERATION")
 
     observation_state = _member_observation_state(instance, reasons)
     last_success_at, last_attempt_at = _member_observation_times(instance)
@@ -588,6 +611,7 @@ def _member_evaluation(
         observation_state=observation_state,
         last_success_at=last_success_at,
         last_attempt_at=last_attempt_at,
+        wakeable=wakeable,
     )
 
 
@@ -600,6 +624,8 @@ def _evaluate_environment(
     active_instance_ids: Collection[UUID],
     now: datetime,
     max_age_seconds: int,
+    controls: dict[UUID, VmPowerControl],
+    wake_request_id: UUID | None,
 ) -> RemoteEnvironmentEvaluation:
     checks: list[ResourceCheck] = []
     reasons: list[str] = []
@@ -678,6 +704,13 @@ def _evaluate_environment(
             now=now,
             max_age_seconds=max_age_seconds,
             active_instance_ids=active_instance_ids,
+            power=(
+                "BLOCKED"
+                if instance.id in controls
+                and controls[instance.id].enabled
+                and controls[instance.id].scope_environment_id != environment.id
+                else power_admission(controls.get(instance.id), instance, wake_request_id)
+            ),
         )
         for instance in instances
     )
@@ -685,7 +718,8 @@ def _evaluate_environment(
     for member in members:
         for reason in member.reason_codes:
             _append_reason(reasons, reason)
-    if not safe_instance_ids:
+    has_capacity = bool(safe_instance_ids) or any(member.wakeable for member in members)
+    if not has_capacity:
         _append_reason(reasons, "ENVIRONMENT_NO_SAFE_MEMBER")
 
     base_checks_pass = all(check.passed for check in checks)
@@ -693,7 +727,7 @@ def _evaluate_environment(
         computed_state = ResourceComputedState.DISABLED
     elif not base_checks_pass or not members:
         computed_state = ResourceComputedState.CONFIGURATION_ERROR
-    elif safe_instance_ids:
+    elif has_capacity:
         computed_state = ResourceComputedState.READY
     elif all(
         any(reason in CONFIGURATION_MEMBER_REASONS for reason in member.reason_codes)
@@ -727,6 +761,7 @@ def evaluate_remote_environments(
     now: datetime | None = None,
     max_age_seconds: int | None = None,
     for_update: bool = False,
+    wake_request_id: UUID | None = None,
 ) -> dict[UUID, RemoteEnvironmentEvaluation]:
     """Evaluate environments in one bounded set-based read, sharing all rules."""
 
@@ -790,12 +825,17 @@ def evaluate_remote_environments(
             WorkspaceInstance.id.in_(tuple({instance_id for _, instance_id in membership_rows}))
         )
     instance_query = (
-        select(WorkspaceInstance).where(or_(*member_filters)).order_by(WorkspaceInstance.id)
+        select(WorkspaceInstance, VmPowerControl)
+        .outerjoin(VmPowerControl, VmPowerControl.instance_id == WorkspaceInstance.id)
+        .where(or_(*member_filters))
+        .order_by(WorkspaceInstance.id)
     )
     if for_update:
         instance_query = instance_query.with_for_update().execution_options(populate_existing=True)
-    instances = list(session.scalars(instance_query).all())
+    rows = session.execute(instance_query).all()
+    instances = [instance for instance, _control in rows]
     instances_by_id = {instance.id: instance for instance in instances}
+    controls = {instance.id: control for instance, control in rows if control is not None}
     active_instance_ids = _active_instance_ids(session, [instance.id for instance in instances])
     modern_members: dict[UUID, list[WorkspaceInstance]] = {}
     for environment_id, instance_id in membership_rows:
@@ -840,6 +880,8 @@ def evaluate_remote_environments(
             active_instance_ids=active_instance_ids,
             now=current,
             max_age_seconds=freshness,
+            controls=controls,
+            wake_request_id=wake_request_id,
         )
         for environment in environments
     }
@@ -852,6 +894,7 @@ def evaluate_remote_environment(
     now: datetime | None = None,
     max_age_seconds: int | None = None,
     for_update: bool = False,
+    wake_request_id: UUID | None = None,
 ) -> RemoteEnvironmentEvaluation:
     """Evaluate one environment through the same batched rule source."""
 
@@ -861,6 +904,7 @@ def evaluate_remote_environment(
         now=now,
         max_age_seconds=max_age_seconds,
         for_update=for_update,
+        wake_request_id=wake_request_id,
     )[environment_id]
 
 

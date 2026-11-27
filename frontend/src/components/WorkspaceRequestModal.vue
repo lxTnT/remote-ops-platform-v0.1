@@ -173,6 +173,17 @@ async function submit(): Promise<void> {
       ticket_no: form.ticketNo.trim() || null,
     })
     if (revision !== requestRevision) return
+    if (acquired && 'request_id' in acquired) {
+      if (acquired.state !== 'STARTING' || acquired.remote_environment_id !== props.environment.id ||
+          !isWorkspaceLeaseId(acquired.request_id)) {
+        requestState.value = 'EDITING'
+        recordFailure('acquire', undefined)
+        return
+      }
+      emit('close')
+      navigate({ name: 'sessions' })
+      return
+    }
     if (
       !acquired ||
       acquired.user_id !== props.userId ||

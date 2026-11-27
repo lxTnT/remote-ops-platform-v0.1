@@ -334,7 +334,8 @@ _COLLABORATION_REVISION = "20261121_0028"
 _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
-_BACKEND_HEAD = "20261126_0032"
+_BACKEND_SETTINGS = "20261126_0032"
+_BACKEND_HEAD = "20261127_0033"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1180,6 +1181,44 @@ def test_domain_self_service_migration_preserves_legacy_state_and_guards_downgra
         get_settings.cache_clear()
 
 
+def test_vm_power_head_preserves_settings_and_observations(tmp_path, monkeypatch):
+    from app.settings_schema import require_settings_schema
+    from app.vm_power_schema import power_schema_definition, require_power_schema
+
+    url = f"sqlite:///{(tmp_path / 'power-release.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    try:
+        command.upgrade(config, _BACKEND_SETTINGS)
+        with engine.begin() as conn:
+            conn.execute(models.WorkspaceDurationPolicy.__table__.insert().values(
+                id=1, revision=3, options_minutes=[60, 120], default_request_minutes=120,
+                default_renew_minutes=60, max_minutes=240,
+            ))
+            conn.execute(text(
+                "INSERT INTO browser_certificate_observations(id,observed_at,expires_at) "
+                "VALUES (1,'2026-01-01 03:01:00','2026-12-01 02:00:00')"
+            ))
+        command.upgrade(config, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        require_settings_schema(inspect(engine), _BACKEND_HEAD)
+        require_power_schema(inspect(engine), _BACKEND_HEAD)
+        tables, _, _ = power_schema_definition()
+        with engine.connect() as conn:
+            for name in tables:
+                assert conn.scalar(text(f"SELECT COUNT(*) FROM {name}")) == 0
+            assert conn.scalar(text("SELECT revision FROM workspace_duration_policy")) == 3
+            assert conn.scalar(text("SELECT COUNT(*) FROM browser_certificate_observations")) == 1
+        command.downgrade(config, _BACKEND_SETTINGS)
+        require_settings_schema(inspect(engine), _BACKEND_SETTINGS)
+        assert not any(inspect(engine).has_table(t) for t in tables)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
 def test_settings_upgrade_resumes_after_partial_ddl_and_preserves_policy(tmp_path, monkeypatch):
     url = f"sqlite:///{(tmp_path / 'settings-migration.db').as_posix()}"
     monkeypatch.setenv("APP_DATABASE_URL", url)
@@ -1189,12 +1228,12 @@ def test_settings_upgrade_resumes_after_partial_ddl_and_preserves_policy(tmp_pat
     try:
         command.upgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
         models.WorkspaceDurationPolicy.__table__.create(engine)
-        command.upgrade(config, _BACKEND_HEAD)
+        command.upgrade(config, _BACKEND_SETTINGS)
         from app.settings_schema import require_settings_schema
 
-        require_settings_schema(inspect(engine), _BACKEND_HEAD)
+        require_settings_schema(inspect(engine), _BACKEND_SETTINGS)
         command.downgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
-        command.upgrade(config, _BACKEND_HEAD)
+        command.upgrade(config, _BACKEND_SETTINGS)
         with engine.begin() as conn:
             conn.execute(models.WorkspaceDurationPolicy.__table__.insert().values(
                 id=1, revision=1, options_minutes=[60], default_request_minutes=60,
@@ -1202,7 +1241,7 @@ def test_settings_upgrade_resumes_after_partial_ddl_and_preserves_policy(tmp_pat
             ))
         with pytest.raises(RuntimeError, match="Stored workspace duration policy"):
             command.downgrade(config, _DOMAIN_SELF_SERVICE_REVISION)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_SETTINGS)
         with engine.connect() as conn:
             assert conn.scalar(text("SELECT revision FROM workspace_duration_policy")) == 1
     finally:

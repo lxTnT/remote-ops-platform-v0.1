@@ -839,6 +839,9 @@ def create_operation(
         )
 
     if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
+        from app.workspaces.wake_request import assert_power_edit_allowed
+
+        assert_power_edit_allowed(session, instance.id)
         if instance.status != WorkspaceInstanceStatus.MAINTENANCE or _active_facts_for_instance(
             session, instance.id
         ):
