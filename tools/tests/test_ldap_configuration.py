@@ -95,7 +95,9 @@ def test_enabled_old_facts_derive_exact_api_env_and_only_api_secrets(tmp_path, t
         .joinpath("deploy/p2-003/docker-compose.yml")
         .read_text(encoding="utf-8")
     )
-    rendered = config._ldap_compose(text, target)
+    historical_template = text.replace(config.LDAP_DIRECTORY_LOOKUP_MARKER + "\n", "")
+    rendered = config._ldap_compose(historical_template, target)
+    assert config.LDAP_LEGACY_SUFFIX + ": " in rendered
     assert (
         'APP_LDAP_QUERY_PASSWORD_FILE: "/run/secrets/ldap_query_password"' in rendered
     )
@@ -115,6 +117,7 @@ def test_self_service_configuration_requires_enforced_scope_and_qualified_materi
         "APP_LDAP_SELF_SERVICE_ENABLED": "true",
         config.HOSPITAL_ACCESS_KEY: "true",
     }
+    target.pop(config.LDAP_LEGACY_SUFFIX)
     for change in (
         {config.HOSPITAL_ACCESS_KEY: "false"}, {"APP_LDAP_ENABLED": "false"},
         {"APP_LDAP_SELF_SERVICE_ENABLED": "unknown"},
@@ -132,6 +135,31 @@ def test_self_service_configuration_requires_enforced_scope_and_qualified_materi
     assert "APP_LDAP_SELF_SERVICE_ENABLED:" in config._ldap_compose(template, target)
     with pytest.raises(ReleaseError, match="CONFIG_LDAP_ADMISSION_MATERIAL_UNSUPPORTED"):
         config._ldap_compose(without_self_service_declarations(template), target)
+
+
+def test_directory_lookup_import_removes_only_retired_api_field(tmp_path):
+    key = config.LDAP_LEGACY_SUFFIX
+    source_values = {**actual_values(), **selected(tmp_path, "plain")}
+    source_roles = config._ldap_roles(role_snapshots(), source_values)
+    source_api = source_roles["api"]
+    marker = {"ldap_login_lookup": config.LDAP_DIRECTORY_LOOKUP}
+    target, roles = config.project_ldap_login_config(marker, source_values, source_roles)
+    assert target == {k: v for k, v in source_values.items() if k != key}
+    assert roles == {**source_roles, "api": replace(
+        source_api, environment={k: v for k, v in source_api.environment.items() if k != key}
+    )}
+    assert source_values[key] == source_api.environment[key] == "synthetic.invalid"
+    assert config.project_ldap_login_config({}, source_values, source_roles) == (source_values, source_roles)
+    assert config.project_ldap_login_config(marker, target, roles) == (target, roles)
+    template = Path(__file__).parents[2].joinpath("deploy/p2-003/docker-compose.yml").read_text(encoding="utf-8")
+    legacy = template.replace(config.LDAP_DIRECTORY_LOOKUP_MARKER + "\n", "")
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_SUFFIX_OBSOLETE"):
+        config._ldap_compose(template, source_values)
+    with pytest.raises(ReleaseError, match="CONFIG_LDAP_INVALID"):
+        config._ldap_compose(legacy, target)
+    assert key not in config._ldap_compose(template, target)
+    assert config._ldap_roles(roles, target) == roles
+    assert key in config._ldap_compose(legacy, source_values)
 
 
 def test_global_field_authorization_still_required_and_old_role_identity_not_rewritten(

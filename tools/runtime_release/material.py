@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .core import ReleaseError, canonical_bytes, file_identity, fsync_directory, read_ordinary, sha256
+from .config import LDAP_DIRECTORY_LOOKUP, LDAP_DIRECTORY_LOOKUP_MARKER
 from .layout import Layout, resolve_layout
 
 
@@ -1661,6 +1662,12 @@ def verify_release(
     if roles != expected_materials or materials != expected_materials:
         _fail("VERSION_STATIC_MATERIALS_INVALID")
     _verify_image_set(layout, layout.source_commit, tag, record)
+    template = _ordinary(layout.root / "templates/docker-compose.yml").decode("utf-8")
+    if LDAP_DIRECTORY_LOOKUP_MARKER in template.splitlines():
+        if record.get("ldap_login_lookup") != LDAP_DIRECTORY_LOOKUP:
+            _fail("MATERIAL_LDAP_LOGIN_MODE_INVALID")
+    elif "ldap_login_lookup" in record:
+        _fail("MATERIAL_LDAP_LOGIN_MODE_INVALID")
     guac_db_image = _guac_runtime_image(layout.root / "templates" / "docker-compose.yml")
     if record.get("guac_db_image") != guac_db_image or (
         guac_db_image is None and "guac_db_image" in record
@@ -1817,6 +1824,9 @@ def prepare_release(
     }
     if patched_guacd is not None:
         version_record["guacd_image"] = patched_guacd["image"]
+    template = _ordinary(source_context / "deploy/p2-003/docker-compose.yml").decode("utf-8")
+    if LDAP_DIRECTORY_LOOKUP_MARKER in template.splitlines():
+        version_record["ldap_login_lookup"] = LDAP_DIRECTORY_LOOKUP
     guac_db_image = _guac_runtime_image(source_context / "deploy" / "p2-003" / "docker-compose.yml")
     if guac_db_image is not None:
         version_record["guac_db_image"] = guac_db_image

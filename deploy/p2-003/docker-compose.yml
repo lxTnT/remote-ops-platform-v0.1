@@ -1,3 +1,4 @@
+# remoteops-ldap-login: directory_attributes
 name: ${COMPOSE_PROJECT_NAME:-remote-ops-p2-003}
 
 services:

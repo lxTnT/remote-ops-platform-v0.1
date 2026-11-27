@@ -44,7 +44,6 @@ def domain(local_context, monkeypatch, tmp_path):
     for name, value in {
         "LDAP_ENABLED": "true",
         "LDAP_HOST": "directory.synthetic.invalid",
-        "LDAP_UPN_SUFFIX": "synthetic.invalid",
         "LDAP_BASE_DN": "OU=test,DC=synthetic,DC=invalid",
         "LDAP_DIRECTORY_ID": directory_id,
         "LDAP_QUERY_USERNAME": "query-synthetic",
@@ -91,6 +90,22 @@ def approve(client, provider, role="OPERATOR"):
 
 def login(client, password=" employee password "):
     return client.post("/api/v1/auth/ldap/login", json={"username": "Alice", "password": password})
+
+
+def test_ambiguous_lookup_cannot_bind_or_charge_an_employee_password(domain):
+    client, session, _, provider = domain
+    user_id = approve(client, provider)
+    provider.lookup_code = "AMBIGUOUS"
+    assert login(client).status_code == 401
+    assert not any(mode == "login" for mode, _, _ in provider.calls)
+    ambiguous = client.post("/api/v1/admin/ldap/lookup", json={"username": "Alice"})
+    assert ambiguous.status_code == 409
+    assert ambiguous.json()["error"]["code"] == "DIRECTORY_USER_AMBIGUOUS"
+    provider.lookup_code, provider.login_code = "OK", "AMBIGUOUS"
+    assert login(client).status_code == 401
+    state = session.get(LdapIdentityState, user_id)
+    session.refresh(state)
+    assert state.failed_attempts == 0 and state.locked_until is None
 
 
 def test_explicit_admission_and_local_namespace_stay_separate(domain):
@@ -316,17 +331,20 @@ def test_input_and_result49_classification():
     assert (
         not password_valid("") and not password_valid("x" * 4097) and not password_valid("\ud800")
     )
-    assert (
-        normalize_login(" Alice@SYNTHETIC.INVALID ", "synthetic.invalid")
-        == "Alice@synthetic.invalid"
-    )
+    assert normalize_login(" Alice@SYNTHETIC.INVALID ") == "Alice@SYNTHETIC.INVALID"
+    assert normalize_login(" Alice ") == "Alice"
+    assert normalize_login("Alice@else.invalid") == "Alice@else.invalid"
     for text in (
         "@synthetic.invalid",
-        "Alice@else.invalid",
+        "Alice@",
+        "Alice@a..invalid",
+        "Alice@-a.invalid",
+        "Alice@a.invalid/",
+        "Alice@a.invalid\x00",
         "DOMAIN\\Alice",
         "Alice@@synthetic.invalid",
     ):
-        assert normalize_login(text, "synthetic.invalid") is None
+        assert normalize_login(text) is None
     for sub, code in [
         ("701", "ACCOUNT_EXPIRED"),
         ("532", "PASSWORD_EXPIRED"),

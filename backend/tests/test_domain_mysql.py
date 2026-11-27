@@ -95,7 +95,6 @@ def mysql_context(monkeypatch, tmp_path):
     for key, value in {
         "LDAP_ENABLED": "true",
         "LDAP_HOST": "directory.synthetic.invalid",
-        "LDAP_UPN_SUFFIX": "synthetic.invalid",
         "LDAP_BASE_DN": "DC=synthetic,DC=invalid",
         "LDAP_DIRECTORY_ID": realm,
         "LDAP_QUERY_USERNAME": "query@synthetic.invalid",

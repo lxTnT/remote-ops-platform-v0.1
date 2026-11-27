@@ -143,7 +143,7 @@ async function submitLogin() {
     if (error instanceof ApiError && error.code === 'AUTHENTICATION_FAILED') {
       loginError.value =
         provider === 'LDAP'
-          ? '域账号登录失败。请核对账号和密码。如尚未开通 RemoteOps，请联系平台管理员。'
+          ? '域账号登录失败。请核对 Windows 短账号或完整域登录名，以及域账号密码。'
           : '登录失败，请确认账号和密码。'
     } else if (
       provider === 'LDAP' &&
@@ -316,7 +316,7 @@ onBeforeUnmount(() => {
           </p>
           <h1>进入远程运维平台</h1>
           <p class="muted">
-            {{ loginProvider === 'LDAP' ? '使用公司域账号登录。' : '使用已开通的本地账号登录。' }}
+            {{ loginProvider === 'LDAP' ? '可输入 Windows 短账号或完整域登录名。' : '使用已开通的本地账号登录。' }}
           </p>
           <form
             class="environment-form"

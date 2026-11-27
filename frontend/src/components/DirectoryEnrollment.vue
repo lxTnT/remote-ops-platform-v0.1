@@ -2,6 +2,7 @@
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ApiError,
   type DirectoryUser,
   type PlatformApi,
   type UserRole,
@@ -57,7 +58,15 @@ async function lookup() {
       role.value = 'OPERATOR'
     }
   } catch (e) {
-    if (alive) error.value = safeErrorMessage(e, '目录查询失败，请稍后再试。')
+    if (alive && current === generation) {
+      if (e instanceof ApiError && e.code === 'DIRECTORY_USER_AMBIGUOUS') {
+        error.value = '目录中匹配到多条记录，请核对并输入员工的完整域登录名。'
+      } else if (e instanceof ApiError && e.code === 'DIRECTORY_USER_NOT_FOUND') {
+        error.value = '当前目录范围内没有找到该账号，请核对 Windows 短账号或完整域登录名。'
+      } else {
+        error.value = safeErrorMessage(e, '目录查询失败，请稍后再试。')
+      }
+    }
   } finally {
     if (alive) busy.value = false
   }
@@ -96,7 +105,7 @@ async function approve() {
 <template>
   <section v-if="enabled" class="panel" aria-label="逐人开通域账号">
     <h2>开通域账号</h2>
-    <p class="muted">只开通选定的目录用户，不创建或修改域密码。</p>
+    <p class="muted">按 Windows 短账号或完整域登录名查找，核对目录账号后开通。</p>
     <p v-if="!configured" role="status">目录尚未配置，本地用户管理仍可使用。</p>
     <form v-else class="environment-form" @submit.prevent="lookup">
       <label

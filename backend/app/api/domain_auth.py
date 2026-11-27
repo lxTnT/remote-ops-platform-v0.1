@@ -199,6 +199,7 @@ def _verification_reason(outcome: Outcome) -> str:
         "PASSWORD_MUST_CHANGE",
         "IDENTITY_CHANGED",
         "NOT_FOUND",
+        "AMBIGUOUS",
         "UNAVAILABLE",
     }:
         return outcome.code
@@ -229,7 +230,7 @@ def _accept_approved(
     verified = _verified_subject(outcome, subject)
     if verified is None:
         unavailable = outcome.code in {"UNAVAILABLE", "BUSY"}
-        if not unavailable or outcome.credential_attempted:
+        if outcome.credential_attempted or (not unavailable and outcome.code != "AMBIGUOUS"):
             state.failed_attempts += 1
             if state.failed_attempts >= settings.ldap_login_max_attempts:
                 state.locked_until = _now() + timedelta(seconds=settings.ldap_login_lock_seconds)
@@ -395,6 +396,8 @@ def login(
         found = provider.perform(settings, "lookup", payload.username, deadline=deadline)
         if found.code in {"NOT_FOUND", "INVALID_INPUT"}:
             raise failure(session, request, "invalid_credentials")
+        if found.code == "AMBIGUOUS":
+            raise failure(session, request, "ambiguous_login")
         subject = found.subject
         if (
             found.code != "OK"
@@ -427,7 +430,9 @@ def login(
 @router.post("/admin/ldap/lookup")
 def lookup(payload: Lookup, request: Request, _admin: ADMIN, settings: CONFIG):
     outcome = directory_for(request).perform(settings, "lookup", payload.username)
-    if outcome.code == "NOT_FOUND" or outcome.code == "INVALID_INPUT":
+    if outcome.code == "AMBIGUOUS":
+        raise AppError("DIRECTORY_USER_AMBIGUOUS", "Use the employee's full sign-in name", 409)
+    if outcome.code in {"NOT_FOUND", "INVALID_INPUT"}:
         raise AppError("DIRECTORY_USER_NOT_FOUND", "Directory user unavailable", 404)
     if (
         outcome.code != "OK"
