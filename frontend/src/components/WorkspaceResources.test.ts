@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ApiCollection,
@@ -279,6 +279,18 @@ function optionPage(
 }
 
 describe('WorkspaceResources', () => {
+  beforeEach(() => {
+    // jsdom does not implement native modal open/close.
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.open = true },
+    })
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.open = false },
+    })
+  })
+
   afterEach(() => {
     vi.useRealTimers()
     Object.defineProperty(document, 'hidden', {
@@ -321,13 +333,14 @@ describe('WorkspaceResources', () => {
     const stockRow = wrapper.findAll('tr').find((row) => row.text().includes(stockAsset.vm_name))!
     expect(stockRow.findAll('td')[1].text()).toBe('未分配')
     expect(stockRow.findAll('button').map((button) => button.text())).toEqual([
-      '绑定历史',
+      stockAsset.vm_name,
       '更新运行状态',
     ])
     const linkedRow = wrapper.findAll('tr').find((row) => row.text().includes(linkedAsset.vm_name))!
     expect(linkedRow.findAll('td')[1].text()).toBe('2 个环境')
     expect(linkedRow.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
-    expect(linkedRow.get('details').text()).toContain('更换已准备目标')
+    await linkedRow.get('[data-testid="asset-inventory-detail"]').trigger('click')
+    expect(wrapper.get('dialog[aria-labelledby="asset-detail-title"]').text()).toContain('更换已准备目标')
     expect(wrapper.text()).not.toContain('高级管理')
     expect(wrapper.text()).not.toContain(pool.name)
     expect(wrapper.text()).not.toContain(inventory.name)
@@ -428,7 +441,7 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
-  it('ignores a late association response after another asset is expanded', async () => {
+  it('ignores a late association response after opening another asset', async () => {
     const items = [
       { ...instance, linked_environment_ids: ['first-linked'] },
       { ...secondInstance, linked_environment_ids: ['second-linked'] },
@@ -445,12 +458,130 @@ describe('WorkspaceResources', () => {
     await flushPromises()
     const toggles = wrapper.findAll('[data-testid="asset-linked-environments"]')
     await toggles[0].trigger('click')
+    await wrapper.get('[data-testid="close-asset-detail"]').trigger('click')
     await toggles[1].trigger('click')
     await flushPromises()
     fulfillFirst(optionPage([environmentOption('first-linked', '过期核对环境')], 1, 0))
     await flushPromises()
     expect(wrapper.get('[data-testid="asset-linked-environment"]').text()).toBe('当前核对环境')
     expect(wrapper.text()).not.toContain('过期核对环境')
+    wrapper.unmount()
+  })
+
+  it('opens the selected asset with its observation and keeps filter and focus after Escape', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2000-01-01T00:00:00Z'))
+    const oldObservation = {
+      ...instance,
+      freshness: {
+        server_time: '2026-08-15T00:20:00Z',
+        data_updated_at: '2026-08-15T00:00:00Z',
+        last_successful_refresh_at: '2026-08-15T00:20:00Z',
+      },
+      linked_environment_ids: ['one-target'],
+    }
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [oldObservation, { ...secondInstance, linked_environment_ids: ['other-target'] }],
+        inventory_pool_id: pool.id,
+      }),
+      listRemoteEnvironmentOptions: vi.fn().mockResolvedValue(optionPage([
+        environmentOption('one-target', '当前资产环境'),
+      ], 1, 0)),
+      getVmPowerAsset: vi.fn(),
+      getVmSnapshots: vi.fn(),
+      getWorkspaceBindingHistory: vi.fn(),
+    })
+    const wrapper = mount(WorkspaceResources, { attachTo: document.body, props: { api, user: admin } })
+    await flushPromises()
+    expect(api.listRemoteEnvironmentOptions).not.toHaveBeenCalled()
+    const status = wrapper.get<HTMLSelectElement>('[data-testid="asset-inventory-status"]')
+    await status.setValue('MAINTENANCE')
+    const trigger = wrapper.get<HTMLButtonElement>('[data-testid="asset-inventory-detail"]')
+    trigger.element.focus()
+    await trigger.trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get<HTMLDialogElement>('dialog[aria-labelledby="asset-detail-title"]')
+    expect(dialog.element.open).toBe(true)
+    expect(dialog.get('h2').text()).toBe(oldObservation.vm_name)
+    expect(dialog.text()).toContain('观测已陈旧（上次：运行中）')
+    expect(dialog.text()).toContain('待复核')
+    expect(dialog.text()).toContain('当前资产环境')
+    expect(dialog.text()).toContain('自动启停')
+    expect(dialog.text()).toContain('磁盘快照')
+    expect(dialog.text()).toContain('绑定历史')
+    expect(api.listRemoteEnvironmentOptions).toHaveBeenCalledExactlyOnceWith({ ids: ['one-target'], limit: 50 })
+    expect(api.getVmPowerAsset).not.toHaveBeenCalled()
+    expect(api.getVmSnapshots).not.toHaveBeenCalled()
+    expect(api.getWorkspaceBindingHistory).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(dialog.get('[data-testid="close-asset-detail"]').element)
+
+    await dialog.trigger('cancel')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(status.element.value).toBe('MAINTENANCE')
+    expect(document.activeElement).toBe(trigger.element)
+    await trigger.trigger('click')
+    await wrapper.setProps({ user: { ...admin, role: 'OPERATOR' } })
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="asset-inventory-detail"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('opens the existing snapshot workflow and reads only the selected asset', async () => {
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [instance, { ...secondInstance, proxmox_status_reason: 'binding_changed' }],
+        inventory_pool_id: pool.id,
+      }),
+      getVmSnapshots: vi.fn().mockResolvedValue({
+        can_operate: false, reason_code: 'SNAPSHOT_TARGET_BUSY',
+        snapshots: [], operations: [], active_operation_id: null,
+      }),
+    })
+    const wrapper = mount(WorkspaceResources, { attachTo: document.body, props: { api, user: admin } })
+    await flushPromises()
+    const secondAsset = wrapper.get(`[data-windows-asset-id="${secondInstance.id}"]`)
+    const trigger = secondAsset.get('[data-testid="asset-inventory-detail"]')
+    await trigger.trigger('click')
+    expect(wrapper.get('dialog').text()).toContain('绑定已变更，待重新观测')
+    expect(api.getVmSnapshots).not.toHaveBeenCalled()
+    await wrapper.get('dialog').findAll('button')
+      .find((button) => button.text() === '磁盘快照')!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[aria-labelledby="asset-detail-title"]').exists()).toBe(false)
+    const snapshots = wrapper.get('[aria-labelledby="snapshot-heading"]')
+    expect(snapshots.text()).toContain(secondInstance.vm_name)
+    expect(snapshots.text()).toContain('待释放完成后刷新')
+    expect(api.getVmSnapshots).toHaveBeenCalledExactlyOnceWith(secondInstance.id, expect.any(AbortSignal))
+    await snapshots.findAll('button')
+      .find((button) => button.text() === '关闭')!.trigger('click')
+    expect(document.activeElement).toBe(trigger.element)
+    wrapper.unmount()
+  })
+
+  it('opens binding history for the selected asset and returns focus to that asset', async () => {
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [instance, secondInstance], inventory_pool_id: pool.id,
+      }),
+      getWorkspaceBindingHistory: vi.fn().mockResolvedValue({
+        items: [], total: 0, offset: 0, limit: 20,
+      }),
+    })
+    const wrapper = mount(WorkspaceResources, { attachTo: document.body, props: { api, user: admin } })
+    await flushPromises()
+    const trigger = wrapper.get(`[data-windows-asset-id="${secondInstance.id}"] [data-testid="asset-inventory-detail"]`)
+    await trigger.trigger('click')
+    await wrapper.get('[aria-labelledby="asset-detail-title"]').findAll('button')
+      .find((button) => button.text() === '绑定历史')!.trigger('click')
+    await flushPromises()
+    expect(api.getWorkspaceBindingHistory).toHaveBeenCalledExactlyOnceWith(secondInstance.id, { offset: 0, limit: 20 })
+    const history = wrapper.get('[aria-labelledby="rebind-title"]')
+    expect(history.text()).toContain('暂无受控绑定变更记录')
+    await history.findAll('button').find((button) => button.text() === '关闭')!.trigger('click')
+    expect(document.activeElement).toBe(trigger.element)
     wrapper.unmount()
   })
 

@@ -100,6 +100,7 @@ afterEach(() => {
   vi.useRealTimers()
   sessionStorage.clear()
   clearWorkspaceState()
+  window.history.replaceState({}, '', '/')
 })
 
 describe('MySessions', () => {
@@ -1026,6 +1027,110 @@ describe('MySessions', () => {
     expect(wrapper.text()).toContain('实际结束')
     expect(wrapper.text()).toContain('2026年8月11日')
     expect(wrapper.text()).not.toContain('到期自动断开')
+  })
+
+  it('shows only personal history facts and restores focus when details close', async () => {
+    const historicalLease: WorkspaceLease = {
+      ...activeLease,
+      status: 'RELEASED',
+      released_at: '2026-08-11T02:45:00Z',
+      release_reason: 'user_release',
+      hospital_id: 'redacted-hospital',
+      binding_history_state: 'RECORDED',
+    }
+    const listMyLeases = vi.fn().mockResolvedValue({
+      items: [
+        historicalLease,
+        { ...historicalLease, id: 'forced', status: 'FORCE_RELEASED', release_reason: '自由文本不应回显' },
+        { ...historicalLease, id: 'expired', status: 'EXPIRED' },
+        { ...historicalLease, id: 'missing', released_at: null, release_reason: null, binding_history_state: 'UNKNOWN', hospital_id: null },
+        { ...historicalLease, id: 'revoked', hospital_access_revoked: true, hospital_name: '旧授权医院' },
+        { ...historicalLease, id: 'foreign', user_id: 'another-user', hospital_name: '他人医院' },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 6,
+    })
+    const wrapper = mount(MySessions, {
+      attachTo: document.body,
+      props: { api: apiWith({ listMyLeases }), user: operator, initialSection: 'history' },
+    })
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-testid="history-table"] tbody tr')
+    expect(rows).toHaveLength(5)
+    expect(rows[0]?.text()).toContain('1 小时 45 分钟')
+    expect(rows[0]?.text()).toContain('主动释放')
+    expect(rows[1]?.text()).toContain('管理员释放')
+    expect(rows[2]?.text()).toContain('租约到期')
+    expect(rows[3]?.text()).toContain('结束方式未记录')
+    expect(rows[3]?.text()).not.toContain('再次申请')
+    expect(rows[4]?.text()).toContain('访问授权已失效')
+    expect(rows[4]?.text()).not.toContain('再次申请')
+    expect(wrapper.text()).not.toMatch(/自由文本不应回显|他人医院|旧授权医院/)
+
+    const detail = rows[0]!.get('button')
+    await detail.trigger('click')
+    const dialog = wrapper.get('dialog[aria-labelledby="history-detail-title"]')
+    expect(dialog.text()).toContain('原工作空间已记录历史绑定')
+    expect(dialog.text()).toContain(`当前业务名称${historicalLease.workspace_name}`)
+    expect(dialog.text()).toContain('租约开始')
+    await dialog.get('button').trigger('click')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(document.activeElement).toBe(detail.element)
+
+    await rows[3]!.get('button').trigger('click')
+    expect(wrapper.get('dialog').text()).toContain('原工作空间未记录')
+    expect(wrapper.get('dialog').text()).not.toContain('再次申请')
+    await wrapper.get('dialog').trigger('cancel')
+    await rows[4]!.get('button').trigger('click')
+    expect(wrapper.get('dialog').text()).not.toMatch(/旧授权医院|脱敏工作空间|主动释放|再次申请/)
+    wrapper.unmount()
+  })
+
+  it('navigates to the existing request flow and restores the applied history page', async () => {
+    window.history.replaceState({}, '', '/sessions?section=history')
+    const historicalLease: WorkspaceLease = {
+      ...activeLease,
+      status: 'RELEASED',
+      released_at: '2026-08-11T02:45:00Z',
+      hospital_id: 'redacted-hospital',
+    }
+    const listMyLeases = vi.fn().mockImplementation((offset: number) => Promise.resolve({
+      items: [historicalLease], offset, limit: 20, total: 21,
+    }))
+    const api = apiWith({ listMyLeases })
+    const props = { api, user: operator, initialSection: 'history' as const }
+    const wrapper = mount(MySessions, { props })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="history-status-filter"]').setValue('RELEASED')
+    await wrapper.get('[data-testid="history-from-filter"]').setValue('2026-08-11')
+    await wrapper.get('[data-testid="history-filters"]').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="history-status-filter"]').setValue('EXPIRED')
+    await wrapper.get('button[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    const applied = { status: 'RELEASED', ended_from: '2026-08-11' }
+    expect(listMyLeases).toHaveBeenLastCalledWith(20, 20, 'history', applied)
+
+    const saveHistory = vi.spyOn(window.history, 'replaceState')
+    await wrapper.get('[data-testid="history-table"] tbody tr button:last-child').trigger('click')
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(window.location.pathname).toBe('/hospitals/redacted-hospital')
+    expect(window.location.search).toBe('?environment_id=environment-redacted-1')
+    const [savedState, , savedUrl] = saveHistory.mock.calls[0]!
+    expect(savedState.personalHistory).toEqual({ owner: operator.id, offset: 20, filters: applied })
+    wrapper.unmount()
+
+    window.history.replaceState(savedState, '', savedUrl)
+    const restored = mount(MySessions, { props })
+    await flushPromises()
+    expect(listMyLeases).toHaveBeenLastCalledWith(20, 20, 'history', applied)
+    expect(restored.get('[data-testid="history-status-filter"]').element).toHaveProperty('value', 'RELEASED')
+    expect(restored.get('[data-testid="history-from-filter"]').element).toHaveProperty('value', '2026-08-11')
+    expect(restored.get('nav[aria-label="分页"]').text()).toContain('第 2 / 2 页')
+    restored.unmount()
   })
 
   it('sends history status and UTC end-date filters, then clears them from page one', async () => {

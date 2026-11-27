@@ -278,7 +278,7 @@ onBeforeUnmount(() => {
       <AppSidebar
         v-if="sidebarVisible && user"
         :user="user"
-        :route-name="route.name"
+        :route="route"
         :pending-invitation-count="pendingInvitationCount"
       />
       <main
@@ -510,6 +510,7 @@ onBeforeUnmount(() => {
           v-else-if="user && route.name === 'admin-ops-health'"
           :api="platformApi"
           :user="user"
+          :show-lease-releases="route.showLeaseReleases"
         />
         <AdminAudit
           v-else-if="user && route.name === 'admin-audit'"

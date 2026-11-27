@@ -2,6 +2,9 @@ import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 
 import type { AdminTaskAuditKind } from '@/api/admin'
 
+const auditViews = ['current', 'history', 'files', 'login', 'password', 'operation', 'all', 'tasks'] as const
+export type AuditView = (typeof auditViews)[number]
+
 export type Route =
   | { name: 'directory' }
   | { name: 'dashboard' }
@@ -12,10 +15,11 @@ export type Route =
   | { name: 'admin-groups'; groupId?: string }
   | { name: 'admin-access'; userId?: string; groupId?: string }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
-  | { name: 'admin-ops-health' }
+  | { name: 'admin-ops-health'; showLeaseReleases?: boolean }
   | { name: 'admin-settings' }
   | {
       name: 'admin-audit'
+      auditView?: AuditView
       leaseObjectId?: string
       leaseTimelineId?: string
       taskKind?: AdminTaskAuditKind
@@ -67,7 +71,11 @@ export function parseRoute(
     if (userId) return { name: 'admin-access', userId }
     return groupId ? { name: 'admin-access', groupId } : { name: 'admin-access' }
   }
-  if (normalized === '/admin/ops-health') return { name: 'admin-ops-health' }
+  if (normalized === '/admin/ops-health') {
+    return new URLSearchParams(queryString).get('section') === 'release'
+      ? { name: 'admin-ops-health', showLeaseReleases: true }
+      : { name: 'admin-ops-health' }
+  }
   if (normalized === '/admin/settings') return { name: 'admin-settings' }
   if (normalized === '/admin/workspaces') {
     const params = new URLSearchParams(queryString)
@@ -79,13 +87,17 @@ export function parseRoute(
   }
   if (normalized === '/admin/audit') {
     const params = new URLSearchParams(queryString)
+    const auditView = auditViews.find((view) => view === params.get('view'))
+    const auditRoute = { name: 'admin-audit' as const }
     const leaseTimelineId = params.get('audit_lease_id')
-    if (leaseTimelineId) return { name: 'admin-audit', leaseTimelineId }
+    if (leaseTimelineId) {
+      return auditView ? { ...auditRoute, auditView, leaseTimelineId } : { ...auditRoute, leaseTimelineId }
+    }
     const leaseObjectId = params.get('object_id')
     if (params.get('object_type') === 'WORKSPACE_LEASE' && leaseObjectId) {
-      return { name: 'admin-audit', leaseObjectId }
+      return auditView ? { ...auditRoute, auditView, leaseObjectId } : { ...auditRoute, leaseObjectId }
     }
-    if (params.get('view') === 'tasks') {
+    if (auditView === 'tasks') {
       const kind = params.get('task_kind')
       const taskKind =
         kind === 'PVE_REFRESH' || kind === 'LEASE_RELEASE' ? kind : 'FEISHU_SYNC'
@@ -94,7 +106,7 @@ export function parseRoute(
         ? { name: 'admin-audit', taskKind, taskTargetId }
         : { name: 'admin-audit', taskKind }
     }
-    return { name: 'admin-audit' }
+    return auditView ? { ...auditRoute, auditView } : auditRoute
   }
   if (normalized === '/admin/resources') {
     const params = new URLSearchParams(queryString)
@@ -115,6 +127,7 @@ export function parseRoute(
 
 function auditPath(route: Extract<Route, { name: 'admin-audit' }>): string {
   const search = new URLSearchParams()
+  if (route.auditView) search.set('view', route.auditView)
   if (route.leaseTimelineId) {
     search.set('audit_lease_id', route.leaseTimelineId)
   } else if (route.leaseObjectId) {
@@ -182,7 +195,7 @@ export function navigate(route: Route): void {
               : route.name === 'admin-dashboard'
                 ? dashboardPath(route)
                 : route.name === 'admin-ops-health'
-                  ? '/admin/ops-health'
+                  ? route.showLeaseReleases ? '/admin/ops-health?section=release' : '/admin/ops-health'
                   : route.name === 'admin-audit'
                     ? auditPath(route)
                     : route.name === 'admin-resources'

@@ -679,6 +679,30 @@ describe('AdminDashboard', () => {
     })
   })
 
+  it('puts disconnect and release status in the active list before summary and opens the release section', async () => {
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [
+          { ...lease, status: 'DISCONNECTED' },
+          { ...lease, lease_id: 'releasing-ref', status: 'RELEASING' },
+        ],
+        offset: 0,
+        limit: 20,
+        total: 2,
+      }),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    const active = wrapper.get('[aria-labelledby="active-lease-title"]')
+    expect(active.text()).toContain('已断开，仍占用')
+    expect(active.text()).toContain('释放中')
+    expect(active.text()).toContain('预计结束')
+    expect(wrapper.text().indexOf('当前占用')).toBeLessThan(wrapper.text().indexOf('工作空间总数'))
+    await active.get('[data-testid="dashboard-release-issues"]').trigger('click')
+    expect(window.location.pathname + window.location.search).toBe('/admin/ops-health?section=release')
+    wrapper.unmount()
+  })
+
   it('uses server pagination for current leases instead of a hidden fixed page', async () => {
     const secondLease = { ...lease, lease_id: 'lease-redacted-2' }
     const listAdminWorkspaceLeases = vi

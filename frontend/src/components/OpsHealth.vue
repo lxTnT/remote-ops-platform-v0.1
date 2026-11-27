@@ -20,12 +20,14 @@ import StatePanel from './StatePanel.vue'
 const props = defineProps<{
   api: Pick<AdminPlatformApi, 'getOpsHealth'>
   user: CurrentUser
+  showLeaseReleases?: boolean
 }>()
 
 const health = ref<OpsHealthSummary | null>(null)
 const loading = ref(false)
 const stale = ref(false)
 const problem = ref('')
+const releaseHeading = ref<HTMLElement | null>(null)
 const canView = computed(
   () => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE',
 )
@@ -186,6 +188,13 @@ watch(
     void refresh()
   },
   { immediate: true },
+)
+watch(
+  [() => props.showLeaseReleases, releaseHeading],
+  ([show, heading]) => {
+    if (show) heading?.focus()
+  },
+  { flush: 'post' },
 )
 onBeforeUnmount(clearView)
 </script>
@@ -375,7 +384,7 @@ onBeforeUnmount(clearView)
 
           <section class="panel" aria-labelledby="ops-release-title">
             <div class="panel-heading">
-              <h2 id="ops-release-title">租约释放</h2>
+              <h2 id="ops-release-title" ref="releaseHeading" tabindex="-1">租约释放</h2>
               <span class="status-pill">{{ health.releases.total }} 个待完成</span>
             </div>
             <p v-if="health.releases.total === 0" class="muted">

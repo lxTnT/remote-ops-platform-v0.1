@@ -130,6 +130,38 @@ function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
 }
 
 describe('HospitalDetail', () => {
+  it('keeps request guidance and instructions visible while folding operator connection details', async () => {
+    const environment = {
+      ...operatorHospital.remote_environments[0],
+      instructions: '先完成本院 VPN 验证。\n处理结束后释放工作空间。',
+      vpn_vendor: '示例 VPN',
+      vpn_entry_configured: true,
+      bastion_configured: false,
+      file_upload_enabled: false,
+      file_download_enabled: true,
+    }
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const card = wrapper.get('.environment-card')
+    const connection = card.get('details')
+    expect(connection.attributes('open')).toBeUndefined()
+    expect(connection.get('summary').text()).toBe('连接配置状态')
+    expect(connection.text()).toContain('示例 VPN')
+    expect(card.get('button.primary-button').element.closest('details')).toBeNull()
+    expect(card.get('[data-testid="workspace-asset-capacity"]').element.closest('details')).toBeNull()
+    expect(card.get('[data-testid="environment-file-transfer-policy"]').text()).toBe('仅下载')
+    expect(card.get('[data-testid="workspace-request-guidance"]').element.closest('details')).toBeNull()
+    expect(card.get('.environment-instructions').text()).toContain('先完成本院 VPN 验证。')
+    wrapper.unmount()
+  })
+
   afterEach(() => {
     vi.useRealTimers()
     Object.defineProperty(document, 'hidden', {

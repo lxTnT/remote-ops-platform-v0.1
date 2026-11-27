@@ -21,7 +21,7 @@ describe('AppSidebar', () => {
   it('shows the operator dashboard and task entries, and marks the selected route', async () => {
     const navigate = vi.fn()
     const wrapper = mount(AppSidebar, {
-      props: { user: operator, routeName: 'sessions', navigate },
+      props: { user: operator, route: { name: 'sessions' }, navigate },
     })
 
     expect(wrapper.text()).toContain('仪表盘')
@@ -30,21 +30,22 @@ describe('AppSidebar', () => {
     expect(wrapper.text()).not.toContain('同步状态')
     expect(wrapper.text()).not.toContain('用户管理')
     expect(wrapper.text()).not.toContain('系统健康总览')
+    expect(wrapper.find('[data-testid="sidebar-audit"]').exists()).toBe(false)
     expect(wrapper.get('[aria-current="page"]').text()).toContain('我的会话')
     expect(wrapper.findAll('.sidebar-group')).toHaveLength(1)
     await wrapper.get('button[data-route="dashboard"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'dashboard' })
-    await wrapper.setProps({ routeName: 'dashboard' })
+    await wrapper.setProps({ route: { name: 'dashboard' } })
     expect(wrapper.get('[aria-current="page"]').text()).toBe('仪表盘')
   })
 
   it('groups every existing administrator route and navigates without changing route contracts', async () => {
     const navigate = vi.fn()
     const wrapper = mount(AppSidebar, {
-      props: { user: admin, routeName: 'admin-dashboard', navigate },
+      props: { user: admin, route: { name: 'admin-dashboard' }, navigate },
     })
 
-    expect(wrapper.findAll('.sidebar-group')).toHaveLength(4)
+    expect(wrapper.findAll('.sidebar-group')).toHaveLength(5)
     expect(wrapper.text()).toContain('用户与权限')
     await wrapper.get('button[data-route="admin-groups"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-groups' })
@@ -55,15 +56,22 @@ describe('AppSidebar', () => {
       '工作空间看板',
     )
 
-    await wrapper.get('button[data-route="admin-audit"]').trigger('click')
-    expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit' })
+    const audit = wrapper.get('[data-testid="sidebar-audit"]')
+    expect(audit.get('summary').text()).toBe('审计中心')
+    expect(audit.findAll('h3').map((heading) => heading.text())).toEqual([
+      '会话审计', '日志审计', '任务审计',
+    ])
+    await audit.get('button[data-audit-view="files"]').trigger('click')
+    expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit', auditView: 'files' })
+    await wrapper.setProps({ route: { name: 'admin-audit', auditView: 'files', leaseTimelineId: 'lease-ref' } })
+    expect(audit.get('[aria-current="page"]').text()).toBe('文件传输')
     await wrapper.get('button[data-route="admin-ops-health"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-ops-health' })
   })
 
   it('keeps the directory route selected while viewing a hospital detail', () => {
     const wrapper = mount(AppSidebar, {
-      props: { user: operator, routeName: 'hospital' },
+      props: { user: operator, route: { name: 'hospital', id: 'hospital-ref' } },
     })
 
     expect(wrapper.get('[aria-current="page"]').attributes('data-route')).toBe(
@@ -74,7 +82,7 @@ describe('AppSidebar', () => {
   it('uses a positive count only for an active operator and opens the invitation area', async () => {
     const navigate = vi.fn()
     const wrapper = mount(AppSidebar, {
-      props: { user: operator, routeName: 'directory', pendingInvitationCount: 2, navigate },
+      props: { user: operator, route: { name: 'directory' }, pendingInvitationCount: 2, navigate },
     })
     const sessionsLink = wrapper.get('[data-route="sessions"]')
     expect(sessionsLink.attributes('aria-label')).toBe('我的会话，2 条待处理协作邀请')

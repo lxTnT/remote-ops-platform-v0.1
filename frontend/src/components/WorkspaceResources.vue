@@ -33,7 +33,7 @@ import {
   isAppliedSummaryQuery,
 } from '@/api/platform'
 import type { ApiFreshness } from '@/api/platform'
-import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
@@ -105,7 +105,10 @@ const emptyAssetFilters = {
   reuse: '' as WorkspaceReuseStatus | '',
 }
 const assetFilters = reactive({ ...emptyAssetFilters })
-const expandedAssetId = ref<string>()
+const assetDetailId = ref<string>()
+const assetDetailDialog = ref<HTMLDialogElement | null>(null)
+const inventoryReceivedAt = ref<number | null>(null)
+let assetDetailOpener: HTMLElement | null = null
 const assetEnvironmentOptions = ref<RemoteEnvironmentOption[]>([])
 const assetEnvironmentState = ref<'loading' | 'ready' | 'error'>('ready')
 let assetEnvironmentRevision = 0
@@ -608,25 +611,32 @@ const displayedInstances = computed(() => {
   }
   return instances.value
 })
-const expandedInventoryAsset = computed(() =>
+const inventoryAssetDetail = computed(() =>
   inventoryPage.value && isAdmin.value && !hospitalAccessOpen.value
-    ? displayedInstances.value.find((asset) => asset.id === expandedAssetId.value)
+    ? instances.value.find((asset) => asset.id === assetDetailId.value)
     : undefined,
 )
-const expandedEnvironmentIds = computed(() =>
-  [...new Set(expandedInventoryAsset.value?.linked_environment_ids ?? [])].sort(),
+const assetDetailEnvironmentIds = computed(() =>
+  [...new Set(inventoryAssetDetail.value?.linked_environment_ids ?? [])].sort(),
 )
 watch(
-  [() => expandedInventoryAsset.value?.id, () => expandedEnvironmentIds.value.join('|')],
-  () => { void loadAssetEnvironmentLinks() },
+  [() => inventoryAssetDetail.value?.id, () => assetDetailEnvironmentIds.value.join('|')],
+  ([id]) => {
+    if (!id && assetDetailId.value) closeAssetDetail(false)
+    void loadAssetEnvironmentLinks()
+  },
   { flush: 'sync' },
 )
+watch(assetDetailDialog, (dialog) => {
+  dialog?.showModal()
+  dialog?.querySelector<HTMLElement>('[data-testid="close-asset-detail"]')?.focus()
+}, { flush: 'post' })
 watch(
   () => [props.api, props.user.id, props.user.role] as const,
   () => {
-    expandedAssetId.value = undefined
-    assetEnvironmentRevision += 1
-    assetEnvironmentOptions.value = []
+    closeAssetDetail(false)
+    bindingDialog.value = null
+    snapshotAsset.value = null
   },
   { flush: 'sync' },
 )
@@ -782,14 +792,48 @@ function revealInventoryAsset(instance: WorkspaceInstanceAdmin): void {
   }
 }
 
-function toggleAssetEnvironments(id: string): void {
-  expandedAssetId.value = expandedAssetId.value === id ? undefined : id
+function openAssetDetail(instance: WorkspaceInstanceAdmin, event: Event): void {
+  if (!isAdmin.value || !inventoryPage.value || hospitalAccessOpen.value) return
+  assetDetailOpener = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  assetDetailId.value = instance.id
+}
+
+function closeAssetDetail(restoreFocus = true): void {
+  const opener = assetDetailOpener
+  assetDetailOpener = null
+  assetDetailDialog.value?.close()
+  assetDetailId.value = undefined
+  if (!restoreFocus) return
+  void nextTick(() => {
+    if (!mounted || !isAdmin.value || assetDetailId.value) return
+    const fallback = resourceSection.value?.querySelector<HTMLElement>('[data-testid="refresh-resources"]')
+    const target = opener?.isConnected ? opener : fallback
+    target?.focus()
+  })
+}
+
+async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history'): Promise<void> {
+  const asset = inventoryAssetDetail.value
+  if (!asset) return
+  const scopeStillCurrent = currentResourceScope()
+  const userId = props.user.id
+  const api = props.api
+  closeAssetDetail()
+  await nextTick()
+  if (!scopeStillCurrent() || props.user.id !== userId || props.api !== api || assetDetailId.value) return
+  const current = instances.value.find((item) => item.id === asset.id)
+  if (!current) return
+  if (action === 'snapshots') {
+    if (props.api.getVmSnapshots && !requestInFlight.value) snapshotAsset.value = current
+  } else if (action === 'history' || (!requestInFlight.value && !instanceSubmitting.value && !isUnassignedAsset(current))) {
+    bindingDialog.value = { instance: current, tab: action }
+  }
 }
 
 async function loadAssetEnvironmentLinks(): Promise<void> {
   const revision = ++assetEnvironmentRevision
-  const assetId = expandedInventoryAsset.value?.id
-  const ids = expandedEnvironmentIds.value
+  const assetId = inventoryAssetDetail.value?.id
+  const ids = assetDetailEnvironmentIds.value
   const idsKey = ids.join('|')
   const listOptions = props.api.listRemoteEnvironmentOptions
   assetEnvironmentOptions.value = []
@@ -800,7 +844,7 @@ async function loadAssetEnvironmentLinks(): Promise<void> {
     return
   }
   const isCurrent = () => mounted && revision === assetEnvironmentRevision &&
-    expandedInventoryAsset.value?.id === assetId && expandedEnvironmentIds.value.join('|') === idsKey
+    inventoryAssetDetail.value?.id === assetId && assetDetailEnvironmentIds.value.join('|') === idsKey
   assetEnvironmentState.value = 'loading'
   try {
     const pages = await readEnvironmentOptionPages(listOptions, ids)
@@ -824,9 +868,9 @@ async function loadAssetEnvironmentLinks(): Promise<void> {
 }
 
 function openLinkedEnvironment(option: RemoteEnvironmentOption): void {
-  if (assetEnvironmentState.value !== 'ready' || !expandedEnvironmentIds.value.includes(option.id) ||
+  if (assetEnvironmentState.value !== 'ready' || !assetDetailEnvironmentIds.value.includes(option.id) ||
       !assetEnvironmentOptions.value.includes(option)) return
-  expandedAssetId.value = undefined
+  closeAssetDetail(false)
   navigate({
     name: 'admin-resources',
     initialHospitalId: option.hospital_id,
@@ -1116,6 +1160,31 @@ function formatLocalTime(value: number | null): string {
 function proxmoxStatusLabel(status: string | null): string {
   if (!status) return '未同步'
   return proxmoxStatusLabels[status] ?? '状态待确认'
+}
+
+function assetObservationLabel(instance: WorkspaceInstanceAdmin): string {
+  if (!instance.proxmox_configured) return '尚未配置 PVE'
+  if (instance.proxmox_status_reason === 'binding_changed') return '绑定已变更，待重新观测'
+  if (instance.proxmox_status === 'ERROR') return '读取失败，状态待确认'
+  const observedAt = instance.proxmox_last_synced_at && parseApiDateTime(instance.proxmox_last_synced_at)
+  const errorAt = instance.proxmox_last_error_at && parseApiDateTime(instance.proxmox_last_error_at)
+  const failed = Boolean(errorAt && (!observedAt || errorAt > observedAt))
+  if (!observedAt || !instance.proxmox_status ||
+      !['RUNNING', 'STOPPED', 'PAUSED'].includes(instance.proxmox_status)) {
+    return failed ? '读取失败，状态待确认' : '状态待确认'
+  }
+  const label = proxmoxStatusLabel(instance.proxmox_status)
+  if (failed) return `最近读取失败（上次：${label}）`
+  const age = freshnessAgeMs(
+    instance.freshness
+      ? { server_time: instance.freshness.server_time, last_successful_refresh_at: observedAt.toISOString() }
+      : null,
+    inventoryReceivedAt.value,
+  )
+  if (age === null) return `观测时效待确认（上次：${label}）`
+  // PVE 周期刷新状态的既有合约以 900 秒为观测有效期。
+  if (age > 900_000) return `观测已陈旧（上次：${label}）`
+  return label
 }
 const manageableInstanceStatuses: WorkspaceInstanceStatus[] = [
   'PROVISIONING',
@@ -1772,6 +1841,7 @@ async function load(
       (typeof poolItems.total === 'number' &&
         poolItems.total <= poolItems.length)
     instances.value = instanceItems
+    if (readInventory) inventoryReceivedAt.value = Date.now()
     reconcileWriteReadbacks(pools.value, instanceItems)
     resourceActionConfirmed.value =
       (action?.kind === 'pool' &&
@@ -1779,11 +1849,13 @@ async function load(
       (action?.kind === 'instance' && instanceItems.length === 1)
     environments.value = environmentItems
     cacheVisibleEnvironmentOptions(environmentItems)
-    void loadEnvironmentOptionIds(
-      instanceItems
-        .map((instance) => instance.dedicated_environment_id ?? '')
-        .filter(Boolean),
-    )
+    if (!readInventory) {
+      void loadEnvironmentOptionIds(
+        instanceItems
+          .map((instance) => instance.dedicated_environment_id ?? '')
+          .filter(Boolean),
+      )
+    }
     environmentOffset.value = nextOffset
     confirmedSummaryQuery.value = nextSummaryQuery
     showingLegacyEnvironmentPage.value = nextSummaryQuery === null
@@ -3732,7 +3804,15 @@ onBeforeUnmount(() => {
                 "
               >
                 <td>
-                  {{ instance.vm_name }}
+                  <button
+                    v-if="inventoryPage"
+                    class="link-button asset-name-link"
+                    type="button"
+                    data-testid="asset-inventory-detail"
+                    aria-haspopup="dialog"
+                    @click="openAssetDetail(instance, $event)"
+                  >{{ instance.vm_name }}</button>
+                  <template v-else>{{ instance.vm_name }}</template>
                   <small v-if="inventoryPage && Number.isInteger(instance.proxmox_vm_id)" class="muted asset-vm-id">
                     VM {{ instance.proxmox_vm_id }}
                   </small>
@@ -3745,41 +3825,10 @@ onBeforeUnmount(() => {
                       type="button"
                       data-testid="asset-linked-environments"
                       :aria-label="`${instance.vm_name}的关联环境，${assetLinkLabel(instance)}`"
-                      :aria-expanded="expandedAssetId === instance.id"
-                      @click="toggleAssetEnvironments(instance.id)"
+                      aria-haspopup="dialog"
+                      @click="openAssetDetail(instance, $event)"
                     >{{ assetLinkLabel(instance) }}</button>
                     <template v-else>{{ assetLinkLabel(instance) }}</template>
-                    <div
-                      v-if="expandedAssetId === instance.id && instance.linked_environment_ids?.length"
-                      class="asset-linked-environment-panel"
-                    >
-                      <span v-if="assetEnvironmentState === 'loading'" role="status" class="muted">正在核对关联环境…</span>
-                      <template v-else>
-                        <ul v-if="assetEnvironmentOptions.length" class="asset-linked-environment-list">
-                          <li v-for="option in assetEnvironmentOptions" :key="option.id">
-                            <button
-                              class="link-button"
-                              type="button"
-                              data-testid="asset-linked-environment"
-                              @click="openLinkedEnvironment(option)"
-                            >{{ option.hospital_name ? `${option.hospital_name} / ` : '' }}{{ option.name }}</button>
-                            <span class="muted"> · {{ environmentStatusLabels[option.status] ?? '状态待确认' }}</span>
-                          </li>
-                        </ul>
-                        <div v-if="assetEnvironmentOptions.length < expandedEnvironmentIds.length" role="status" class="muted">
-                          <span>{{ assetEnvironmentState === 'error'
-                            ? '关联环境读取失败。'
-                            : assetEnvironmentOptions.length ? '部分关联环境暂未确认。' : '关联环境暂未确认。'
-                          }}</span>
-                          <button
-                            v-if="props.api.listRemoteEnvironmentOptions"
-                            class="link-button"
-                            type="button"
-                            @click="loadAssetEnvironmentLinks"
-                          >重新核对</button>
-                        </div>
-                      </template>
-                    </div>
                   </template>
                   <template v-else>{{ instance.assignment_type === 'POOL'
                     ? poolLabel(instance.pool_id)
@@ -3820,21 +3869,13 @@ onBeforeUnmount(() => {
                   >
                 </td>
                 <td>
-                  <span>{{ proxmoxStatusLabel(instance.proxmox_status) }}</span>
-                  <small v-if="instance.proxmox_status" class="status-code">{{
+                  <span>{{ inventoryPage ? assetObservationLabel(instance) : proxmoxStatusLabel(instance.proxmox_status) }}</span>
+                  <small v-if="!inventoryPage && instance.proxmox_status" class="status-code">{{
                     instance.proxmox_status
                   }}</small>
                   <small class="muted resource-observed-at">
                     PVE观测：{{ formatDate(instance.proxmox_last_synced_at) }}
                   </small>
-                  <AssetPowerManagement
-                    v-if="inventoryPage && isAdmin && api.getVmPowerAsset"
-                    :key="user.id + ':' + instance.id"
-                    :api="api"
-                    :asset-id="instance.id"
-                    :enabled="instance.vm_power_enabled"
-                    :revision="instance.vm_power_revision"
-                  />
                 </td>
                 <td class="actions-cell">
                   <button
@@ -3849,14 +3890,7 @@ onBeforeUnmount(() => {
                   >
                     编辑
                   </button>
-                  <button
-                    v-if="inventoryPage && isAdmin && api.getVmSnapshots && !hospitalResourceAction"
-                    type="button"
-                    class="secondary-button compact-button"
-                    :disabled="requestInFlight"
-                    @click="snapshotAsset = instance"
-                  >磁盘快照</button>
-                  <details v-if="!hospitalResourceAction" class="asset-row-more">
+                  <details v-if="!inventoryPage && !hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
                     <div class="asset-row-more-actions">
                       <button
@@ -3914,6 +3948,109 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </template>
+
+    <dialog
+      v-if="inventoryAssetDetail"
+      ref="assetDetailDialog"
+      class="modal-card inventory-asset-detail"
+      aria-labelledby="asset-detail-title"
+      @cancel.prevent="closeAssetDetail()"
+    >
+      <header class="panel-heading">
+        <h2 id="asset-detail-title">{{ inventoryAssetDetail.vm_name }}</h2>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          data-testid="close-asset-detail"
+          @click="closeAssetDetail()"
+        >关闭</button>
+      </header>
+
+      <dl class="asset-detail-summary">
+        <div v-if="Number.isInteger(inventoryAssetDetail.proxmox_vm_id)">
+          <dt>VM 编号</dt>
+          <dd>{{ inventoryAssetDetail.proxmox_vm_id }}</dd>
+        </div>
+        <div>
+          <dt>资产状态</dt>
+          <dd>{{ instanceStatusLabels[inventoryAssetDetail.status] ?? inventoryAssetDetail.status }}</dd>
+        </div>
+        <div>
+          <dt>复用状态</dt>
+          <dd>{{ isUnassignedAsset(inventoryAssetDetail) && inventoryAssetDetail.reuse_status !== 'READY'
+            ? '分配后复核' : reuseLabels[inventoryAssetDetail.reuse_status] }}</dd>
+          <dd v-if="inventoryAssetDetail.reuse_verified_at" class="muted">
+            最近复核：{{ formatDate(inventoryAssetDetail.reuse_verified_at) }}
+          </dd>
+        </div>
+        <div>
+          <dt>PVE 观测</dt>
+          <dd>{{ assetObservationLabel(inventoryAssetDetail) }}</dd>
+          <dd class="muted">最近记录：{{ formatDate(inventoryAssetDetail.proxmox_last_synced_at) }}</dd>
+        </div>
+      </dl>
+
+      <section class="asset-linked-environment-panel" aria-labelledby="asset-linked-environments-title">
+        <h3 id="asset-linked-environments-title">关联环境</h3>
+        <p v-if="!assetDetailEnvironmentIds.length" class="muted">{{ assetLinkLabel(inventoryAssetDetail) }}</p>
+        <p v-else-if="assetEnvironmentState === 'loading'" role="status" class="muted">正在核对关联环境…</p>
+        <template v-else>
+          <ul v-if="assetEnvironmentOptions.length" class="asset-linked-environment-list">
+            <li v-for="option in assetEnvironmentOptions" :key="option.id">
+              <button
+                class="link-button"
+                type="button"
+                data-testid="asset-linked-environment"
+                @click="openLinkedEnvironment(option)"
+              >{{ option.hospital_name ? `${option.hospital_name} / ` : '' }}{{ option.name }}</button>
+              <span class="muted"> · {{ environmentStatusLabels[option.status] ?? '状态待确认' }}</span>
+            </li>
+          </ul>
+          <div v-if="assetEnvironmentOptions.length < assetDetailEnvironmentIds.length" role="status" class="muted">
+            <span>{{ assetEnvironmentState === 'error'
+              ? '关联环境读取失败。'
+              : assetEnvironmentOptions.length ? '部分关联环境暂未确认。' : '关联环境暂未确认。'
+            }}</span>
+            <button
+              v-if="props.api.listRemoteEnvironmentOptions"
+              class="link-button"
+              type="button"
+              @click="loadAssetEnvironmentLinks"
+            >重新核对</button>
+          </div>
+        </template>
+      </section>
+
+      <div class="asset-detail-actions">
+        <AssetPowerManagement
+          v-if="api.getVmPowerAsset"
+          :key="user.id + ':' + inventoryAssetDetail.id"
+          :api="api"
+          :asset-id="inventoryAssetDetail.id"
+          :enabled="inventoryAssetDetail.vm_power_enabled"
+          :revision="inventoryAssetDetail.vm_power_revision"
+        />
+        <button
+          v-if="api.getVmSnapshots"
+          type="button"
+          class="secondary-button compact-button"
+          :disabled="requestInFlight"
+          @click="openAssetDetailAction('snapshots')"
+        >磁盘快照</button>
+        <button
+          type="button"
+          class="secondary-button compact-button"
+          @click="openAssetDetailAction('history')"
+        >绑定历史</button>
+        <button
+          v-if="!isUnassignedAsset(inventoryAssetDetail)"
+          type="button"
+          class="secondary-button compact-button"
+          :disabled="requestInFlight || instanceSubmitting"
+          @click="openAssetDetailAction('replace')"
+        >更换已准备目标</button>
+      </div>
+    </dialog>
 
     <AssetSnapshotDialog
       v-if="snapshotAsset && isAdmin && inventoryPage"
@@ -4790,14 +4927,44 @@ onBeforeUnmount(() => {
 .asset-vm-id {
   display: block;
 }
-.asset-linked-environment-panel {
-  margin-block-start: 0.375rem;
+.inventory-asset-detail {
+  max-height: calc(100dvh - 36px);
+  overflow-wrap: anywhere;
+}
+.inventory-asset-detail::backdrop {
+  background: rgb(17 40 37 / 38%);
+}
+.inventory-asset-detail h2 {
+  margin: 0;
+}
+.asset-detail-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.875rem 1.25rem;
+  margin: 1rem 0;
+  padding: 0.875rem;
+  border-radius: 0.625rem;
+  background: var(--fe-surface-soft);
+}
+.asset-detail-summary dt {
+  font-weight: 600;
+}
+.asset-detail-summary dd {
+  margin: 0.25rem 0 0;
+}
+.asset-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 0.5rem;
+  margin-block-start: 1rem;
 }
 .asset-linked-environment-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
+.asset-name-link,
 .asset-linked-environment-panel .link-button {
   border: 0;
   background: transparent;

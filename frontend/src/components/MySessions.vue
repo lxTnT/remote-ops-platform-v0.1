@@ -14,6 +14,7 @@ import type {
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { navigate } from '@/router'
 import { collaborationStateLabel, useSessionCollaboration } from '@/sessionCollaboration'
 import {
   clearRememberedLease,
@@ -59,8 +60,17 @@ const historyStatus = ref<HistoryLeaseStatus | ''>('')
 const historyFrom = ref('')
 const historyTo = ref('')
 const historyFilterError = ref('')
+const appliedHistoryFilters = ref<LeaseListFilters>()
+const historyLeaseId = ref<string | null>(null)
+const historyDialog = ref<HTMLDialogElement | null>(null)
+let historyReturnFocus: HTMLElement | null = null
 const pageSize = 20
 const offset = ref(0)
+const historicalLeases = computed(() => leases.value.filter(({ status }) => isHistoryStatus(status)))
+const historyLease = computed(() => scope.value === 'history'
+  ? historicalLeases.value.find((lease) => lease.id === historyLeaseId.value && lease.user_id === props.user.id)
+  : undefined,
+)
 const wakeRequests = ref<WorkspaceWakeRequest[]>([])
 const wakeStatusLabels = {
   STARTING: '正在启动 Windows，远程桌面就绪后可在此进入。',
@@ -158,13 +168,16 @@ const historyDateRangeInvalid = computed(
     historyFrom.value > historyTo.value,
 )
 
-function historyFiltersSnapshot(): LeaseListFilters | undefined {
-  if (scope.value !== 'history') return undefined
+function draftHistoryFilters(): LeaseListFilters | undefined {
   const filters: LeaseListFilters = {}
   if (historyStatus.value) filters.status = historyStatus.value
   if (historyFrom.value) filters.ended_from = historyFrom.value
   if (historyTo.value) filters.ended_to = historyTo.value
   return Object.keys(filters).length > 0 ? filters : undefined
+}
+
+function isHistoryStatus(status: WorkspaceLease['status'] | undefined): status is HistoryLeaseStatus {
+  return status === 'RELEASED' || status === 'EXPIRED' || status === 'FORCE_RELEASED'
 }
 
 const hasActiveLeases = computed(() =>
@@ -199,18 +212,75 @@ function formatDate(value: string | null): string {
 }
 
 function duration(lease: WorkspaceLease): string {
-  if (scope.value === 'history' && !lease.released_at) return '暂无记录'
+  const historical = scope.value === 'history'
+  if (historical && !lease.released_at) return '未记录'
   const end = lease.released_at
     ? parseApiDateTime(lease.released_at)
     : new Date()
   const start = parseApiDateTime(lease.started_at)
   if (!start || !end) return '时间格式异常'
+  const elapsed = end.getTime() - start.getTime()
+  if (historical && elapsed < 0) return '时间格式异常'
+  if (historical && elapsed > 0 && elapsed < 60_000) return '少于 1 分钟'
   const minutes = Math.max(
     0,
-    Math.floor((end.getTime() - start.getTime()) / 60000),
+    Math.floor(elapsed / 60_000),
   )
   if (minutes < 60) return `${minutes} 分钟`
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
+}
+
+function historyEndMethod(lease: WorkspaceLease): string {
+  if (lease.status === 'EXPIRED') return '租约到期'
+  if (lease.status === 'FORCE_RELEASED') return '管理员释放'
+  if (lease.hospital_access_revoked) return '未记录'
+  if (lease.release_reason === 'user_release') return '主动释放'
+  if (lease.release_reason === 'hospital_access_revoked') return '访问授权撤销'
+  if (lease.release_reason === 'p2_003e_launch_failed_before_handoff') return '连接启动失败'
+  return '未记录'
+}
+
+function canReapply(
+  lease: WorkspaceLease,
+): lease is WorkspaceLease & { hospital_id: string; remote_environment_id: string } {
+  return isActiveOperator.value && !props.user.access_pending && lease.user_id === props.user.id &&
+    isHistoryStatus(lease.status) &&
+    !lease.hospital_access_revoked && Boolean(lease.hospital_id?.trim() && lease.remote_environment_id?.trim())
+}
+
+function reapply(lease: WorkspaceLease): void {
+  if (!canReapply(lease)) return
+  if (window.location.pathname === '/sessions') {
+    window.history.replaceState({
+      ...window.history.state,
+      personalHistory: {
+        owner: props.user.id,
+        offset: offset.value,
+        filters: appliedHistoryFilters.value ? { ...appliedHistoryFilters.value } : undefined,
+      },
+    }, '', '/sessions?section=history')
+  }
+  navigate({ name: 'hospital', id: lease.hospital_id, initialEnvironmentId: lease.remote_environment_id })
+}
+
+function openHistoryDetail(lease: WorkspaceLease, event: MouseEvent): void {
+  if (scope.value !== 'history' || lease.user_id !== props.user.id || !isHistoryStatus(lease.status)) return
+  historyReturnFocus = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  historyLeaseId.value = lease.id
+  void nextTick(() => {
+    if (historyLeaseId.value === lease.id) historyDialog.value?.showModal?.()
+  })
+}
+
+function closeHistoryDetail(): void {
+  if (!historyLeaseId.value) return
+  historyDialog.value?.close?.()
+  historyLeaseId.value = null
+  const opener = historyReturnFocus
+  historyReturnFocus = null
+  void nextTick(() => {
+    if (opener?.isConnected) opener.focus()
+  })
 }
 
 function statusLabel(lease: WorkspaceLease): string {
@@ -350,15 +420,15 @@ async function load(
   source: 'manual' | 'auto' = 'manual',
   allowConcurrent = false,
   requestedScope: LeaseScope = scope.value,
-  requestedFilters: LeaseListFilters | undefined = requestedScope ===
-  scope.value
-    ? historyFiltersSnapshot()
-    : undefined,
+  requestedFilters: LeaseListFilters | undefined = requestedScope === 'history'
+    ? appliedHistoryFilters.value : undefined,
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
   const requestId = ++latestLoadSequence
   const requestRevision = mutationRevision
+  const filters = requestedFilters && Object.keys(requestedFilters).length > 0
+    ? requestedFilters : undefined
   const owner = props.user.id
   const role = props.user.role
   const initialLeaseId = props.initialLeaseId
@@ -376,12 +446,12 @@ async function load(
   else refreshing.value = true
   errorMessage.value = ''
   try {
-    const page = requestedFilters
+    const page = filters
       ? await props.api.listMyLeases(
           requestedOffset,
           pageSize,
           requestedScope,
-          requestedFilters,
+          filters,
         )
       : await props.api.listMyLeases(requestedOffset, pageSize, requestedScope)
     if (!isCurrent()) return false
@@ -398,9 +468,11 @@ async function load(
     const ownLeases = page.items.filter((lease) => lease.user_id === owner)
     updateLifecycleNotice(leases.value, ownLeases)
     leases.value = ownLeases
+    if (historyLeaseId.value && !historyLease.value) closeHistoryDetail()
     wakeRequests.value = requestedScope === 'current' ? page.wake_requests ?? [] : []
     offset.value = page.total === 0 ? 0 : page.offset
     total.value = page.total
+    if (requestedScope === 'history') appliedHistoryFilters.value = filters
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
@@ -445,6 +517,7 @@ function invalidateActionView(): void {
   clearActionError()
   releasePending.value = null
   disconnectPending.value = null
+  closeHistoryDetail()
 }
 
 function changePage(nextOffset: number) {
@@ -472,22 +545,22 @@ function changeScope(nextScope: LeaseScope): void {
     'manual',
     true,
     nextScope,
-    nextScope === 'history' ? historyFiltersSnapshot() : undefined,
+    nextScope === 'history' ? appliedHistoryFilters.value : undefined,
   )
 }
 
 function applyHistoryFilters(): void {
   if (scope.value !== 'history') return
-  latestLoadSequence += 1
-  offset.value = 0
-  invalidateActionView()
-  actionNotice.value = ''
   if (historyDateRangeInvalid.value) {
     historyFilterError.value = '结束日期范围无效：起始日期不能晚于结束日期。'
     return
   }
+  invalidateActionView()
+  actionNotice.value = ''
   historyFilterError.value = ''
-  void load(0, 'manual', true, 'history', historyFiltersSnapshot())
+  // Passing no filters here means clearing them, even when a previous page
+  // was loaded with filters. Keep the successful selection until the readback.
+  void load(0, 'manual', true, 'history', draftHistoryFilters() ?? {})
 }
 
 function clearHistoryFilters(): void {
@@ -774,8 +847,35 @@ function resetSessionShortcut(): void {
     isActiveOperator.value ? props.initialLeaseId : undefined
 }
 
+function restoreHistorySearch(): void {
+  if (window.location.pathname !== '/sessions') return
+  const saved = window.history.state?.personalHistory as
+    | { owner: string; offset: number; filters?: LeaseListFilters }
+    | undefined
+  if (saved?.owner !== props.user.id) return
+  if (Number.isSafeInteger(saved.offset) && saved.offset >= 0 && saved.offset <= 100_000 &&
+      saved.offset % pageSize === 0) {
+    offset.value = saved.offset
+  }
+  const validDate = (value: unknown): string => {
+    if (typeof value !== 'string' || value < '1000-01-01') return ''
+    const day = parseApiDateTime(`${value}T00:00:00Z`)
+    return day?.toISOString().slice(0, 10) === value ? value : ''
+  }
+  const status = saved.filters?.status
+  historyStatus.value = isHistoryStatus(status) ? status : ''
+  historyFrom.value = validDate(saved.filters?.ended_from)
+  historyTo.value = validDate(saved.filters?.ended_to)
+  if (historyDateRangeInvalid.value) {
+    historyFrom.value = ''
+    historyTo.value = ''
+  }
+  appliedHistoryFilters.value = draftHistoryFilters()
+}
+
 function setLinkedSection(): void {
   scope.value = props.initialSection === 'history' ? 'history' : 'current'
+  if (scope.value === 'history') restoreHistorySearch()
   if (!isActiveOperator.value || props.initialSection !== 'invitations') return
   const owner = props.user.id
   const navigation = props.sectionNavigationId
@@ -801,11 +901,16 @@ watch(
       freshness.value = null
       freshnessReceivedAt.value = null
       actionNotice.value = ''
+      appliedHistoryFilters.value = undefined
+      historyStatus.value = ''
+      historyFrom.value = ''
+      historyTo.value = ''
+      historyFilterError.value = ''
     }
     resetSessionShortcut()
-    setLinkedSection()
     offset.value = 0
-    if (mounted) void load(0, 'manual', true, scope.value)
+    setLinkedSection()
+    if (mounted) void load(offset.value, 'manual', true, scope.value)
   },
 )
 
@@ -819,6 +924,8 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  historyDialog.value?.close?.()
+  historyReturnFocus = null
   releasePending.value = null
   releaseReturnFocus = null
   disconnectPending.value = null
@@ -1078,14 +1185,14 @@ onBeforeUnmount(() => {
       :title="
         scope === 'current'
           ? '暂无当前会话'
-          : historyHasFilters
+          : appliedHistoryFilters
             ? '没有符合条件的历史记录'
             : '暂无历史记录'
       "
       :message="
         scope === 'current'
           ? '从医院详情选择一个已启用的远程环境，即可申请工作空间。'
-          : historyHasFilters
+          : appliedHistoryFilters
             ? '请调整终态或实际结束日期后重试。'
             : '完成一次工作空间使用后，终态记录会显示在这里。'
       "
@@ -1098,38 +1205,38 @@ onBeforeUnmount(() => {
       <table class="session-history-table" data-testid="history-table">
         <thead>
           <tr>
-            <th scope="col">状态</th>
-            <th scope="col">环境</th>
-            <th scope="col">工作空间</th>
-            <th scope="col">开始时间</th>
+            <th scope="col">医院和环境</th>
             <th scope="col">实际结束</th>
+            <th scope="col">实际占用</th>
+            <th scope="col">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="lease in leases" :key="lease.id">
+          <tr v-for="lease in historicalLeases" :key="lease.id">
             <td>
-              <span
-                :class="['status-pill', `status-${lease.status.toLowerCase()}`]"
-              >
-                {{ statusLabel(lease) }}
+              <span v-if="lease.hospital_access_revoked" class="muted">访问授权已失效</span>
+              <template v-else>
+                <strong>{{ lease.hospital_name || '医院信息待同步' }}</strong>
+                <span class="history-secondary">{{ lease.environment_name || '远程环境未记录' }}</span>
+              </template>
+            </td>
+            <td>
+              {{ formatDate(lease.released_at) }}
+              <span class="history-secondary">
+                {{ historyEndMethod(lease) === '未记录' ? '结束方式未记录' : historyEndMethod(lease) }}
               </span>
-              <span class="status-code">{{ lease.status }}</span>
             </td>
+            <td>{{ duration(lease) }}</td>
             <td>
-              {{ lease.hospital_name || '医院信息待同步' }} ·
-              {{ lease.environment_name || '远程环境' }}
+              <div class="history-actions">
+                <button type="button" class="secondary-button compact-button" @click="openHistoryDetail(lease, $event)">
+                  查看详情
+                </button>
+                <button v-if="canReapply(lease)" type="button" class="secondary-button compact-button" @click="reapply(lease)">
+                  再次申请
+                </button>
+              </div>
             </td>
-            <td>
-              {{
-                lease.binding_history_state === 'RECORDED'
-                  ? '原目标已记录'
-                  : '原目标未记录'
-              }}<small class="status-code"
-                >当前业务名称：{{ lease.workspace_name || '工作空间' }}</small
-              >
-            </td>
-            <td>{{ formatDate(lease.started_at) }}</td>
-            <td>{{ formatDate(lease.released_at) }}</td>
           </tr>
         </tbody>
       </table>
@@ -1432,6 +1539,71 @@ onBeforeUnmount(() => {
         </div>
       </article>
     </div>
+    <dialog
+      v-if="historyLease"
+      ref="historyDialog"
+      class="modal-card history-dialog"
+      aria-labelledby="history-detail-title"
+      @cancel.prevent="closeHistoryDetail"
+    >
+      <h2 id="history-detail-title">申请历史详情</h2>
+      <p v-if="historyLease.hospital_access_revoked" class="notice">
+        医院访问授权已失效。此处仅保留本次申请的时间和状态。
+      </p>
+      <dl class="compact-details">
+        <template v-if="!historyLease.hospital_access_revoked">
+          <div>
+            <dt>医院和环境</dt>
+            <dd>
+              {{ historyLease.hospital_name || '医院信息未记录' }} ·
+              {{ historyLease.environment_name || '远程环境未记录' }}
+            </dd>
+          </div>
+          <div>
+            <dt>原工作空间</dt>
+            <dd>{{ historyLease.binding_history_state === 'RECORDED' ? '已记录历史绑定' : '原工作空间未记录' }}</dd>
+          </div>
+          <div v-if="historyLease.workspace_name">
+            <dt>当前业务名称</dt>
+            <dd>{{ historyLease.workspace_name }}</dd>
+          </div>
+        </template>
+        <div>
+          <dt>状态</dt>
+          <dd>{{ statusLabel(historyLease) }}</dd>
+        </div>
+        <div>
+          <dt>结束方式</dt>
+          <dd>{{ historyEndMethod(historyLease) }}</dd>
+        </div>
+        <div>
+          <dt>租约开始</dt>
+          <dd>{{ formatDate(historyLease.started_at) }}</dd>
+        </div>
+        <div>
+          <dt>实际结束</dt>
+          <dd>{{ formatDate(historyLease.released_at) }}</dd>
+        </div>
+        <div>
+          <dt>实际占用</dt>
+          <dd>{{ duration(historyLease) }}</dd>
+        </div>
+      </dl>
+      <p
+        v-if="!historyLease.hospital_access_revoked && !canReapply(historyLease) && isActiveOperator"
+        class="muted"
+      >
+        当前无法定位可申请的环境，可前往医院目录查找。
+      </p>
+      <div class="form-actions history-dialog-actions">
+        <button class="secondary-button" type="button" autofocus @click="closeHistoryDetail">
+          关闭
+        </button>
+        <button v-if="canReapply(historyLease)" class="primary-button" type="button" @click="reapply(historyLease)">
+          再次申请
+        </button>
+      </div>
+    </dialog>
     <div v-if="releasePending" class="modal-backdrop" role="presentation">
       <section
         ref="releaseDialog"
@@ -1561,9 +1733,49 @@ onBeforeUnmount(() => {
 .session-history-filters .form-error {
   grid-column: 1 / -1;
 }
+.session-history-table {
+  min-width: 0;
+  table-layout: fixed;
+}
+.session-history-table th:first-child {
+  width: 31%;
+}
+.session-history-table th:last-child {
+  width: 27%;
+}
+.session-history-table td {
+  overflow-wrap: anywhere;
+}
+.history-secondary {
+  display: block;
+  margin-top: 3px;
+  color: var(--fe-subtle);
+}
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+.history-dialog::backdrop {
+  background: rgb(17 40 37 / 38%);
+}
+.history-dialog-actions {
+  margin-top: 1rem;
+}
 @media (max-width: 760px) {
   .sessions-heading-copy {
     flex-basis: auto;
+  }
+}
+@media (max-width: 540px) {
+  .session-history-table th,
+  .session-history-table td {
+    padding: 0.5rem 0.25rem;
+  }
+  .history-actions button {
+    min-width: 0;
+    padding-inline: 0.375rem;
+    white-space: normal;
   }
 }
 .action-failure-notice {

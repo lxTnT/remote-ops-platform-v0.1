@@ -647,13 +647,6 @@ onBeforeUnmount(() => {
               <h2 id="environment-title">
                 {{ user.role === 'ADMIN' ? '远程环境配置' : '可申请远程环境' }}
               </h2>
-              <p class="muted">
-                {{
-                  user.role === 'ADMIN'
-                    ? 'VPN、堡垒机和凭据字段只显示脱敏状态。'
-                    : '优先处理工作空间申请；VPN、堡垒机和凭据字段只显示脱敏状态。'
-                }}
-              </p>
             </div>
             <button
               v-if="user.role === 'ADMIN'"
@@ -685,7 +678,7 @@ onBeforeUnmount(() => {
           <StatePanel
             v-else-if="environments.length === 0"
             title="暂无远程环境"
-            message="后端已返回远程环境列表，当前列表为空。"
+            message="当前医院暂无可查看的远程环境。"
           />
           <div v-else class="environment-list">
             <article
@@ -758,14 +751,6 @@ onBeforeUnmount(() => {
                 :pool-details-current="poolDetailsCurrent"
               />
               <dl class="compact-details">
-                <div>
-                  <dt>VPN 厂商</dt>
-                  <dd>{{ environment.vpn_vendor || '未配置' }}</dd>
-                </div>
-                <div>
-                  <dt>认证方式</dt>
-                  <dd>{{ environment.vpn_auth_type || '未配置' }}</dd>
-                </div>
                 <div v-if="!environment.asset_list_enabled">
                   <dt>工作空间策略</dt>
                   <dd>
@@ -774,22 +759,6 @@ onBeforeUnmount(() => {
                         ? '共享池'
                         : '固定工作空间'
                     }}
-                  </dd>
-                </div>
-                <div>
-                  <dt>VPN 入口</dt>
-                  <dd>
-                    {{ configuredLabel(environment.vpn_entry_configured) }}
-                  </dd>
-                </div>
-                <div>
-                  <dt>堡垒机 URL（仅状态）</dt>
-                  <dd>{{ configuredLabel(environment.bastion_configured) }}</dd>
-                </div>
-                <div>
-                  <dt>认证凭据</dt>
-                  <dd>
-                    {{ configuredLabel(environment.credential_configured) }}
                   </dd>
                 </div>
                 <div>
@@ -804,9 +773,6 @@ onBeforeUnmount(() => {
                   </dd>
                 </div>
               </dl>
-              <p v-if="environment.instructions" class="instructions">
-                {{ environment.instructions }}
-              </p>
               <p
                 v-if="canUseOperatorGuidance"
                 class="muted"
@@ -814,6 +780,38 @@ onBeforeUnmount(() => {
               >
                 <template v-if="workspaceDurationLabels">可选时长：{{ workspaceDurationLabels }}。</template>到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
               </p>
+              <div v-if="environment.instructions" class="environment-instructions">
+                <h4>使用须知</h4>
+                <p class="instructions">{{ environment.instructions }}</p>
+              </div>
+              <details
+                class="environment-connection-details"
+                :open="user.role === 'ADMIN' ? true : undefined"
+              >
+                <summary>连接配置状态</summary>
+                <dl class="compact-details">
+                  <div>
+                    <dt>VPN 厂商</dt>
+                    <dd>{{ environment.vpn_vendor || '未配置' }}</dd>
+                  </div>
+                  <div>
+                    <dt>认证方式</dt>
+                    <dd>{{ environment.vpn_auth_type || '未配置' }}</dd>
+                  </div>
+                  <div>
+                    <dt>VPN 入口</dt>
+                    <dd>{{ configuredLabel(environment.vpn_entry_configured) }}</dd>
+                  </div>
+                  <div>
+                    <dt>堡垒机 URL（仅状态）</dt>
+                    <dd>{{ configuredLabel(environment.bastion_configured) }}</dd>
+                  </div>
+                  <div>
+                    <dt>认证凭据</dt>
+                    <dd>{{ configuredLabel(environment.credential_configured) }}</dd>
+                  </div>
+                </dl>
+              </details>
               <button
                 v-if="user.role === 'ADMIN'"
                 class="secondary-button"
@@ -925,5 +923,32 @@ onBeforeUnmount(() => {
   min-width: 0;
   flex: 0 1 auto;
   white-space: normal;
+}
+
+.environment-instructions {
+  margin: 0.75rem 0;
+}
+
+.environment-instructions h4 {
+  margin: 0 0 0.25rem;
+}
+
+.environment-instructions .instructions {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.environment-connection-details {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--fe-border);
+  padding-top: 0.5rem;
+}
+
+.environment-connection-details summary {
+  width: fit-content;
+  padding: 0.25rem 0;
+  color: var(--fe-muted);
+  cursor: pointer;
 }
 </style>

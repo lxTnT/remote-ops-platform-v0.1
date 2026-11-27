@@ -122,6 +122,10 @@ describe('router query context', () => {
     expect(window.location.pathname).toBe('/admin/ops-health')
     expect(parseRoute()).toEqual({ name: 'admin-ops-health' })
 
+    navigate({ name: 'admin-ops-health', showLeaseReleases: true })
+    expect(window.location.search).toBe('?section=release')
+    expect(parseRoute()).toEqual({ name: 'admin-ops-health', showLeaseReleases: true })
+
     const sync = { name: 'sync', initialRunId: 'run + one' } as const
     navigate(sync)
     expect(window.location.pathname).toBe('/admin/sync')
@@ -176,6 +180,7 @@ describe('router query context', () => {
     params.set('audit_lease_id', 'exact-lease')
     expect(parseRoute(`/admin/audit?${params}`)).toEqual({
       name: 'admin-audit',
+      auditView: 'tasks',
       leaseTimelineId: 'exact-lease',
     })
     expect(parseRoute('/admin/audit?view=tasks')).toEqual({
@@ -185,6 +190,18 @@ describe('router query context', () => {
     expect(parseRoute('/admin/audit?task_kind=PVE_REFRESH')).toEqual({
       name: 'admin-audit',
     })
+  })
+
+  it('retains the audit sidebar view on a deep link with a lease and pagination', () => {
+    navigate({ name: 'admin-audit', auditView: 'files' })
+    expect(window.location.search).toBe('?view=files')
+    expect(parseRoute()).toEqual({ name: 'admin-audit', auditView: 'files' })
+    expect(parseRoute('/admin/audit?view=files&audit_lease_id=lease-ref&offset=20')).toEqual({
+      name: 'admin-audit',
+      auditView: 'files',
+      leaseTimelineId: 'lease-ref',
+    })
+    expect(parseRoute('/admin/audit?view=unsupported')).toEqual({ name: 'admin-audit' })
   })
 
   it('carries the exact environment target without losing the return search', () => {

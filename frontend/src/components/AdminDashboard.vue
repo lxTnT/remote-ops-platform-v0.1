@@ -924,14 +924,10 @@ onBeforeUnmount(() => {
     class="content-section"
     aria-labelledby="admin-dashboard-title"
   >
-    <div class="section-heading">
-      <div>
-        <p class="eyebrow">管理员</p>
-        <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
-          工作空间看板
-        </h1>
-        <p class="muted">只读展示工作空间、租约和 Proxmox 脱敏快照。</p>
-      </div>
+    <div class="section-heading dashboard-heading">
+      <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
+        工作空间看板
+      </h1>
       <button
         class="secondary-button"
         type="button"
@@ -957,7 +953,7 @@ onBeforeUnmount(() => {
 
     <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
 
-    <section class="panel" aria-labelledby="lease-lookup-title">
+    <section class="panel lease-lookup-panel" aria-labelledby="lease-lookup-title">
       <h2 id="lease-lookup-title" ref="leaseLookupHeading" tabindex="-1">按租约定位</h2>
       <form
         class="lease-lookup-form"
@@ -1060,83 +1056,251 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <form
-      class="toolbar dashboard-filters"
-      data-testid="dashboard-filter-form"
-      @submit.prevent="applyFilters"
-    >
-      <label
-        >医院名称<select
-          v-model="selectedHospitalId"
-          data-testid="dashboard-hospital-filter"
-          :disabled="
-            requestInFlight || forceReleaseInFlight || filterOptionsLoading
-          "
-        >
-          <option value="">全部医院</option>
-          <option
-            v-for="hospital in hospitals"
-            :key="hospital.id"
-            :value="hospital.id"
-          >
-            {{ hospital.name }}
-          </option>
-        </select></label
-      >
-      <label
-        >用户<select
-          v-model="selectedUserId"
-          data-testid="dashboard-user-filter"
-          :disabled="
-            requestInFlight || forceReleaseInFlight || filterOptionsLoading
-          "
-        >
-          <option value="">全部用户</option>
-          <option
-            v-for="localUser in users"
-            :key="localUser.id"
-            :value="localUser.id"
-          >
-            {{ localUser.name }}
-          </option>
-        </select></label
-      >
-      <label
-        >开始时间<input
-          v-model="startedFrom"
-          data-testid="dashboard-started-from"
-          type="datetime-local"
-          :disabled="requestInFlight || forceReleaseInFlight"
-      /></label>
-      <label
-        >结束时间<input
-          v-model="startedTo"
-          data-testid="dashboard-started-to"
-          type="datetime-local"
-          :disabled="requestInFlight || forceReleaseInFlight"
-      /></label>
-      <div class="form-actions">
-        <button
-          class="secondary-button"
-          type="submit"
-          :disabled="requestInFlight || forceReleaseInFlight"
-        >
-          筛选
-        </button>
+    <section class="panel active-lease-panel" aria-labelledby="active-lease-title">
+      <div class="panel-heading active-lease-heading">
+        <div>
+          <h2 id="active-lease-title">当前占用</h2>
+          <span class="source-state">{{ total }} 条租约</span>
+        </div>
         <button
           class="secondary-button"
           type="button"
-          :disabled="requestInFlight || forceReleaseInFlight"
-          @click="clearFilters"
+          data-testid="dashboard-release-issues"
+          @click="navigate({ name: 'admin-ops-health', showLeaseReleases: true })"
         >
-          清空
+          释放异常
         </button>
       </div>
-    </form>
-    <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
-    <p v-if="filterOptionsError" class="form-error" role="alert">
-      {{ filterOptionsError }}
-    </p>
+      <form
+        class="toolbar dashboard-filters"
+        data-testid="dashboard-filter-form"
+        @submit.prevent="applyFilters"
+      >
+        <label
+          >医院名称<select
+            v-model="selectedHospitalId"
+            data-testid="dashboard-hospital-filter"
+            :disabled="
+              requestInFlight || forceReleaseInFlight || filterOptionsLoading
+            "
+          >
+            <option value="">全部医院</option>
+            <option
+              v-for="hospital in hospitals"
+              :key="hospital.id"
+              :value="hospital.id"
+            >
+              {{ hospital.name }}
+            </option>
+          </select></label
+        >
+        <label
+          >用户<select
+            v-model="selectedUserId"
+            data-testid="dashboard-user-filter"
+            :disabled="
+              requestInFlight || forceReleaseInFlight || filterOptionsLoading
+            "
+          >
+            <option value="">全部用户</option>
+            <option
+              v-for="localUser in users"
+              :key="localUser.id"
+              :value="localUser.id"
+            >
+              {{ localUser.name }}
+            </option>
+          </select></label
+        >
+        <label
+          >开始时间<input
+            v-model="startedFrom"
+            data-testid="dashboard-started-from"
+            type="datetime-local"
+            :disabled="requestInFlight || forceReleaseInFlight"
+        /></label>
+        <label
+          >结束时间<input
+            v-model="startedTo"
+            data-testid="dashboard-started-to"
+            type="datetime-local"
+            :disabled="requestInFlight || forceReleaseInFlight"
+        /></label>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="submit"
+            :disabled="requestInFlight || forceReleaseInFlight"
+          >
+            筛选
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="requestInFlight || forceReleaseInFlight"
+            @click="clearFilters"
+          >
+            清空
+          </button>
+        </div>
+      </form>
+      <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
+      <p v-if="filterOptionsError" class="form-error" role="alert">
+        {{ filterOptionsError }}
+      </p>
+
+      <div v-if="longLeases.length" class="notice warning-notice" role="status">
+        本页有
+        {{ longLeases.length }}
+        个工作空间已超过提醒阈值；平台不会自动释放活动会话。
+      </div>
+
+      <StatePanel
+        v-if="leases.length === 0"
+        title="当前没有活动租约"
+        message="已释放租约不会计入当前占用。"
+      />
+      <div v-else class="table-wrap active-lease-table-wrap">
+        <table class="active-lease-table" role="table">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th id="active-lease-environment" role="columnheader" scope="col">医院 / 环境</th>
+              <th id="active-lease-user" role="columnheader" scope="col">占用人</th>
+              <th id="active-lease-status" role="columnheader" scope="col">租约状态</th>
+              <th id="active-lease-expected-end" role="columnheader" scope="col">预计结束</th>
+              <th id="active-lease-actions" role="columnheader" scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            <tr v-for="lease in leases" :key="lease.lease_id" role="row">
+              <td class="lease-environment" headers="active-lease-environment" role="cell">
+                <strong>{{ lease.hospital_name }}</strong>
+                <small>{{ lease.remote_environment_name }} · {{ lease.vm_name || '原目标未记录' }}</small>
+              </td>
+              <td class="lease-user" headers="active-lease-user" role="cell">
+                <span class="lease-mobile-label" aria-hidden="true">占用人</span>
+                {{ lease.user_name }}
+              </td>
+              <td class="lease-state" headers="active-lease-status" role="cell">
+                <span
+                  :class="[
+                    'status-pill',
+                    {
+                      'status-enabled': lease.status === 'IN_USE',
+                      'status-configuring': lease.status === 'RELEASING' || lease.status === 'DISCONNECTED',
+                    },
+                  ]"
+                >
+                  {{ lease.status === 'DISCONNECTED' && lease.current_occupancy
+                    ? '已断开，仍占用'
+                    : leaseStatusLabel(lease.status) }}
+                </span>
+                <small>{{ formatDuration(lease.occupied_seconds) }}</small>
+                <small
+                  v-if="lease.consistency !== 'CONSISTENT'"
+                  class="form-error"
+                  >{{ lease.consistency }}</small
+                >
+                <details class="lease-runtime-details">
+                  <summary>运行详情</summary>
+                  <small class="status-code">{{ lease.status }}</small>
+                  <small>开始时间 {{ formatDate(lease.started_at) }}</small>
+                  <small>最后活动 {{ formatDate(lease.last_activity_at) }}</small>
+                  <small v-if="lease.historical_binding">
+                    {{ lease.historical_binding.proxmox_node }} / VM
+                    {{ lease.historical_binding.proxmox_vm_id }} /
+                    {{ lease.historical_binding.guacamole_connection_id }}
+                  </small>
+                  <small v-if="!lease.current_occupancy && lease.current_business_name">
+                    当前业务名称 {{ lease.current_business_name }}
+                  </small>
+                  <template v-if="lease.current_occupancy && lease.proxmox">
+                    <small>Proxmox 观测 {{ snapshotLabel(lease.proxmox.state) }} · {{ lease.proxmox.state }}</small>
+                    <small>采集时间 {{ formatDate(lease.proxmox.last_synced_at) }}</small>
+                    <small v-if="lease.proxmox.error_code" class="form-error">
+                      {{ lease.proxmox.error_code }}
+                    </small>
+                  </template>
+                  <small v-else>Proxmox 观测未记录 / 不适用</small>
+                </details>
+              </td>
+              <td class="lease-expiry" headers="active-lease-expected-end" role="cell">
+                <span class="lease-mobile-label" aria-hidden="true">预计结束</span>
+                <span>{{ formatDate(lease.expected_end_at) }}</span>
+                <small v-if="lease.expected_end_at">到期自动断开</small>
+              </td>
+              <td class="lease-actions" headers="active-lease-actions" role="cell">
+                <div class="table-actions">
+                <button
+                  class="secondary-button"
+                  type="button"
+                  data-testid="open-lease-audit-timeline"
+                  @click="openLeaseTimeline(lease.lease_id)"
+                >
+                  查看租约详情
+                </button>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  :disabled="
+                    lease.status === 'RELEASING' || forceReleaseInFlight
+                  "
+                  @click="beginForceRelease(lease)"
+                >
+                  {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
+                </button>
+                <button
+                  v-if="lease.status === 'RELEASING' && api.getReleaseRecovery"
+                  class="secondary-button"
+                  type="button"
+                  data-testid="release-recovery-open"
+                  :disabled="forceReleaseInFlight || recoveryLoading"
+                  @click="openReleaseRecovery(lease)"
+                >
+                  查看释放状态
+                </button>
+                </div>
+                <small v-if="lease.status === 'RELEASING'">
+                  {{
+                    api.getReleaseRecovery
+                      ? '请查看释放状态诊断。'
+                      : '等待远程会话断开，请刷新。'
+                  }}
+                </small>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <nav class="pagination" aria-label="当前占用分页">
+        <span
+          >共 {{ total }} 条，第
+          {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
+        >
+        <div>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="offset === 0 || requestInFlight || forceReleaseInFlight"
+            @click="changePage(-1)"
+          >
+            上一页
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="
+              offset + pageSize >= total ||
+              requestInFlight ||
+              forceReleaseInFlight
+            "
+            @click="changePage(1)"
+          >
+            下一页
+          </button>
+        </div>
+      </nav>
+    </section>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
       <article class="stat-card">
@@ -1238,166 +1402,6 @@ onBeforeUnmount(() => {
       <p v-else-if="!transferSettingsLoading" class="muted">
         文件中转状态暂时不可用，系统按安全策略阻断新传输。
       </p>
-    </section>
-
-    <div v-if="longLeases.length" class="notice warning-notice" role="status">
-      有
-      {{ longLeases.length }}
-      个工作空间已超过提醒阈值；平台不会自动释放活动会话。
-    </div>
-
-    <section class="panel" aria-labelledby="active-lease-title">
-      <div class="panel-heading">
-        <h2 id="active-lease-title">当前占用</h2>
-        <span class="source-state">{{ leases.length }} 条</span>
-      </div>
-      <StatePanel
-        v-if="leases.length === 0"
-        title="当前没有活动租约"
-        message="已释放租约不会计入当前占用。"
-      />
-      <div v-else class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>医院/环境</th>
-              <th>工作空间</th>
-              <th>当前用户</th>
-              <th>租约</th>
-              <th>开始时间</th>
-              <th>预计结束</th>
-              <th>最后活动</th>
-              <th>Proxmox 快照</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="lease in leases" :key="lease.lease_id">
-              <td>
-                {{ lease.hospital_name }} / {{ lease.remote_environment_name }}
-              </td>
-              <td>
-                {{ lease.vm_name || '原目标未记录'
-                }}<small v-if="lease.historical_binding" class="status-code"
-                  >{{ lease.historical_binding.proxmox_node }} / VM
-                  {{ lease.historical_binding.proxmox_vm_id }} /
-                  {{ lease.historical_binding.guacamole_connection_id }}</small
-                ><small
-                  v-if="!lease.current_occupancy && lease.current_business_name"
-                  class="status-code"
-                  >当前业务名称：{{ lease.current_business_name }}</small
-                >
-              </td>
-              <td>{{ lease.user_name }}</td>
-              <td>
-                <span
-                  :class="[
-                    'status-pill',
-                    lease.status === 'RELEASING' ? 'status-configuring' : '',
-                  ]"
-                >
-                  {{ leaseStatusLabel(lease.status) }}
-                </span>
-                <small class="status-code">{{ lease.status }}</small>
-                <small>{{ formatDuration(lease.occupied_seconds) }}</small>
-                <small
-                  v-if="lease.consistency !== 'CONSISTENT'"
-                  class="form-error"
-                  >{{ lease.consistency }}</small
-                >
-              </td>
-              <td>{{ formatDate(lease.started_at) }}</td>
-              <td>
-                <span>{{ formatDate(lease.expected_end_at) }}</span>
-                <span class="muted">（到期自动断开）</span>
-              </td>
-              <td>{{ formatDate(lease.last_activity_at) }}</td>
-              <td>
-                <div v-if="lease.current_occupancy && lease.proxmox">
-                  <span
-                    :class="[
-                      'status-pill',
-                      { 'status-error': lease.proxmox.state !== 'FRESH' },
-                    ]"
-                    >{{ snapshotLabel(lease.proxmox.state) }}</span
-                  >
-                  <small class="status-code">{{ lease.proxmox.state }}</small>
-                  <small>{{ formatDate(lease.proxmox.last_synced_at) }}</small>
-                  <small v-if="lease.proxmox.error_code" class="form-error">{{
-                    lease.proxmox.error_code
-                  }}</small>
-                </div>
-                <span v-else class="muted">历史观察未记录 / 不适用</span>
-              </td>
-              <td>
-                <button
-                  class="secondary-button"
-                  type="button"
-                  data-testid="open-lease-audit-timeline"
-                  @click="openLeaseTimeline(lease.lease_id)"
-                >
-                  查看租约详情
-                </button>
-                <button
-                  class="secondary-button"
-                  type="button"
-                  :disabled="
-                    lease.status === 'RELEASING' || forceReleaseInFlight
-                  "
-                  @click="beginForceRelease(lease)"
-                >
-                  {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
-                </button>
-                <button
-                  v-if="lease.status === 'RELEASING' && api.getReleaseRecovery"
-                  class="secondary-button"
-                  type="button"
-                  data-testid="release-recovery-open"
-                  :disabled="forceReleaseInFlight || recoveryLoading"
-                  @click="openReleaseRecovery(lease)"
-                >
-                  查看释放状态
-                </button>
-                <small v-if="lease.status === 'RELEASING'">
-                  {{
-                    api.getReleaseRecovery
-                      ? '请查看释放状态诊断。'
-                      : '等待远程会话断开，请刷新。'
-                  }}
-                </small>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <nav class="pagination" aria-label="当前占用分页">
-        <span
-          >共 {{ total }} 条，第
-          {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
-        >
-        <div>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="offset === 0 || requestInFlight || forceReleaseInFlight"
-            @click="changePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="
-              offset + pageSize >= total ||
-              requestInFlight ||
-              forceReleaseInFlight
-            "
-            @click="changePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
     </section>
 
     <div v-if="selectedLease" class="modal-backdrop" role="presentation">
@@ -1531,6 +1535,28 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.dashboard-heading {
+  align-items: center;
+  flex-direction: row;
+  margin-bottom: 12px;
+}
+
+.dashboard-heading h1,
+.active-lease-heading h2 {
+  margin-bottom: 0;
+}
+
+.active-lease-heading {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lease-lookup-panel {
+  padding: 14px 18px;
+  margin-bottom: 14px;
+}
+
 .lease-lookup-form {
   display: flex;
   align-items: end;
@@ -1553,5 +1579,100 @@ onBeforeUnmount(() => {
 
 .lease-lookup-value {
   overflow-wrap: anywhere;
+}
+
+.active-lease-table {
+  min-width: 0;
+}
+
+.active-lease-table td {
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.active-lease-table td small {
+  display: block;
+  margin-top: 4px;
+  color: var(--fe-muted);
+}
+
+.active-lease-table td small.form-error {
+  color: #a23b32;
+}
+
+.active-lease-table td .status-pill {
+  white-space: normal;
+}
+
+.lease-environment {
+  width: 28%;
+}
+
+.lease-state,
+.lease-expiry {
+  width: 19%;
+}
+
+.lease-runtime-details {
+  margin-top: 6px;
+}
+
+.lease-runtime-details summary {
+  width: fit-content;
+  color: var(--fe-brand-strong);
+  cursor: pointer;
+}
+
+.lease-mobile-label {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .active-lease-table-wrap {
+    overflow: visible;
+  }
+
+  .active-lease-table,
+  .active-lease-table tbody {
+    display: block;
+  }
+
+  .active-lease-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .active-lease-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 10px 16px;
+    padding: 14px;
+  }
+
+  .active-lease-table tbody tr + tr {
+    border-top: 1px solid var(--fe-border);
+  }
+
+  .active-lease-table td {
+    width: auto;
+    padding: 0;
+    border: 0;
+  }
+
+  .lease-environment,
+  .lease-actions {
+    grid-column: 1 / -1;
+  }
+
+  .lease-mobile-label {
+    display: block;
+    margin-bottom: 3px;
+    color: var(--fe-muted);
+  }
 }
 </style>

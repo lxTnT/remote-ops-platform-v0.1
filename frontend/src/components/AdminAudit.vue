@@ -10,7 +10,8 @@ import type {
 } from '@/api/admin'
 import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
-import { navigateToDashboardPreservingSearch } from '@/router'
+import { navigateToDashboardPreservingSearch, type AuditView } from '@/router'
+import { auditViewGroups } from '@/routeMetadata'
 import AuditLeasePanel from './AuditLeasePanel.vue'
 import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 import StatePanel from './StatePanel.vue'
@@ -39,19 +40,6 @@ const users = ref<LocalUser[]>([])
 const filterError = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
-const sessionViews = [
-  { id: 'current', label: '在线工作空间' },
-  { id: 'history', label: '历史租约' },
-  { id: 'files', label: '文件传输' },
-] as const
-const logViews = [
-  { id: 'login', label: '登录日志' },
-  { id: 'password', label: '改密日志' },
-  { id: 'operation', label: '操作日志' },
-  { id: 'all', label: '全部日志' },
-] as const
-const taskViews = [{ id: 'tasks', label: '后台任务记录' }] as const
-type AuditView = (typeof sessionViews | typeof logViews | typeof taskViews)[number]['id']
 const auditView = ref<AuditView>('all')
 const timelineLeaseId = ref('')
 const auditSearch = ref('')
@@ -235,7 +223,7 @@ function readUrlState(): void {
   auditSearch.value = params.toString()
   const view = params.get('view')
   auditView.value =
-    [...sessionViews, ...logViews, ...taskViews].find((item) => item.id === view)?.id ?? 'all'
+    auditViewGroups.flatMap((group) => [...group.items]).find((item) => item.id === view)?.id ?? 'all'
   timelineLeaseId.value = params.get('audit_lease_id') ?? ''
   action.value = params.get('action') ?? ''
   result.value = params.get('result') ?? ''
@@ -395,6 +383,7 @@ function clearFilters(): void {
 }
 
 function handlePopState() {
+  if (window.location.pathname.replace(/\/+$/, '') !== '/admin/audit') return
   const priorView = auditView.value
   const wasLeasePanel = showLeasePanel.value
   readUrlState()
@@ -414,7 +403,7 @@ function applySearch(params: URLSearchParams): void {
     '',
     `/admin/audit${params.size ? `?${params}` : ''}`,
   )
-  handlePopState()
+  window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
 function openView(view: AuditView): void {
@@ -482,11 +471,7 @@ onBeforeUnmount(() => {
     </div>
     <nav class="audit-navigation" aria-label="审计分类">
       <div
-        v-for="group in [
-          { label: '会话审计', items: sessionViews },
-          { label: '日志审计', items: logViews },
-          { label: '任务审计', items: taskViews },
-        ]"
+        v-for="group in auditViewGroups"
         :key="group.label"
         class="audit-navigation-group"
       >

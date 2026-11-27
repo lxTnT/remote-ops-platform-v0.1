@@ -1,4 +1,4 @@
-import type { Route } from '@/router'
+import type { AuditView, Route } from '@/router'
 
 export type SidebarRouteName = Exclude<Route['name'], 'hospital'>
 export type SidebarIcon =
@@ -86,7 +86,7 @@ export const routeMetadata = {
   },
   'admin-audit': {
     name: 'admin-audit',
-    label: '审计查询',
+    label: '审计中心',
     activeName: 'admin-audit',
     icon: 'audit',
   },
@@ -102,6 +102,33 @@ export type SidebarGroup = {
   label: string
   items: readonly SidebarItem[]
 }
+
+export const auditViewGroups = [
+  {
+    label: '会话审计',
+    items: [
+      { id: 'current', label: '在线工作空间' },
+      { id: 'history', label: '历史租约' },
+      { id: 'files', label: '文件传输' },
+    ],
+  },
+  {
+    label: '日志审计',
+    items: [
+      { id: 'login', label: '登录日志' },
+      { id: 'password', label: '改密日志' },
+      { id: 'operation', label: '操作日志' },
+      { id: 'all', label: '全部日志' },
+    ],
+  },
+  {
+    label: '任务审计',
+    items: [{ id: 'tasks', label: '后台任务记录' }],
+  },
+] as const satisfies readonly {
+  label: string
+  items: readonly { id: AuditView; label: string }[]
+}[]
 
 const coreItems = [routeMetadata.dashboard, routeMetadata.directory, routeMetadata.sessions] as const
 
@@ -120,7 +147,6 @@ const adminGroups = [
       routeMetadata['admin-settings'],
       routeMetadata['admin-ops-health'],
       routeMetadata.sync,
-      routeMetadata['admin-audit'],
     ],
   },
   {

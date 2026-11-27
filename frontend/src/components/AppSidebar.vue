@@ -2,9 +2,10 @@
 import { computed } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
-import { navigate as defaultNavigate, type Route } from '@/router'
+import { navigate as defaultNavigate, type AuditView, type Route } from '@/router'
 import {
   activeRouteName,
+  auditViewGroups,
   sidebarGroupsForRole,
   type SidebarRouteName,
 } from '@/routeMetadata'
@@ -13,7 +14,7 @@ type SidebarRoute = Extract<Route, { name: SidebarRouteName }>
 
 const props = defineProps<{
   user: CurrentUser
-  routeName: Route['name']
+  route: Route
   pendingInvitationCount?: number | null
   navigate?: (route: SidebarRoute) => void
 }>()
@@ -38,7 +39,17 @@ function go(name: SidebarRouteName) {
 }
 
 const groups = () => sidebarGroupsForRole(props.user.role)
-const selectedRoute = () => activeRouteName(props.routeName)
+const selectedRoute = () => activeRouteName(props.route.name)
+const selectedAuditView = computed(() => {
+  const route = props.route
+  if (route.name !== 'admin-audit') return undefined
+  return route.auditView ?? (route.taskKind ? 'tasks' : route.leaseTimelineId ? 'history' : 'all')
+})
+
+function goAudit(view: AuditView): void {
+  const navigate = props.navigate ?? defaultNavigate
+  navigate({ name: 'admin-audit', auditView: view === 'all' ? undefined : view })
+}
 </script>
 
 <template>
@@ -100,6 +111,35 @@ const selectedRoute = () => activeRouteName(props.routeName)
           >{{ invitationCount }}</span>
         </button>
       </section>
+      <details
+        v-if="user.role === 'ADMIN'"
+        class="sidebar-group audit-sidebar-group"
+        data-testid="sidebar-audit"
+      >
+        <summary :class="['audit-sidebar-summary', { active: route.name === 'admin-audit' }]">
+          审计中心
+        </summary>
+        <div class="audit-sidebar-sections">
+          <section v-for="category in auditViewGroups" :key="category.label">
+            <h3>{{ category.label }}</h3>
+            <div class="audit-sidebar-links">
+              <button
+                v-for="item in category.items"
+                :key="item.id"
+                class="sidebar-link audit-sidebar-link"
+                :class="{ active: selectedAuditView === item.id }"
+                :aria-current="selectedAuditView === item.id ? 'page' : undefined"
+                data-route="admin-audit"
+                :data-audit-view="item.id"
+                type="button"
+                @click="goAudit(item.id)"
+              >
+                {{ item.label }}
+              </button>
+            </div>
+          </section>
+        </div>
+      </details>
     </nav>
   </aside>
 </template>
@@ -113,5 +153,65 @@ const selectedRoute = () => activeRouteName(props.routeName)
   color: #fff;
   font-size: 0.75rem;
   font-weight: 700;
+}
+
+.audit-sidebar-group {
+  display: block;
+}
+
+.audit-sidebar-summary {
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: #465c69;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.audit-sidebar-summary:hover,
+.audit-sidebar-summary.active {
+  color: var(--fe-brand-strong);
+  background: var(--fe-brand-soft);
+}
+
+.audit-sidebar-sections {
+  display: grid;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.audit-sidebar-sections h3 {
+  margin: 6px 12px 2px;
+  color: var(--fe-subtle);
+  font-size: 0.72rem;
+}
+
+.audit-sidebar-link {
+  min-height: 34px;
+  padding-block: 6px;
+  padding-inline-start: 28px;
+}
+
+@media (max-width: 760px) {
+  .audit-sidebar-group {
+    grid-column: 1 / -1;
+  }
+
+  .audit-sidebar-sections {
+    max-height: 30vh;
+    overflow: auto;
+  }
+
+  .audit-sidebar-links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .audit-sidebar-link {
+    min-width: 0;
+    padding-inline-start: 12px;
+  }
 }
 </style>

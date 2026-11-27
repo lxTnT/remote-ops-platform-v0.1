@@ -95,6 +95,15 @@ function summary(): OpsHealthSummary {
   }
 }
 
+it('focuses the lease release section from a direct link', async () => {
+  const wrapper = mount(OpsHealth, {
+    attachTo: document.body,
+    props: { api: { getOpsHealth: vi.fn().mockResolvedValue(summary()) }, user: admin, showLeaseReleases: true },
+  })
+  await flushPromises()
+  expect(document.activeElement).toBe(wrapper.get('#ops-release-title').element)
+})
+
 it('renders the four states and opens each exact target in one click', async () => {
   const getOpsHealth = vi.fn().mockResolvedValue(summary())
   const wrapper = mount(OpsHealth, {
