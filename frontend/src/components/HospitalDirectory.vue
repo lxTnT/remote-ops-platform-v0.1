@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   type ApiFreshness,
@@ -8,7 +8,6 @@ import {
   type DirectoryRemoteStatus,
   type Hospital,
   type PlatformApi,
-  type WorkspaceLease,
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
@@ -19,7 +18,6 @@ import {
   writeFavoriteHospitals,
 } from '@/favoriteHospitals'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { navigate } from '@/router'
 
 import HospitalDirectoryActions from './HospitalDirectoryActions.vue'
 import StatePanel from './StatePanel.vue'
@@ -29,10 +27,6 @@ const props = defineProps<{
   user: CurrentUser
 }>()
 
-const canUsePersonalShortcuts = computed(
-  () => props.user.role === 'OPERATOR' && props.user.status === 'ACTIVE',
-)
-const directorySearch = ref<HTMLInputElement | null>(null)
 
 type DirectoryLayout = 'table' | 'cards'
 const layout = ref<DirectoryLayout>('table')
@@ -57,137 +51,6 @@ function changeLayout(next: DirectoryLayout): void {
     window.localStorage.setItem(key, next)
   } catch {
     // Keep the selection for this visit if it cannot be persisted.
-  }
-}
-
-const shortcutSections = [
-  { key: 'current', title: '当前会话', empty: '暂无当前会话' },
-  { key: 'recent', title: '最近申请', empty: '暂无可展示的最近申请' },
-] as const
-type ShortcutKind = (typeof shortcutSections)[number]['key']
-type ShortcutState = {
-  phase: 'idle' | 'loading' | 'ready' | 'error'
-  items: WorkspaceLease[]
-  error: string
-}
-
-function emptyShortcut(): ShortcutState {
-  return { phase: 'idle', items: [], error: '' }
-}
-
-const shortcuts = reactive({
-  current: emptyShortcut(),
-  recent: emptyShortcut(),
-})
-const shortcutRequests = { current: 0, recent: 0 }
-const currentLeaseLabels = {
-  LEASED: '已占用',
-  IN_USE: '连接中',
-  DISCONNECTED: '已断开',
-  RELEASING: '释放中',
-  UNKNOWN: '状态待确认',
-}
-const terminalLeaseStatuses = new Set(['RELEASED', 'EXPIRED', 'FORCE_RELEASED'])
-
-function canContinue(lease: WorkspaceLease): boolean {
-  return (
-    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
-    !lease.hospital_access_revoked &&
-    !lease.disconnect_requested_at
-  )
-}
-
-function currentLeaseLabel(lease: WorkspaceLease): string {
-  return lease.disconnect_requested_at
-    ? '正在断开'
-    : currentLeaseLabels[lease.status as keyof typeof currentLeaseLabels]
-}
-
-const recentApplications = computed(() => {
-  const seen = new Set(
-    [...shortcuts.current.items, ...shortcuts.recent.items]
-      .filter((lease) => Object.hasOwn(currentLeaseLabels, lease.status))
-      .map((lease) => lease.remote_environment_id),
-  )
-  const result: WorkspaceLease[] = []
-  for (const lease of shortcuts.recent.items) {
-    const environmentId = lease.remote_environment_id
-    if (!terminalLeaseStatuses.has(lease.status)) continue
-    if (hasEnvironmentTarget(lease)) {
-      if (seen.has(environmentId)) continue
-      seen.add(environmentId)
-    }
-    result.push(lease)
-    if (result.length === 5) break
-  }
-  return result
-})
-
-async function loadShortcut(kind: ShortcutKind): Promise<void> {
-  if (!canUsePersonalShortcuts.value || shortcuts[kind].phase === 'loading') {
-    return
-  }
-  const owner = props.user.id
-  const api = props.api
-  const request = ++shortcutRequests[kind]
-  const isCurrent = () =>
-    mounted &&
-    canUsePersonalShortcuts.value &&
-    props.user.id === owner &&
-    props.api === api &&
-    request === shortcutRequests[kind]
-  shortcuts[kind] = { phase: 'loading', items: [], error: '' }
-  try {
-    const current = kind === 'current'
-    const page = await api.listMyLeases(0, current ? 20 : 50, current ? 'current' : 'all')
-    if (!isCurrent()) return
-    const items = page.items.filter(
-      (lease) =>
-        lease.user_id === owner &&
-        typeof lease.id === 'string' &&
-        Boolean(lease.id.trim()) &&
-        (!current || Object.hasOwn(currentLeaseLabels, lease.status)),
-    )
-    shortcuts[kind] = { phase: 'ready', items, error: '' }
-  } catch (error) {
-    if (isCurrent()) {
-      shortcuts[kind] = {
-        phase: 'error',
-        items: [],
-        error: safeErrorMessage(
-          error,
-          kind === 'current' ? '当前会话读取失败' : '最近申请读取失败',
-        ),
-      }
-    }
-  }
-}
-
-function hasEnvironmentTarget(lease: WorkspaceLease): boolean {
-  return typeof lease.remote_environment_id === 'string' && Boolean(lease.remote_environment_id.trim())
-}
-
-function hasRequestTarget(
-  lease: WorkspaceLease,
-): lease is WorkspaceLease & { hospital_id: string; remote_environment_id: string } {
-  return (
-    !lease.hospital_access_revoked &&
-    typeof lease.hospital_id === 'string' &&
-    Boolean(lease.hospital_id.trim()) &&
-    hasEnvironmentTarget(lease)
-  )
-}
-
-function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
-  if (!canUsePersonalShortcuts.value || lease.user_id !== props.user.id) return
-  if (kind === 'current') {
-    navigate({ name: 'sessions', initialLeaseId: lease.id })
-  } else if (hasRequestTarget(lease)) {
-    navigate({
-      name: 'hospital',
-      id: lease.hospital_id,
-      initialEnvironmentId: lease.remote_environment_id,
-    })
   }
 }
 
@@ -216,6 +79,15 @@ const query = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 let lastRequest = { page: firstPage, push: false }
 const hospitals = ref<Hospital[]>([])
+const duplicateNames = computed(() => {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const { name } of hospitals.value) {
+    if (seen.has(name)) duplicates.add(name)
+    seen.add(name)
+  }
+  return duplicates
+})
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const total = ref(0)
@@ -474,21 +346,11 @@ function handlePopState() {
   void load(applied.value, false, true)
 }
 
-function loadPersonalShortcuts(): void {
-  for (const { key } of shortcutSections) {
-    shortcutRequests[key] += 1
-    shortcuts[key] = emptyShortcut()
-    if (mounted) void loadShortcut(key)
-  }
-}
-
 function refreshDirectory(): void {
-  for (const { key } of shortcutSections) void loadShortcut(key)
   restoreFavorites()
   void polling.refreshManually()
 }
 
-watch(() => [props.api, props.user.id, canUsePersonalShortcuts.value], loadPersonalShortcuts)
 watch(
   () => [props.api, props.user.id, props.user.role, props.user.status] as const,
   (_current, previous) => {
@@ -507,7 +369,6 @@ watch(
 
 onMounted(() => {
   mounted = true
-  loadPersonalShortcuts()
   restoreFavorites()
   readUrlState()
   polling.start()
@@ -524,15 +385,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="content-section" aria-labelledby="directory-title">
+  <section class="content-section hospital-directory" aria-labelledby="directory-title">
     <div class="section-heading directory-heading">
-      <div>
-        <p class="eyebrow">医院目录</p>
-        <h1 id="directory-title">选择远程运维医院</h1>
-        <p class="muted">
-          目录与可见性由服务端决定，页面不复制或改写远程接入规则。
-        </p>
-      </div>
+      <h1 id="directory-title">医院目录</h1>
       <div v-if="user.role === 'ADMIN'" class="layout-options" role="group" aria-label="目录显示方式">
         <button
           class="secondary-button compact-button"
@@ -551,7 +406,6 @@ onBeforeUnmount(() => {
           卡片
         </button>
       </div>
-      <span v-else class="role-note">运维人员视图</span>
     </div>
 
     <div class="directory-scope" role="group" aria-label="医院目录范围">
@@ -580,7 +434,6 @@ onBeforeUnmount(() => {
       <label class="search-field control-field">
         <span>搜索医院名称</span>
         <input
-          ref="directorySearch"
           v-model="query"
           :disabled="pageLoading"
           type="search"
@@ -621,91 +474,8 @@ onBeforeUnmount(() => {
       </div>
     </form>
 
-    <div v-if="canUsePersonalShortcuts" class="shortcut-panels">
-      <section
-        v-for="section in shortcutSections"
-        :key="section.key"
-        class="shortcut-panel"
-        :aria-labelledby="'shortcut-' + section.key"
-      >
-        <h2 :id="'shortcut-' + section.key">{{ section.title }}</h2>
-        <p v-if="shortcuts[section.key].phase === 'loading'" class="muted" role="status">
-          正在读取{{ section.title }}。
-        </p>
-        <div
-          v-else-if="shortcuts[section.key].phase === 'error'"
-          class="notice error-notice"
-          role="alert"
-        >
-          <span>{{ shortcuts[section.key].error }}</span>
-          <button class="secondary-button" type="button" @click="loadShortcut(section.key)">
-            重试{{ section.title }}
-          </button>
-        </div>
-        <template v-else>
-          <ul class="shortcut-list">
-            <li
-              v-for="lease in section.key === 'current' ? shortcuts.current.items : recentApplications"
-              :key="lease.id"
-              class="shortcut-item"
-            >
-              <div>
-                <strong>{{ lease.hospital_name || '医院信息待确认' }} · {{ lease.environment_name || '远程环境' }}</strong>
-                <p class="muted">
-                  {{ section.key === 'current' ? currentLeaseLabel(lease) : formatDate(lease.started_at) }}
-                </p>
-              </div>
-              <button
-                v-if="section.key === 'current' || hasRequestTarget(lease)"
-                class="secondary-button compact-button"
-                type="button"
-                @click="openShortcut(section.key, lease)"
-              >
-                {{ section.key === 'recent' ? '再次申请' : canContinue(lease) ? '继续工作' : '查看会话' }}
-              </button>
-              <div v-else class="shortcut-recovery" data-testid="recent-application-recovery">
-                <p class="muted">此记录缺少医院或环境定位信息，请从目录重新选择。</p>
-                <div class="form-actions">
-                  <button
-                    class="secondary-button"
-                    type="button"
-                    data-testid="recent-application-directory"
-                    @click="directorySearch?.focus()"
-                  >
-                    在目录中查找
-                  </button>
-                  <button
-                    class="secondary-button"
-                    type="button"
-                    data-testid="recent-application-history"
-                    @click="navigate({ name: 'sessions', showHistory: true })"
-                  >
-                    查看本人会话历史
-                  </button>
-                </div>
-              </div>
-            </li>
-          </ul>
-          <p
-            v-if="(section.key === 'current' ? shortcuts.current.items : recentApplications).length === 0"
-            class="muted"
-          >
-            {{ section.empty }}
-          </p>
-        </template>
-      </section>
-    </div>
-
-    <p
-      v-if="state === 'ready' && (freshness || freshnessIsStale)"
-      class="source-state freshness-status"
-    >
-      最近成功刷新：{{
-        formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
-      <span v-if="freshnessIsStale" class="form-error">
-        状态可能陈旧，请点击“刷新状态”重试。
-      </span>
+    <p v-if="state === 'ready' && freshnessIsStale" class="notice" role="status">
+      状态可能陈旧，请点击“刷新状态”重试。
     </p>
 
     <div v-if="pageError" class="notice error-notice" role="alert">
@@ -810,9 +580,9 @@ onBeforeUnmount(() => {
               d="M5 21V6.8L12 3l7 3.8V21M8.5 21v-4h7v4M9 9h.1m2.9 0h.1m2.9 0h.1M9 12h.1m2.9 0h.1m2.9 0h.1"
             />
           </svg>
-          <div>
+          <div class="directory-identity-text">
             <h2>{{ hospital.name }}</h2>
-            <span class="directory-id">
+            <span v-if="user.role === 'ADMIN' || duplicateNames.has(hospital.name)" class="directory-id">
               医院 ID · {{ hospital.external_hospital_id }}
             </span>
           </div>
@@ -826,9 +596,8 @@ onBeforeUnmount(() => {
           >
             {{ statusLabel(hospital.remote_status) }}
           </span>
-          <span class="status-code">{{ hospital.remote_status }}</span>
         </div>
-        <div class="directory-sync">
+        <div v-if="user.role === 'ADMIN'" class="directory-sync">
           <span>最近同步</span>
           <strong>{{ formatDate(hospital.last_synced_at) }}</strong>
           <small>{{ hospital.enabled ? '主数据启用' : '主数据停用' }}</small>
@@ -899,6 +668,15 @@ onBeforeUnmount(() => {
         <button class="secondary-button" type="submit" :disabled="pageLoading">跳转</button>
       </form>
     </nav>
+
+    <p
+      v-if="state === 'ready' && freshness"
+      class="source-state freshness-status"
+    >
+      最近成功刷新：{{
+        formatDate(freshness?.last_successful_refresh_at ?? null)
+      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+    </p>
   </section>
 </template>
 
@@ -933,9 +711,68 @@ onBeforeUnmount(() => {
   margin-bottom: 0.75rem;
 }
 
+.hospital-directory {
+  container-type: inline-size;
+}
+.hospital-grid {
+  gap: 0.75rem;
+}
+@container (min-width: 36rem) {
+  .hospital-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (min-width: 58rem) {
+  .hospital-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.hospital-card {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: none;
+  grid-template-rows: 1fr;
+  align-items: start;
+  min-width: 0;
+  padding: 0.875rem;
+  gap: 0.625rem;
+}
+.directory-identity {
+  grid-area: auto;
+  min-width: 0;
+  align-items: start;
+}
+.directory-identity-text {
+  min-width: 0;
+}
+.directory-identity h2 {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  font-size: 0.9375rem;
+}
+.directory-id {
+  overflow-wrap: anywhere;
+}
+.directory-status,
+.directory-sync {
+  grid-area: auto;
+  justify-items: start;
+}
 .directory-actions {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
   gap: 0.375rem;
+  padding-top: 0.625rem;
+  border-top: 1px solid var(--fe-border);
+}
+.directory-actions :deep(.secondary-button) {
+  width: auto;
+}
+.freshness-status {
+  margin-top: 0.625rem;
 }
 
 .layout-options {
@@ -963,72 +800,4 @@ onBeforeUnmount(() => {
   font-weight: normal;
 }
 
-@media (max-width: 900px) {
-  .directory-actions {
-    grid-area: action;
-  }
-}
-
-@media (max-width: 760px) {
-  .directory-actions {
-    grid-area: auto;
-    grid-column: 1 / -1;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.shortcut-panels {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
-  gap: 0.625rem;
-  margin-block: 0.75rem;
-}
-
-.shortcut-panel {
-  padding: 0.625rem 0.875rem;
-  border: 1px solid var(--fe-border);
-  border-radius: var(--fe-radius);
-  background: var(--fe-surface);
-}
-
-.shortcut-panel h2 {
-  margin: 0 0 0.25rem;
-  font-size: 0.875rem;
-}
-
-.shortcut-list {
-  padding: 0;
-  margin: 0;
-  list-style: none;
-}
-
-.shortcut-item {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding-block: 0.25rem;
-  font-size: 0.875rem;
-}
-
-.shortcut-item + .shortcut-item {
-  border-top: 1px solid var(--fe-border);
-}
-
-.shortcut-item > div:first-child {
-  min-width: 0;
-  flex: 1 1 10rem;
-  overflow-wrap: anywhere;
-}
-
-.shortcut-item p,
-.shortcut-panel > .muted {
-  margin-block: 0;
-  font-size: 0.8125rem;
-}
-
-.shortcut-recovery {
-  flex-basis: 100%;
-}
 </style>

@@ -48,7 +48,8 @@ describe('explicit directory login', () => {
     vi.stubGlobal('fetch', fetch)
     const wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.text()).toContain('本地账号登录')
+    expect(wrapper.get('[data-testid="login-provider-disclosure"]').text()).toBe('其他登录方式')
+    expect(wrapper.find('[data-testid="login-provider-switch"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="login-form"]').attributes('data-provider')).toBe('LDAP')
     await wrapper.get('input[type="text"]').setValue('Alice')
     await wrapper

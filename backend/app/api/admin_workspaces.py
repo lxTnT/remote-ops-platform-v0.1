@@ -7,19 +7,21 @@ addresses, request bodies and general audit JSON are never returned.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ConfigDict, Field, field_validator
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, false, func, or_, select
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
+from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.core.config import Settings, get_settings
 from app.db.models import (
@@ -59,6 +61,7 @@ ACTIVE_LEASE_STATUSES = (
     WorkspaceLeaseStatus.DISCONNECTED,
     WorkspaceLeaseStatus.RELEASING,
 )
+BEIJING_OFFSET = timedelta(hours=8)
 OCCUPIED_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.LEASED,
     WorkspaceInstanceStatus.IN_USE,
@@ -185,6 +188,16 @@ class AdminWorkspaceSummaryResponse(ApiModel):
     snapshot_stale_count: int
     active_lease_count: int
     freshness: ApiFreshness
+
+
+class OccupancyTrendDay(ApiModel):
+    day: date = Field(serialization_alias="date")
+    peak_occupied: int
+
+
+class OccupancyTrendResponse(ApiModel):
+    as_of: datetime
+    days: list[OccupancyTrendDay]
 
 
 class AdminSnapshotResponse(ApiModel):
@@ -439,6 +452,70 @@ def workspace_summary(
     )
 
 
+def _beijing_day_start(day: date) -> datetime:
+    return datetime.combine(day, time.min) - BEIJING_OFFSET
+
+
+def _occupancy_overlap(start: datetime, end: datetime) -> ColumnElement[bool]:
+    if start >= end:
+        return false()
+    return and_(
+        WorkspaceLease.started_at < end,
+        or_(
+            and_(
+                WorkspaceLease.released_at > start,
+                WorkspaceLease.released_at > WorkspaceLease.started_at,
+            ),
+            and_(
+                WorkspaceLease.released_at.is_(None),
+                WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES),
+            ),
+        ),
+    )
+
+
+@router.get("/workspaces/occupancy-trend", response_model=OccupancyTrendResponse)
+def workspace_occupancy_trend(
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    days: Literal["7", "30"] = "7",
+) -> OccupancyTrendResponse:
+    """Return daily peaks of simultaneously occupied workspaces in Beijing time."""
+    response.headers["Cache-Control"] = "no-store"
+    as_of = utcnow()
+    length = int(days)
+    first_day = (as_of + BEIJING_OFFSET).date() - timedelta(days=length - 1)
+    window_start = _beijing_day_start(first_day)
+    peaks = {first_day + timedelta(days=index): 0 for index in range(length)}
+    events: defaultdict[datetime, Counter[UUID]] = defaultdict(Counter)
+    # An occupied workspace crossing midnight contributes to the next day's
+    # peak even if there are no lease starts or releases on that day.
+    for day in peaks:
+        events.setdefault(_beijing_day_start(day), Counter())
+    intervals = select(
+        WorkspaceLease.workspace_instance_id, WorkspaceLease.started_at, WorkspaceLease.released_at
+    ).where(_occupancy_overlap(window_start, as_of))
+    for instance_id, started, released in session.execute(intervals):
+        events[max(started, window_start)][instance_id] += 1
+        events[min(released, as_of) if released is not None else as_of][instance_id] -= 1
+
+    occupied: Counter[UUID] = Counter()
+    for timestamp, changes in sorted(events.items()):
+        # Apply all ends and starts at the same instant before sampling the
+        # half-open intervals. Multiple leases on one instance still count once.
+        for instance_id, delta in changes.items():
+            occupied[instance_id] += delta
+            if occupied[instance_id] == 0:
+                del occupied[instance_id]
+        day = (timestamp + BEIJING_OFFSET).date()
+        peaks[day] = max(peaks[day], len(occupied))
+    return OccupancyTrendResponse(
+        as_of=as_of,
+        days=[OccupancyTrendDay(day=day, peak_occupied=peak) for day, peak in peaks.items()],
+    )
+
+
 def _active_session_predicate() -> ColumnElement[bool]:
     return exists(
         select(RemoteSession.id).where(
@@ -642,6 +719,7 @@ def list_workspace_leases(
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     scope: LeaseScope | None = None,
+    occupied_on: date | None = None,
 ) -> AdminWorkspaceLeaseListResponse:
     conditions = _lease_filters(
         status=status,
@@ -656,6 +734,15 @@ def list_workspace_leases(
     )
     if lease_id is not None:
         conditions.append(WorkspaceLease.id == lease_id)
+    if occupied_on is not None:
+        try:
+            start = _beijing_day_start(occupied_on)
+            end = start + timedelta(days=1)
+        except OverflowError:
+            raise AppError(
+                "OCCUPANCY_DATE_INVALID", "The occupancy date is out of range", status_code=422
+            ) from None
+        conditions.append(_occupancy_overlap(start, min(end, utcnow())))
     total_subquery = _lease_select(conditions).subquery()
     total = int(session.scalar(select(func.count()).select_from(total_subquery)) or 0)
     rows = session.execute(

@@ -4,6 +4,7 @@ import type { AdminTaskAuditKind } from '@/api/admin'
 
 export type Route =
   | { name: 'directory' }
+  | { name: 'dashboard' }
   | { name: 'hospital'; id: string; initialEnvironmentId?: string }
   | { name: 'sessions'; initialLeaseId?: string; showInvitations?: boolean; showHistory?: boolean }
   | { name: 'sync'; initialRunId?: string }
@@ -32,6 +33,7 @@ export function parseRoute(
 ): Route {
   const [path, queryString = ''] = pathname.split('?', 2)
   const normalized = path.replace(/\/+$/, '') || '/'
+  if (normalized === '/dashboard') return { name: 'dashboard' }
   const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
   if (hospitalMatch?.[1]) {
     const id = decodeURIComponent(hospitalMatch[1])
@@ -163,7 +165,9 @@ function sessionsPath(route: Extract<Route, { name: 'sessions' }>): string {
 
 export function navigate(route: Route): void {
   const path =
-    route.name === 'admin-settings'
+    route.name === 'dashboard'
+      ? '/dashboard'
+      : route.name === 'admin-settings'
       ? '/admin/settings'
       : route.name === 'directory'
       ? '/'

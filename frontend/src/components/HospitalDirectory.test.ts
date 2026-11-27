@@ -6,7 +6,6 @@ import {
   type Hospital,
   type HospitalQuery,
   type PlatformApi,
-  type WorkspaceLease,
   platformApi,
   setSessionExpiredHandler,
 } from '@/api/platform'
@@ -73,31 +72,6 @@ function favoriteFixture(index: number): Hospital {
     remote_status: 'ENABLED',
     source_updated_at: null,
     last_synced_at: null,
-  }
-}
-
-function shortcutLease(
-  id: string,
-  overrides: Partial<WorkspaceLease> = {},
-): WorkspaceLease {
-  return {
-    id,
-    workspace_instance_id: 'vm-redacted',
-    remote_environment_id: 'environment-' + id,
-    hospital_id: 'hospital-' + id,
-    user_id: user.id,
-    status: 'RELEASED',
-    reason: null,
-    ticket_no: null,
-    started_at: '2026-11-20T10:00:00Z',
-    expected_end_at: '2026-11-20T14:00:00Z',
-    last_activity_at: null,
-    released_at: null,
-    release_reason: null,
-    version: 1,
-    environment_name: '同名环境',
-    hospital_name: id,
-    ...overrides,
   }
 }
 
@@ -244,7 +218,7 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('脱敏医院-一')
-    expect(wrapper.text()).toContain('2026')
+    expect(wrapper.get('.hospital-card').text()).not.toContain('最近同步')
     expect(listHospitals).toHaveBeenCalledWith(
       expect.objectContaining({ offset: 0, limit: 20 }),
       expect.any(AbortSignal),
@@ -277,7 +251,7 @@ describe('HospitalDirectory', () => {
     )
   })
 
-  it('uses a text-first status treatment with a secondary diagnostic code', async () => {
+  it('shows the Chinese status and omits diagnostic codes and IDs in operator cards', async () => {
     const listHospitals = vi.fn().mockResolvedValue(
       hospitalPage([
         {
@@ -299,8 +273,8 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     expect(wrapper.get('.status-pill').text()).toContain('已接入')
-    expect(wrapper.get('.status-code').text()).toBe('ENABLED')
-    expect(wrapper.get('.directory-id').text()).toContain('医院 ID')
+    expect(wrapper.find('.status-code').exists()).toBe(false)
+    expect(wrapper.find('.directory-id').exists()).toBe(false)
   })
 
   it('does not interpret an unzoned sync time as browser-local time', async () => {
@@ -320,7 +294,7 @@ describe('HospitalDirectory', () => {
       ]),
     )
     const wrapper = mount(HospitalDirectory, {
-      props: { api: apiWith(listHospitals), user },
+      props: { api: apiWith(listHospitals), user: { ...user, role: 'ADMIN' } },
     })
     await flushPromises()
 
@@ -835,155 +809,18 @@ describe('HospitalDirectory', () => {
     expect(input.element).toHaveProperty('value', '新查询')
   })
 
-  it('uses bounded personal reads and exact IDs for continuing and reapplying', async () => {
-    const active = shortcutLease('活动租约', { status: 'DISCONNECTED' })
-    const recent = shortcutLease('最近租约')
-    const listMyLeases = vi
-      .fn()
-      .mockImplementation((_offset: number, _limit: number, scope: string) =>
-        Promise.resolve(
-          hospitalPage(
-            scope === 'current'
-              ? [active]
-              : [
-                  active,
-                  recent,
-                  shortcutLease('同一环境旧记录', {
-                    remote_environment_id: recent.remote_environment_id,
-                  }),
-                  shortcutLease('同一活动环境旧记录', {
-                    remote_environment_id: active.remote_environment_id,
-                  }),
-                  shortcutLease('无法定位', { hospital_id: null }),
-                  shortcutLease('其他账号', { user_id: 'another-owner' }),
-                ],
-          ),
-        ),
-      )
-    const api = {
-      ...apiWith(vi.fn().mockResolvedValue(hospitalPage([]))),
-      listMyLeases,
-    }
+  it('does not load personal sessions on the hospital directory or while searching', async () => {
+    const api = apiWith(vi.fn().mockResolvedValue(hospitalPage([favoriteFixture(1)])))
     const wrapper = mount(HospitalDirectory, { props: { api, user } })
     await flushPromises()
 
-    const current = wrapper.get('[aria-labelledby="shortcut-current"]')
-    const history = wrapper.get('[aria-labelledby="shortcut-recent"]')
-    expect(listMyLeases.mock.calls).toEqual([
-      [0, 20, 'current'],
-      [0, 50, 'all'],
-    ])
-    expect(history.findAll('li')).toHaveLength(2)
-    expect(history.text()).not.toContain('同一环境旧记录')
-    expect(history.text()).not.toContain('其他账号')
-    const recovery = history.get('[data-testid="recent-application-recovery"]')
-    expect(recovery.text()).toContain('此记录缺少医院或环境定位信息')
-    const focus = vi.spyOn(wrapper.get<HTMLInputElement>('input[type="search"]').element, 'focus')
-    await recovery.get('[data-testid="recent-application-directory"]').trigger('click')
-    expect(focus).toHaveBeenCalledOnce()
-    await recovery.get('[data-testid="recent-application-history"]').trigger('click')
-    expect(window.location.pathname).toBe('/sessions')
-    expect(window.location.search).toBe('?section=history')
-
-    await history.get('button').trigger('click')
-    expect(decodeURIComponent(window.location.pathname)).toBe(
-      '/hospitals/' + recent.hospital_id,
-    )
-    expect(
-      new URLSearchParams(window.location.search).get('environment_id'),
-    ).toBe(recent.remote_environment_id)
-    await current.get('button').trigger('click')
-    expect(window.location.pathname).toBe('/sessions')
-    expect(new URLSearchParams(window.location.search).get('lease_id')).toBe(
-      active.id,
-    )
-    expect(api.acquireLease).not.toHaveBeenCalled()
-    expect(api.launchLease).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('keeps the directory and recent results usable when current leases fail to load', async () => {
-    const listMyLeases = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('private internal failure'))
-      .mockResolvedValueOnce(hospitalPage([shortcutLease('最近记录')]))
-      .mockResolvedValueOnce(hospitalPage([]))
-    const api = {
-      ...apiWith(vi.fn().mockResolvedValue(hospitalPage([]))),
-      listMyLeases,
-    }
-    const wrapper = mount(HospitalDirectory, { props: { api, user } })
-    await flushPromises()
-
-    const current = wrapper.get('[aria-labelledby="shortcut-current"]')
-    expect(current.text()).toContain('当前会话读取失败')
-    expect(wrapper.get('[aria-labelledby="shortcut-recent"]').text()).toContain(
-      '最近记录',
-    )
-    expect(wrapper.find('form').exists()).toBe(true)
-    expect(wrapper.text()).not.toContain('private internal failure')
-    await current.get('button').trigger('click')
-    await flushPromises()
-    expect(listMyLeases.mock.calls[2]).toEqual([0, 20, 'current'])
-    expect(current.text()).toContain('暂无当前会话')
-    wrapper.unmount()
-  })
-
-  it('ignores both personal responses from the previous account', async () => {
-    let resolveOld!: (page: ReturnType<typeof hospitalPage>) => void
-    const oldRead = new Promise<ReturnType<typeof hospitalPage>>((resolve) => {
-      resolveOld = resolve
-    })
-    const nextUser = { ...user, id: 'new-owner' }
-    const listMyLeases = vi
-      .fn()
-      .mockReturnValueOnce(oldRead)
-      .mockReturnValueOnce(oldRead)
-      .mockResolvedValueOnce(
-        hospitalPage([
-          shortcutLease('当前账号', { user_id: nextUser.id, status: 'LEASED' }),
-        ]),
-      )
-      .mockResolvedValueOnce(hospitalPage([]))
-    const api = {
-      ...apiWith(vi.fn().mockResolvedValue(hospitalPage([]))),
-      listMyLeases,
-    }
-    const wrapper = mount(HospitalDirectory, { props: { api, user } })
-    await wrapper.setProps({ user: nextUser })
-    resolveOld(hospitalPage([shortcutLease('原账号', { status: 'LEASED' })]))
-    await flushPromises()
-    expect(wrapper.text()).toContain('当前账号')
-    expect(wrapper.text()).not.toContain('原账号')
-    wrapper.unmount()
-  })
-
-  it('keeps both shortcuts out of the administrator directory', async () => {
-    const api = apiWith(vi.fn().mockResolvedValue(hospitalPage([])))
-    const wrapper = mount(HospitalDirectory, {
-      props: { api, user: { ...user, role: 'ADMIN' } },
-    })
-    await flushPromises()
-    expect(api.listMyLeases).not.toHaveBeenCalled()
-    expect(wrapper.find('.shortcut-panels').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('refreshes the personal shortcuts only on an explicit directory refresh', async () => {
-    const api = apiWith(vi.fn().mockResolvedValue(hospitalPage([])))
-    const wrapper = mount(HospitalDirectory, { props: { api, user } })
-    await flushPromises()
     await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(api.listMyLeases).toHaveBeenCalledTimes(2)
     await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
     await flushPromises()
-    expect(vi.mocked(api.listMyLeases).mock.calls).toEqual([
-      [0, 20, 'current'],
-      [0, 50, 'all'],
-      [0, 20, 'current'],
-      [0, 50, 'all'],
-    ])
+
+    expect(api.listMyLeases).not.toHaveBeenCalled()
+    expect(wrapper.find('.shortcut-panels').exists()).toBe(false)
+    expect(wrapper.get('.hospital-card').text()).toContain('合成医院 1')
     wrapper.unmount()
   })
 })

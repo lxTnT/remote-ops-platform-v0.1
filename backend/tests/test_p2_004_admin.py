@@ -549,6 +549,7 @@ def test_operator_cannot_access_admin_queries(admin_context) -> None:
     with _client(factory, admin=None, operator=operator) as client:
         for path in (
             "/api/v1/admin/workspaces/summary",
+            "/api/v1/admin/workspaces/occupancy-trend",
             "/api/v1/admin/workspace-leases",
             "/api/v1/admin/audit-logs",
         ):
@@ -557,10 +558,107 @@ def test_operator_cannot_access_admin_queries(admin_context) -> None:
     with _client(factory, admin=None) as client:
         for path in (
             "/api/v1/admin/workspaces/summary",
+            "/api/v1/admin/workspaces/occupancy-trend",
             "/api/v1/admin/workspace-leases",
             "/api/v1/admin/audit-logs",
         ):
             assert client.get(path).status_code == 401
+
+
+def test_occupancy_trend_and_day_details_share_actual_lease_intervals(
+    admin_context, monkeypatch
+) -> None:
+    factory, admin, operator = admin_context
+    # 16:00 UTC begins the next day in Beijing.
+    start = datetime(2026, 11, 24, 16)
+    day_two = start + timedelta(days=1)
+    as_of = day_two + timedelta(days=1, hours=6)
+    monkeypatch.setattr("app.api.admin_workspaces.utcnow", lambda: as_of)
+    with factory() as session:
+        first = session.scalars(select(WorkspaceLease)).one()
+        first.started_at = start - timedelta(hours=1)
+        first.expected_end_at = first.started_at + timedelta(minutes=5)
+        first.released_at = start + timedelta(hours=3)
+        first.status = WorkspaceLeaseStatus.RELEASED
+        first_id = str(first.id)
+        other = session.scalars(
+            select(WorkspaceInstance.id).where(WorkspaceInstance.id != first.workspace_instance_id)
+        ).one()
+
+        def lease(
+            instance: uuid.UUID,
+            begins: datetime,
+            ends: datetime | None,
+            status: WorkspaceLeaseStatus = WorkspaceLeaseStatus.RELEASED,
+        ) -> WorkspaceLease:
+            row = WorkspaceLease(
+                id=uuid.uuid4(),
+                workspace_instance_id=instance,
+                remote_environment_id=first.remote_environment_id,
+                user_id=operator.id,
+                status=status,
+                started_at=begins,
+                expected_end_at=begins + timedelta(minutes=5),
+                released_at=ends,
+            )
+            session.add(row)
+            return row
+
+        lease(first.workspace_instance_id, start + timedelta(hours=1), start + timedelta(hours=2))
+        lease(other, first.released_at, start + timedelta(hours=4))
+        current = lease(
+            other, day_two + timedelta(hours=1), None, WorkspaceLeaseStatus.DISCONNECTED
+        )
+        current_id = str(current.id)
+        lease(
+            first.workspace_instance_id,
+            day_two + timedelta(hours=2),
+            day_two + timedelta(hours=3),
+        )
+        lease(first.workspace_instance_id, day_two, None)  # terminal, actual end unknown
+        lease(first.workspace_instance_id, start + timedelta(hours=1), start + timedelta(hours=1))
+        lease(
+            first.workspace_instance_id,
+            as_of + timedelta(minutes=1),
+            None,
+            WorkspaceLeaseStatus.LEASED,
+        )
+        session.commit()
+
+    trend_path = "/api/v1/admin/workspaces/occupancy-trend"
+    details_path = "/api/v1/admin/workspace-leases"
+    with _client(factory, admin=admin) as client:
+        response = client.get(trend_path)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        trend = response.json()
+        assert trend["as_of"] == "2026-11-26T22:00:00Z"
+        assert trend["days"] == [
+            {"date": f"2026-11-{day}", "peak_occupied": peak}
+            for day, peak in zip(range(21, 28), [0, 0, 0, 1, 1, 2, 1], strict=True)
+        ]
+        month = client.get(trend_path, params={"days": 30}).json()["days"]
+        assert len(month) == 30
+        assert month[-7:] == trend["days"]
+        assert client.get(trend_path, params={"days": 8}).status_code == 422
+
+        first_day = client.get(details_path, params={"occupied_on": "2026-11-25"})
+        assert first_day.status_code == 200
+        assert first_day.json()["total"] == 3
+        assert first_id in {item["lease_id"] for item in first_day.json()["items"]}
+
+        second_day = client.get(
+            details_path, params={"occupied_on": "2026-11-26", "limit": 1, "offset": 1}
+        )
+        assert second_day.status_code == 200
+        assert second_day.json()["total"] == 2
+        assert [item["lease_id"] for item in second_day.json()["items"]] == [current_id]
+        today = client.get(details_path, params={"occupied_on": "2026-11-27"})
+        assert [item["lease_id"] for item in today.json()["items"]] == [current_id]
+        assert client.get(details_path, params={"occupied_on": "2026-11-28"}).json()["total"] == 0
+        assert client.get(details_path, params={"occupied_on": "2026-11-31"}).status_code == 422
+        assert client.get(details_path, params={"occupied_on": "0001-01-01"}).status_code == 422
+        assert client.get(details_path, params={"occupied_on": "9999-12-31"}).json()["total"] == 0
 
 
 def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidden(

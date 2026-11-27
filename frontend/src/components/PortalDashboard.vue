@@ -1,0 +1,399 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+
+import type {
+  AdminPlatformApi,
+  AdminWorkspaceSummary,
+  OpsHealthSummary,
+} from '@/api/admin'
+import {
+  safeErrorMessage,
+  type CurrentUser,
+  type PlatformApi,
+} from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
+import { navigate, type Route } from '@/router'
+
+import OperatorWorkSummary from './OperatorWorkSummary.vue'
+import WorkspaceOccupancyTrend from './WorkspaceOccupancyTrend.vue'
+
+const props = defineProps<{
+  api: PlatformApi &
+    Pick<
+      AdminPlatformApi,
+      | 'getAdminWorkspaceSummary'
+      | 'getOpsHealth'
+      | 'getAdminWorkspaceOccupancyTrend'
+      | 'listAdminWorkspaceLeases'
+    >
+  user: CurrentUser
+}>()
+
+const isAdmin = computed(() => props.user.role === 'ADMIN')
+const canView = computed(
+  () => props.user.status === 'ACTIVE' && !props.user.access_pending,
+)
+const hospitalTotal = ref<number | null>(null)
+const workspace = ref<AdminWorkspaceSummary | null>(null)
+const health = ref<OpsHealthSummary | null>(null)
+const loading = ref(false)
+const problem = ref('')
+const refreshId = ref(0)
+let currentRequest: AbortController | undefined
+
+const syncStates: Record<OpsHealthSummary['sync']['state'], string> = {
+  RUNNING: '同步中',
+  SUCCEEDED: '同步成功',
+  PARTIAL: '部分成功',
+  SOURCE_UNAVAILABLE: '同步来源不可用',
+  FAILED: '同步失败',
+  UNKNOWN: '等待同步记录',
+}
+const pveStates: Record<OpsHealthSummary['pve']['state'], string> = {
+  RUNNING: '运行中',
+  WAITING: '等待下一轮',
+  DEGRADED: '部分异常',
+  PROTECTED: '保护中',
+  STOPPED: '已停止',
+  DRAINING: '正在排空',
+  DRAIN_BLOCKED: '排空受阻',
+  UNAVAILABLE: '状态待确认',
+}
+const capacityStates: Record<
+  OpsHealthSummary['transfer']['capacity_status'],
+  string
+> = {
+  OK: '容量正常',
+  BLOCKED: '容量保护',
+  UNKNOWN: '容量待确认',
+  DISABLED: '未启用',
+}
+
+type Metric = {
+  title: string
+  value: number | string
+  action: string
+  route: Route
+}
+const metrics = computed<Metric[]>(() => {
+  const cards: Metric[] = []
+  if (workspace.value) {
+    cards.push(
+      {
+        title: '当前租约',
+        value: workspace.value.active_lease_count,
+        action: '工作空间看板',
+        route: { name: 'admin-dashboard' },
+      },
+      {
+        title: '可用工作空间',
+        value: workspace.value.available_count,
+        action: '工作空间看板',
+        route: { name: 'admin-dashboard' },
+      },
+    )
+  }
+  if (health.value) {
+    cards.push({
+      title: '需关注的释放任务',
+      value: health.value.releases.total,
+      action: '系统健康总览',
+      route: { name: 'admin-ops-health' },
+    })
+  }
+  return cards
+})
+
+const services = computed<(Metric & { tone: string })[]>(() => {
+  const info = health.value
+  if (!info) return []
+  const sync = info.sync.state
+  const pve = info.pve.state
+  const capacity = info.transfer.capacity_status
+  return [
+    {
+      title: '飞书同步',
+      value: syncStates[sync] ?? '状态待确认',
+      tone: sync === 'SUCCEEDED' ? '' : sync === 'RUNNING' ? 'status-disabled' : 'status-configuring',
+      action: '同步详情',
+      route: { name: 'sync', initialRunId: info.sync.run_id ?? undefined },
+    },
+    {
+      title: 'PVE 状态刷新',
+      value: pveStates[pve] ?? '状态待确认',
+      tone: pve === 'RUNNING' ? '' : pve === 'WAITING' ? 'status-disabled' : 'status-configuring',
+      action: '刷新详情',
+      route: { name: 'admin-ops-health' },
+    },
+    {
+      title: '文件中转',
+      value: capacityStates[capacity] ?? '状态待确认',
+      tone: capacity === 'OK' ? '' : capacity === 'DISABLED' ? 'status-disabled' : 'status-configuring',
+      action: '中转详情',
+      route: { name: 'admin-dashboard', showTransferSettings: true },
+    },
+  ]
+})
+
+async function refresh(): Promise<void> {
+  currentRequest?.abort()
+  problem.value = ''
+  hospitalTotal.value = null
+  workspace.value = null
+  health.value = null
+  loading.value = canView.value
+  if (!canView.value) return
+  const request = new AbortController()
+  currentRequest = request
+  const api = props.api
+  try {
+    if (!isAdmin.value) {
+      const page = await api.listHospitals(
+        { offset: 0, limit: 1 },
+        request.signal,
+      )
+      if (!request.signal.aborted) hospitalTotal.value = page.total
+      return
+    }
+    const [workspaces, system] = await Promise.allSettled([
+      api.getAdminWorkspaceSummary(),
+      api.getOpsHealth?.(),
+    ])
+    if (request.signal.aborted) return
+    if (workspaces.status === 'fulfilled') workspace.value = workspaces.value
+    if (system.status === 'fulfilled') health.value = system.value ?? null
+    if (!workspace.value || !health.value)
+      problem.value = '有数据暂时无法读取，请刷新重试。'
+  } catch (error) {
+    if (!request.signal.aborted)
+      problem.value = safeErrorMessage(error, '暂时无法读取概览。')
+  } finally {
+    if (!request.signal.aborted) loading.value = false
+  }
+}
+
+function refreshDashboard() {
+  refreshId.value += 1
+  void refresh()
+}
+
+watch(
+  () => [
+    props.api,
+    props.user.id,
+    props.user.role,
+    props.user.status,
+    props.user.access_pending,
+  ],
+  () => {
+    void refresh()
+  },
+  { immediate: true, flush: 'sync' },
+)
+onBeforeUnmount(() => currentRequest?.abort())
+</script>
+
+<template>
+  <section
+    v-if="canView"
+    class="portal-dashboard content-section"
+    aria-labelledby="dashboard-title"
+  >
+    <header class="section-heading dashboard-heading">
+      <h1 id="dashboard-title">仪表盘</h1>
+      <button
+        type="button"
+        class="secondary-button compact-button"
+        :disabled="loading"
+        @click="refreshDashboard"
+      >
+        {{ loading ? '刷新中…' : '刷新概览' }}
+      </button>
+    </header>
+
+    <p v-if="problem" class="notice error-notice" role="alert">{{ problem }}</p>
+
+    <template v-if="isAdmin">
+      <p v-if="loading" role="status" class="muted">正在读取平台概览…</p>
+      <div v-if="metrics.length" class="dashboard-grid" aria-label="运行概览">
+        <button
+          v-for="card in metrics"
+          :key="card.title"
+          type="button"
+          class="metric-card"
+          @click="navigate(card.route)"
+        >
+          <span>{{ card.title }}</span>
+          <strong>{{ card.value }}</strong>
+          <span class="card-action">{{ card.action }} <span aria-hidden="true">→</span></span>
+        </button>
+      </div>
+
+      <WorkspaceOccupancyTrend
+        v-if="api.getAdminWorkspaceOccupancyTrend"
+        :key="user.id"
+        :api="api"
+        :refresh-id="refreshId"
+      />
+
+      <section
+        v-if="health"
+        class="dashboard-systems panel"
+        aria-labelledby="dashboard-systems-title"
+      >
+        <div class="dashboard-system-heading">
+          <h2 id="dashboard-systems-title">系统状态</h2>
+          <p class="source-state">
+            观测于 {{ formatApiDateTime(health.server_time) }}
+          </p>
+        </div>
+        <dl class="system-list">
+          <div v-for="system in services" :key="system.title">
+            <dt>{{ system.title }}</dt>
+            <dd>
+              <span class="status-pill" :class="system.tone">{{ system.value }}</span>
+            </dd>
+            <dd>
+              <button
+                type="button"
+                class="secondary-button compact-button"
+                @click="navigate(system.route)"
+              >
+                {{ system.action }}
+              </button>
+            </dd>
+          </div>
+        </dl>
+      </section>
+    </template>
+
+    <template v-else>
+      <div class="dashboard-directory panel">
+        <div>
+          <h2>医院目录</h2>
+          <p v-if="hospitalTotal !== null" class="muted">
+            {{ hospitalTotal }} 家可访问医院
+          </p>
+          <p v-else-if="loading" class="muted" role="status">
+            正在核对可访问医院…
+          </p>
+        </div>
+        <button
+          type="button"
+          class="primary-button"
+          @click="navigate({ name: 'directory' })"
+        >
+          查找医院
+        </button>
+      </div>
+      <OperatorWorkSummary
+        :key="JSON.stringify([user.id, refreshId])"
+        :api="api"
+        :user="user"
+      />
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.portal-dashboard {
+  display: grid;
+  gap: 18px;
+}
+.dashboard-heading {
+  align-items: center;
+  margin: 0;
+}
+.dashboard-heading h1,
+.dashboard-directory h2,
+.dashboard-system-heading :is(h2, p),
+.dashboard-directory p {
+  margin: 0;
+}
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 14px;
+}
+.metric-card {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--fe-border);
+  border-radius: var(--fe-radius);
+  color: var(--fe-muted);
+  background: var(--fe-surface);
+  text-align: left;
+}
+.metric-card:hover {
+  border-color: var(--fe-brand);
+  background: var(--fe-surface-soft);
+}
+.metric-card:focus-visible {
+  outline: 2px solid var(--fe-brand);
+  outline-offset: 3px;
+}
+.metric-card strong {
+  color: var(--fe-ink);
+  font-size: clamp(1.35rem, 3vw, 2rem);
+  font-variant-numeric: tabular-nums;
+}
+.card-action {
+  color: var(--fe-brand-strong);
+  font-size: 0.875rem;
+  font-weight: 650;
+}
+.dashboard-directory,
+.dashboard-system-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dashboard-directory {
+  border-inline-start: 3px solid var(--fe-brand);
+  background: var(--fe-brand-soft);
+}
+.dashboard-directory p {
+  margin-top: 3px;
+}
+.dashboard-system-heading {
+  flex-wrap: wrap;
+}
+.dashboard-system-heading h2,
+.dashboard-directory h2 {
+  font-size: 1rem;
+}
+.system-list {
+  margin: 8px 0 0;
+}
+.system-list > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+}
+.system-list > div + div {
+  border-top: 1px solid var(--fe-border);
+}
+.system-list dd {
+  margin: 0;
+}
+.system-list dt {
+  font-weight: 650;
+}
+.system-list .status-pill {
+  white-space: normal;
+}
+@media (max-width: 380px) {
+  .system-list > div {
+    grid-template-columns: 1fr auto;
+  }
+  .system-list dd:first-of-type {
+    grid-row: 2;
+  }
+}
+</style>

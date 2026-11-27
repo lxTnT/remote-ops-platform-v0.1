@@ -11,6 +11,12 @@ const domainMethods = { local_enabled: true, ldap_enabled: true, ldap_configured
 const testUser = { id: 'test-operator', name: '测试运维', role: 'OPERATOR', status: 'ACTIVE' }
 const loginForm = '[data-testid="login-form"]'
 const providerSwitch = '[data-testid="login-provider-switch"]'
+const providerDisclosure = '[data-testid="login-provider-disclosure"]'
+
+async function showLocalLogin(wrapper: VueWrapper) {
+  await wrapper.get(providerDisclosure).trigger('click')
+  await wrapper.get(providerSwitch).trigger('click')
+}
 
 function authFailure(code: string, status = 401) {
   return response({ error: { code, message: 'raw-auth-error' } }, false, status)
@@ -57,7 +63,7 @@ describe('App', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('医院目录')
-    expect(wrapper.text()).toContain('运维人员视图')
+    expect(wrapper.get('.sidebar-role').text()).toBe('运维人员')
     expect(wrapper.text()).toContain('没有匹配的医院')
     expect(wrapper.text()).not.toContain('同步状态')
     expect(wrapper.find('.app-layout').exists()).toBe(true)
@@ -67,7 +73,35 @@ describe('App', () => {
     )
     expect(
       wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-link'),
-    ).toHaveLength(2)
+    ).toHaveLength(3)
+  })
+
+  it('opens the dashboard from the sidebar without changing the hospital directory route', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        String(input).endsWith('/auth/me')
+          ? response(testUser)
+          : response({ items: [], offset: 0, limit: 20, total: 0 }),
+      ),
+    )
+    const wrapper = mount(App)
+    try {
+      await flushPromises()
+      await wrapper.get('[data-route="dashboard"]').trigger('click')
+      await flushPromises()
+      expect(window.location.pathname).toBe('/dashboard')
+      expect(wrapper.get('main h1').text()).toBe('仪表盘')
+      expect(document.title).toBe('仪表盘 · 联影智能远程管理平台')
+      expect(wrapper.get('[aria-current="page"]').attributes('data-route')).toBe('dashboard')
+      await wrapper.get('[data-route="directory"]').trigger('click')
+      await flushPromises()
+      expect(window.location.pathname).toBe('/')
+      expect(wrapper.get('#directory-title').text()).toBe('医院目录')
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
   })
 
   it('keeps direct links restricted until a refresh verifies the domain account grant', async () => {
@@ -111,7 +145,7 @@ describe('App', () => {
       expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
       expect(wrapper.find('.breadcrumb').exists()).toBe(false)
-      expect(document.title).toBe('等待授权 · 医院远程运维')
+      expect(document.title).toBe('等待授权 · 联影智能远程管理平台')
       expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
         '/api/v1/auth/methods',
         '/api/v1/auth/me',
@@ -235,7 +269,7 @@ describe('App', () => {
     expect(disabled.text()).toContain('账号已被禁用')
     expect(disabled.text()).not.toContain('登录态读取失败')
     expect(disabled.get('.app-layout').classes()).not.toContain('with-sidebar')
-    expect(document.title).toBe('登录 · 医院远程运维')
+    expect(document.title).toBe('登录 · 联影智能远程管理平台')
 
     vi.stubGlobal(
       'fetch',
@@ -298,12 +332,12 @@ describe('App', () => {
 
     const wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.text()).toContain('本地账号登录')
+    expect(wrapper.text()).toContain('使用已开通的本地账号登录。')
     expect(wrapper.get('.app-layout').classes()).not.toContain('with-sidebar')
     expect(wrapper.get('main.main-content').classes()).toContain(
       'without-sidebar',
     )
-    expect(document.title).toBe('登录 · 医院远程运维')
+    expect(document.title).toBe('登录 · 联影智能远程管理平台')
     expect(
       wrapper.get('input[autocomplete="username"]').attributes(),
     ).toMatchObject({
@@ -350,6 +384,14 @@ describe('App', () => {
     expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
     expect(wrapper.find(`${loginForm} select`).exists()).toBe(false)
     expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('off')
+    expect(wrapper.get('h1').text()).toBe('登录')
+    expect(wrapper.get(`${loginForm} button[type="submit"]`).text()).toBe('登录')
+    expect(wrapper.text()).toContain('联影智能远程管理平台')
+    expect(wrapper.text()).not.toContain('受控工作空间入口')
+    expect(wrapper.get(providerDisclosure).attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find(providerSwitch).exists()).toBe(false)
+    await wrapper.get(providerDisclosure).trigger('click')
+    expect(wrapper.get(providerDisclosure).attributes('aria-expanded')).toBe('true')
     expect(wrapper.get(providerSwitch).text()).toBe('本地账号登录')
     await fillLogin(wrapper)
     await wrapper.get(loginForm).trigger('submit')
@@ -399,9 +441,9 @@ describe('App', () => {
     expect(wrapper.get(`${loginForm} [role="alert"]`).text()).toBe(message)
     expect(loginRequests(fetchMock.mock.calls)).toEqual(['/api/v1/auth/ldap/login'])
     await wrapper.get('input[type="password"]').setValue('unsent-password')
-    await wrapper.get(providerSwitch).trigger('click')
+    await showLocalLogin(wrapper)
     expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LOCAL')
-    expect(wrapper.get(providerSwitch).text()).toBe('域账号登录')
+    expect(wrapper.get(providerSwitch).text()).toBe('返回域账号登录')
     expect(wrapper.find(`${loginForm} [role="alert"]`).exists()).toBe(false)
     expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
     expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('current-password')
@@ -409,7 +451,8 @@ describe('App', () => {
     await wrapper.get(providerSwitch).trigger('click')
     expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
     expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
-    await wrapper.get(providerSwitch).trigger('click')
+    expect(wrapper.get(providerDisclosure).attributes('aria-expanded')).toBe('false')
+    await showLocalLogin(wrapper)
     await fillLogin(wrapper, 'local-test-secret')
     await wrapper.get(loginForm).trigger('submit')
     await flushPromises()
@@ -464,7 +507,7 @@ describe('App', () => {
     vi.stubGlobal('fetch', fetchMock)
     const wrapper = mount(App)
     await flushPromises()
-    await wrapper.get(providerSwitch).trigger('click')
+    await showLocalLogin(wrapper)
     await fillLogin(wrapper)
     await wrapper.get(loginForm).trigger('submit')
     await flushPromises()
@@ -480,7 +523,7 @@ describe('App', () => {
     await flushPromises()
 
     expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
-    expect(wrapper.get(providerSwitch).text()).toBe('本地账号登录')
+    expect(wrapper.get(providerDisclosure).attributes('aria-expanded')).toBe('false')
     expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
     expect(loginRequests(fetchMock.mock.calls)).toEqual(['/api/v1/auth/local/login'])
     wrapper.unmount()
@@ -508,7 +551,7 @@ describe('App', () => {
     expect(wrapper.get('main.main-content').classes()).toContain(
       'without-sidebar',
     )
-    expect(document.title).toBe('修改密码 · 医院远程运维')
+    expect(document.title).toBe('修改密码 · 联影智能远程管理平台')
   })
 
   it('calls logout and returns to the local login page', async () => {
@@ -546,7 +589,7 @@ describe('App', () => {
       expect.stringContaining('/api/v1/auth/logout'),
       expect.objectContaining({ method: 'POST' }),
     )
-    expect(wrapper.text()).toContain('本地账号登录')
+    expect(wrapper.text()).toContain('使用已开通的本地账号登录。')
     expect(sessionStorage.getItem('remote-ops-active-lease-id')).toBeNull()
   })
 })

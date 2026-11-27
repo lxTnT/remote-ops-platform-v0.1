@@ -40,6 +40,15 @@ describe('router query context', () => {
     expect(window.location.pathname).toBe('/admin/resources')
   })
 
+  it('opens the portal dashboard while preserving both existing home and workspace routes', () => {
+    expect(parseRoute('/')).toEqual({ name: 'directory' })
+    expect(parseRoute('/admin/workspaces')).toEqual({ name: 'admin-dashboard' })
+    expect(parseRoute('/dashboard/')).toEqual({ name: 'dashboard' })
+    navigate({ name: 'dashboard' })
+    expect(window.location.pathname).toBe('/dashboard')
+    expect(parseRoute()).toEqual({ name: 'dashboard' })
+  })
+
   it('opens the access management route directly and from app navigation', () => {
     expect(parseRoute('/admin/access')).toEqual({ name: 'admin-access' })
     expect(parseRoute('/admin/groups?group_id=group-4')).toEqual({ name: 'admin-groups', groupId: 'group-4' })

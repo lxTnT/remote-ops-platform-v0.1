@@ -29,6 +29,11 @@ export interface AdminWorkspaceSummary {
   freshness?: ApiFreshness
 }
 
+export interface AdminWorkspaceOccupancyTrend {
+  as_of: string
+  days: { date: string; peak_occupied: number }[]
+}
+
 export interface OpsHealthSummary {
   server_time: string
   sync: {
@@ -120,6 +125,7 @@ export interface AdminWorkspaceLeaseQuery {
   workspace_instance_id?: string
   started_from?: string
   started_to?: string
+  occupied_on?: string
   current_only?: boolean
   scope?: 'current' | 'history'
   offset?: number
@@ -460,8 +466,13 @@ export interface HospitalAccessDiagnostics extends AccessPage<{
 export interface AdminPlatformApi {
   getAdminWorkspaceSummary(): Promise<AdminWorkspaceSummary>
   getOpsHealth?(): Promise<OpsHealthSummary>
+  getAdminWorkspaceOccupancyTrend?(
+    days: 7 | 30,
+    signal?: AbortSignal,
+  ): Promise<AdminWorkspaceOccupancyTrend>
   listAdminWorkspaceLeases(
     query?: AdminWorkspaceLeaseQuery,
+    signal?: AbortSignal,
   ): Promise<AdminWorkspaceLeasePage>
   listAdminAuditLogs(query?: AdminAuditLogQuery): Promise<AdminAuditLogPage>
   listAdminFileTransferAudit?(

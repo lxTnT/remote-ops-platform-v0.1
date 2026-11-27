@@ -12,6 +12,12 @@ type RouteMeta = {
 }
 
 export const routeMetadata = {
+  dashboard: {
+    name: 'dashboard',
+    label: '仪表盘',
+    activeName: 'dashboard',
+    icon: 'dashboard',
+  },
   'admin-settings': {
     name: 'admin-settings',
     label: '系统设置',
@@ -97,7 +103,7 @@ export type SidebarGroup = {
   items: readonly SidebarItem[]
 }
 
-const coreItems = [routeMetadata.directory, routeMetadata.sessions] as const
+const coreItems = [routeMetadata.dashboard, routeMetadata.directory, routeMetadata.sessions] as const
 
 const adminGroups = [
   {

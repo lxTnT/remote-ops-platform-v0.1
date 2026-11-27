@@ -18,11 +18,13 @@ const admin = {
 }
 
 describe('AppSidebar', () => {
-  it('shows only the two operator task entries and marks the selected route', () => {
+  it('shows the operator dashboard and task entries, and marks the selected route', async () => {
+    const navigate = vi.fn()
     const wrapper = mount(AppSidebar, {
-      props: { user: operator, routeName: 'sessions' },
+      props: { user: operator, routeName: 'sessions', navigate },
     })
 
+    expect(wrapper.text()).toContain('仪表盘')
     expect(wrapper.text()).toContain('医院目录')
     expect(wrapper.text()).toContain('我的会话')
     expect(wrapper.text()).not.toContain('同步状态')
@@ -30,6 +32,10 @@ describe('AppSidebar', () => {
     expect(wrapper.text()).not.toContain('系统健康总览')
     expect(wrapper.get('[aria-current="page"]').text()).toContain('我的会话')
     expect(wrapper.findAll('.sidebar-group')).toHaveLength(1)
+    await wrapper.get('button[data-route="dashboard"]').trigger('click')
+    expect(navigate).toHaveBeenCalledWith({ name: 'dashboard' })
+    await wrapper.setProps({ routeName: 'dashboard' })
+    expect(wrapper.get('[aria-current="page"]').text()).toBe('仪表盘')
   })
 
   it('groups every existing administrator route and navigates without changing route contracts', async () => {

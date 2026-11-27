@@ -10,6 +10,7 @@ import type {
   AdminPlatformApi,
   AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
+  AdminWorkspaceOccupancyTrend,
   AdminWorkspaceSummary,
   OpsHealthSummary,
 } from './admin'
@@ -2001,6 +2002,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   getAdminWorkspaceSummary: () =>
     request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),
 
+  getAdminWorkspaceOccupancyTrend: (days, signal) =>
+    request<AdminWorkspaceOccupancyTrend>(
+      pathWithQuery('/api/v1/admin/workspaces/occupancy-trend', { days }),
+      { signal },
+    ),
+
   getFileTransferSettings: () =>
     request<FileTransferSettings>('/api/v1/file-transfer/settings'),
 
@@ -2010,7 +2017,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       body: JSON.stringify(input),
     }),
 
-  listAdminWorkspaceLeases: (query = {}) =>
+  listAdminWorkspaceLeases: (query = {}, signal) =>
     request<AdminWorkspaceLeasePage>(
       pathWithQuery('/api/v1/admin/workspace-leases', {
         lease_id: query.lease_id,
@@ -2021,11 +2028,13 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         workspace_instance_id: query.workspace_instance_id,
         started_from: query.started_from,
         started_to: query.started_to,
+        occupied_on: query.occupied_on,
         current_only: query.current_only,
         scope: query.scope,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),
+      { signal },
     ),
 
   listAdminAuditLogs: (query = {}) =>

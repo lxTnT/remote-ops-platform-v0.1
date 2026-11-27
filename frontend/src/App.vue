@@ -1,6 +1,6 @@
 <script setup lang="ts">
-/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+/* eslint-disable vue/html-self-closing */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   ApiError,
@@ -20,6 +20,7 @@ import AccessManagement from '@/components/AccessManagement.vue'
 import AdminDashboard from '@/components/AdminDashboard.vue'
 import AdminAudit from '@/components/AdminAudit.vue'
 import OpsHealth from '@/components/OpsHealth.vue'
+import PortalDashboard from '@/components/PortalDashboard.vue'
 import WorkspaceResources from '@/components/WorkspaceResources.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
@@ -32,13 +33,16 @@ import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
 
 const user = ref<CurrentUser | null>(null)
+const platformName = '联影智能远程管理平台'
 const authState = ref<
   'loading' | 'ready' | 'signed-out' | 'disabled' | 'forbidden' | 'error'
 >('loading')
 const authError = ref('')
 const loginUsername = ref('')
+const loginUsernameInput = ref<HTMLInputElement | null>(null)
 const loginPassword = ref('')
 const localLoginSelected = ref(false)
+const loginOptionsOpen = ref(false)
 const authMethods = ref({
   local_enabled: true,
   ldap_enabled: false,
@@ -52,6 +56,9 @@ const domainLoginAvailable = computed(
 )
 const loginProvider = computed(() =>
   domainLoginAvailable.value && !localLoginSelected.value ? 'LDAP' : 'LOCAL',
+)
+const canSwitchLoginProvider = computed(
+  () => domainLoginAvailable.value && authMethods.value.local_enabled,
 )
 const loginSubmitting = ref(false)
 const loginError = ref('')
@@ -68,10 +75,13 @@ function resetLoginCredentials() {
   loginPassword.value = ''
   loginError.value = ''
 }
-function switchLoginProvider() {
-  if (loginSubmitting.value || !domainLoginAvailable.value) return
+async function switchLoginProvider() {
+  if (loginSubmitting.value || !canSwitchLoginProvider.value) return
   localLoginSelected.value = !localLoginSelected.value
+  loginOptionsOpen.value = false
   resetLoginCredentials()
+  await nextTick()
+  loginUsernameInput.value?.focus()
 }
 const accessPending = computed(() => user.value?.access_pending === true)
 const sidebarVisible = computed(
@@ -119,6 +129,7 @@ function handleSessionExpired() {
   authState.value = 'signed-out'
   user.value = null
   localLoginSelected.value = false
+  loginOptionsOpen.value = false
   resetLoginCredentials()
 }
 
@@ -212,7 +223,7 @@ watch(
     () => user.value?.password_change_required,
   ],
   () => {
-    document.title = `${pageTitle()} · 医院远程运维`
+    document.title = `${pageTitle()} · ${platformName}`
   },
   { immediate: true },
 )
@@ -243,10 +254,8 @@ onBeforeUnmount(() => {
         type="button"
         @click="navigate({ name: 'directory' })"
       >
-        <span class="brand-mark">远</span>
-        <span
-          ><strong>医院远程运维</strong><small>受控工作空间入口</small></span
-        >
+        <span class="brand-mark" aria-hidden="true">远</span>
+        <strong>{{ platformName }}</strong>
       </button>
       <div v-if="authState === 'ready' && user" class="user-chip">
         <span>{{ user.name }}</span>
@@ -262,7 +271,10 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="app-layout" :class="{ 'with-sidebar': sidebarVisible }">
+    <div
+      class="app-layout"
+      :class="{ 'with-sidebar': sidebarVisible, 'auth-layout': authState === 'signed-out' }"
+    >
       <AppSidebar
         v-if="sidebarVisible && user"
         :user="user"
@@ -271,10 +283,10 @@ onBeforeUnmount(() => {
       />
       <main
         class="main-content"
-        :class="{ 'without-sidebar': !sidebarVisible }"
+        :class="{ 'without-sidebar': !sidebarVisible, 'auth-main': authState === 'signed-out' }"
       >
         <div v-if="authState === 'ready' && user && !accessPending" class="breadcrumb">
-          远程运维平台 <span>/</span> {{ routeLabel() }}
+          {{ platformName }} <span>/</span> {{ routeLabel() }}
         </div>
         <p v-if="logoutError" class="form-error" role="alert">
           {{ logoutError }}
@@ -309,13 +321,11 @@ onBeforeUnmount(() => {
         />
         <section
           v-else-if="authState === 'signed-out'"
-          class="signed-out-panel"
+          class="signed-out-panel login-panel"
+          aria-labelledby="login-title"
         >
-          <p class="eyebrow">
-            {{ loginProvider === 'LDAP' ? '域账号登录' : '本地账号登录' }}
-          </p>
-          <h1>进入远程运维平台</h1>
-          <p class="muted">
+          <h1 id="login-title">登录</h1>
+          <p class="muted login-help" aria-live="polite">
             {{ loginProvider === 'LDAP' ? '可输入 Windows 短账号或完整域登录名。' : '使用已开通的本地账号登录。' }}
           </p>
           <form
@@ -327,6 +337,7 @@ onBeforeUnmount(() => {
             <label class="full-width">
               用户名
               <input
+                ref="loginUsernameInput"
                 v-model="loginUsername"
                 type="text"
                 autocomplete="username"
@@ -354,20 +365,36 @@ onBeforeUnmount(() => {
                 type="submit"
                 :disabled="loginSubmitting"
               >
-                {{ loginSubmitting ? '登录中…' : '账号密码登录' }}
+                {{ loginSubmitting ? '登录中…' : '登录' }}
               </button>
             </div>
           </form>
-          <button
-            v-if="domainLoginAvailable"
-            type="button"
-            class="login-provider-switch"
-            data-testid="login-provider-switch"
-            :disabled="loginSubmitting"
-            @click="switchLoginProvider"
-          >
-            {{ loginProvider === 'LDAP' ? '本地账号登录' : '域账号登录' }}
-          </button>
+          <div v-if="canSwitchLoginProvider" class="login-provider-options">
+            <button
+              v-if="loginProvider === 'LDAP'"
+              type="button"
+              class="login-provider-disclosure"
+              data-testid="login-provider-disclosure"
+              aria-controls="login-provider-options"
+              :aria-expanded="loginOptionsOpen"
+              :disabled="loginSubmitting"
+              @click="loginOptionsOpen = !loginOptionsOpen"
+            >
+              其他登录方式
+            </button>
+            <div id="login-provider-options">
+              <button
+                v-if="loginOptionsOpen || loginProvider === 'LOCAL'"
+                type="button"
+                class="login-provider-switch"
+                data-testid="login-provider-switch"
+                :disabled="loginSubmitting"
+                @click="switchLoginProvider"
+              >
+                {{ loginProvider === 'LDAP' ? '本地账号登录' : '返回域账号登录' }}
+              </button>
+            </div>
+          </div>
         </section>
         <StatePanel
           v-else-if="authState === 'ready' && accessPending"
@@ -421,6 +448,12 @@ onBeforeUnmount(() => {
         </section>
         <HospitalDirectory
           v-else-if="user && route.name === 'directory'"
+          :api="platformApi"
+          :user="user"
+        />
+        <PortalDashboard
+          v-else-if="user && route.name === 'dashboard'"
+          :key="user.id"
           :api="platformApi"
           :user="user"
         />
@@ -497,25 +530,72 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.brand-mark {
+  flex: 0 0 38px;
+}
+
+.app-layout.auth-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.auth-main {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  box-sizing: border-box;
+  gap: 12px;
+  padding: clamp(24px, 7vh, 72px) 18px;
+}
+
+.login-panel {
+  width: min(420px, 100%);
+  margin: 0;
+  padding: clamp(22px, 5vw, 36px);
+}
+
+.login-panel h1 {
+  margin-bottom: 8px;
+}
+
+.login-help {
+  margin: 0;
+}
+
 .login-submit {
   width: 100%;
 }
 
+.login-provider-options {
+  margin-top: 16px;
+  padding-top: 10px;
+  text-align: center;
+  border-top: 1px solid var(--fe-border);
+}
+
+.login-provider-disclosure,
 .login-provider-switch {
-  display: block;
   min-height: 32px;
-  margin: 10px auto 0;
+  max-width: 100%;
   padding: 5px 8px;
   border: 0;
   border-radius: var(--fe-control-radius);
-  color: var(--fe-brand-strong);
   background: transparent;
   font: inherit;
   font-size: 0.85rem;
   font-weight: 600;
 }
 
-.login-provider-switch:hover:not(:disabled) {
+.login-provider-disclosure {
+  color: var(--fe-muted);
+}
+
+.login-provider-switch {
+  color: var(--fe-brand-strong);
+}
+
+.login-provider-switch:hover:not(:disabled),
+.login-provider-disclosure:hover:not(:disabled) {
   background: var(--fe-brand-soft);
 }
 </style>
