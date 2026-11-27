@@ -6,11 +6,17 @@ import json
 import os
 import re
 import signal
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 
 def require(ok, code):
@@ -25,16 +31,16 @@ def read_private(path):
     return json.loads(path.read_bytes())
 
 
-def docker(*args):
-    return subprocess.check_output(["/usr/bin/docker", *args], timeout=25, text=True,
+def docker(*args, timeout=25):
+    return subprocess.check_output(["/usr/bin/docker", *args], timeout=timeout, text=True,
                                    stderr=subprocess.DEVNULL).strip()
 
 
-def service(project, name, release):
+def service(project, name, release, *, timeout=25):
     ids = docker("ps", "-q", "--filter", "label=com.docker.compose.project=" + project,
-                 "--filter", "label=com.docker.compose.service=" + name).split()
+                 "--filter", "label=com.docker.compose.service=" + name, timeout=timeout).split()
     require(len(ids) == 1, "ACTIVE_SERVICE_UNAVAILABLE")
-    row, = json.loads(docker("inspect", ids[0]))
+    row, = json.loads(docker("inspect", ids[0], timeout=timeout))
     require(row["Config"]["Labels"]["com.docker.compose.project.working_dir"] == str(release),
             "ACTIVE_SERVICE_VERSION_MISMATCH")
     return row
@@ -46,6 +52,116 @@ def network(project, service_row, role):
         if (labels or {}).get("com.docker.compose.project") == project and labels.get("com.docker.compose.network") == role:
             return name
     raise ValueError("WORKER_NETWORK_MISSING")
+
+
+def registered_snapshot_targets(values, api, targets):
+    """Return only currently approved target digests, never the API declaration itself."""
+    from runtime_release.c2_shared import source
+
+    keys = ("APP_REGISTRATION_ENABLED", "APP_REGISTRATION_SOURCE_JSON")
+    runtime = [item.split("=", 1) for item in api["Config"]["Env"] if item.split("=", 1)[0] in keys]
+    if (len(runtime) != len(keys) or dict(runtime) != {k: values.get(k) for k in keys}
+            or values.get(keys[0]) != "true"):
+        return set()
+    try:
+        active = source.active_source(values[keys[1]], True)
+    except source.SourceError:
+        return set()
+    allowed = set()
+    for target in targets["targets"]:
+        if target["vm_id"] in targets.get("snapshot_vm_ids", []) and active.permits(
+            target["node"], target["vm_id"], target["connection_id"]
+        ):
+            # PowerConfig.target_digest serializes Target with its default port.
+            normalized = {"rdp_port": 3389, **target}
+            for key in ("instance_id", "vm_uuid"):
+                normalized[key] = str(UUID(str(normalized[key])))
+            try:
+                normalized["rdp_host"] = str(ipaddress.ip_address(normalized["rdp_host"]))
+            except ValueError:
+                pass  # DNS names are retained verbatim by the application.
+            raw = json.dumps([targets["base_url"].rstrip("/"), normalized], sort_keys=True)
+            allowed.add(hashlib.sha256(raw.encode()).hexdigest())
+    return allowed
+
+
+class SnapshotAdmissionServer:
+    """One fixed read-only question on a root-private Unix socket."""
+    def __init__(self, path, check, *, lock=nullcontext):
+        self.path, self.check, self.lock = path, check, lock
+        self.stopping = threading.Event()
+
+    def __enter__(self):
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.listener.bind(str(self.path))
+            os.chmod(self.path, 0o600)
+            self.listener.listen(4)
+            self.listener.settimeout(0.3)
+            self.thread = threading.Thread(target=self.serve, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.listener.close()
+            raise
+        return self
+
+    def serve(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.listener.accept()
+            except (OSError, TimeoutError):
+                continue
+            with client:
+                try:
+                    deadline = time.monotonic() + 1
+                    request = bytearray()
+                    while len(request) < 65:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        client.settimeout(remaining)
+                        part = client.recv(65 - len(request))
+                        if not part:
+                            break
+                        request.extend(part)
+                    if not re.fullmatch(rb"[0-9a-f]{64}\n", request):
+                        client.sendall(b"0")
+                        continue
+                    with self.lock():
+                        if self.stopping.is_set() or not self.check(request[:-1].decode("ascii")):
+                            client.sendall(b"0")
+                            continue
+                        client.sendall(b"1")
+                        # Pin this authorization against controller config changes while
+                        # the worker submits its single bounded PVE POST.
+                        client.settimeout(8)
+                        client.recv(1)
+                except Exception:
+                    # Unreadable state, changing configuration and lost peers all deny.
+                    # Never send diagnostics or private container metadata to the caller.
+                    pass
+
+    def __exit__(self, *_):
+        self.stopping.set()
+        self.listener.close()
+        self.thread.join(timeout=15)
+        self.path.unlink(missing_ok=True)
+
+
+@contextmanager
+def configuration_read_lock():
+    import fcntl
+    from runtime_release.locks import DEFAULT_HIGH_LOCK_PATH
+
+    fd = os.open(DEFAULT_HIGH_LOCK_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600, "WORKER_LOCK_INVALID")
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 def main(environment):
@@ -92,12 +208,45 @@ def main(environment):
     for path in (template, Path(__file__).resolve()):
         require(hashlib.sha256(path.read_bytes()).hexdigest() + "  " + str(path.relative_to(root)) in recorded,
                 "WORKER_MATERIAL_MISMATCH")
+    sys.path.insert(0, str(root / "scripts"))
+
+    def admission(digest):
+        from runtime_release.config import parse_env
+
+        # Check the selected immutable revision, the files already published for
+        # compose, and the API actually running. Config prepare can precede CAS.
+        if (read_private(active_path) != active or read_private(current_path) != current
+                or read_private(target_path) != targets):
+            return False
+        published = parse_env((root / ".env").read_text())
+        keys = ("APP_REGISTRATION_ENABLED", "APP_REGISTRATION_SOURCE_JSON")
+        if any(published.get(k) != env.get(k) for k in keys):
+            return False
+        actual = service(project, "api", root, timeout=2)
+        return (
+            actual["Image"] == api["Image"] and actual["State"]["Running"]
+            and actual["State"].get("Health", {}).get("Status") == "healthy"
+            and digest in registered_snapshot_targets(env, actual, targets)
+        )
+
+    # A new private directory per process prevents a replacement runner or a
+    # stale worker container from inheriting an earlier socket connection.
+    with tempfile.TemporaryDirectory(prefix=".snap-", dir=target_path.parent) as socket_dir:
+        admission_socket = Path(socket_dir) / "admit.sock"
+        with SnapshotAdmissionServer(admission_socket, admission, lock=configuration_read_lock):
+            return supervise(root, project, api, refresh, env, url, address, target_path, token,
+                             template, pointers, initial, admission_socket)
+
+
+def supervise(root, project, api, refresh, env, url, address, target_path, token,
+              template, pointers, initial, admission_socket):
     data = {
         "API_IMAGE": api["Image"], "DB_HOST": "app-mysql", "DB_NAME": env["APP_MYSQL_DATABASE"],
         "DB_USER": env["APP_MYSQL_USER"], "DB_PASSWORD_FILE": env["APP_DB_PASSWORD_FILE"],
         "DB_NETWORK": network(project, refresh, "app-db"), "EGRESS_NETWORK": network(project, refresh, "proxmox-egress"),
         "PVE_HOST": url.hostname if url.hostname != address else "pve-power-target", "PVE_ADDRESS": address,
         "PRIVATE_CONFIG": str(target_path), "TOKEN_FILE": str(token), "CA_FILE": env["PROXMOX_CA_CERT_HOST_PATH"],
+        "ADMISSION_SOCKET": str(admission_socket),
     }
     # The generated environment contains file paths only. Secrets are mounted read-only in this service.
     compose_env = {"PATH": "/usr/bin:/bin", **{"VM_POWER_" + k: v for k, v in data.items()}}

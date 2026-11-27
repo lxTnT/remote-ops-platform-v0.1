@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from app.proxmox.snapshots import SnapshotProvider
 @pytest.fixture
 def snapshot(transport, monkeypatch):  # noqa: F811
     power, target, requests, replies = transport
+    monkeypatch.setattr("app.proxmox.snapshots.registration_grant", lambda digest: nullcontext())
     power.config = power.config.model_copy(update={"snapshot_vm_ids": [target.vm_id]})
     create_id = uuid4()
     name = "ro-" + create_id.hex
@@ -152,6 +154,20 @@ def test_old_config_keeps_power_digest_and_no_snapshot_capability(snapshot):
     for invalid in ([999], [target.vm_id, target.vm_id], [True]):
         with pytest.raises(ValidationError):
             type(config).model_validate({**old_input, "snapshot_vm_ids": invalid})
+
+
+def test_late_source_withdrawal_cannot_send_a_post(snapshot, monkeypatch):
+    provider, target, name, mark, _, tree, post = snapshot
+    tree.append({"name": name, "description": mark, "vmstate": 0, "snaptime": 123})
+    provider.check_admission(target)
+
+    def withdrawn(_digest):
+        raise PowerRejected("SNAPSHOT_ASSET_UNREGISTERED")
+
+    monkeypatch.setattr("app.proxmox.snapshots.registration_grant", withdrawn)
+    with pytest.raises(PowerRejected, match="SNAPSHOT_ASSET_UNREGISTERED"):
+        provider.submit(target, "RESTORE", name, mark, True, 123)
+    assert not post
 
 
 @pytest.mark.parametrize("changed", ["current_disk", "late_console"])

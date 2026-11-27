@@ -54,7 +54,7 @@ from app.db.models import (
     WorkspaceReuseStatus,
 )
 from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
-from app.proxmox.service import refresh_workspace_instance
+from app.proxmox.service import binding_hash, refresh_workspace_instance
 from app.workspaces.asset_membership import asset_is_member, modern_environment_ids
 from app.workspaces.duration_policy import read_duration_policy
 from app.workspaces.file_transfer import (
@@ -990,7 +990,10 @@ def verify_workspace_reuse(
         object_type="WORKSPACE_INSTANCE",
         object_id=instance.id,
         source_ip=source_ip,
-        summary={"reuse_status": WorkspaceReuseStatus.READY.value},
+        summary={
+            "reuse_status": WorkspaceReuseStatus.READY.value,
+            "asset_binding_hash": binding_hash(instance),
+        },
     )
     session.commit()
     return instance
@@ -2549,6 +2552,7 @@ def complete_release(
             "disconnect_witness": not without_disconnect_witness,
             "no_session_established": without_disconnect_witness or no_session_established,
             "reuse_status": decision.status.value,
+            "asset_binding_hash": binding_hash(instance),
             "reuse_reason_codes": list(decision.reason_codes),
             "directory_cleanup": decision.cleanup_reason_code,
             **_reason_summary(lease.release_reason),

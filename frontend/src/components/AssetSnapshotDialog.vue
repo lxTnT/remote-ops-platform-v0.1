@@ -54,6 +54,8 @@ const reasons: Record<string, string> = {
     '快照执行器不可用，请核对该资产是否已启用快照及执行器状态。',
   SNAPSHOT_TARGET_BUSY: '此资产在关联环境中仍被占用或有任务正在执行，待释放完成后刷新。',
   SNAPSHOT_ASSET_UNREGISTERED: '请核对该 Windows 资产是否已登记，以及当前批准的 RDP 连接是否匹配。',
+  SNAPSHOT_ADMISSION_UNAVAILABLE: '无法核实当前登记授权，请核对执行器状态后刷新。',
+  SNAPSHOT_INVENTORY_REVIEW_REQUIRED: '此库存资产处于维护或待复核状态。请核对最近一次使用和清理结果，再决定是否解除维护或完成复用复核。',
   SNAPSHOT_BINDING_CHANGED: '资产绑定已变化，请管理员重新核对 VM 身份。',
   SNAPSHOT_NOT_AUTHORIZED: '当前账号无法操作此资产的快照。',
   SNAPSHOT_PERMISSION_REQUIRED: '请核对该 VM 的快照创建和回滚权限。',

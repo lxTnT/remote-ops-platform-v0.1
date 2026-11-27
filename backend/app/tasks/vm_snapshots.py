@@ -18,7 +18,7 @@ from app.workspaces.snapshot_scope import scope_matches, snapshot_scope
 from app.workspaces.vm_power import matches, power_control
 from app.workspaces.vm_snapshots import (
     actor_allowed,
-    asset_busy,
+    asset_block_reason,
     change_snapshot,
     parked_origin,
     snapshot_asset,
@@ -126,14 +126,15 @@ class SnapshotWorker:
             connection_id=asset.guacamole_connection_id,
             snapshot_operation_id=op.id,
         )
-        if asset_busy(db, asset, ctl, scope):
-            raise PowerError("SNAPSHOT_TARGET_BUSY")
+        if blocker := asset_block_reason(db, asset, ctl, scope):
+            raise PowerError(blocker)
 
     def _dispatch(self, target: Target, op: VmSnapshotOperation) -> None:
         action = cast(Literal["CREATE", "RESTORE"], op.action)
         name = "ro-" + op.snapshot_id.hex
         description = f"RemoteOps snapshot {op.snapshot_id} {op.target_digest}"
         try:
+            self.provider.check_admission(target)
             # Preflight reads run outside the SQL transaction. After taking the writer fence,
             # recheck both admission and request identity before claiming the single POST.
             self.provider.preflight(target)

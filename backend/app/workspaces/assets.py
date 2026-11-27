@@ -329,7 +329,11 @@ def confirm_prepared_assets(
                 object_id=item.id,
                 result="SUCCESS",
                 source_ip=source_ip,
-                change_summary={"reuse_status": "READY", "source": "HOSPITAL_ASSET_CONFIRMATION"},
+                change_summary={
+                    "reuse_status": "READY",
+                    "source": "HOSPITAL_ASSET_CONFIRMATION",
+                    "asset_binding_hash": binding_hash(item),
+                },
             )
         )
 

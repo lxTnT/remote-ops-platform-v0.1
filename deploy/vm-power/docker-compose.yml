@@ -19,6 +19,11 @@ services:
       APP_RUNTIME_DB_PASSWORD_FILE: /run/secrets/app_db_password
     volumes:
       - type: bind
+        source: ${VM_POWER_ADMISSION_SOCKET:?set the registration check socket}
+        target: /run/remote-ops/snapshot-admission.sock
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
         source: ${VM_POWER_DB_PASSWORD_FILE:?set database password file}
         target: /run/secrets/app_db_password
         read_only: true

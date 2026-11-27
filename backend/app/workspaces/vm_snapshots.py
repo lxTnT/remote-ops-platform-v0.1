@@ -65,34 +65,41 @@ def snapshot_asset(session: Session, instance_id: UUID, *, lock: bool = False) -
     return asset
 
 
-def asset_busy(
+def asset_block_reason(
     session: Session, asset: WorkspaceInstance, ctl: VmPowerControl, scope: SnapshotScope
-) -> bool:
-    ready = (
-        asset.status == WorkspaceInstanceStatus.AVAILABLE
-        and asset.reuse_status == WorkspaceReuseStatus.READY
-    )
-    if not ready and not default_inventory_maintenance(session, asset, scope):
-        return True
+) -> str | None:
     if ctl.wake_request_id or ctl.phase not in {"ONLINE", "IDLE", "PARKED"}:
-        return True
+        return "SNAPSHOT_TARGET_BUSY"
     if ctl.phase == "PARKED" and not parked_origin(session, ctl):
-        return True
+        return "SNAPSHOT_TARGET_BUSY"
     if ctl.operation_id:
         power_op = session.get(VmPowerOperation, ctl.operation_id)
         if not power_op or power_op.state not in {"FAILED", "SUCCEEDED"}:
-            return True
-    return bool(
-        _activity_reason(session, asset.id)
-        or session.scalar(
-            select(WorkspaceCollaboration.id)
-            .where(
-                WorkspaceCollaboration.instance_id == asset.id,
-                WorkspaceCollaboration.state != "closed",
-            )
-            .limit(1)
+            return "SNAPSHOT_TARGET_BUSY"
+    if _activity_reason(session, asset.id) or session.scalar(
+        select(WorkspaceCollaboration.id)
+        .where(
+            WorkspaceCollaboration.instance_id == asset.id, WorkspaceCollaboration.state != "closed"
         )
-    )
+        .limit(1)
+    ):
+        return "SNAPSHOT_TARGET_BUSY"
+    if (
+        asset.status == WorkspaceInstanceStatus.AVAILABLE
+        and asset.reuse_status == WorkspaceReuseStatus.READY
+    ):
+        return None
+    if (
+        scope.unassigned_inventory
+        and asset.status == WorkspaceInstanceStatus.MAINTENANCE
+        and asset.reuse_status == WorkspaceReuseStatus.CLEANUP_REQUIRED
+    ):
+        return (
+            None
+            if default_inventory_maintenance(session, asset, scope)
+            else "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"
+        )
+    return "SNAPSHOT_TARGET_BUSY"
 
 
 def parked_origin(session: Session, ctl: VmPowerControl) -> VmPowerOperation | None:
@@ -166,9 +173,7 @@ def availability(
         return cap.error_code
     if not ctl or not matches(ctl, asset) or ctl.target_digest != cap.target_digest:
         return "SNAPSHOT_BINDING_CHANGED"
-    if asset_busy(session, asset, ctl, scope):
-        return "SNAPSHOT_TARGET_BUSY"
-    return None
+    return asset_block_reason(session, asset, ctl, scope)
 
 
 def audit_snapshot(session: Session, op: VmSnapshotOperation, event: str, result: str) -> None:

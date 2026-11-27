@@ -1,6 +1,9 @@
 """Disk-only, platform-owned PVE snapshots, using the private worker's transport."""
 
 import re
+import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Literal
 from urllib.parse import quote, urlencode
 from uuid import UUID
@@ -12,6 +15,32 @@ SnapshotAction = Literal["CREATE", "RESTORE"]
 _TASKS = {"CREATE": "qmsnapshot", "RESTORE": "qmrollback"}
 _DRIVE = re.compile(r"(?:ide|sata|scsi|virtio|nvme|efidisk|tpmstate)[0-9]+")
 _STORE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
+_ADMISSION_SOCKET = "/run/remote-ops/snapshot-admission.sock"
+
+
+@contextmanager
+def registration_grant(digest: str) -> Iterator[None]:
+    """Pin the live API's enrollment authority across a single snapshot submission."""
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (OSError, AttributeError):
+        raise PowerRejected("SNAPSHOT_ADMISSION_UNAVAILABLE") from None
+    with client:
+        try:
+            client.settimeout(6)
+            client.connect(_ADMISSION_SOCKET)
+            client.sendall(digest.encode("ascii") + b"\n")
+            answer = client.recv(1)
+        except OSError:
+            raise PowerRejected("SNAPSHOT_ADMISSION_UNAVAILABLE") from None
+        if answer != b"1":
+            code = (
+                "SNAPSHOT_ASSET_UNREGISTERED"
+                if answer == b"0"
+                else "SNAPSHOT_ADMISSION_UNAVAILABLE"
+            )
+            raise PowerRejected(code)
+        yield
 
 
 def _layout(config: dict[str, Any], target: Target) -> tuple[dict[str, str], set[str]]:
@@ -58,6 +87,11 @@ class SnapshotProvider:
             or target not in self.power.config.targets
         ):
             raise PowerRejected("SNAPSHOT_TARGET_NOT_ALLOWED")
+
+    def check_admission(self, target: Target) -> None:
+        self._scope(target)
+        with registration_grant(self.power.config.target_digest(target)):
+            pass
 
     def _binding(self, target: Target, name: str, description: str) -> None:
         self._scope(target)
@@ -207,7 +241,8 @@ class SnapshotProvider:
         except PowerError as exc:
             # Everything above was read-only; there is no submitted task to recover.
             raise PowerRejected(str(exc)) from None
-        upid = self.power._call(target, route, urlencode(params).encode())
+        with registration_grant(self.power.config.target_digest(target)):
+            upid = self.power._call(target, route, urlencode(params).encode())
         if not isinstance(upid, str) or not check_task_upid(
             upid, target, _TASKS[action], self.power.identity
         ):

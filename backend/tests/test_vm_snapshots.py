@@ -45,6 +45,19 @@ class SnapshotPeer:
         if not self.permissions:
             raise PowerRejected("SNAPSHOT_PERMISSION_REQUIRED")
 
+    def check_admission(self, target):
+        # Synthetic PVE fixture: use its active registration source as the host would.
+        from app.core.config import get_settings
+        from app.registration_source import SourceError, active_source
+
+        settings = get_settings()
+        try:
+            allowed = active_source(settings.registration_source_json, settings.registration_enabled)
+        except SourceError:
+            raise PowerRejected("SNAPSHOT_ASSET_UNREGISTERED") from None
+        if not allowed.permits(target.node, target.vm_id, target.connection_id):
+            raise PowerRejected("SNAPSHOT_ASSET_UNREGISTERED")
+
     def submit(self, target, action, name, description, original_running, expected_time):
         self.submissions.append((action, name))
         assert original_running is self.power.running
@@ -562,10 +575,10 @@ def test_unassigned_registered_inventory_round_trip_preserves_original_status_an
 @pytest.mark.parametrize(
     "condition,code",
     [
-        ("status-edit", "SNAPSHOT_TARGET_BUSY"),
+        ("status-edit", "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"),
         ("unregistered", "SNAPSHOT_ASSET_UNREGISTERED"),
         ("revoked", "SNAPSHOT_ASSET_UNREGISTERED"),
-        ("failed-release", "SNAPSHOT_TARGET_BUSY"),
+        ("failed-release", "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"),
     ],
 )
 def test_inventory_declaration_and_maintenance_exceptions_fail_closed(
@@ -769,3 +782,148 @@ def test_legacy_single_owner_snapshots_only_restore_with_same_exclusive_owner(sn
     with pytest.raises(AppError) as changed:
         request(t, restore=sid)
     assert changed.value.code == "SNAPSHOT_BINDING_CHANGED"
+
+
+def inventory_with_history(t, *, compensate=False):
+    """Exercise an actual lease on a listed inventory member and then remove its hospital link."""
+    from app.db.models import (
+        RemoteEnvironment,
+        RemoteEnvironmentAsset,
+        WorkspaceInstanceStatus,
+        WorkspaceReuseStatus,
+    )
+    from app.workspaces.assets import ensure_windows_asset_inventory
+    from app.workspaces.service import compensate_unreturned_acceptance_lease, release_lease
+
+    with t.db.begin() as db:
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        pool = ensure_windows_asset_inventory(db)
+        asset.pool_id, asset.dedicated_environment_id = pool.id, None
+        asset.compatibility_key = pool.compatibility_key
+        db.get(RemoteEnvironment, t.ids.env).asset_list_enabled = True
+        db.add(
+            RemoteEnvironmentAsset(
+                remote_environment_id=t.ids.env, workspace_instance_id=t.ids.asset
+            )
+        )
+    with t.db() as db:
+        lease = acquire_lease(
+            db,
+            environment_id=t.ids.env,
+            user_id=t.ids.user,
+            duration_minutes=30,
+            reason="Synthetic use",
+            idempotency_key=str(uuid4()),
+        )
+        lease_id = lease.id
+        if compensate:
+            compensate_unreturned_acceptance_lease(
+                db, lease_id=lease.id, user_id=t.ids.user, error_code="TEST_LAUNCH_FAILED"
+            )
+        else:
+            release_lease(db, lease_id=lease.id, user_id=t.ids.user, force=False)
+    with t.db.begin() as db:
+        db.delete(db.get(RemoteEnvironmentAsset, (t.ids.env, t.ids.asset)))
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        asset.status, asset.reuse_status = (
+            WorkspaceInstanceStatus.MAINTENANCE,
+            WorkspaceReuseStatus.CLEANUP_REQUIRED,
+        )
+    return lease_id
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "positive",
+        "missing",
+        "no-verdict",
+        "cleanup-failed",
+        "compensated",
+        "superseded",
+        "other-asset",
+        "changed-binding",
+    ],
+)
+def test_used_inventory_requires_positive_current_identity_and_cleanup(snapshot_lab, evidence):
+    t = snapshot_lab
+    lease_id = inventory_with_history(t, compensate=evidence == "compensated")
+    with t.db.begin() as db:
+        audit = db.scalar(
+            select(AuditLog).where(
+                AuditLog.object_id == lease_id,
+                AuditLog.action.in_(("LEASE_NO_SESSION_RELEASED", "LEASE_RELEASED")),
+            )
+        )
+        if evidence == "missing":
+            db.delete(audit)
+        elif evidence == "no-verdict":
+            audit.change_summary = {"workspace_instance_id": str(t.ids.asset)}
+        elif evidence == "cleanup-failed":
+            audit.change_summary = {
+                **audit.change_summary,
+                "directory_cleanup": "DIRECTORY_CLEANUP_FAILED",
+            }
+        elif evidence == "other-asset":
+            audit.change_summary = {**audit.change_summary, "workspace_instance_id": str(uuid4())}
+        elif evidence == "changed-binding":
+            db.get(
+                WorkspaceInstance, t.ids.asset
+            ).vm_name = "renamed-after-the-last-reviewed-binding"
+        elif evidence == "superseded":
+            db.add(
+                AuditLog(
+                    object_id=lease_id,
+                    object_type="WORKSPACE_LEASE",
+                    action="P2_003E_LAUNCH_COMPENSATED",
+                    result="SUCCESS",
+                    change_summary={"workspace_instance_id": str(t.ids.asset)},
+                )
+            )
+    if evidence == "positive":
+        sid, _ = request(t)
+        finish_snapshot(t)
+        assert state(t, sid) == ("SUCCEEDED", None, None)
+    else:
+        with pytest.raises(AppError) as rejected:
+            request(t)
+        assert rejected.value.code == "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"
+        assert not t.provider.submissions
+
+
+def test_real_later_manual_reuse_review_can_requalify_only_its_bound_inventory(snapshot_lab):
+    from app.db.models import WorkspaceInstanceStatus, WorkspaceReuseStatus
+    from app.workspaces.service import verify_workspace_reuse
+
+    t = snapshot_lab
+    inventory_with_history(t, compensate=True)
+    with pytest.raises(AppError) as initially:
+        request(t)
+    assert initially.value.code == "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"
+    with t.db() as db:
+        verify_workspace_reuse(
+            db, instance_id=t.ids.asset, actor_user_id=t.ids.admin, idempotency_key=str(uuid4())
+        )
+    with t.db.begin() as db:
+        # An unassigned item in default inventory state must check the retained audit.
+        asset = db.get(WorkspaceInstance, t.ids.asset)
+        asset.status, asset.reuse_status = (
+            WorkspaceInstanceStatus.MAINTENANCE,
+            WorkspaceReuseStatus.CLEANUP_REQUIRED,
+        )
+    sid, _ = request(t)
+    finish_snapshot(t)
+    assert state(t, sid) == ("SUCCEEDED", None, None)
+    with t.db.begin() as db:
+        db.add(
+            AuditLog(
+                object_id=t.ids.asset,
+                object_type="WORKSPACE_INSTANCE",
+                action="WORKSPACE_INSTANCE_REBOUND",
+                result="SUCCESS",
+                change_summary={"source": "synthetic binding transition"},
+            )
+        )
+    with pytest.raises(AppError) as obsolete:
+        request(t)
+    assert obsolete.value.code == "SNAPSHOT_INVENTORY_REVIEW_REQUIRED"
