@@ -208,6 +208,7 @@ class MaterialTests(unittest.TestCase):
                 change_notes="Initial V2 material.\n",
             )
         self.assertEqual(result.status, "MATERIAL_READY")
+        self.assertEqual(result.version_record["ldap_login_lookup"], "directory_attributes")
         self.assertNotIn("guacd_image", result.version_record)
         self.assertFalse(result.get("configured", False))
         self.assertEqual(result.root, output)
@@ -237,6 +238,26 @@ class MaterialTests(unittest.TestCase):
             self.assertTrue((output / relative).is_file(), relative)
         verified = verify_release(output, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
         self.assertEqual(verified.status, "MATERIAL_READY")
+
+    def test_directory_login_mode_must_match_the_compose_template(self):
+        output = self.root / "releases" / "directory-lookup"
+        with patch("runtime_release.material.fsync_directory"):
+            result = prepare_release(
+                self.native, output_root=output, source_commit=SOURCE, version="v2.0.0-rc.1",
+                source_root=self.source_root, change_notes="Directory attribute lookup.\n",
+            )
+        record = dict(result.version_record)
+        self.assertEqual(record.pop("ldap_login_lookup"), "directory_attributes")
+        version_path = output / "VERSION.json"
+        version_path.write_bytes((json.dumps(record) + "\n").encode("utf-8"))
+        manifest = output / "MANIFEST-SHA256.txt"
+        digest = hashlib.sha256(version_path.read_bytes()).hexdigest().encode()
+        manifest.write_bytes(b"".join(
+            digest + b"  VERSION.json\n" if line.endswith(b"  VERSION.json\n") else line
+            for line in manifest.read_bytes().splitlines(keepends=True)
+        ))
+        with self.assertRaisesRegex(ReleaseError, "MATERIAL_LDAP_LOGIN_MODE_INVALID"):
+            verify_release(output)
 
     def test_guac_mysql84_is_bound_to_template_and_keeps_eight_archives(self):
         self.setUp(guac_images=("mysql:8.4", "mysql:8.4"))
@@ -281,7 +302,9 @@ class MaterialTests(unittest.TestCase):
             prepare_release(self.native, output_root=output, source_commit=SOURCE,
                             version="v2.0.0-rc.1", source_root=self.source_root,
                             change_notes="Synthetic old declaration.\n")
-        self.assertNotIn("guac_db_image", verify_release(output).version_record)
+        verified = verify_release(output).version_record
+        self.assertNotIn("guac_db_image", verified)
+        self.assertNotIn("ldap_login_lookup", verified)
 
     def test_packaged_continuation_source_hash_receiver_and_cli_import(self):
         target = self.root / 'releases' / 'continuation-closure'

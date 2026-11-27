@@ -39,6 +39,10 @@ from .config import (
     render_role_expectations,
     browser_mode_template_transition,
     ldap_revoke_policy_transition,
+    LDAP_DIRECTORY_LOOKUP,
+    LDAP_LEGACY_SUFFIX,
+    project_ldap_login_config,
+    validate_ldap_lookup_contract,
     LDAP_REVOKE_POLICY_FIELD,
     _ldap_worker_environment,
     COLLABORATION_FILES_KEY,
@@ -1495,6 +1499,9 @@ class RuntimeApplication:
             target_values = self._apply_material_config_fields(
                 {**draft.values, **reference_fields}, generated
             )
+            target_values, projection_roles = project_ldap_login_config(
+                material.version_record, target_values, projection_roles
+            )
             planned_roles = project_generated_material_role_expectations(
                 projection_roles, base_values=projection_base_values,
                 target_values=target_values,
@@ -2352,8 +2359,9 @@ class RuntimeApplication:
         generated = self._material_config_fields(material.version_record, root)
         source = SourceIdentity(str(root), target['source_commit'], sha256(canonical_bytes(material.version_record)))
         values = self._apply_material_config_fields(previous.values, generated)
+        values, previous_roles = project_ldap_login_config(material.version_record, values, previous.role_values)
         roles = project_generated_material_role_expectations(
-            previous.role_values, base_values=previous.values, target_values=values,
+            previous_roles, base_values=previous.values, target_values=values,
             base_source=previous.source, target_source=source,
             guac_db_image=material.version_record.get("guac_db_image"),
         )
@@ -2910,6 +2918,12 @@ class RuntimeApplication:
             generated = self._material_config_fields(material.version_record, root)
             if self._apply_material_config_fields(revision.values, generated) != revision.values:
                 _fail("CONFIG_GENERATED_MATERIAL_MISMATCH")
+            directory_attributes = material.version_record.get("ldap_login_lookup") == LDAP_DIRECTORY_LOOKUP
+            validate_ldap_lookup_contract(revision.values, directory_attributes=directory_attributes)
+            if directory_attributes and any(
+                LDAP_LEGACY_SUFFIX in role.environment for role in revision.role_values.values()
+            ):
+                _fail("CONFIG_LDAP_SUFFIX_OBSOLETE")
         return material
 
     def _material_config_fields(

@@ -132,6 +132,8 @@ def test_public_import_prepare_plan_stage_readback_old_and_enabled(mode):
             assert {k: original.values[k] for k in LDAP_SOURCE_HASHES.values()} == {
                 k: ldap[k] for k in LDAP_SOURCE_HASHES.values()
             }
+            assert "APP_LDAP_UPN_SUFFIX" not in original.values
+            assert "APP_LDAP_UPN_SUFFIX" not in original.role_values["api"].environment
         else:
             assert not set(original.values) & set(LDAP_DEFAULTS)
         stage = fixture.app.registry_root / "preparations" / prepared["operation_id"]
@@ -151,6 +153,8 @@ def test_public_import_prepare_plan_stage_readback_old_and_enabled(mode):
                 == "/run/secrets/ldap_query_password"
             )
             api_environment = rendered["services"]["api"]["environment"]
+            assert "APP_LDAP_UPN_SUFFIX" not in env
+            assert "APP_LDAP_UPN_SUFFIX" not in api_environment
             assert ("APP_LDAP_CA_FILE" in api_environment) == (mode == "starttls")
             assert ("ldap_ca" in rendered["secrets"]) == (mode == "starttls")
             assert api_environment.get("APP_LDAP_TRANSPORT") == (

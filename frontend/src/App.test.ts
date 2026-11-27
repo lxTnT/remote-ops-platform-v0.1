@@ -367,7 +367,7 @@ describe('App', () => {
   })
 
   it.each([
-    ['AUTHENTICATION_FAILED', 401, '域账号登录失败。请核对账号和密码。如尚未开通 RemoteOps，请联系平台管理员。'],
+    ['AUTHENTICATION_FAILED', 401, '域账号登录失败。请核对 Windows 短账号或完整域登录名，以及域账号密码。'],
     ['DIRECTORY_UNAVAILABLE', 503, '域账号登录暂不可用，请稍后重试或使用本地账号。'],
   ])('keeps the selected provider after %s and allows explicit local login', async (code, status, message) => {
     let authenticated = false

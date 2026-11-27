@@ -1,6 +1,6 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import type { PlatformApi } from '@/api/platform'
+import { ApiError, type PlatformApi } from '@/api/platform'
 import DirectoryEnrollment from './DirectoryEnrollment.vue'
 
 function fixture() {
@@ -28,6 +28,18 @@ function fixture() {
 }
 
 describe('individual domain user enrollment', () => {
+  it('asks for a full sign-in name when a directory lookup is ambiguous', async () => {
+    const { api } = fixture()
+    api.lookupDirectoryUser.mockRejectedValue(new ApiError(409, 'DIRECTORY_USER_AMBIGUOUS', 'Ambiguous'))
+    const wrapper = mount(DirectoryEnrollment, { props: { api: api as unknown as PlatformApi } })
+    await flushPromises()
+    await wrapper.get('input').setValue('Alice')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toContain('完整域登录名')
+    expect(wrapper.findAll('form')).toHaveLength(1)
+    wrapper.unmount()
+  })
   it('looks up one identity, defaults to operator, and sends only identity plus explicit platform fields', async () => {
     const { api, subject } = fixture()
     const wrapper = mount(DirectoryEnrollment, {

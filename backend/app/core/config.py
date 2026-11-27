@@ -53,7 +53,6 @@ class Settings(BaseSettings):
     ldap_transport: str = "starttls"
     ldap_host: str = ""
     ldap_port: int = 389
-    ldap_upn_suffix: str = ""
     ldap_base_dn: str = ""
     ldap_directory_id: str = ""
     ldap_query_username: str = ""

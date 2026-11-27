@@ -230,7 +230,6 @@ def config(certificates, port, *, host="localhost", ca="ca.pem"):
     return DirectoryConfig(
         host,
         port,
-        "synthetic.invalid",
         "OU=synthetic,DC=synthetic,DC=invalid",
         "00000000-0000-0000-0000-000000000001",
         "synthetic-query",
@@ -267,7 +266,6 @@ def test_explicit_plain_mode_preflights_without_ca_and_sends_one_bind(tmp_path):
             ldap_transport="plain",
             ldap_host="127.0.0.1",
             ldap_port=port,
-            ldap_upn_suffix="synthetic.invalid",
             ldap_base_dn="DC=synthetic,DC=invalid",
             ldap_directory_id="00000000-0000-0000-0000-000000000001",
             ldap_query_username="synthetic-query",
@@ -365,7 +363,6 @@ def test_worker_outcome_contains_no_exception_graph_or_sentinel(tmp_path):
         database_url="sqlite://",
         ldap_enabled=True,
         ldap_host="directory.synthetic.invalid",
-        ldap_upn_suffix="synthetic.invalid",
         ldap_base_dn="DC=synthetic,DC=invalid",
         ldap_directory_id="00000000-0000-0000-0000-000000000001",
         ldap_query_username="synthetic-query",
@@ -416,7 +413,6 @@ def test_timed_out_workers_keep_capacity_until_real_finish(tmp_path, monkeypatch
     config_value = DirectoryConfig(
         "directory.synthetic.invalid",
         389,
-        "synthetic.invalid",
         "synthetic",
         "id",
         "query",
@@ -471,22 +467,33 @@ def test_timed_out_workers_keep_capacity_until_real_finish(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(
     "condition",
-    ["same", "recreated", "disabled", "missing", "error", "outside_base", "realm_changed"],
+    [
+        "same",
+        "recreated",
+        "disabled",
+        "missing",
+        "error",
+        "outside_base",
+        "realm_changed",
+        "ambiguous_short",
+        "ambiguous_upn",
+        "replaced_upn",
+        "invalid_upn",
+    ],
 )
 def test_login_stays_in_configured_base_and_rechecks_identity(tmp_path, condition):
     from uuid import UUID, uuid4
 
-    from app.auth.directory import Subject, _Missing
+    from app.auth.directory import Subject, _Ambiguous, _Missing
 
     query = tmp_path / "query"
     query.write_text(" query whitespace ", encoding="utf-8")
     query.chmod(0o600)
     realm = str(uuid4())
-    subject = Subject(realm, str(uuid4()), "Alice@synthetic.invalid", "Alice", True)
+    subject = Subject(realm, str(uuid4()), "Alice@alternate.invalid", "Alice", True)
     settings = DirectoryConfig(
         "directory.synthetic.invalid",
         389,
-        "synthetic.invalid",
         "OU=synthetic,DC=synthetic,DC=invalid",
         realm,
         "query",
@@ -532,14 +539,27 @@ def test_login_stays_in_configured_base_and_rechecks_identity(tmp_path, conditio
             assert base == settings.base_dn and allow_missing
             filters.append(query)
             after_bind = len(connections) == 2
+            if condition == "ambiguous_short" or (
+                condition == "ambiguous_upn" and len(filters) == 2
+            ):
+                raise _Ambiguous()
             if condition == "outside_base" or (after_bind and condition == "missing"):
                 raise _Missing()
             if after_bind and condition == "error":
                 raise RuntimeError("synthetic private low-level failure")
-            guid = uuid4() if after_bind and condition == "recreated" else UUID(subject.object_guid)
+            guid = UUID(subject.object_guid)
+            if (after_bind and condition == "recreated") or (
+                condition == "replaced_upn" and len(filters) == 2
+            ):
+                guid = uuid4()
             flags = b"514" if after_bind and condition == "disabled" else b"512"
             return SimpleNamespace(
-                entry_attributes_as_dict={"userPrincipalName": [subject.login_name]},
+                entry_attributes_as_dict={
+                    "userPrincipalName": [
+                        "short-only" if condition == "invalid_upn" else subject.login_name
+                    ],
+                    "displayName": [subject.display_name],
+                },
                 entry_raw_attributes={
                     "objectGUID": [guid.bytes_le],
                     "userAccountControl": [flags],
@@ -548,7 +568,9 @@ def test_login_stays_in_configured_base_and_rechecks_identity(tmp_path, conditio
             )
 
     transport = Transport(settings, time.monotonic() + 20)
-    outcome = transport.execute("login", "Alice", " employee whitespace ", expected_key=subject.key)
+    outcome = transport.execute(
+        "login", "ops.alice", " employee whitespace ", expected_key=subject.key
+    )
     assert (
         outcome.code
         == {
@@ -559,14 +581,39 @@ def test_login_stays_in_configured_base_and_rechecks_identity(tmp_path, conditio
             "error": "UNAVAILABLE",
             "outside_base": "NOT_FOUND",
             "realm_changed": "UNAVAILABLE",
+            "ambiguous_short": "AMBIGUOUS",
+            "ambiguous_upn": "AMBIGUOUS",
+            "replaced_upn": "IDENTITY_CHANGED",
+            "invalid_upn": "UNAVAILABLE",
         }[condition]
     )
-    assert outcome.credential_attempted is (condition != "outside_base")
-    assert [c.binds for c in connections] == ([1] if condition == "outside_base" else [1, 1])
+    attempted = condition not in {
+        "outside_base",
+        "ambiguous_short",
+        "ambiguous_upn",
+        "replaced_upn",
+        "invalid_upn",
+    }
+    assert outcome.credential_attempted is attempted
+    assert [c.user for c in connections] == (
+        ["query", subject.login_name] if attempted else ["query"]
+    )
+    assert all(c.binds == 1 for c in connections)
     assert all(c.closed and c.password is None for c in connections)
-    assert len(filters) == (1 if condition in {"outside_base", "realm_changed"} else 2)
-    assert all("userPrincipalName=Alice@synthetic.invalid" in query for query in filters)
-    assert "objectGUID=" not in filters[-1]
+    assert filters[0] == "(&(objectCategory=person)(objectClass=user)(sAMAccountName=ops.alice))"
+    assert all(
+        query
+        == "(&(objectCategory=person)(objectClass=user)(userPrincipalName=Alice@alternate.invalid))"
+        for query in filters[1:]
+    )
+    if condition == "same":
+        assert len(filters) == 3 and outcome.subject == subject
+        refreshed = transport.execute("guid", subject.object_guid, "")
+        assert refreshed.subject == subject
+        guid_bytes = "".join(f"\\{b:02x}" for b in UUID(subject.object_guid).bytes_le)
+        assert (
+            filters[-1] == f"(&(objectCategory=person)(objectClass=user)(objectGUID={guid_bytes}))"
+        )
 
 
 def test_expired_budget_never_starts_another_connection(tmp_path):
@@ -576,12 +623,84 @@ def test_expired_budget_never_starts_another_connection(tmp_path):
             pytest.fail("expired operation opened a connection")
 
     value = DirectoryConfig(
-        "unused", 389, "unused", "unused", "unused", "unused", "unused", "unused", 5, 5, 20
+        "unused", 389, "unused", "unused", "unused", "unused", "unused", 5, 5, 20
     )
     assert (
         Transport(value, time.monotonic() - 1).execute("login", "Alice", "synthetic").code
         == "UNAVAILABLE"
     )
+
+
+def test_suffixless_directory_lookup_uses_exact_attributes_and_unique_subjects(tmp_path):
+    from uuid import UUID
+
+    from ldap3 import MOCK_SYNC, OFFLINE_AD_2012_R2, Connection, Server
+
+    realm = str(UUID(int=1))
+    base = "OU=People,DC=synthetic,DC=invalid"
+    password = tmp_path / "query"
+    password.write_text("fixture query")
+    password.chmod(0o600)
+    config = DirectoryConfig(
+        "directory.synthetic.invalid",
+        389,
+        base,
+        realm,
+        "query",
+        str(password),
+        "",
+        2,
+        2,
+        10,
+        transport="plain",
+    )
+    connection = Connection(
+        Server("directory.synthetic.invalid", get_info=OFFLINE_AD_2012_R2),
+        client_strategy=MOCK_SYNC,
+    )
+    assert connection.bind()
+
+    def employee(number, sam, upn, container=base):
+        connection.strategy.add_entry(
+            f"CN=Employee{number},{container}",
+            dict(
+                objectCategory="person",
+                objectClass=["top", "user"],
+                objectGUID=UUID(int=number).bytes_le,
+                sAMAccountName=sam,
+                userPrincipalName=upn,
+                displayName="Same employee display name",
+                userAccountControl="512",
+                accountExpires="0",
+            ),
+        )
+
+    employee(11, "ops.user", "one@first.invalid")
+    employee(12, "other.user", "one@second.invalid")
+    employee(13, "ops.user", "outside@third.invalid", "OU=Other,DC=synthetic,DC=invalid")
+
+    class Transport(LdapTransport):
+        def connect(self, user):
+            assert user == config.query_user  # The directory mock uses anonymous bind.
+            return connection
+
+        def directory_id(self, connection):
+            return realm
+
+        def close(self, connection):
+            pass
+
+    t = Transport(config, time.monotonic() + 10)
+    first = t.execute("lookup", "ops.user", "")
+    assert first.code == "OK" and first.subject.login_name == "one@first.invalid"
+    second = t.execute("lookup", "one@second.invalid", "")
+    assert second.code == "OK" and second.subject.object_guid == str(UUID(int=12))
+    for name in ("one", "ops.us", "ops.*", "ops.user)(objectClass=*"):
+        assert t.execute("lookup", name, "").code == "NOT_FOUND"
+    employee(14, "ops.user", "duplicate@third.invalid")
+    assert t.execute("lookup", "ops.user", "") == Outcome("AMBIGUOUS")
+    employee(15, "distinct", "one@second.invalid")
+    assert t.execute("lookup", "one@second.invalid", "") == Outcome("AMBIGUOUS")
 
 
 @pytest.mark.parametrize(
@@ -595,7 +714,6 @@ def test_invalid_inputs_reject_before_even_query_bind(username, password):
     value = DirectoryConfig(
         "unused",
         389,
-        "synthetic.invalid",
         "unused",
         "unused",
         "unused",

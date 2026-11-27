@@ -48,7 +48,6 @@ class Outcome:
 class DirectoryConfig:
     host: str
     port: int
-    suffix: str
     base_dn: str
     expected_id: str
     query_user: str
@@ -65,9 +64,9 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
     try:
         if not settings.ldap_enabled or importlib.util.find_spec("ldap3") is None:
             return None
-        host, suffix = settings.ldap_host, settings.ldap_upn_suffix
+        host = settings.ldap_host
         dns = r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
-        if not re.fullmatch(dns, host) or not re.fullmatch(dns, suffix):
+        if not re.fullmatch(dns, host):
             return None
         if (
             not 1 <= settings.ldap_port <= 65535
@@ -109,7 +108,6 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
         return DirectoryConfig(
             host,
             settings.ldap_port,
-            suffix.lower(),
             settings.ldap_base_dn,
             expected,
             settings.ldap_query_username,
@@ -124,28 +122,32 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
         return None
 
 
-def normalize_login(value: str, suffix: str) -> str | None:
+def normalize_login(value: str) -> str | None:
+    """Accept a short AD logon name or a full UPN. Neither determines the LDAP host."""
     if not isinstance(value, str) or len(value) > 320:
         return None
     value = value.strip()
     if value.count("@") > 1 or "\\" in value:
         return None
-    local, _, domain = value.partition("@")
-    if domain and domain.casefold() != suffix.casefold():
-        return None
-    if "@" in value and not domain:
-        return None
+    local, separator, domain = value.partition("@")
     if (
         not local
         or len(local) > 128
-        or any(c.isspace() or ord(c) < 32 or c in "@\\/" for c in local)
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "@\\/" for c in local)
     ):
         return None
     try:
         local.encode("utf-8")
+        if separator:
+            dns = domain.encode("idna").decode("ascii")
+            if len(dns) > 253 or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in dns.split(".")
+            ):
+                return None
     except UnicodeError:
         return None
-    return local + "@" + suffix.lower()
+    return value
 
 
 def password_valid(value: str) -> bool:
@@ -187,6 +189,10 @@ class _Stop(Exception):
 
 
 class _Missing(_Stop):
+    pass
+
+
+class _Ambiguous(_Stop):
     pass
 
 
@@ -342,9 +348,12 @@ class LdapTransport:
             time_limit=max(1, int(self.remaining())),
         )
         self.remaining()
-        if allow_missing and connection.result.get("result") == 0 and not connection.entries:
+        result = connection.result.get("result")
+        if allow_missing and (result == 4 or (result == 0 and len(connection.entries) > 1)):
+            raise _Ambiguous()
+        if allow_missing and result == 0 and not connection.entries:
             raise _Missing()
-        if not ok or connection.result.get("result") != 0 or len(connection.entries) != 1:
+        if not ok or result != 0 or len(connection.entries) != 1:
             raise _Stop()
         return connection.entries[0]
 
@@ -370,11 +379,11 @@ class LdapTransport:
             raise _Stop()
         return identity
 
-    def subject(self, connection, query: str, directory_id: str) -> Subject:
+    def subject(self, connection, clause: str, directory_id: str) -> Subject:
         entry = self.search(
             connection,
             self.config.base_dn,
-            query,
+            f"(&(objectCategory=person)(objectClass=user){clause})",
             [
                 "objectGUID",
                 "userPrincipalName",
@@ -393,8 +402,8 @@ class LdapTransport:
             return items[0]
 
         login = single("userPrincipalName")
-        normalized = normalize_login(login, self.config.suffix)
-        if normalized is None:
+        normalized = normalize_login(login)
+        if normalized is None or normalized != login or "@" not in normalized:
             raise _Stop()
 
         def raw_integer(key):
@@ -423,7 +432,8 @@ class LdapTransport:
     ) -> Outcome:
         from ldap3.utils.conv import escape_filter_chars
 
-        if mode in {"login", "lookup"} and normalize_login(identifier, self.config.suffix) is None:
+        login = normalize_login(identifier)
+        if mode in {"login", "lookup"} and login is None:
             return Outcome("INVALID_INPUT")
         if mode == "login" and not password_valid(password):
             return Outcome("INVALID_INPUT")
@@ -447,19 +457,26 @@ class LdapTransport:
                 guid = UUID(identifier)
                 clause = "(objectGUID=" + "".join(f"\\{b:02x}" for b in guid.bytes_le) + ")"
             else:
-                login = normalize_login(identifier, self.config.suffix)
                 if login is None:
                     return Outcome("INVALID_INPUT")
-                clause = "(userPrincipalName=" + escape_filter_chars(login) + ")"
-            subject = self.subject(
-                service, "(&(objectCategory=person)(objectClass=user)" + clause + ")", directory_id
-            )
+                attribute = "userPrincipalName" if "@" in login else "sAMAccountName"
+                clause = f"({attribute}={escape_filter_chars(login)})"
+            subject = self.subject(service, clause, directory_id)
             if mode != "login":
                 return Outcome("OK", subject)
             if expected_key is not None and subject.key != expected_key:
                 return Outcome("IDENTITY_CHANGED")
             if not subject.active:
                 return Outcome("ACCOUNT_DISABLED")
+            canonical_clause = "(userPrincipalName=" + escape_filter_chars(subject.login_name) + ")"
+            if clause != canonical_clause:
+                # Before using the password, the resolved UPN must still identify
+                # exactly the GUID selected by the original logon name.
+                binding = self.subject(service, canonical_clause, directory_id)
+                if binding.key != subject.key:
+                    return Outcome("IDENTITY_CHANGED")
+                if not binding.active:
+                    return Outcome("ACCOUNT_DISABLED")
             self.close(service)
             service = None
             user = self.connect(subject.login_name)
@@ -478,13 +495,7 @@ class LdapTransport:
             # Re-read the exact server-canonical UPN after the successful UPN
             # bind, not just the old GUID. A rename/recreate race must not
             # authenticate a new same-name object into the old object's role.
-            verified = self.subject(
-                user,
-                "(&(objectClass=user)(userPrincipalName="
-                + escape_filter_chars(subject.login_name)
-                + "))",
-                directory_id,
-            )
+            verified = self.subject(user, canonical_clause, directory_id)
             if verified.key != subject.key:
                 return Outcome("IDENTITY_CHANGED", credential_attempted=True)
             if not verified.active:
@@ -492,6 +503,8 @@ class LdapTransport:
             outcome = Outcome("OK", verified, credential_attempted=True)
         except _Missing:
             outcome = Outcome("NOT_FOUND", credential_attempted=attempted)
+        except _Ambiguous:
+            outcome = Outcome("AMBIGUOUS", credential_attempted=attempted)
         except Exception:
             # No original exception/cause/connection object crosses this worker boundary.
             outcome = Outcome("UNAVAILABLE", credential_attempted=attempted)
@@ -525,7 +538,7 @@ class Directory:
         config = configuration(settings, discover=mode == "discover")
         if config is None:
             return Outcome("UNAVAILABLE")
-        if mode in {"login", "lookup"} and normalize_login(identifier, config.suffix) is None:
+        if mode in {"login", "lookup"} and normalize_login(identifier) is None:
             return Outcome("INVALID_INPUT")
         if mode == "login" and not password_valid(password):
             return Outcome("INVALID_INPUT")

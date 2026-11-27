@@ -224,6 +224,9 @@ LDAP_DEFAULTS = {
     'APP_LDAP_SELF_SERVICE_ENABLED': 'false',
     'APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256': '', 'APP_LDAP_CA_SOURCE_SHA256': '',
 }
+LDAP_LEGACY_SUFFIX = "APP_LDAP_UPN_SUFFIX"
+LDAP_DIRECTORY_LOOKUP = "directory_attributes"
+LDAP_DIRECTORY_LOOKUP_MARKER = "# remoteops-ldap-login: " + LDAP_DIRECTORY_LOOKUP
 LDAP_SELF_SERVICE_KEY = "APP_LDAP_SELF_SERVICE_ENABLED"
 LDAP_REVOKE_POLICY_FIELD = "APP_LDAP_RECHECK_SECONDS"
 LDAP_REVOKE_COMPAT_SOURCE = "fa9799421524673b67e7417d0a8308d00725ec64"
@@ -3758,6 +3761,26 @@ def _active_ldap_secrets(values):
     return LDAP_SECRET_TARGETS
 
 
+def project_ldap_login_config(version_record, values, roles):
+    """Translate an imported snapshot to the login contract of the verified target."""
+    if version_record.get("ldap_login_lookup") != LDAP_DIRECTORY_LOOKUP:
+        return values, roles
+    values = {key: value for key, value in values.items() if key != LDAP_LEGACY_SUFFIX}
+    api = roles.get("api")
+    if api and LDAP_LEGACY_SUFFIX in api.environment:
+        environment = {key: value for key, value in api.environment.items() if key != LDAP_LEGACY_SUFFIX}
+        roles = {**roles, "api": replace(api, environment=environment)}
+    return values, roles
+
+
+def validate_ldap_lookup_contract(values, *, directory_attributes):
+    if directory_attributes:
+        if LDAP_LEGACY_SUFFIX in values:
+            raise _error("CONFIG_LDAP_SUFFIX_OBSOLETE")
+    elif str(values.get("APP_LDAP_ENABLED", "false")).lower() == "true" and not values.get(LDAP_LEGACY_SUFFIX):
+        raise _error("CONFIG_LDAP_INVALID")
+
+
 def validate_ldap_configuration(values, *, check_files=False):
     """Optional, default-OFF extension; no directory/network calls."""
     required_secrets = _active_ldap_secrets(values)
@@ -3769,8 +3792,8 @@ def validate_ldap_configuration(values, *, check_files=False):
     }
     dns = r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
     try:
-        if not re.fullmatch(dns, selected["APP_LDAP_HOST"]) or not re.fullmatch(
-            dns, selected["APP_LDAP_UPN_SUFFIX"]
+        if not re.fullmatch(dns, selected["APP_LDAP_HOST"]) or (
+            LDAP_LEGACY_SUFFIX in values and not re.fullmatch(dns, selected[LDAP_LEGACY_SUFFIX])
         ):
             raise ValueError()
         if (
@@ -3835,6 +3858,8 @@ def _ldap_environment(values):
         result.pop("APP_LDAP_TRANSPORT")
     if LDAP_SELF_SERVICE_KEY not in values:
         result.pop(LDAP_SELF_SERVICE_KEY)
+    if LDAP_LEGACY_SUFFIX not in values:
+        result.pop(LDAP_LEGACY_SUFFIX)
     for name, (key, target) in LDAP_SECRET_TARGETS.items():
         if name in required_secrets:
             result[key] = target
@@ -3945,6 +3970,9 @@ def _ldap_roles(roles, values, *, worker_policy=None):
 
 
 def _ldap_compose(text, values, *, worker_policy=None):
+    validate_ldap_lookup_contract(
+        values, directory_attributes=LDAP_DIRECTORY_LOOKUP_MARKER in text.splitlines()
+    )
     if worker_policy is None:
         worker_policy = _ldap_worker_template_policy(text)
     required_secrets = _active_ldap_secrets(values)
