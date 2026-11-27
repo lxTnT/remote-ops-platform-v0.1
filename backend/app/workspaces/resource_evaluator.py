@@ -126,6 +126,7 @@ class RemoteEnvironmentEvaluation:
             "INSTANCE_NOT_AVAILABLE",
             "INSTANCE_OFFLINE",
             "INSTANCE_ACTIVE_FACTS",
+            "INSTANCE_SNAPSHOT_OPERATION",
         }
         return tuple(
             item.instance_id
@@ -237,6 +238,7 @@ SUMMARY_BUSY_REASONS: Final[frozenset[str]] = frozenset(
         "INSTANCE_ACTIVE_FACTS",
         "INSTANCE_REUSE_NOT_READY",
         "INSTANCE_POWER_OPERATION",
+        "INSTANCE_SNAPSHOT_OPERATION",
     }
 )
 
@@ -548,6 +550,7 @@ def _member_evaluation(
     max_age_seconds: int,
     active_instance_ids: Collection[UUID],
     power: str = "WARM",
+    snapshot_reserved: bool = False,
 ) -> ResourceMemberEvaluation:
     reasons: list[str] = []
 
@@ -595,6 +598,8 @@ def _member_evaluation(
     )
     if instance.id in active_instance_ids:
         _append_reason(reasons, "INSTANCE_ACTIVE_FACTS")
+    if snapshot_reserved:
+        _append_reason(reasons, "INSTANCE_SNAPSHOT_OPERATION")
     wakeable = (
         power == "COLD" and not reasons and ("INSTANCE_PROXMOX_ERROR" not in external_reasons)
     )
@@ -625,6 +630,7 @@ def _evaluate_environment(
     now: datetime,
     max_age_seconds: int,
     controls: dict[UUID, VmPowerControl],
+    snapshot_assets: set[UUID],
     wake_request_id: UUID | None,
 ) -> RemoteEnvironmentEvaluation:
     checks: list[ResourceCheck] = []
@@ -704,6 +710,7 @@ def _evaluate_environment(
             now=now,
             max_age_seconds=max_age_seconds,
             active_instance_ids=active_instance_ids,
+            snapshot_reserved=instance.id in snapshot_assets,
             power=(
                 "BLOCKED"
                 if instance.id in controls
@@ -825,8 +832,12 @@ def evaluate_remote_environments(
         member_filters.append(
             WorkspaceInstance.id.in_(tuple({instance_id for _, instance_id in membership_rows}))
         )
+    from app.db.models import VmSnapshotOperation
     instance_query = (
-        select(WorkspaceInstance, VmPowerControl)
+        select(WorkspaceInstance, VmPowerControl, VmSnapshotOperation.id)
+        .outerjoin(
+            VmSnapshotOperation, VmSnapshotOperation.active_instance_id == WorkspaceInstance.id
+        )
         .outerjoin(VmPowerControl, VmPowerControl.instance_id == WorkspaceInstance.id)
         .where(or_(*member_filters))
         .order_by(WorkspaceInstance.id)
@@ -834,10 +845,11 @@ def evaluate_remote_environments(
     if for_update:
         instance_query = instance_query.with_for_update().execution_options(populate_existing=True)
     rows = session.execute(instance_query).all()
-    instances = [instance for instance, _control in rows]
+    instances = [instance for instance, _, _ in rows]
     instances_by_id = {instance.id: instance for instance in instances}
-    controls = {instance.id: control for instance, control in rows if control is not None}
+    controls = {instance.id: control for instance, control, _ in rows if control is not None}
     active_instance_ids = _active_instance_ids(session, [instance.id for instance in instances])
+    snapshot_assets = {instance.id for instance, _, op_id in rows if op_id is not None}
     modern_members: dict[UUID, list[WorkspaceInstance]] = {}
     for environment_id, instance_id in membership_rows:
         if instance := instances_by_id.get(instance_id):
@@ -882,6 +894,7 @@ def evaluate_remote_environments(
             now=current,
             max_age_seconds=freshness,
             controls=controls,
+            snapshot_assets=snapshot_assets,
             wake_request_id=wake_request_id,
         )
         for environment in environments

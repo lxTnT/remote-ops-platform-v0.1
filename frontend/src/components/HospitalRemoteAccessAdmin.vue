@@ -610,6 +610,7 @@ const assetBlockers: Record<string, string> = {
   CATALOG_OPTION_SOURCE_UNAVAILABLE: '受控连接来源待核对，请检查资产获准用途。',
   INSTANCE_ACTIVE_FACTS: '资产仍有活动租约或会话，请等待会话结束。',
   INSTANCE_REUSE_NOT_READY: '资产待复用确认，请检查清理结果并复核。',
+  INSTANCE_SNAPSHOT_OPERATION: '资产有待完成的快照操作，暂时无法申请。',
   INSTANCE_OFFLINE: '资产处于离线状态，请检查后刷新。',
   INSTANCE_NOT_AVAILABLE: '资产当前不可分配，请核对状态。',
 }

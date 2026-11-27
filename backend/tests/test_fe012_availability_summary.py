@@ -16,6 +16,7 @@ from app.db.models import (
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    VmSnapshotOperation,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspacePolicy,
@@ -38,6 +39,7 @@ def _factory() -> sessionmaker[Session]:
             RemoteEnvironment.__table__,
             WorkspaceInstance.__table__,
             VmPowerControl.__table__,
+            VmSnapshotOperation.__table__,
         ],
     )
     return sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
@@ -106,6 +108,7 @@ def _dispose_factory(factory: sessionmaker[Session]) -> None:
             WorkspacePool.__table__,
             Hospital.__table__,
             VmPowerControl.__table__,
+            VmSnapshotOperation.__table__,
         ],
     )
     factory.kw["bind"].dispose()

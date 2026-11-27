@@ -38,6 +38,7 @@ import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
 import AssetPowerPreference from './AssetPowerPreference.vue'
+import AssetSnapshotDialog from './AssetSnapshotDialog.vue'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
@@ -139,6 +140,8 @@ const writeUnconfirmed = ref(false)
 const instanceMode = ref<InstanceMode>(null)
 const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
 const reuseCandidate = ref<WorkspaceInstanceAdmin | null>(null)
+const snapshotAsset = ref<WorkspaceInstanceAdmin | null>(null)
+watch(() => props.user.id, () => { snapshotAsset.value = null })
 const bindingDialog = ref<{
   instance: WorkspaceInstanceAdmin
   tab: 'replace' | 'history'
@@ -566,6 +569,7 @@ watch(
   () => props.user.role,
   (role) => {
     if (role !== 'ADMIN') {
+      snapshotAsset.value = null
       clearHospitalResourceAction()
       poolsLoaded.value = false
       resourceReturn.value = undefined
@@ -914,6 +918,7 @@ const resourceReasonLabels: Record<string, string> = {
   INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE: '连接映射不完整',
   INSTANCE_COMPATIBILITY_MISMATCH: '共享池兼容性不匹配',
   INSTANCE_REUSE_NOT_READY: '工作空间清理未完成，待复用检查',
+  INSTANCE_SNAPSHOT_OPERATION: '资产有待完成的快照操作，暂时无法申请',
   INSTANCE_NOT_AVAILABLE: '工作空间当前不可分配',
   INSTANCE_OFFLINE: '工作空间处于离线状态',
   INSTANCE_ACTIVE_FACTS: '工作空间仍有活动事实',
@@ -1079,6 +1084,7 @@ function environmentPrimaryReason(environment: RemoteEnvironment): string {
       'INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE',
       'INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE',
       'INSTANCE_COMPATIBILITY_MISMATCH',
+      'INSTANCE_SNAPSHOT_OPERATION',
       'INSTANCE_REUSE_NOT_READY',
       'INSTANCE_PROXMOX_STALE',
       'INSTANCE_PROXMOX_ERROR',
@@ -3843,6 +3849,13 @@ onBeforeUnmount(() => {
                   >
                     编辑
                   </button>
+                  <button
+                    v-if="inventoryPage && isAdmin && api.getVmSnapshots && !hospitalResourceAction"
+                    type="button"
+                    class="secondary-button compact-button"
+                    :disabled="requestInFlight"
+                    @click="snapshotAsset = instance"
+                  >磁盘快照</button>
                   <details v-if="!hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
                     <div class="asset-row-more-actions">
@@ -3902,6 +3915,16 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
+    <AssetSnapshotDialog
+      v-if="snapshotAsset && isAdmin && inventoryPage"
+      :key="user.id + ':' + snapshotAsset.id"
+      :api="api"
+      :asset-id="snapshotAsset.id"
+      :asset-name="snapshotAsset.vm_name"
+      :vm-id="snapshotAsset.proxmox_vm_id"
+      :user-id="user.id"
+      @close="snapshotAsset = null"
+    />
     <WorkspaceRebindDialog
       v-if="bindingDialog"
       :api="api"

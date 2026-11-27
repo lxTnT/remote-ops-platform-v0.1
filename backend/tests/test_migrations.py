@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261127_0034"
+_BACKEND_HEAD = "20261127_0035"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1243,7 +1243,7 @@ def test_asset_power_upgrade_preserves_pilot_opt_out_without_arming_idle_assets(
                 """), {"key": key, "rev": rev, "digest": "a" * 64})
             # Simulate MySQL having already committed the first additive DDL.
             conn.execute(text("ALTER TABLE workspace_instances ADD COLUMN vm_power_enabled BOOLEAN NOT NULL DEFAULT 1"))
-        command.upgrade(config, _BACKEND_HEAD)
+        command.upgrade(config, "20261127_0034")
         with engine.begin() as conn:
             observed = conn.execute(text(
                 "SELECT id, vm_power_enabled, vm_power_revision FROM workspace_instances"
@@ -1254,7 +1254,7 @@ def test_asset_power_upgrade_preserves_pilot_opt_out_without_arming_idle_assets(
             assert conn.scalar(text("SELECT COUNT(*) FROM vm_power_controls WHERE idle_due_at IS NOT NULL")) == 0
         with pytest.raises(RuntimeError, match="Stored asset power preferences"):
             command.downgrade(config, "20261127_0033")
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        _assert_migration_revision(engine, "20261127_0034")
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -1857,6 +1857,42 @@ def test_lease_status_migration_translates_legacy_active_rows(tmp_path, monkeypa
                 ).scalar_one()
                 == "LEASED"
             )
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+def test_snapshot_migration_resumes_safely_and_downgrade_retains_owned_history(tmp_path, monkeypatch):
+    from app.vm_snapshot_schema import require_vm_snapshot_schema
+
+    url = f"sqlite:///{(tmp_path / 'snapshots.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    try:
+        command.upgrade(config,"20261127_0034")
+        _seed_terminal_migration_evidence(engine)
+        with engine.begin() as conn:
+            before=conn.execute(text("SELECT id,vm_power_enabled,vm_power_revision FROM workspace_instances")).all()
+            # First DDL statement has already committed; emulate retry of this exact upgrade.
+            models.VmSnapshotCapability.__table__.create(conn)
+        command.upgrade(config,_BACKEND_HEAD)
+        require_vm_snapshot_schema(inspect(engine),_BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert before == conn.execute(text("SELECT id,vm_power_enabled,vm_power_revision FROM workspace_instances")).all()
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_operations"))==0
+            asset,env=conn.execute(text("SELECT id,dedicated_environment_id FROM workspace_instances")).one()
+            actor=conn.scalar(text("SELECT id FROM users LIMIT 1"))
+            key=uuid.uuid4().bytes
+            conn.execute(text("INSERT INTO vm_snapshot_operations "
+                "(id,snapshot_id,instance_id,environment_id,actor_id,target_digest,action,state,purpose,created_at,updated_at) "
+                "VALUES (:id,:id,:asset,:env,:actor,:digest,'CREATE','SUCCEEDED','fixture',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"),
+                dict(id=key,asset=asset,env=env,actor=actor,digest="d"*64))
+        with pytest.raises(RuntimeError,match="snapshot ownership"):
+            command.downgrade(config,"20261127_0034")
+        _assert_migration_revision(engine,_BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_operations"))==1
     finally:
         engine.dispose()
         get_settings.cache_clear()

@@ -1,4 +1,5 @@
 import type { SettingsApi } from './settings'
+import type { SnapshotApi } from './snapshots'
 import type {
   AccessManagementApi,
   AdminAuditLogPage,
@@ -1296,7 +1297,7 @@ async function requestBrowserRedirect(
   )
 }
 
-export interface PlatformApi extends SettingsApi {
+export interface PlatformApi extends SettingsApi, SnapshotApi {
   collaboration?: CollaborationApi
   getAuthMethods?(): Promise<AuthMethods>
   loginDomain?(username: string, password: string): Promise<CurrentUser>
@@ -1449,6 +1450,10 @@ export interface PlatformApi extends SettingsApi {
 const adminAccessGroupsPath = '/api/v1/admin/access-groups'
 const adminHospitalGrantsPath = '/api/v1/admin/hospital-grants'
 
+function snapshotPath(instanceId: string): string {
+  return `/api/v1/admin/workspace-instances/${encodeURIComponent(instanceId)}/snapshots`
+}
+
 function adminAccessGroupPath(groupId: string): string {
   return `${adminAccessGroupsPath}/${encodeURIComponent(groupId)}`
 }
@@ -1462,6 +1467,14 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request('/api/v1/admin/settings/feishu-sync', { signal, cache: 'no-store' }),
   getIntegrationSettings: (signal) =>
     request('/api/v1/admin/settings/integrations', { signal, cache: 'no-store' }),
+  getVmSnapshots: (id, signal) =>
+    request(snapshotPath(id), { signal, cache: 'no-store' }),
+  createVmSnapshot: (id, input, signal) =>
+    request(snapshotPath(id), { method: 'POST', body: JSON.stringify(input), signal }),
+  restoreVmSnapshot: (id, snapshotId, input, signal) =>
+    request(`${snapshotPath(id)}/${encodeURIComponent(snapshotId)}/restore`, {
+      method: 'POST', body: JSON.stringify(input), signal,
+    }),
   getVmPowerPolicy: (signal) =>
     request('/api/v1/admin/settings/vm-power', { signal, cache: 'no-store' }),
   updateVmPowerPolicy: (input, signal) =>

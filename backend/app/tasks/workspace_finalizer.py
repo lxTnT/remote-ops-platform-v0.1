@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import timedelta
 from uuid import UUID
 
 from fastapi import FastAPI
@@ -14,7 +15,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.errors import AppError
 from app.core.config import Settings
-from app.db.models import WorkspaceLease, WorkspaceLeaseAcquisition, WorkspaceLeaseStatus
+from app.db.models import (
+    VmSnapshotOperation,
+    WorkspaceLease,
+    WorkspaceLeaseAcquisition,
+    WorkspaceLeaseStatus,
+    utcnow,
+)
 from app.proxmox.provider import HttpProxmoxProvider, ProxmoxProvider
 from app.workspaces.service import (
     finalize_registered_release,
@@ -22,6 +29,7 @@ from app.workspaces.service import (
     registered_release_requires_api,
 )
 from app.workspaces.vm_power import VmPowerControl
+from app.workspaces.vm_snapshots import change_snapshot, snapshot_asset, snapshot_operation
 from app.workspaces.wake_request import STARTING
 
 logger = logging.getLogger(__name__)
@@ -102,9 +110,33 @@ class WorkspaceFinalizer:
         if len(ids) < limit:
             self.release_after = None
 
+    def expire_snapshot_queue(self, stop: threading.Event) -> None:
+        # A target can be removed altogether. Only an unissued reservation may
+        # expire without receiving a positive PVE completion.
+        deadline = utcnow() - timedelta(minutes=3)
+        with self.factory() as session:
+            rows = session.execute(
+                select(VmSnapshotOperation.id, VmSnapshotOperation.instance_id)
+                .where(
+                    VmSnapshotOperation.active_instance_id.is_not(None),
+                    VmSnapshotOperation.state == "QUEUED",
+                    VmSnapshotOperation.created_at <= deadline,
+                )
+                .order_by(VmSnapshotOperation.created_at)
+                .limit(self.settings.workspace_release_finalize_batch_size)
+            ).all()
+        for op_id, asset_id in rows:
+            if stop.is_set():
+                return
+            with self.factory.begin() as session:
+                snapshot_asset(session, asset_id, lock=True)
+                op = snapshot_operation(session, asset_id, lock=True)
+                if op and op.id == op_id and op.state == "QUEUED" and op.created_at <= deadline:
+                    change_snapshot(session, op, "FAILED", "SNAPSHOT_QUEUE_EXPIRED")
+
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():
-            for finish in (self.finish_wakes, self.finish_releases):
+            for finish in (self.finish_wakes, self.finish_releases, self.expire_snapshot_queue):
                 if stop.is_set():
                     return
                 try:

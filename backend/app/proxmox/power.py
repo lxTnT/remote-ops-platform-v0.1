@@ -9,7 +9,7 @@ import ssl
 import struct
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -60,6 +60,10 @@ class PowerConfig(BaseModel):
     ca_file: Path
     min_free_memory_mib: int = Field(default=1024, ge=1, strict=True)
     targets: list[Target] = Field(min_length=1, max_length=256)
+    snapshot_vm_ids: list[Annotated[int, Field(strict=True, ge=1, le=999_999_999)]] = Field(
+        default_factory=list, max_length=256
+    )
+    snapshot_min_free_mib: int = Field(default=1024, ge=1, strict=True)
 
     @model_validator(mode="after")
     def check_scope(self) -> "PowerConfig":
@@ -78,6 +82,8 @@ class PowerConfig(BaseModel):
             or len({x.vm_id for x in self.targets}) != len(self.targets)
             or len({x.vm_uuid for x in self.targets}) != len(self.targets)
             or len({x.connection_id for x in self.targets}) != len(self.targets)
+            or len(self.snapshot_vm_ids) != len(set(self.snapshot_vm_ids))
+            or not set(self.snapshot_vm_ids).issubset({x.vm_id for x in self.targets})
         ):
             raise ValueError("Invalid PVE power worker scope")
         return self
@@ -95,11 +101,14 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def check_upid(upid: str, target: Target, action: Action, identity: str) -> bool:
+    return check_task_upid(upid, target, "qmstart" if action == "START" else "qmshutdown", identity)
+
+
+def check_task_upid(upid: str, target: Target, task: str, identity: str) -> bool:
     # Validate all components before accepting even a PVE-provided or operator-supplied handle.
     if not isinstance(upid, str) or not (0 < len(upid) <= 255):
         return False
     fields = upid.split(":")
-    task = "qmstart" if action == "START" else "qmshutdown"
     return (
         len(fields) == 9
         and fields[:2] == ["UPID", target.node]
@@ -226,7 +235,10 @@ class PowerProvider:
             return False
         return str(item["type"]) != "aptupdate"
 
-    def verify_task_history(self, target: Target, parked_upid: str | None) -> None:
+    def verify_task_history(
+        self, target: Target, parked_upid: str | None, *,
+        verified_snapshot_tasks: frozenset[str] = frozenset(),
+    ) -> None:
         # PVE's task list silently limits non-auditors to their own tasks. The node
         # status endpoint requires Sys.Audit on precisely this node for this token.
         status = self._call(target, "status")
@@ -239,7 +251,8 @@ class PowerProvider:
             since = int(parked_upid.split(":")[4], 16)
             query: dict[str, str | int] = {"source": "all", "since": since}
             targeted = self._task_window(target, {**query, "vmid": target.vm_id}, deadline)
-            if set(targeted) != {parked_upid}:
+            expected_tasks = {parked_upid, *verified_snapshot_tasks}
+            if set(targeted) != expected_tasks:
                 raise PowerError("POWER_PARK_PROVENANCE_LOST")
             anchor = targeted[parked_upid]
             if (
@@ -248,11 +261,21 @@ class PowerProvider:
                 or anchor["endtime"] < since
             ):
                 raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            for upid in verified_snapshot_tasks:
+                item = targeted[upid]
+                if (
+                    item["type"] not in {"qmsnapshot", "qmrollback"}
+                    or not check_task_upid(upid, target, item["type"], self.identity)
+                    or item.get("status") != "OK"
+                    or type(item.get("endtime")) is not int
+                    or not anchor["endtime"] <= item["starttime"] <= item["endtime"]
+                ):
+                    raise PowerError("POWER_PARK_PROVENANCE_LOST")
             history = self._task_window(target, query, deadline)
-            if parked_upid not in history or any(
+            if not expected_tasks.issubset(history) or any(
                 self._can_affect(item, target)
                 for upid, item in history.items()
-                if upid != parked_upid
+                if upid not in expected_tasks
             ):
                 raise PowerError("POWER_PARK_PROVENANCE_LOST")
         active = self._task_window(target, {"source": "active"}, deadline)
@@ -322,6 +345,10 @@ class PowerProvider:
     ) -> Literal["running", "ok", "failed"]:
         if not check_upid(upid, target, action, self.identity):
             raise PowerError("POWER_TASK_ID_UNCONFIRMED")
+        return self.read_task_status(target, upid)
+
+    def read_task_status(self, target: Target, upid: str) -> Literal["running", "ok", "failed"]:
+        """Read the task whose complete UPID the action-specific caller verified."""
         status = self._call(target, "tasks/" + quote(upid, safe="") + "/status")
         if not isinstance(status, dict) or status.get("upid") != upid:
             raise PowerError("POWER_TASK_ID_UNCONFIRMED")

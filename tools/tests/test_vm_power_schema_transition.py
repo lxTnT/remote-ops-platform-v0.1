@@ -19,11 +19,13 @@ from runtime_release.schema_versions import (
     BACKEND_0032,
     BACKEND_0033,
     BACKEND_0034,
+    BACKEND_0035,
     GATEWAY_0004,
     require_schema_source_commit,
     spec_schema_pair,
 )
 
+from app.db.models import VmSnapshotCapability, VmSnapshotOperation
 from app.workspaces.vm_power import VmPowerControl, VmPowerOperation, VmPowerPolicy
 from app.workspaces.wake_request import WorkspaceWakeRequest
 
@@ -167,9 +169,13 @@ def test_new_power_configuration_must_start_empty():
         native.assert_empty_power_state()
 
 
+@pytest.mark.parametrize("kind", ["power", "snapshot"])
 @pytest.mark.parametrize("drift", [None, "columns", "indexes", "parents", "table"])
-def test_native_power_layout_compares_migration_metadata(drift):
-    models = (VmPowerPolicy, VmPowerControl, VmPowerOperation, WorkspaceWakeRequest)
+def test_native_power_layout_compares_migration_metadata(kind, drift):
+    snapshot = kind == "snapshot"
+    models = (VmSnapshotCapability, VmSnapshotOperation) if snapshot else (
+        VmPowerPolicy, VmPowerControl, VmPowerOperation, WorkspaceWakeRequest
+    )
     inspector = Inspector()
     tables, columns, indexes, parents = [], [], [], []
     for model in models:
@@ -193,6 +199,9 @@ def test_native_power_layout_compares_migration_metadata(drift):
         for idx in inspector.get_indexes(table):
             for i, col in enumerate(idx["column_names"], 1):
                 indexes.append([table, idx["name"], "1", str(i), col, ""])
+        for idx in inspector.get_unique_constraints(table):
+            for i, col in enumerate(idx["column_names"], 1):
+                indexes.append([table, idx["name"], "0", str(i), col, ""])
         for fk in inspector.get_foreign_keys(table):
             parents.append(
                 [
@@ -221,12 +230,28 @@ def test_native_power_layout_compares_migration_metadata(drift):
     }
 
     def read(query):
+        assert ("vm_snapshot_operations" if snapshot else "vm_power_operations") in query
         (data,) = [rows for name, rows in fixtures.items() if name in query]
         return "\n".join("\t".join(r) for r in data).encode()
 
     native.sql = read
+    validate = native._validate_snapshot_layout if snapshot else native._validate_power_layout
     if drift:
-        with pytest.raises(ReleaseError, match="VM_POWER_SCHEMA_INVALID"):
-            native._validate_power_layout()
+        with pytest.raises(ReleaseError, match="VM_SNAPSHOT_SCHEMA_INVALID" if snapshot else "VM_POWER_SCHEMA_INVALID"):
+            validate()
     else:
-        native._validate_power_layout()
+        validate()
+
+
+def test_snapshot_upgrade_extends_actual_company_head_only():
+    pre = {"backend": {"heads": [BACKEND_0034]}, "gateway": {"heads": [GATEWAY_0004]}}
+    post = {"backend": {"heads": [BACKEND_0035]}, "gateway": {"heads": [GATEWAY_0004]}}
+    assert fe010_schema_mode(pre, post, ["api"]) == "app_upgrade"
+    require_schema_source_commit(BACKEND_0034, BACKEND_0035, "36e45aafb1f3f8cefd1203710529ea19fe6bb449")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0034, BACKEND_0035, "0" * 40)
+    native = object.__new__(NativeSchemaTransition)
+    native.source_head, native.target_head = BACKEND_0034, BACKEND_0035
+    assert native.data_projection_exclusions() == " AND TABLE_NAME NOT IN ('vm_snapshot_capabilities','vm_snapshot_operations')"
+    native.source_head = BACKEND_0035
+    assert not native.data_projection_exclusions()

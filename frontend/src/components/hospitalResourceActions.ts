@@ -33,6 +33,7 @@ const reasons: Record<string, string> = {
   INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE: 'RDP 连接映射不完整',
   INSTANCE_COMPATIBILITY_MISMATCH: 'VM 与共享池兼容性不匹配',
   INSTANCE_REUSE_NOT_READY: '工作空间待复用复核',
+  INSTANCE_SNAPSHOT_OPERATION: '资产有待完成的快照操作，暂时无法申请',
   INSTANCE_NOT_AVAILABLE: '工作空间当前不可分配',
   INSTANCE_OFFLINE: '工作空间处于离线状态',
   INSTANCE_ACTIVE_FACTS: '工作空间仍有活动租约或会话',

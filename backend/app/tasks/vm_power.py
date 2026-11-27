@@ -45,6 +45,7 @@ from app.workspaces.vm_power import (
     matches,
     power_control,
 )
+from app.workspaces.vm_snapshots import parked_origin, snapshot_operation, verified_parked_tasks
 from app.workspaces.wake_request import wake_authorized
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,8 @@ class PowerWorker:
         verified = self._target_verified(target)
         with self.factory.begin() as db:
             asset, ctl = _locked(db, target)
+            if snapshot_operation(db, target.instance_id, lock=True):
+                return
             compatible = (
                 asset.proxmox_node,
                 asset.proxmox_vm_id,
@@ -342,7 +345,7 @@ class PowerWorker:
         # Compare the original deadline/reservation again under the shared fence.
         with self.factory.begin() as db:
             _, ctl = _locked(db, target)
-            if ctl is None:
+            if ctl is None or snapshot_operation(db, target.instance_id, lock=True):
                 return
             original = (
                 ctl.phase,
@@ -359,23 +362,19 @@ class PowerWorker:
                 and previous.state in {"ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN"}
             ):
                 return
-            parked_upid = (
-                previous.task_upid
-                if (
-                    previous
-                    and previous.action == "SHUTDOWN"
-                    and previous.state == "SUCCEEDED"
-                    and previous.instance_id == target.instance_id
-                    and previous.target_digest == digest
-                    and previous.completed_at is not None
-                )
-                else None
-            )
+            origin = parked_origin(db, ctl) if action == "START" else None
+            parked_upid = origin.task_upid if origin else None
+            verified_tasks = verified_parked_tasks(db, origin) if origin else frozenset()
         reason = None
         try:
             if action == "START" and not parked_upid:
                 raise PowerError("POWER_PARK_PROVENANCE_LOST")
-            self.provider.verify_task_history(target, parked_upid if action == "START" else None)
+            if verified_tasks:
+                self.provider.verify_task_history(
+                    target, parked_upid, verified_snapshot_tasks=verified_tasks
+                )
+            else:
+                self.provider.verify_task_history(target, parked_upid)
             snapshot = self.provider.state(target)
             if action == "START":
                 if snapshot.status != ProxmoxStatus.STOPPED:
@@ -410,6 +409,8 @@ class PowerWorker:
             ):
                 return
             if action == "START" and (ctl.phase != "STARTING" or not ctl.wake_request_id):
+                return
+            if snapshot_operation(db, target.instance_id, lock=True):
                 return
             try:
                 _available(db, ctl, asset)
@@ -590,7 +591,11 @@ def main() -> None:
     try:
         with args.config as config_file:
             config = PowerConfig.model_validate_json(config_file.read(512 * 1024))
+        from app.proxmox.snapshots import SnapshotProvider
+        from app.tasks.vm_snapshots import SnapshotWorker
+
         worker = PowerWorker(SessionLocal, PowerProvider(config))
+        snapshots = SnapshotWorker(SessionLocal, worker.provider, SnapshotProvider(worker.provider))
     except (ValueError, OSError, PowerError):
         raise SystemExit("POWER_WORKER_CONFIGURATION_INVALID") from None
     if args.recover_operation is not None or args.upid is not None:
@@ -606,6 +611,7 @@ def main() -> None:
             if stopping.is_set():
                 break
             try:
+                snapshots.tick(target)
                 worker.tick(target)
             except (PowerError, AppError):
                 logger.warning("Power target temporarily unavailable")

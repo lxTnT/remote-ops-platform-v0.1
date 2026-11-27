@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -108,6 +108,53 @@ def power_schema_definition() -> tuple[
     return columns, indexes, parents
 
 
+def snapshot_schema_definition() -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, dict[str, tuple[str, ...]]],
+    dict[str, dict[str, str]],
+    dict[str, dict[str, tuple[str, ...]]],
+]:
+    columns = {
+        "vm_snapshot_capabilities": {
+            "instance_id": "binary(16)",
+            "target_digest": "varchar(64)",
+            "observed_at": "datetime(6)",
+            "error_code": "varchar(64)?",
+        },
+        "vm_snapshot_operations": {
+            "id": "binary(16)",
+            "snapshot_id": "binary(16)",
+            "instance_id": "binary(16)",
+            "active_instance_id": "binary(16)?",
+            "environment_id": "binary(16)",
+            "actor_id": "binary(16)",
+            "target_digest": "varchar(64)",
+            "action": "varchar(8)",
+            "state": "varchar(16)",
+            "purpose": "varchar(200)",
+            "task_upid": "varchar(255)?",
+            "original_running": "tinyint(1)?",
+            "pve_snapshot_time": "bigint?",
+            "error_code": "varchar(64)?",
+            "created_at": "datetime(6)",
+            "updated_at": "datetime(6)",
+            "finished_at": "datetime(6)?",
+        },
+    }
+    indexes: dict[str, dict[str, tuple[str, ...]]] = {
+        "vm_snapshot_operations": {"ix_vm_snapshot_asset_time": ("instance_id", "created_at")}
+    }
+    parents = {
+        "vm_snapshot_capabilities": {"instance_id": "workspace_instances"},
+        "vm_snapshot_operations": {"instance_id": "workspace_instances", "actor_id": "users"},
+    }
+    uniques: dict[str, dict[str, tuple[str, ...]]] = {
+        "vm_snapshot_operations": {"uq_vm_snapshot_active_asset": ("active_instance_id",)}
+    }
+    return columns, indexes, parents, uniques
+
+
+_SNAPSHOT_TABLE_SQL = "'vm_snapshot_capabilities','vm_snapshot_operations'"
 _POWER_TABLE_SQL = "'vm_power_policy','vm_power_controls','vm_power_operations','workspace_wake_requests'"
 _SETTINGS_TABLE_SQL = "'workspace_duration_policy','feishu_sync_schedule','browser_certificate_observations'"
 _HOSPITAL_ACCESS_TABLE_SQL = ",".join(f"'{table}'" for table in HOSPITAL_ACCESS_TABLES)
@@ -643,22 +690,22 @@ class NativeSchemaTransition:
             return {"head": BACKEND_0024, "marker": None}
         if rows[0] in {
             BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
-            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035,
         } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema(rows[0])
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_ldap_schema(revision=rows[0])
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_asset_lists_layout()
-            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_hospital_access_layout()
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
@@ -667,12 +714,14 @@ class NativeSchemaTransition:
                 ).strip()
                 if existing != b"0":
                     fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
-            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_settings_layout()
-            if rows[0] in {BACKEND_0033, BACKEND_0034}:
+            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035}:
                 self._validate_power_layout()
-            if rows[0] == BACKEND_0034:
+            if rows[0] in {BACKEND_0034, BACKEND_0035}:
                 self._validate_power_preferences()
+            if rows[0] == BACKEND_0035:
+                self._validate_snapshot_layout()
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
 
@@ -693,7 +742,14 @@ class NativeSchemaTransition:
 
     def _validate_power_layout(self):
         columns, indexed, parents = power_schema_definition()
-        table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + _POWER_TABLE_SQL + ")"
+        self._validate_vm_tables(columns, indexed, parents, {}, _POWER_TABLE_SQL, "VM_POWER_SCHEMA_INVALID")
+
+    def _validate_snapshot_layout(self):
+        columns, indexed, parents, uniques = snapshot_schema_definition()
+        self._validate_vm_tables(columns, indexed, parents, uniques, _SNAPSHOT_TABLE_SQL, "VM_SNAPSHOT_SCHEMA_INVALID")
+
+    def _validate_vm_tables(self, columns, indexed, parents, uniques, table_names, error):
+        table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + table_names + ")"
 
         def rows(query):
             return [line.split("\t") for line in self.sql(query).decode().splitlines()]
@@ -701,7 +757,7 @@ class NativeSchemaTransition:
         tables = rows("SELECT TABLE_NAME FROM information_schema.TABLES WHERE " + table_filter
                       + " AND ENGINE='InnoDB' AND TABLE_COLLATION LIKE 'utf8mb4%';")
         if sorted(row[0] for row in tables) != sorted(columns):
-            fail("VM_POWER_SCHEMA_INVALID")
+            fail(error)
         observed = rows(
             "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'<NULL>') "
             "FROM information_schema.COLUMNS WHERE " + table_filter + ";"
@@ -711,22 +767,25 @@ class NativeSchemaTransition:
             for table, fields in columns.items() for name, kind in fields.items()
         ]
         if sorted(observed) != sorted(expected):
-            fail("VM_POWER_SCHEMA_INVALID")
+            fail(error)
         indexes = {}
         for table, name, unique, seq, field, prefix in rows(
             "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,COALESCE(SUB_PART,'') "
             "FROM information_schema.STATISTICS WHERE " + table_filter
             + " ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX;"
         ):
-            if name != "PRIMARY" and unique == "0":
-                fail("VM_POWER_SCHEMA_INVALID")
+            if name != "PRIMARY" and unique == "0" and name not in uniques.get(table, {}):
+                fail(error)
             indexes.setdefault((table, name), []).append((field, prefix, int(seq), unique))
         for table, fields in columns.items():
             if indexes.get((table, "PRIMARY")) != [(next(iter(fields)), "", 1, "0")]:
-                fail("VM_POWER_SCHEMA_INVALID")
+                fail(error)
+            for name, names in uniques.get(table, {}).items():
+                if indexes.get((table, name)) != [(col, "", i, "0") for i, col in enumerate(names, 1)]:
+                    fail(error)
             for name, names in indexed.get(table, {}).items():
                 if indexes.get((table, name)) != [(col, "", i, "1") for i, col in enumerate(names, 1)]:
-                    fail("VM_POWER_SCHEMA_INVALID")
+                    fail(error)
         edges = rows(
             "SELECT k.TABLE_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,"
             "(k.REFERENCED_TABLE_SCHEMA=DATABASE()),"
@@ -734,13 +793,13 @@ class NativeSchemaTransition:
             "FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
             "ON k.CONSTRAINT_SCHEMA=r.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME=r.CONSTRAINT_NAME "
             "AND k.TABLE_NAME=r.TABLE_NAME WHERE k.TABLE_SCHEMA=DATABASE() AND k.TABLE_NAME IN ("
-            + _POWER_TABLE_SQL + ");"
+            + table_names + ");"
         )
         if sorted(edges) != sorted(
             [table, col, parent, "id", "1", "1"]
             for table, mappings in parents.items() for col, parent in mappings.items()
         ):
-            fail("VM_POWER_SCHEMA_INVALID")
+            fail(error)
 
     def _validate_settings_layout(self):
         columns = self.sql(
@@ -980,7 +1039,7 @@ class NativeSchemaTransition:
             "('resource_onboarding_operations','guacamole_maintenance_fence') "
             "ORDER BY TABLE_NAME,ORDINAL_POSITION;"
         ).decode().splitlines()
-        if revision == BACKEND_0034:
+        if revision in {BACKEND_0034, BACKEND_0035}:
             names["resource_onboarding_operations"].add("vm_power_enabled")
         columns = {table: {} for table in names}
         for line in raw:
@@ -1079,7 +1138,7 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
-        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
             expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
@@ -1176,7 +1235,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         if getattr(self, "source_head", SOURCE_HEAD) in {
-            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034,
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035,
         }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
@@ -1191,9 +1250,9 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034} or (
-            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode()}
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035} or (
+            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode()}
         ):
             # A release may keep a known parked VM, but cannot overtake a dispatched
             # command or a reservation still waiting for its original lease.
@@ -1206,6 +1265,14 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM workspace_lease_acquisitions WHERE lease_id IS NULL "
                 "AND BINARY result_error_code='WORKSPACE_STARTING'",
             ])
+        if getattr(self, "source_head", None) == BACKEND_0035 or (
+            getattr(self, "target_head", None) == BACKEND_0035
+            and self.sql("SELECT version_num FROM alembic_version;").strip() == BACKEND_0035.encode()
+        ):
+            queries.append(
+                "SELECT COUNT(*) FROM vm_snapshot_operations WHERE active_instance_id IS NOT NULL "
+                "OR state IS NULL OR BINARY state NOT IN ('SUCCEEDED','FAILED')"
+            )
         if self.retains_gateway_schema:
             queries.append(
                 "SELECT COUNT(*) FROM workspace_collaborations "
@@ -1245,6 +1312,8 @@ class NativeSchemaTransition:
             )
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        if (source_head, self.target_head) == (BACKEND_0034, BACKEND_0035):
+            return " AND TABLE_NAME NOT IN (" + _SNAPSHOT_TABLE_SQL + ")"
         if self.target_head == BACKEND_0034 and source_head in {BACKEND_0032, BACKEND_0033}:
             # Additive columns only. Existing pilot operations and preferences remain in the digest.
             new_columns = (
@@ -2305,6 +2374,12 @@ class NativeSchemaTransition:
             if known is None:
                 self.assert_migrated_power_preferences()
             receipt["asset_power_preferences_verified"] = True
+        if (self.source_head, self.target_head) == (BACKEND_0034, BACKEND_0035):
+            if known is None:
+                counts = self.sql("SELECT COUNT(*) FROM vm_snapshot_operations;SELECT COUNT(*) FROM vm_snapshot_capabilities;")
+                if counts.splitlines() != [b"0", b"0"]:
+                    fail("SCHEMA_SNAPSHOT_INITIAL_STATE_INVALID")
+            receipt["snapshot_initial_state"] = "EMPTY"
         if known is not None:
             receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
             if known != receipt or read_ordinary(output_path, private=True) != output:
@@ -2664,7 +2739,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session

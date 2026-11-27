@@ -1,0 +1,484 @@
+"""Original snapshot requests retain their fences across host and API restarts."""
+
+from datetime import timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import func, select
+from test_p2_004_admin import _client
+from test_p2_004_admin import admin_context as admin_context
+from test_vm_power_worker import lab as lab
+
+from app.api.errors import AppError
+from app.api.vm_snapshots import list_snapshots
+from app.db.models import (
+    AuditLog,
+    User,
+    UserStatus,
+    VmSnapshotCapability,
+    VmSnapshotOperation,
+    WorkspaceInstance,
+    utcnow,
+)
+from app.proxmox.power import PowerError, PowerRejected
+from app.tasks.vm_snapshots import SnapshotWorker
+from app.workspaces.onboarding import _maintenance_has_active_facts, assert_new_activity_allowed
+from app.workspaces.resource_evaluator import evaluate_remote_environment
+from app.workspaces.service import acquire_lease
+from app.workspaces.vm_snapshots import request_snapshot
+
+
+class SnapshotPeer:
+    def __init__(self, power):
+        self.power = power
+        self.submissions = []
+        self.snapshots = {}
+        self.permissions = True
+        self.lose_response = False
+        self.task_result = "running"
+        self.snapshot_time = 1700000001
+        self.guest = "A"
+        self.restored_to = None
+
+    def preflight(self, target):
+        if not self.permissions:
+            raise PowerRejected("SNAPSHOT_PERMISSION_REQUIRED")
+
+    def submit(self, target, action, name, description, original_running, expected_time):
+        self.submissions.append((action, name))
+        assert original_running is self.power.running
+        if action == "CREATE":
+            assert name not in self.snapshots
+            self.snapshots[name] = (description, self.guest)
+        else:
+            self.verify(target, name, description, expected_time)
+            self.guest = self.snapshots[name][1]
+            self.restored_to = name
+        if self.lose_response:
+            raise PowerError("SNAPSHOT_TASK_UNCONFIRMED")
+        return "original-" + str(len(self.submissions))
+
+    def task_state(self, target, action, upid):
+        assert upid.startswith("original-")
+        return self.task_result
+
+    def verify(self, target, name, description, expected_time=None):
+        if self.snapshots.get(name, (None, None))[0] != description or (
+            expected_time is not None and expected_time != self.snapshot_time
+        ):
+            raise PowerRejected("SNAPSHOT_IDENTITY_INVALID")
+
+        return self.snapshot_time
+
+    def verify_restored(self, target, name, description, expected_time):
+        self.verify(target, name, description, expected_time)
+        if self.restored_to != name:
+            raise PowerError("SNAPSHOT_RESTORE_UNCONFIRMED")
+        return self.snapshot_time
+
+
+@pytest.fixture
+def snapshot_lab(lab):
+    db, ids, target, power_worker, power = lab
+    power.config = power.config.model_copy(update={"snapshot_vm_ids": [target.vm_id]})
+    power.ready = True
+    provider = SnapshotPeer(power)
+    worker = SnapshotWorker(db, power, provider)
+    worker.tick(target)
+    return SimpleNamespace(
+        db=db,
+        ids=ids,
+        target=target,
+        power=power,
+        power_worker=power_worker,
+        provider=provider,
+        worker=worker,
+    )
+
+
+def request(test, *, request_id=None, purpose="Before client change", restore=None):
+    request_id = request_id or uuid4()
+    with test.db() as db:
+        op = request_snapshot(
+            db,
+            test.ids.asset,
+            test.ids.admin,
+            request_id,
+            purpose=None if restore else purpose,
+            restore=restore,
+        )
+        assert op.id == request_id
+        return op.id, op.state
+
+
+def state(test, op_id):
+    with test.db() as db:
+        op = db.get(VmSnapshotOperation, op_id)
+        return op.state, op.error_code, op.active_instance_id
+
+
+def test_create_and_verified_restore_keep_original_request_and_asset_fence(snapshot_lab):
+    t = snapshot_lab
+    sid, stage = request(t)
+    assert stage == "QUEUED" and request(t, request_id=sid) == (sid, stage)
+    with pytest.raises(AppError, match="identifier already used"):
+        request(t, request_id=sid, purpose="Different")
+    with pytest.raises(AppError) as conflict:
+        request(t)
+    assert conflict.value.code == "SNAPSHOT_IN_PROGRESS"
+    with t.db() as db:
+        assert _maintenance_has_active_facts(db)
+        assert not evaluate_remote_environment(db, t.ids.env, for_update=True).requestable
+        with pytest.raises(AppError) as stopped:
+            assert_new_activity_allowed(db, target_instance_id=t.ids.asset)
+        assert stopped.value.code == "SNAPSHOT_IN_PROGRESS"
+        with pytest.raises(AppError):
+            acquire_lease(
+                db,
+                environment_id=t.ids.env,
+                user_id=t.ids.user,
+                duration_minutes=30,
+                reason="request",
+                idempotency_key=str(uuid4()),
+            )
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("TRACKING", None, t.ids.asset)
+    recovered = SnapshotWorker(t.db, t.power, t.provider)
+    recovered.tick(t.target)
+    assert len(t.provider.submissions) == 1
+    t.provider.task_result = "ok"
+    recovered.tick(t.target)
+    assert state(t, sid) == ("SUCCEEDED", None, None)
+    with t.db() as db:
+        history = list_snapshots(t.ids.asset, db, db.get(User, t.ids.admin))
+        assert [s.id for s in history.snapshots] == [sid]
+        assert history.can_operate
+    t.provider.guest = "B"
+    rid, _ = request(t, restore=sid)
+    recovered.tick(t.target)
+    t.power.ready = False
+    recovered.tick(t.target)
+    assert state(t, rid)[0] == "VERIFYING"
+    with t.db() as db:
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+    t.power.ready = True
+    restarted = SnapshotWorker(t.db, t.power, t.provider)
+    restarted.tick(t.target)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+    assert request(t, request_id=rid, restore=sid) == (rid, "SUCCEEDED")
+    assert t.provider.guest == "A" and len(t.provider.submissions) == 2
+    with t.db() as db:
+        assert evaluate_remote_environment(db, t.ids.env).requestable
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(AuditLog.action == "VM_SNAPSHOT_SUCCEEDED")
+            )
+            == 2
+        )
+
+
+def test_unknown_reply_holds_lock_without_reissuing(snapshot_lab):
+    t = snapshot_lab
+    t.provider.lose_response = True
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("UNKNOWN", "SNAPSHOT_TASK_UNCONFIRMED", t.ids.asset)
+    SnapshotWorker(t.db, t.power, t.provider).tick(t.target)
+    assert request(t, request_id=sid) == (sid, "UNKNOWN")
+    assert len(t.provider.submissions) == 1
+    with t.db() as db:
+        assert not list_snapshots(t.ids.asset, db, db.get(User, t.ids.admin)).snapshots
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ("actor", "SNAPSHOT_NOT_AUTHORIZED"),
+        ("target", "SNAPSHOT_BINDING_CHANGED"),
+        ("acl", "SNAPSHOT_PERMISSION_REQUIRED"),
+        ("allowlist", "SNAPSHOT_BINDING_CHANGED"),
+    ],
+)
+def test_queue_rechecks_authority_and_binding_before_single_issue(snapshot_lab, change, expected):
+    t = snapshot_lab
+    sid, _ = request(t)
+    if change == "actor":
+        with t.db.begin() as db:
+            db.get(User, t.ids.admin).status = UserStatus.DISABLED
+    elif change == "target":
+        with t.db.begin() as db:
+            db.get(WorkspaceInstance, t.ids.asset).guacamole_connection_id = "changed"
+    elif change == "acl":
+        t.provider.permissions = False
+    else:
+        t.power.config = t.power.config.model_copy(update={"snapshot_vm_ids": []})
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("FAILED", expected, None)
+    assert not t.provider.submissions
+
+
+def test_busy_source_and_foreign_snapshot_are_rejected(snapshot_lab):
+    t = snapshot_lab
+    with pytest.raises(AppError) as e:
+        request(t, restore=uuid4())
+    assert e.value.code == "SNAPSHOT_NOT_FOUND"
+    with t.db() as db:
+        acquire_lease(
+            db,
+            environment_id=t.ids.env,
+            user_id=t.ids.user,
+            duration_minutes=30,
+            reason="Use",
+            idempotency_key=str(uuid4()),
+        )
+    with pytest.raises(AppError) as e:
+        request(t)
+    assert e.value.code == "SNAPSHOT_TARGET_BUSY"
+    with t.db.begin() as db:
+        db.get(VmSnapshotCapability, t.ids.asset).observed_at = utcnow() - timedelta(minutes=5)
+    with pytest.raises(AppError) as e:
+        request(t)
+    assert e.value.code == "SNAPSHOT_WORKER_UNAVAILABLE"
+
+
+def test_restore_preserves_stopped_guest_and_does_not_force_start(snapshot_lab):
+    t = snapshot_lab
+    t.power.running = t.power.ready = False
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("SUCCEEDED", None, None)
+    rid, _ = request(t, restore=sid)
+    t.worker.tick(t.target)
+    t.worker.tick(t.target)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+    assert not t.power.submissions
+    with t.db() as db:
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+
+
+def test_operator_cannot_read_or_submit_snapshots(admin_context):
+    db, _admin, operator = admin_context
+    client = _client(db, admin=None, operator=operator)
+    base = f"/api/v1/admin/workspace-instances/{uuid4()}/snapshots"
+    assert client.get(base).status_code == 403
+    assert (
+        client.post(base, json={"request_id": str(uuid4()), "purpose": "test"}).status_code == 403
+    )
+    assert (
+        client.post(
+            base + f"/{uuid4()}/restore", json={"request_id": str(uuid4()), "confirmed": True}
+        ).status_code
+        == 403
+    )
+
+
+def test_restore_task_failure_keeps_original_reservation_on_restart(snapshot_lab):
+    t = snapshot_lab
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    rid, _ = request(t, restore=sid)
+    t.worker.tick(t.target)
+    t.provider.task_result = "failed"
+    t.worker.tick(t.target)
+    restarted = SnapshotWorker(t.db, t.power, t.provider)
+    restarted.tick(t.target)
+    assert state(t, rid) == ("UNKNOWN", "SNAPSHOT_PVE_TASK_FAILED", t.ids.asset)
+    assert len(t.provider.submissions) == 2
+    with t.db() as db:
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+        assert _maintenance_has_active_facts(db)
+
+
+def test_snapshot_replaces_unissued_idle_countdown_and_not_inflight_power(snapshot_lab):
+    from app.workspaces.vm_power import mark_released, power_control
+    from app.workspaces.wake_request import assert_power_edit_allowed
+
+    t = snapshot_lab
+    with t.db.begin() as db:
+        mark_released(db, db.get(WorkspaceInstance, t.ids.asset), utcnow() - timedelta(hours=1))
+    sid, _ = request(t)
+    with t.db() as db:
+        ctl = power_control(db, t.ids.asset)
+        assert ctl.phase == "ONLINE" and ctl.idle_due_at is None
+        with pytest.raises(AppError) as e:
+            assert_power_edit_allowed(db, t.ids.asset)
+        assert e.value.code == "SNAPSHOT_IN_PROGRESS"
+    t.power_worker._prepare(t.target, t.power.config.target_digest(t.target), "SHUTDOWN")
+    assert not t.power.submissions
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    assert state(t, sid) == ("SUCCEEDED", None, None)
+    with t.db.begin() as db:
+        ctl = power_control(db, t.ids.asset, lock=True)
+        assert ctl.idle_due_at is None
+        ctl.phase = "STOPPING"
+    with pytest.raises(AppError) as e:
+        request(t, restore=sid)
+    assert e.value.code == "SNAPSHOT_TARGET_BUSY"
+
+
+def test_actor_confirmation_and_duplicate_idempotency_collision(snapshot_lab):
+    from pydantic import ValidationError
+
+    from app.api.vm_snapshots import RestoreSnapshot
+
+    t = snapshot_lab
+    for invalid in [False, 1, "true"]:
+        with pytest.raises(ValidationError):
+            RestoreSnapshot(request_id=uuid4(), confirmed=invalid)
+    cid, _ = request(t)
+    with t.db() as db, pytest.raises(AppError) as e:
+        request_snapshot(db, t.ids.asset, t.ids.user, cid, purpose="Before client change")
+    assert e.value.status_code == 403
+
+
+def test_known_task_stays_fenced_until_exact_snapshot_parent(snapshot_lab):
+    t = snapshot_lab
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    rid, _ = request(t, restore=sid)
+    t.worker.tick(t.target)
+    t.provider.restored_to = "foreign"
+    t.worker.tick(t.target)
+    with t.db() as db:
+        assert db.get(VmSnapshotOperation, rid).active_instance_id == t.ids.asset
+        assert not evaluate_remote_environment(db, t.ids.env).requestable
+    t.provider.restored_to = "ro-" + sid.hex
+    t.worker.tick(t.target)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+
+
+def test_admin_normal_http_entry_points_own_and_read_back_original_operation(snapshot_lab):
+    from app.auth.local import hash_password
+    from app.db.models import LocalCredential
+
+    t = snapshot_lab
+    with t.db.begin() as db:
+        db.add(
+            LocalCredential(
+                user_id=t.ids.admin,
+                username="admin",
+                password_hash=hash_password("Admin-Password-123!"),
+                password_must_change=False,
+            )
+        )
+    with t.db() as db:
+        client = _client(t.db, admin=db.get(User, t.ids.admin))
+    path = f"/api/v1/admin/workspace-instances/{t.ids.asset}/snapshots"
+    assert client.get(path).json()["can_operate"] is True
+    body = {"request_id": str(uuid4()), "purpose": "  Pre-upgrade  "}
+    submitted = client.post(path, json=body)
+    assert submitted.status_code == 202, submitted.text
+    assert submitted.json()["id"] == body["request_id"] and submitted.json()["created_at"].endswith(
+        "Z"
+    )
+    assert client.post(path, json=body).json() == submitted.json()
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    view = client.get(path).json()
+    assert len(view["snapshots"]) == 1 and view["snapshots"][0]["purpose"] == "Pre-upgrade"
+    endpoint = path + "/" + body["request_id"] + "/restore"
+    restore = {"request_id": str(uuid4()), "confirmed": False}
+    assert client.post(endpoint, json=restore).status_code == 422
+    restore["confirmed"] = True
+    assert client.post(endpoint, json=restore).status_code == 202
+    t.worker.tick(t.target)
+    t.worker.tick(t.target)
+    after = client.get(path).json()
+    assert len(after["operations"]) == 2 and after["active_operation_id"] is None
+    assert (
+        after["operations"][0]["state"] == "SUCCEEDED"
+        and after["operations"][0]["snapshot_id"] == body["request_id"]
+    )
+    assert len(after["snapshots"]) == 1
+
+
+def test_parked_snapshot_restore_preserve_original_shutdown_and_wake_chain(
+    snapshot_lab, monkeypatch
+):
+    from test_vm_power_worker import idle, wake
+
+    from app.workspaces.vm_power import VmPowerControl
+
+    t = snapshot_lab
+    idle(t.db, t.ids)
+    t.power_worker.tick(t.target)
+    shutdown = t.power.upid
+    t.power.running = False
+    t.power.task_result = "ok"
+    t.power_worker.tick(t.target)
+    with t.db() as db:
+        assert db.get(VmPowerControl, t.ids.asset).phase == "PARKED"
+    history = []
+
+    def verify(target, anchor, *, verified_snapshot_tasks=frozenset()):
+        history.append((anchor, verified_snapshot_tasks))
+
+    monkeypatch.setattr(t.power, "verify_task_history", verify)
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    rid, _ = request(t, restore=sid)
+    t.worker.tick(t.target)
+    t.worker.tick(t.target)
+    assert state(t, rid) == ("SUCCEEDED", None, None)
+    with t.db() as db:
+        assert db.get(VmPowerControl, t.ids.asset).phase == "PARKED"
+    assert history == [(shutdown, frozenset()), (shutdown, frozenset({"original-1"}))]
+    wake(t.db, t.ids)
+    t.power_worker.tick(t.target)
+    assert t.power.submissions == ["SHUTDOWN", "START"]
+    assert history[-1] == (shutdown, frozenset({"original-1", "original-2"}))
+
+
+@pytest.mark.parametrize(
+    "initial,after", [("QUEUED", "FAILED"), ("ISSUING", "ISSUING"), ("UNKNOWN", "UNKNOWN")]
+)
+def test_api_expires_only_unsent_operations_when_worker_removed(snapshot_lab, initial, after):
+    import threading
+
+    from app.core.config import get_settings
+    from app.tasks.workspace_finalizer import WorkspaceFinalizer
+
+    t = snapshot_lab
+    sid, _ = request(t)
+    with t.db.begin() as db:
+        op = db.get(VmSnapshotOperation, sid)
+        op.created_at -= timedelta(minutes=7)
+        op.state = initial
+    runner = WorkspaceFinalizer(t.db, get_settings(), t.power)
+    runner.expire_snapshot_queue(threading.Event())
+    assert state(t, sid) == (
+        after,
+        "SNAPSHOT_QUEUE_EXPIRED" if after == "FAILED" else None,
+        None if after == "FAILED" else t.ids.asset,
+    )
+
+
+def test_recreated_same_name_and_description_cannot_be_restored(snapshot_lab):
+    t = snapshot_lab
+    sid, _ = request(t)
+    t.worker.tick(t.target)
+    t.provider.task_result = "ok"
+    t.worker.tick(t.target)
+    with t.db() as db:
+        created = db.get(VmSnapshotOperation, sid)
+        assert created.pve_snapshot_time == t.provider.snapshot_time
+    rid, _ = request(t, restore=sid)
+    t.provider.snapshot_time += 10
+    t.worker.tick(t.target)
+    assert state(t, rid) == ("FAILED", "SNAPSHOT_IDENTITY_INVALID", None)
+    assert [kind for kind, _ in t.provider.submissions] == ["CREATE"]

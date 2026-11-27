@@ -53,6 +53,10 @@ class WakeQueued(Exception):
 
 def assert_power_edit_allowed(session: Session, instance_id: UUID) -> None:
     """Called after the asset lock; an operation must finish before changing its target."""
+    from app.workspaces.vm_snapshots import snapshot_operation
+
+    if snapshot_operation(session, instance_id, lock=True):
+        raise AppError("SNAPSHOT_IN_PROGRESS", "This asset has a pending snapshot operation", 409)
     control = power_control(session, instance_id, lock=True)
     if control and (
         control.wake_request_id

@@ -7,7 +7,7 @@ from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
 BACKEND_SCHEMA_REVISIONS = frozenset(
-    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}
+    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035"}
 )
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
@@ -65,7 +65,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision == "20261127_0034":
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -370,7 +370,9 @@ def require_backend_control_schema(
     from app.auth_schema import require_ldap_schema
     from app.settings_schema import require_settings_schema
     from app.vm_power_schema import require_power_schema
+    from app.vm_snapshot_schema import require_vm_snapshot_schema
 
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
     require_power_schema(inspector, revision)
+    require_vm_snapshot_schema(inspector, revision)

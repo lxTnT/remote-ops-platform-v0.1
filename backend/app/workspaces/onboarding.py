@@ -438,12 +438,20 @@ def assert_new_activity_allowed(
     proxmox_node: str | None = None,
     proxmox_vm_id: int | None = None,
     connection_id: str | None = None,
+    snapshot_operation_id: UUID | None = None,
 ) -> None:
     """Lock the fence and reject a new activity while maintenance owns it."""
 
     fence = lock_maintenance_fence(session)
     if fence.phase != FENCE_IDLE and fence.holder_operation_id != operation_id:
         raise _app_error("WORKSPACE_CONFIGURATION_MAINTENANCE")
+    if target_instance_id is not None:
+        from app.db.models import VmSnapshotOperation
+        reserved_snapshot = session.scalar(select(VmSnapshotOperation.id).where(
+            VmSnapshotOperation.active_instance_id == target_instance_id,
+        ).with_for_update())
+        if reserved_snapshot is not None and reserved_snapshot != snapshot_operation_id:
+            raise AppError("SNAPSHOT_IN_PROGRESS", "This asset has a pending snapshot operation", 409)
     operation_table = ResourceOnboardingOperation.__table__
     operation_status = cast(operation_table.c.status, String)
     query = select(operation_table.c.id, operation_status).where(
@@ -640,7 +648,10 @@ def _active_facts_for_instance(session: Session, instance_id: UUID) -> bool:
 def _maintenance_has_active_facts(session: Session) -> bool:
     """Check all current activity after the singleton fence is locked."""
 
-    return _activity_reason(session) is not None
+    from app.db.models import VmSnapshotOperation
+
+    return _activity_reason(session) is not None or session.scalar(select(VmSnapshotOperation.id).where(
+        VmSnapshotOperation.active_instance_id.is_not(None)).limit(1).with_for_update()) is not None
 
 
 def _assignment_check(

@@ -1811,6 +1811,48 @@ class CollaborationOperation(Base):
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
 
 
+
+class VmSnapshotCapability(Base):
+    __tablename__ = "vm_snapshot_capabilities"
+    __table_args__ = table_args()
+
+    instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(), ForeignKey("workspace_instances.id", ondelete="RESTRICT"), primary_key=True
+    )
+    target_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class VmSnapshotOperation(Base):
+    __tablename__ = "vm_snapshot_operations"
+    __table_args__ = table_args(
+        UniqueConstraint("active_instance_id", name="uq_vm_snapshot_active_asset"),
+        Index("ix_vm_snapshot_asset_time", "instance_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), primary_key=True)
+    snapshot_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(), ForeignKey("workspace_instances.id", ondelete="RESTRICT"), nullable=False
+    )
+    active_instance_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    environment_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    actor_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    target_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    action: Mapped[str] = mapped_column(String(8), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(200), nullable=False)
+    task_upid: Mapped[str | None] = mapped_column(String(255))
+    original_running: Mapped[bool | None] = mapped_column(Boolean)
+    pve_snapshot_time: Mapped[int | None] = mapped_column(BigInteger)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
 __all__ = [
     "AuditLog",
     "AuthSession",
@@ -1848,6 +1890,8 @@ __all__ = [
     "P2_003EReadinessGate",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
+    "VmSnapshotCapability",
+    "VmSnapshotOperation",
     "WorkspaceReuseStatus",
     "WorkspaceLeaseAcquisition",
     "WorkspaceLease",

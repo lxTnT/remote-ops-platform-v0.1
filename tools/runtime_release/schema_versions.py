@@ -13,6 +13,7 @@ BACKEND_0031 = "20261126_0031"
 BACKEND_0032 = "20261126_0032"
 BACKEND_0033 = "20261127_0033"
 BACKEND_0034 = "20261127_0034"
+BACKEND_0035 = "20261127_0035"
 GATEWAY_0003 = "0003_fe01221_event_contract"
 GATEWAY_0004 = "0004_fe010_collaboration"
 FE010_SOURCE_COMMIT = "44b4bcb5bad470eba134d5ca0b964ca6c5c95711"
@@ -35,9 +36,10 @@ APP_UPGRADE_PAIRS = frozenset({
     (BACKEND_0032, BACKEND_0033),
     (BACKEND_0032, BACKEND_0034),
     (BACKEND_0033, BACKEND_0034),
+    (BACKEND_0034, BACKEND_0035),
 })
 RETAINED_SCHEMA_PAIRS = frozenset(
-    (head, head) for head in (BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034)
+    (head, head) for head in (BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035)
 )
 APPROVED_SCHEMA_PAIRS = frozenset(
     {
@@ -70,7 +72,7 @@ def spec_schema_pair(spec):
         if app_upgrade != (heads in APP_UPGRADE_PAIRS):
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
         backend = heads if retained else schema_pair(*heads)
-        if backend[1] in {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034}:
+        if backend[1] in {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035}:
             gateway = spec["gateway"]
             if (
                 spec["version"] != 2
@@ -96,6 +98,7 @@ def require_schema_source_commit(source_head, target_head, source_commit):
         (BACKEND_0030, BACKEND_0031): {DOMAIN_SELF_SERVICE_SOURCE_COMMIT},
         (BACKEND_0031, BACKEND_0032): {"df563a28d482263e946bd5fafb786098c7cb2867"},
         (BACKEND_0032, BACKEND_0034): {"c1d09acefb32bb80cb365ec75f92d29a613b57db"},
+        (BACKEND_0034, BACKEND_0035): {"36e45aafb1f3f8cefd1203710529ea19fe6bb449"},
         (BACKEND_0033, BACKEND_0034): {
             "236dbc686aaf3c525dadd7232326376167834fc4", "f3802464c0ab6435cd0bb2ba07ab083220922fc4",
         },

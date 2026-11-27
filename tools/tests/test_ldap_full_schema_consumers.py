@@ -95,11 +95,11 @@ class Inspector:
                     else None,
                 }
                 for column in table.columns
-                if revision == "20261127_0034" or column.name not in {"vm_power_enabled", "vm_power_revision"}
+                if revision in {"20261127_0034", "20261127_0035"} or column.name not in {"vm_power_enabled", "vm_power_revision"}
                 if (
                     name != "ldap_identity_states"
                     or column.name != "self_enrolled_at"
-                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034"}
+                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035"}
                 )
             ]
         self.missing_unique = False
@@ -451,10 +451,40 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
-        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034",
+        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035",
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
+
+
+@pytest.mark.parametrize("mode", ["host", "service"])
+@pytest.mark.parametrize("drift", [None, "reservation", "missing_table"])
+def test_snapshot_schema_in_complete_consumers(mode, drift, tmp_path, monkeypatch):
+    from app.db.models import VmSnapshotOperation
+    from app.integration_observation import BrowserCertificateObservation
+    from app.workspaces.vm_power import VmPowerControl
+    from app.workspaces.wake_request import WorkspaceWakeRequest
+
+    assert all(m.__table__ is not None for m in (
+        VmSnapshotOperation, BrowserCertificateObservation, VmPowerControl, WorkspaceWakeRequest,
+    ))
+    revision = "20261127_0035"
+    inspector, connection = Inspector(revision=revision), Connection()
+    connection.revision = revision
+    if drift == "missing_table":
+        inspector.columns.pop("vm_snapshot_capabilities")
+    if drift == "reservation":
+        original = inspector.get_unique_constraints
+        monkeypatch.setattr(inspector, "get_unique_constraints",
+                            lambda table: [] if table == "vm_snapshot_operations" else original(table))
+    code, _, stderr, *_ = execute_consumer(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"), mode, tmp_path, monkeypatch,
+        inspector=inspector, connection=connection,
+    )
+    if drift:
+        assert code == 1 and "VM_SNAPSHOT_SCHEMA_INVALID" in stderr
+    else:
+        assert code == 0 and not stderr, stderr
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])
