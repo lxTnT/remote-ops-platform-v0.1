@@ -960,7 +960,7 @@ onBeforeUnmount(() => {
         data-testid="lease-lookup-form"
         @submit.prevent="findLease()"
       >
-        <label>
+        <label class="control-field">
           租约编号
           <input
             v-model="lookupInput"

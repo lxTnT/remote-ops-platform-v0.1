@@ -45,7 +45,9 @@ describe('AppSidebar', () => {
       props: { user: admin, route: { name: 'admin-dashboard' }, navigate },
     })
 
-    expect(wrapper.findAll('.sidebar-group')).toHaveLength(5)
+    expect(wrapper.findAll('.sidebar-group').map((group) => group.get('h2, summary').text())).toEqual([
+      '核心工作', '运维管理', '审计中心', '系统管理', '用户与权限',
+    ])
     expect(wrapper.text()).toContain('用户与权限')
     await wrapper.get('button[data-route="admin-groups"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-groups' })

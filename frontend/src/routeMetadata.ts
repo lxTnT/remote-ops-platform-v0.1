@@ -101,6 +101,7 @@ type SidebarItem = {
 export type SidebarGroup = {
   label: string
   items: readonly SidebarItem[]
+  showAuditAfter?: boolean
 }
 
 export const auditViewGroups = [
@@ -140,6 +141,7 @@ const adminGroups = [
   {
     label: '运维管理',
     items: [routeMetadata['admin-dashboard'], routeMetadata['admin-resources']],
+    showAuditAfter: true,
   },
   {
     label: '系统管理',
