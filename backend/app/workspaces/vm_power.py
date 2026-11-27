@@ -97,6 +97,50 @@ def worker_online(control: VmPowerControl, now: datetime) -> bool:
     return now - timedelta(seconds=HEARTBEAT_SECONDS) <= control.capability_observed_at <= now
 
 
+def set_asset_power_preference(
+    session: Session,
+    instance: WorkspaceInstance,
+    enabled: bool,
+    actor_id: UUID,
+    expected_revision: int | None = None,
+) -> None:
+    """The caller holds the asset lock. Changing a preference never issues a PVE task."""
+    if expected_revision is not None and expected_revision != instance.vm_power_revision:
+        raise AppError("POWER_POLICY_CONFLICT", "Reload the current power policy", 409)
+    if instance.vm_power_enabled == enabled:
+        return
+    instance.vm_power_enabled = enabled
+    instance.vm_power_revision += 1
+    ctl = power_control(session, instance.id, lock=True)
+    if ctl and not enabled:
+        ctl.enabled = False
+        if ctl.phase == "IDLE":
+            ctl.phase, ctl.idle_due_at = "ONLINE", None
+        elif ctl.phase == "REVIEW" and not ctl.wake_request_id:
+            operation = (
+                session.get(VmPowerOperation, ctl.operation_id) if ctl.operation_id else None
+            )
+            if operation and operation.action == "SHUTDOWN" and operation.state == "SUCCEEDED":
+                ctl.phase, ctl.idle_due_at = "PARKED", None
+                ctl.last_error = None
+            elif operation is None or operation.state in {"FAILED", "SUCCEEDED"}:
+                # Keep uncertain submissions for original-task recovery. Once a
+                # known outcome is disarmed, a future shutdown needs a new release.
+                ctl.phase, ctl.idle_due_at = "ONLINE", None
+                ctl.operation_id = ctl.last_error = None
+    audit_power(
+        session,
+        "VM_POWER_MANAGEMENT_CHANGED",
+        instance.id,
+        "SUCCESS",
+        {
+            "enabled": enabled,
+            "revision": instance.vm_power_revision,
+        },
+        actor_id,
+    )
+
+
 def dedicated_scope(session: Session, instance: WorkspaceInstance) -> UUID | None:
     """Every link counts, including dormant hospitals that could later be enabled."""
     linked = select(RemoteEnvironmentAsset.remote_environment_id).where(
@@ -155,7 +199,17 @@ def audit_power(
 def power_admission(
     control: VmPowerControl | None, instance: WorkspaceInstance, wake_request_id: UUID | None = None
 ) -> Literal["WARM", "COLD", "BLOCKED"]:
-    if control is None or not control.enabled:
+    if control is None:
+        return "WARM"
+    if not control.enabled or not instance.vm_power_enabled:
+        if (
+            control.phase == "READY"
+            and wake_request_id
+            and wake_request_id == control.wake_request_id
+        ):
+            return "WARM"
+        if control.phase in {"STARTING", "STOPPING", "READY", "REVIEW"} or control.wake_request_id:
+            return "BLOCKED"
         return "WARM"
     if not matches(control, instance):
         return "BLOCKED"
@@ -172,7 +226,16 @@ def power_admission(
 
 def mark_released(session: Session, instance: WorkspaceInstance, now: datetime) -> None:
     control = power_control(session, instance.id, lock=True)
-    if control and control.enabled and matches(control, instance) and control.phase == "ONLINE":
+    if (
+        instance.vm_power_enabled
+        and control
+        and control.enabled
+        and matches(control, instance)
+        and control.phase == "ONLINE"
+        and worker_online(control, utcnow())
+        and control.scope_environment_id is not None
+        and control.scope_environment_id == dedicated_scope(session, instance)
+    ):
         policy = session.get(VmPowerPolicy, 1)
         control.phase = "IDLE"
         control.idle_due_at = now + timedelta(

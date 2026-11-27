@@ -11,13 +11,20 @@ from test_p2_004_admin import _client
 from test_p2_004_admin import admin_context as admin_context
 
 from app.api.errors import AppError
-from app.api.vm_power import Admission, Policy, edit_vm_power_policy, set_power_settings
+from app.api.vm_power import (
+    Admission,
+    Policy,
+    edit_vm_power_policy,
+    power_settings,
+    set_power_settings,
+)
 from app.db.base import Base
 from app.db.models import (
     EnvironmentType,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
+    RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     User,
     UserRole,
@@ -64,6 +71,9 @@ class Peer:
             128 * 1024**2,
             utcnow(),
         )
+
+    def check_capability(self, target):
+        assert target in self.config.targets
 
     def can_start(self, target, snapshot):
         return self.capacity
@@ -155,10 +165,8 @@ def lab(tmp_path, monkeypatch):
     worker = PowerWorker(db, peer)
     worker.tick(target)
     with db() as s:
-        result = set_power_settings(
-            ids.asset, Admission(enabled=True, revision=0), s, s.get(User, ids.admin)
-        )
-        assert result.enabled and result.worker_available
+        result = power_settings(ids.asset, s, s.get(User, ids.admin))
+        assert result.enabled and result.worker_available and result.effective_status == "ACTIVE"
     yield db, ids, target, worker, peer
     engine.dispose()
     get_settings.cache_clear()
@@ -379,10 +387,187 @@ def test_administrative_boundary_and_unregistered_worker(admin_context):
     with _client(factory, admin=admin) as client:
         view = client.get(route)
         assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
-        assert not view.json()["enabled"] and not view.json()["target_allowed"]
-        assert client.put(route, json={"enabled": True, "revision": 0}).status_code == 503
+        assert view.json()["enabled"] and not view.json()["target_allowed"]
+        assert view.json()["effective_status"] == "PENDING"
+        off = client.put(route, json={"enabled": False, "revision": 0})
+        assert off.status_code == 200 and off.json()["effective_status"] == "DISABLED"
+        assert client.get(route).json()["enabled"] is False
+        assert client.put(route, json={"enabled": True, "revision": 0}).status_code == 409
+        assert client.put(route, json={"enabled": True, "revision": 1}).json()["enabled"] is True
         policy = client.get("/api/v1/admin/settings/vm-power").json()
         assert policy == {"idle_minutes": 30, "revision": 0}
     with _client(factory, admin=None, operator=operator) as client:
         assert client.get(route).status_code == 403
         assert client.put(route, json={"enabled": True, "revision": 0}).status_code == 403
+
+
+def test_two_assets_default_on_and_preconfigured_off_survive_worker_restart(lab):
+    db, ids, target, worker, peer = lab
+    second = target.model_copy(
+        update={
+            "instance_id": uuid4(),
+            "vm_id": 102,
+            "vm_uuid": uuid4(),
+            "connection_id": "synthetic-2",
+        }
+    )
+    with db.begin() as s:
+        env = RemoteEnvironment(
+            id=uuid4(),
+            hospital_id=ids.hospital,
+            name="second",
+            environment_type=EnvironmentType.TEST,
+            status=RemoteEnvironmentStatus.ENABLED,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+        )
+        s.add(env)
+        s.flush()
+        s.add(
+            WorkspaceInstance(
+                id=second.instance_id,
+                dedicated_environment_id=env.id,
+                vm_name="second",
+                proxmox_node=second.node,
+                proxmox_vm_id=second.vm_id,
+                guacamole_connection_id=second.connection_id,
+                status=WorkspaceInstanceStatus.AVAILABLE,
+                proxmox_status=ProxmoxStatus.RUNNING,
+                proxmox_last_synced_at=utcnow(),
+            )
+        )
+    with db() as s:
+        off = set_power_settings(
+            second.instance_id,
+            Admission(enabled=False, revision=0),
+            s,
+            s.get(User, ids.admin),
+        )
+        assert off.effective_status == "DISABLED" and not off.worker_available
+    peer.config = peer.config.model_copy(update={"targets": [target, second]})
+    worker = PowerWorker(db, peer)
+    worker.tick(target)
+    worker.tick(second)
+    assert peer.submissions == []
+    with db.begin() as s:
+        for asset_id in (target.instance_id, second.instance_id):
+            mark_released(s, s.get(WorkspaceInstance, asset_id), utcnow() - timedelta(minutes=31))
+    worker = PowerWorker(db, peer)
+    worker.tick(second)
+    worker.tick(target)
+    with db() as s:
+        assert s.get(VmPowerControl, second.instance_id).phase == "ONLINE"
+        assert not s.get(WorkspaceInstance, second.instance_id).vm_power_enabled
+        assert s.get(VmPowerControl, target.instance_id).phase == "STOPPING"
+    assert peer.submissions == ["SHUTDOWN"]
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_disable_cancels_countdown_or_finishes_only_original_shutdown(lab, submitted):
+    db, ids, t, worker, peer = lab
+    idle(db, ids)
+    if submitted:
+        worker.tick(t)
+        rid = wake(db, ids)
+    with db() as s:
+        view = set_power_settings(
+            ids.asset,
+            Admission(enabled=False, revision=0),
+            s,
+            s.get(User, ids.admin),
+        )
+        assert view.effective_status == "DISABLED" and not view.idle_due_at
+    peer.running, peer.task_result = False, "ok"
+    for _ in range(3):
+        PowerWorker(db, peer).tick(t)
+    with db() as s:
+        ctl = s.get(VmPowerControl, ids.asset)
+        if submitted:
+            assert ctl.phase == "PARKED" and ctl.wake_request_id is None
+            assert s.get(VmPowerOperation, ctl.operation_id).state == "SUCCEEDED"
+            assert (
+                s.get(WorkspaceLeaseAcquisition, rid).result_error_code == "WORKSPACE_START_FAILED"
+            )
+            assert peer.submissions == ["SHUTDOWN"]
+        else:
+            assert ctl.phase == "ONLINE" and not peer.submissions
+
+
+def test_unmanaged_shared_asset_stays_warm_and_never_enters_idle(lab):
+    db, ids, t, worker, peer = lab
+    with db.begin() as s:
+        other = RemoteEnvironment(
+            id=uuid4(),
+            hospital_id=ids.hospital,
+            name="other",
+            environment_type=EnvironmentType.TEST,
+            status=RemoteEnvironmentStatus.ENABLED,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            asset_list_enabled=True,
+        )
+        s.add(other)
+        s.flush()
+        s.add(
+            RemoteEnvironmentAsset(remote_environment_id=other.id, workspace_instance_id=ids.asset)
+        )
+    worker.tick(t)
+    idle(db, ids)
+    worker.tick(t)
+    with db() as s:
+        view = power_settings(ids.asset, s, s.get(User, ids.admin))
+        assert view.enabled and view.effective_reason == "DEDICATED_SCOPE_REQUIRED"
+        assert (
+            power_admission(s.get(VmPowerControl, ids.asset), s.get(WorkspaceInstance, ids.asset))
+            == "WARM"
+        )
+        assert not view.idle_due_at
+    assert not peer.submissions
+
+
+def test_disarming_known_review_allows_normal_use_but_preserves_unknown(lab, monkeypatch):
+    db, ids, t, worker, peer = lab
+    idle(db, ids)
+    monkeypatch.setattr(peer, "running", False)
+    worker.tick(t)
+    with db() as s:
+        assert s.get(VmPowerControl, ids.asset).phase == "REVIEW"
+        view = set_power_settings(
+            ids.asset, Admission(enabled=False, revision=0), s, s.get(User, ids.admin)
+        )
+        assert view.phase == "ONLINE" and view.operation_id is None
+        set_power_settings(
+            ids.asset, Admission(enabled=True, revision=1), s, s.get(User, ids.admin)
+        )
+    peer.running, peer.lose_reply = True, True
+    worker.tick(t)
+    idle(db, ids)
+    worker.tick(t)
+    with db() as s:
+        ctl = s.get(VmPowerControl, ids.asset)
+        assert ctl.phase == "REVIEW"
+        original = ctl.operation_id
+        view = set_power_settings(
+            ids.asset, Admission(enabled=False, revision=2), s, s.get(User, ids.admin)
+        )
+        assert view.phase == "REVIEW" and view.operation_id == original
+        assert power_admission(ctl, s.get(WorkspaceInstance, ids.asset)) == "BLOCKED"
+    assert peer.submissions == ["SHUTDOWN"]
+
+
+def test_removed_target_permissions_cancel_deadline_and_do_not_arm_existing_idle(lab, monkeypatch):
+    db, ids, target, _, peer = lab
+    idle(db, ids)
+    with monkeypatch.context() as m:
+
+        def denied(_):
+            raise PowerError("POWER_TARGET_NOT_AUTHORIZED")
+
+        m.setattr(peer, "check_capability", denied)
+        PowerWorker(db, peer).tick(target)
+        with db() as s:
+            view = power_settings(ids.asset, s, s.get(User, ids.admin))
+            assert view.enabled and view.effective_status == "PENDING" and not view.idle_due_at
+    PowerWorker(db, peer).tick(target)
+    with db() as s:
+        view = power_settings(ids.asset, s, s.get(User, ids.admin))
+        assert view.effective_status == "ACTIVE" and not view.idle_due_at
+    assert not peer.submissions

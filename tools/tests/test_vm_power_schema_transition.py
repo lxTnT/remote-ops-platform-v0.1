@@ -11,12 +11,14 @@ from runtime_release.config import HOSPITAL_ACCESS_KEY
 from runtime_release.core import ReleaseError
 from runtime_release.schema_native import NativeSchemaTransition
 from runtime_release.schema_transition import (
+    _migration_graph,
     fe010_schema_mode,
     require_hospital_access_transition,
 )
 from runtime_release.schema_versions import (
     BACKEND_0032,
     BACKEND_0033,
+    BACKEND_0034,
     GATEWAY_0004,
     require_schema_source_commit,
     spec_schema_pair,
@@ -24,6 +26,32 @@ from runtime_release.schema_versions import (
 
 from app.workspaces.vm_power import VmPowerControl, VmPowerOperation, VmPowerPolicy
 from app.workspaces.wake_request import WorkspaceWakeRequest
+
+
+def test_company_power_upgrade_preserves_both_migration_steps_and_source_identity():
+    contract = {"revisions": {BACKEND_0032: None, BACKEND_0033: BACKEND_0032, BACKEND_0034: BACKEND_0033}}
+    assert _migration_graph(contract, BACKEND_0032, BACKEND_0034)
+    require_schema_source_commit(BACKEND_0032, BACKEND_0034, "c1d09acefb32bb80cb365ec75f92d29a613b57db")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0032, BACKEND_0034, "a" * 40)
+    contract["revisions"][BACKEND_0034] = BACKEND_0032
+    with pytest.raises(ReleaseError, match="SCHEMA_MIGRATION_GRAPH_INVALID"):
+        _migration_graph(contract, BACKEND_0032, BACKEND_0034)
+
+
+def test_preference_projection_keeps_historical_pilot_data_and_validates_defaults():
+    native = object.__new__(NativeSchemaTransition)
+    native.target_head = BACKEND_0034
+    for source, excludes_power_tables in ((BACKEND_0032, True), (BACKEND_0033, False)):
+        native.source_head = source
+        projection = native.data_projection_exclusions()
+        assert "vm_power_revision" in projection and "resource_onboarding_operations" in projection
+        assert ("vm_power_controls" in projection) is excludes_power_tables
+    native.sql = lambda sql: b"0\n0\n"
+    native.assert_migrated_power_preferences()
+    native.sql = lambda sql: b"1\n0\n"
+    with pytest.raises(ReleaseError, match="SCHEMA_POWER_PREFERENCE_MIGRATION_INVALID"):
+        native.assert_migrated_power_preferences()
 
 
 def test_upgrade_pair_retains_policies_and_existing_tables():

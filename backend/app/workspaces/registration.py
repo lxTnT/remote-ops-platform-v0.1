@@ -444,6 +444,7 @@ def register_workspace_instance_in_transaction(
     pve_selection_marker: str | None = None,
     source_version_marker: str | None = None,
     onboarding_operation: ResourceOnboardingOperation | None = None,
+    vm_power_enabled: bool = True,
 ) -> WorkspaceInstance:
     """Create a maintained instance and its audit in the caller transaction.
 
@@ -470,6 +471,7 @@ def register_workspace_instance_in_transaction(
         vm_ip=vm_ip,
         guacamole_connection_id=connection_id,
         registration_source_marker=registration_source_marker,
+        vm_power_enabled=vm_power_enabled,
         status=WorkspaceInstanceStatus.MAINTENANCE,
         reuse_status=(
             WorkspaceReuseStatus.CLEANUP_REQUIRED

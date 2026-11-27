@@ -22,7 +22,6 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     GuacamoleMaintenanceFence,
-    ResourceOnboardingOperation,
     ResourceOnboardingStage,
     ResourceOnboardingStatus,
 )
@@ -168,9 +167,14 @@ class _MysqlReflection:
 
 def _insert_active_holder(engine):
     with Session(engine) as session:
-        operation = ResourceOnboardingOperation(
-            id=uuid4(),
-            actor_user_id=uuid4(),
+        holder_id = uuid4()
+        table = sa.Table(
+            "resource_onboarding_operations", sa.MetaData(), autoload_with=engine,
+            resolve_fks=False,
+        )
+        session.execute(table.insert().values(
+            id=holder_id.bytes,
+            actor_user_id=uuid4().bytes,
             operation_key=str(uuid4()),
             mode="CREATE",
             proxmox_node="schema-consumer-node",
@@ -182,16 +186,14 @@ def _insert_active_holder(engine):
             reason_code="NONE",
             credentials_received=True,
             active_reservation=True,
-        )
-        session.add(operation)
-        session.flush()
+        ))
         fence = session.get(GuacamoleMaintenanceFence, "GLOBAL")
         assert fence is not None
-        fence.holder_operation_id = operation.id
+        fence.holder_operation_id = holder_id
         fence.generation = 1
         fence.phase = "APPLYING"
         session.commit()
-        return operation.id
+        return holder_id
 
 
 def test_real_026_migration_has_exact_backend_consumer_shape(sqlite_onboarding_engine):

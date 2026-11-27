@@ -708,6 +708,7 @@ def _evaluate_environment(
                 "BLOCKED"
                 if instance.id in controls
                 and controls[instance.id].enabled
+                and controls[instance.id].phase not in {"ONLINE", "IDLE"}
                 and controls[instance.id].scope_environment_id != environment.id
                 else power_admission(controls.get(instance.id), instance, wake_request_id)
             ),

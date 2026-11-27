@@ -260,11 +260,13 @@ def _create(
     compatibility_key="rdp-default",
     node="synthetic-node",
     vm_id=1234,
+    vm_power_enabled=True,
 ):
     operation = create_operation(
         session,
         actor_user_id=user_id,
         operation_key=key or uuid.uuid4(),
+        vm_power_enabled=vm_power_enabled,
         mode=OnboardingMode.CREATE,
         proxmox_node=node,
         proxmox_vm_id=vm_id,
@@ -371,7 +373,7 @@ def test_pool_version_is_checked_for_new_operation_but_old_replay_keeps_identity
 def test_operation_reservation_and_atomic_registration(onboarding_db):
     engine, user_id, pool_id = onboarding_db
     with Session(engine) as session:
-        operation = _create(session, user_id, pool_id)
+        operation = _create(session, user_id, pool_id, vm_power_enabled=False)
         assert operation.connection_id is not None and operation.connection_id.startswith("onboarding-")
         operation = submit_credentials(
             session,
@@ -416,6 +418,7 @@ def test_operation_reservation_and_atomic_registration(onboarding_db):
         assert operation.result_instance_id is not None
         instance = session.get(WorkspaceInstance, operation.result_instance_id)
         assert instance is not None
+        assert not instance.vm_power_enabled
         assert instance.status == WorkspaceInstanceStatus.MAINTENANCE
         audit = session.scalar(
             select(AuditLog).where(
@@ -448,8 +451,11 @@ def test_operation_reservation_and_atomic_registration(onboarding_db):
         assert operation.active_reservation is None
         assert fence.phase == "IDLE"
         assert fence.holder_operation_id is None
-        replay = _create(session, user_id, pool_id, key=uuid.UUID(operation.operation_key))
+        replay = _create(session, user_id, pool_id, key=uuid.UUID(operation.operation_key), vm_power_enabled=False)
         assert replay.id == operation.id
+        with pytest.raises(AppError) as different_preference:
+            _create(session, user_id, pool_id, key=uuid.UUID(operation.operation_key))
+        assert different_preference.value.code == "CREDENTIAL_INPUT_CONFLICT"
 
         columns = {item["name"] for item in inspect(engine).get_columns("resource_onboarding_operations")}
         assert {"password", "hostname", "username", "domain"}.isdisjoint(columns)

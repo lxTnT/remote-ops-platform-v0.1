@@ -1,5 +1,6 @@
 """Reviewed additive VM power schema for application and deployment preflights."""
 
+from sqlalchemy.engine.interfaces import Dialect, ReflectedColumn
 from sqlalchemy.engine.reflection import Inspector
 
 
@@ -65,7 +66,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector: Inspector, revision: str) -> None:
-    if revision != "20261127_0033":
+    if revision not in {"20261127_0033", "20261127_0034"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -75,6 +76,14 @@ def require_power_schema(inspector: Inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
+    if revision == "20261127_0034":
+        for name, specs in (
+            ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
+            ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
+        ):
+            observed_columns = {c["name"]: c for c in inspector.get_columns(name)}
+            for column, default in specs.items():
+                require_preference_column(observed_columns.get(column), dialect, column, default)
     for table, expected in columns.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
@@ -120,3 +129,14 @@ def require_power_schema(inspector: Inspector, revision: str) -> None:
             edges[fk["constrained_columns"][0]] = fk["referred_table"]
         if edges != parents.get(table, {}):
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+
+
+def require_preference_column(
+    column: ReflectedColumn | None, dialect: Dialect, name: str, default: str
+) -> None:
+    if column is None or column["nullable"] or str(column["default"]).strip("'") != default:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+    kind = column["type"].compile(dialect=dialect).lower()
+    expected = ("tinyint(1)", "boolean") if name == "vm_power_enabled" else ("integer", "int")
+    if kind not in expected:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")

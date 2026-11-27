@@ -263,6 +263,8 @@ describe('Unified Windows asset registration', () => {
 
   it('registers the single eligible approved connection without collecting credentials', async () => {
     const { api, wrapper } = mountInventory(options, {
+      getVmPowerAsset: vi.fn(),
+      createWorkspaceInstance: vi.fn().mockResolvedValue({ ...asset, vm_power_enabled: true }),
       getResourceOnboardingCapabilities: vi
         .fn()
         .mockResolvedValue({ available: false }),
@@ -276,6 +278,7 @@ describe('Unified Windows asset registration', () => {
       false,
     )
     expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="vm-power-enabled"]').element.checked).toBe(true)
     await wrapper
       .get('[data-testid="onboarding-register-approved"]')
       .trigger('click')
@@ -291,6 +294,7 @@ describe('Unified Windows asset registration', () => {
       vm_name: vm.name,
       guacamole_connection_id: options.items[0].connection_id,
       status: 'MAINTENANCE',
+      vm_power_enabled: true,
     })
     expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
     expect(wrapper.emitted('asset-registered')).toEqual([[assetReference]])
@@ -302,17 +306,19 @@ describe('Unified Windows asset registration', () => {
       ...options,
       asset_resolution: 'NEW_CONNECTION',
       items: [],
-    })
+    }, { getVmPowerAsset: vi.fn(), updateVmPowerAsset: vi.fn() })
     await openCreate(wrapper)
     expect(wrapper.find('[data-testid="onboarding-password"]').exists()).toBe(
       false,
     )
     await selectVm(wrapper)
     await fillCreateForm(wrapper, false)
+    await wrapper.get('[data-testid="vm-power-enabled"]').setValue(false)
     expect(api.prepareWindowsAssetInventory).not.toHaveBeenCalled()
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(api.prepareWindowsAssetInventory).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-testid="onboarding-review"]').text()).toContain('关闭')
     await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
     await flushPromises()
     expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
@@ -322,10 +328,12 @@ describe('Unified Windows asset registration', () => {
       expect.objectContaining({
         pool_id: inventory.id,
         pve_selection_marker: vm.selection_marker,
+        vm_power_enabled: false,
       }),
     )
     await wrapper.get('[data-testid="view-onboarded-asset"]').trigger('click')
     expect(wrapper.emitted('asset-registered')).toEqual([[assetReference]])
+    expect(api.updateVmPowerAsset).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

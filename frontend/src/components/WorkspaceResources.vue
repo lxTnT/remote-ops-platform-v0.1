@@ -37,6 +37,7 @@ import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
+import AssetPowerPreference from './AssetPowerPreference.vue'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
@@ -60,6 +61,7 @@ type PoolReadback =
   { kind: 'compatibility' } | { kind: 'enabled'; enabled: boolean }
 type RegistrationReadback = {
   connectionId: string
+  powerEnabled?: boolean
   poolId: string | null
   environmentId: string | null
 }
@@ -394,6 +396,7 @@ const listRefreshLabel = computed(() =>
 
 const poolForm = reactive({ name: '', compatibility_key: '' })
 const instanceForm = reactive({
+  powerEnabled: true,
   pool_id: '',
   dedicated_environment_id: '',
   proxmox_node: '',
@@ -704,12 +707,23 @@ const instanceEnvironmentResolved = computed(() => {
   const id = instanceForm.dedicated_environment_id
   return Boolean(id && environmentOptionCache.value[id])
 })
+const powerPreferenceChanged = computed(() =>
+  instanceMode.value === 'edit' && props.api.getVmPowerAsset &&
+  typeof selectedInstance.value?.vm_power_enabled === 'boolean' &&
+  selectedInstance.value.vm_power_enabled !== instanceForm.powerEnabled,
+)
+const powerOnlyEdit = computed(() =>
+  powerPreferenceChanged.value &&
+  instanceForm.vm_name.trim() === selectedInstance.value?.vm_name &&
+  instanceForm.status === selectedInstance.value?.status &&
+  !hasSensitiveChanges(),
+)
 const instanceSubmitLocked = computed(
   () =>
     writeUnconfirmed.value ||
     registrationReadbackPending.value ||
     instanceFormLocked.value ||
-    !instanceEnvironmentResolved.value ||
+    (!instanceEnvironmentResolved.value && !powerOnlyEdit.value) ||
     (instanceMode.value === 'create' &&
       (!registrationVmMarker.value ||
         !registrationSourceMarker.value ||
@@ -1284,6 +1298,7 @@ function applyModalError(error: unknown, fallback: string): void {
 
 function resetInstanceForm(): void {
   Object.assign(instanceForm, {
+    powerEnabled: true,
     pool_id: '',
     dedicated_environment_id: '',
     proxmox_node: '',
@@ -1300,6 +1315,7 @@ function resetInstanceForm(): void {
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     const messages: Record<string, string> = {
+      POWER_POLICY_CONFLICT: '自动启停设置已被更新。请关闭并重新打开编辑页，核对后再保存。',
       FORBIDDEN: '当前账号没有工作空间资源管理权限。',
       WORKSPACE_POOL_NOT_READY: '共享池必须先有一个完成复用复核的池内实例。',
       WORKSPACE_IN_USE: '工作空间仍有活动事实，暂不能修改。',
@@ -1573,6 +1589,7 @@ function matchesRegistrationReadback(
     Boolean(instance.id) &&
     instance.workspace_instance_id === instance.id &&
     instance.guacamole_connection_id === expected.connectionId &&
+    (expected.powerEnabled === undefined || instance.vm_power_enabled === expected.powerEnabled) &&
     instance.assignment_type === (expected.poolId ? 'POOL' : 'DEDICATED') &&
     instance.pool_id === expected.poolId &&
     instance.dedicated_environment_id === expected.environmentId
@@ -2001,6 +2018,7 @@ function focusInstanceDialog(generation: number): void {
 }
 
 function applySelectedInstance(instance: WorkspaceInstanceAdmin): void {
+  instanceForm.powerEnabled = instance.vm_power_enabled ?? true
   instanceForm.pool_id = instance.pool_id ?? ''
   instanceForm.dedicated_environment_id =
     instance.dedicated_environment_id ?? ''
@@ -2406,9 +2424,15 @@ async function checkPoolFillReadback(): Promise<void> {
 }
 
 function instancePayload(): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    vm_name: instanceForm.vm_name.trim(),
+  const payload: Record<string, unknown> = {}
+  if (powerPreferenceChanged.value) {
+    payload.vm_power_enabled = instanceForm.powerEnabled
+    payload.vm_power_revision = selectedInstance.value?.vm_power_revision
+    if (powerOnlyEdit.value) return payload
   }
+  if (instanceMode.value === 'create' && props.api.getVmPowerAsset)
+    payload.vm_power_enabled = instanceForm.powerEnabled
+  payload.vm_name = instanceForm.vm_name.trim()
   const currentStatus = selectedInstance.value?.status
   if (
     instanceMode.value === 'create' ||
@@ -2524,7 +2548,7 @@ async function submitInstance(): Promise<void> {
     return
   }
   const payload = instancePayload()
-  if (!String(payload.vm_name).trim()) {
+  if (!instanceForm.vm_name.trim()) {
     setFieldError('instance.vm_name', '请填写工作空间名称。')
     return
   }
@@ -2539,7 +2563,7 @@ async function submitInstance(): Promise<void> {
     })
     return
   }
-  if (!instanceForm.pool_id && !instanceForm.dedicated_environment_id) {
+  if (!powerOnlyEdit.value && !instanceForm.pool_id && !instanceForm.dedicated_environment_id) {
     setFieldError('instance.assignment_type', '请选择共享池或专属环境。')
     return
   }
@@ -2575,6 +2599,7 @@ async function submitInstance(): Promise<void> {
   const modalStillCurrent = currentResourceModal()
   const vmKey = registrationVmKey.value
   const expectation: RegistrationReadback = {
+    powerEnabled: props.api.getVmPowerAsset ? instanceForm.powerEnabled : undefined,
     connectionId: instanceForm.guacamole_connection_id.trim(),
     poolId: instanceForm.pool_id || null,
     environmentId: instanceForm.dedicated_environment_id || null,
@@ -3796,12 +3821,20 @@ onBeforeUnmount(() => {
                   <small class="muted resource-observed-at">
                     PVE观测：{{ formatDate(instance.proxmox_last_synced_at) }}
                   </small>
+                  <AssetPowerManagement
+                    v-if="inventoryPage && isAdmin && api.getVmPowerAsset"
+                    :key="user.id + ':' + instance.id"
+                    :api="api"
+                    :asset-id="instance.id"
+                    :enabled="instance.vm_power_enabled"
+                    :revision="instance.vm_power_revision"
+                  />
                 </td>
                 <td class="actions-cell">
                   <button
                     v-if="
                       !hospitalResourceAction &&
-                      !isUnassignedAsset(instance)
+                      (!isUnassignedAsset(instance) || (inventoryPage && api.getVmPowerAsset))
                     "
                     class="secondary-button compact-button"
                     type="button"
@@ -3813,9 +3846,6 @@ onBeforeUnmount(() => {
                   <details v-if="!hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
                     <div class="asset-row-more-actions">
-                      <AssetPowerManagement
-                        v-if="inventoryPage && isAdmin && api.getVmPowerAsset"
-                        :key="user.id + ':' + instance.id" :api="api" :asset-id="instance.id" :name="instance.vm_name" />
                       <button
                         v-if="!isUnassignedAsset(instance)"
                         class="secondary-button compact-button"
@@ -3905,7 +3935,7 @@ onBeforeUnmount(() => {
                   : approvedRegistrationInventory
                     ? '使用已批准的 RDP 连接'
                     : instanceMode === 'edit'
-                    ? '编辑工作空间'
+                    ? inventoryPage ? '编辑 Windows 资产' : '编辑工作空间'
                     : '新建工作空间'
             }}
           </h2>
@@ -4127,6 +4157,11 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.vm_name'] }}
             </p></label
           >
+          <AssetPowerPreference
+            v-if="api.getVmPowerAsset && (instanceMode === 'create' || typeof selectedInstance?.vm_power_enabled === 'boolean')"
+            v-model="instanceForm.powerEnabled"
+            :disabled="instanceFormLocked || !instanceDetailReady"
+          />
           <label for="instance-status"
             >状态<select
               id="instance-status"

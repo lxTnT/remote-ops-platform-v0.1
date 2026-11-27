@@ -58,7 +58,7 @@ try:
         runtime_modules=tuple(name for name in runtime_modules if name not in {'artifact_proof','off_worker'})
     elif version['static_materials_profile']=='flat-v2-artifacts-v2':
         runtime_modules=tuple(name for name in runtime_modules if name!='off_worker')
-    elif version['static_materials_profile']!='flat-v2-off-worker-v1':
+    elif version['static_materials_profile'] not in ('flat-v2-off-worker-v1', 'flat-v2-vm-power-v1'):
         reject()
     dependencies += ['scripts/runtime_release/'+name+'.py' for name in runtime_modules]
     sources={}

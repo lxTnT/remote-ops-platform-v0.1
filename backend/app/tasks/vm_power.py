@@ -131,10 +131,25 @@ class PowerWorker:
     def __init__(self, factory: sessionmaker[Session], provider: PowerProvider):
         self.factory = factory
         self.provider = provider
+        self._capability: dict[UUID, tuple[float, bool]] = {}
+
+    def _target_verified(self, target: Target) -> bool:
+        checked = self._capability.get(target.instance_id)
+        if checked and time.monotonic() - checked[0] < 30:
+            return checked[1]
+        try:
+            self.provider.check_capability(target)
+        except PowerError:
+            verified = False
+        else:
+            verified = True
+        self._capability[target.instance_id] = (time.monotonic(), verified)
+        return verified
 
     def tick(self, target: Target) -> None:
         """Process one target, without holding SQL locks during network IO."""
         digest = self.provider.config.target_digest(target)
+        verified = self._target_verified(target)
         with self.factory.begin() as db:
             asset, ctl = _locked(db, target)
             compatible = (
@@ -142,17 +157,31 @@ class PowerWorker:
                 asset.proxmox_vm_id,
                 asset.guacamole_connection_id,
             ) == (target.node, target.vm_id, target.connection_id)
-            binding_changed = not compatible or (
-                ctl and ctl.enabled and ctl.target_digest != digest
-            )
+            if (
+                compatible
+                and verified
+                and ctl
+                and ctl.target_digest != digest
+                and not ctl.enabled
+                and ctl.phase == "ONLINE"
+                and not ctl.operation_id
+                and not ctl.wake_request_id
+            ):
+                # A newly provisioned, verified allowlist binding can supersede
+                # a disarmed target with no retained operation or park provenance.
+                ctl.node, ctl.vm_id = target.node, target.vm_id
+                ctl.connection_id, ctl.target_digest = target.connection_id, digest
+            binding_changed = not compatible or bool(ctl and ctl.target_digest != digest)
             if binding_changed:
-                if ctl and ctl.enabled:
+                if ctl and (ctl.enabled or ctl.operation_id or ctl.wake_request_id):
                     _review(db, ctl, "POWER_SCOPE_CHANGED")
-                    pending = ctl.wake_request_id
                 else:
                     return
             now = utcnow()
             if ctl is None:
+                if not verified:
+                    return
+                scope = dedicated_scope(db, asset)
                 db.add(
                     VmPowerControl(
                         instance_id=asset.id,
@@ -161,20 +190,48 @@ class PowerWorker:
                         connection_id=target.connection_id,
                         target_digest=digest,
                         capability_observed_at=now,
+                        scope_environment_id=scope,
+                        enabled=asset.vm_power_enabled and scope is not None,
                     )
                 )
                 return
-            if not ctl.enabled:
-                ctl.node, ctl.vm_id, ctl.connection_id = (
-                    target.node,
-                    target.vm_id,
-                    target.connection_id,
+            if not binding_changed and verified:
+                if ctl.capability_observed_at < now - timedelta(seconds=15):
+                    ctl.capability_observed_at = now
+                if ctl.phase in {"ONLINE", "IDLE"}:
+                    scope = dedicated_scope(db, asset)
+                    if ctl.phase == "IDLE" and (
+                        not asset.vm_power_enabled or scope != ctl.scope_environment_id
+                    ):
+                        ctl.phase, ctl.idle_due_at = "ONLINE", None
+                    ctl.scope_environment_id = scope
+                    ctl.enabled = asset.vm_power_enabled and scope is not None
+                elif ctl.phase == "PARKED":
+                    if asset.proxmox_status == ProxmoxStatus.RUNNING and ctl.operation_id:
+                        parked = db.get(VmPowerOperation, ctl.operation_id)
+                        if (
+                            parked
+                            and parked.completed_at
+                            and asset.proxmox_last_synced_at
+                            and asset.proxmox_last_synced_at > parked.completed_at
+                        ):
+                            # The VM was already started outside this workflow.
+                            # Discard the old shutdown as a future wake authority.
+                            ctl.phase, ctl.operation_id = "ONLINE", None
+                    ctl.enabled = (
+                        asset.vm_power_enabled
+                        and ctl.scope_environment_id is not None
+                        and ctl.scope_environment_id == dedicated_scope(db, asset)
+                    )
+            if not verified and not binding_changed:
+                # Expire the capability immediately. Track any submitted operation
+                # but require fresh permission and a new release for another shutdown.
+                ctl.capability_observed_at = min(
+                    ctl.capability_observed_at, now - timedelta(seconds=91)
                 )
-                ctl.target_digest = digest
-            if not binding_changed and ctl.capability_observed_at < now - timedelta(seconds=15):
-                ctl.capability_observed_at = now
-            if not ctl.enabled:
-                return
+                if ctl.phase == "IDLE":
+                    ctl.phase, ctl.idle_due_at = "ONLINE", None
+                ctl.enabled = False
             phase, pending, op_id, due = (
                 ctl.phase,
                 ctl.wake_request_id,
@@ -187,6 +244,17 @@ class PowerWorker:
                 if op
                 else (None, None, None, None)
             )
+            allow_new = asset.vm_power_enabled and ctl.enabled and verified and not binding_changed
+        if (
+            pending
+            and not allow_new
+            and not (
+                action == "START"
+                and state in {"ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN", "SUCCEEDED"}
+            )
+        ):
+            self._fail_request(pending)
+            return
         if phase == "READY" and pending:
             from app.workspaces.service import finalize_wake_acquisition
 
@@ -210,6 +278,8 @@ class PowerWorker:
                 self._observe(target, digest, op_id, action, upid, issued)
             elif state == "ISSUING" and issued < now - timedelta(seconds=30):
                 self._set_error(target, op_id, "POWER_SUBMISSION_UNKNOWN", uncertain=True)
+            return
+        if not allow_new:
             return
         if phase == "IDLE" and due and due <= now:
             self._prepare(target, digest, "SHUTDOWN")
@@ -325,6 +395,7 @@ class PowerWorker:
             if (
                 not ctl
                 or not ctl.enabled
+                or not asset.vm_power_enabled
                 or ctl.target_digest != digest
                 or (
                     ctl.phase,

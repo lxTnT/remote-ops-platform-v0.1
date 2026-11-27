@@ -396,6 +396,8 @@ export type WorkspaceInstanceCompatibilityMarker =
   'MATCHED' | 'MISMATCHED' | 'UNCONFIGURED'
 
 export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  vm_power_enabled?: boolean
+  vm_power_revision?: number
   asset_is_unassigned?: boolean
   linked_environment_ids?: string[]
   workspace_instance_id: string
@@ -460,6 +462,7 @@ export interface WorkspacePoolPatchInput {
 }
 
 export interface WorkspaceInstanceCreateInput {
+  vm_power_enabled?: boolean
   pve_selection_marker: string
   rdp_source_version_marker: string
   pool_id?: string | null
@@ -486,6 +489,7 @@ export type WorkspaceInstancePatchInput = Partial<
   pool_id?: string | null
   dedicated_environment_id?: string | null
   collaboration_enabled?: boolean
+  vm_power_revision?: number
 }
 
 export interface WorkspaceReuseVerificationInput {
@@ -715,6 +719,7 @@ export interface ResourceOnboardingUpdateCredentials {
 }
 
 export interface ResourceOnboardingCreateInput {
+  vm_power_enabled?: boolean
   operation_key: string
   mode: 'CREATE'
   proxmox_node: string

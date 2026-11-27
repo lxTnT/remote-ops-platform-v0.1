@@ -40,7 +40,11 @@ def transport(tmp_path, monkeypatch):
     def open_(request, timeout):
         assert timeout <= 5
         assert request.headers["Authorization"] == "PVEAPIToken=synthetic@pve!power=test-secret"
-        path = urlsplit(request.full_url).path.split("/qa-node/")[1]
+        url = urlsplit(request.full_url)
+        if url.path.endswith("/access/permissions"):
+            path = "permissions:" + parse_qs(url.query)["path"][0]
+        else:
+            path = url.path.split("/qa-node/")[1]
         reqs.append((path, request.method, request.data))
         return io.BytesIO(json.dumps({"data": replies[path]}).encode())
 
@@ -74,6 +78,18 @@ def test_pve_control_proves_stable_identity_and_scope(transport):
         p.state(t)
     with pytest.raises(PowerError):
         p.task_state(t, "START", replies["qemu/200/status/shutdown"])
+
+
+def test_worker_verifies_exact_target_capabilities_before_arming(transport):
+    p, t, requests, replies = transport
+    vm_path, node_path = "/vms/200", "/nodes/qa-node"
+    replies["permissions:" + vm_path] = {vm_path: {"VM.Audit": 0, "VM.PowerMgmt": 0}}
+    replies["permissions:" + node_path] = {node_path: {"Sys.Audit": 0}}
+    p.check_capability(t)
+    del replies["permissions:" + vm_path][vm_path]["VM.PowerMgmt"]
+    with pytest.raises(PowerError, match="POWER_TARGET_NOT_AUTHORIZED"):
+        p.check_capability(t)
+    assert all(method == "GET" for _, method, _ in requests)
 
 
 def test_task_window_needs_original_shutdown_and_full_auditor_visibility(transport, monkeypatch):

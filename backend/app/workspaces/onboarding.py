@@ -709,6 +709,7 @@ def _metadata_fingerprint(
     instance_id: UUID | None,
     retry_of: UUID | None,
     pool_config_version: str | None = None,
+    vm_power_enabled: bool = True,
 ) -> str:
     value = {
         "mode": mode.value,
@@ -725,6 +726,9 @@ def _metadata_fingerprint(
     }
     if pool_config_version is not None:
         value["pool_config_version"] = pool_config_version
+    # Preserve the existing replay key for older requests using the default.
+    if not vm_power_enabled:
+        value["vm_power_enabled"] = False
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -744,6 +748,7 @@ def create_operation(
     instance_id: UUID | None,
     retry_of: UUID | None,
     pool_config_version: str | None = None,
+    vm_power_enabled: bool = True,
 ) -> ResourceOnboardingOperation:
     """Reserve one target and create/replay its secret-free operation row."""
 
@@ -803,6 +808,7 @@ def create_operation(
         instance_id=instance_id,
         retry_of=retry_of,
         pool_config_version=pool_config_version,
+        vm_power_enabled=vm_power_enabled,
     )
     operation_filter = (
         ResourceOnboardingOperation.actor_user_id == actor_user_id,
@@ -894,6 +900,7 @@ def create_operation(
         active_reservation=True,
         connection_id=connection_id,
         metadata_fingerprint=fingerprint,
+        vm_power_enabled=vm_power_enabled,
         retry_of=retry_of,
         status=ResourceOnboardingStatus.AWAITING_INPUT,
         stage=ResourceOnboardingStage.AWAITING_INPUT,
@@ -1435,6 +1442,7 @@ def complete_registration(
                 audit_fields=["RESOURCE_ONBOARDING", "MAINTENANCE"],
                 pve_selection_marker=operation.pve_selection_marker,
                 onboarding_operation=operation,
+                vm_power_enabled=operation.vm_power_enabled,
             )
         except IntegrityError as exc:
             session.rollback()

@@ -114,8 +114,10 @@ _LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/validate-nginx-browser.py",
     "deploy/p2-003/scripts/validate-egress-evidence.sh",
 )
-_DEPLOY_SCRIPT_FILES = _LEGACY_DEPLOY_SCRIPT_FILES
+_DEPLOY_SCRIPT_FILES = _LEGACY_DEPLOY_SCRIPT_FILES + ("deploy/p2-003/scripts/vm-power-service.py",)
 _DEPLOY_STATIC_FILES = (
+    "deploy/vm-power/docker-compose.yml",
+    "deploy/p2-003/systemd/remote-ops-vm-power@.service",
     "deploy/p2-003/systemd/remote-ops-resource-onboarding.service",
     "deploy/p2-003/docker-compose.yml",
     "deploy/p2-003/.env.example",
@@ -146,8 +148,12 @@ _CONFIRM_FIXED_STATIC_MATERIALS = _LEGACY_FIXED_STATIC_MATERIALS + (
 )
 _ARTIFACT_MATERIALS_PROFILE = 'flat-v2-artifacts-v2'
 _ARTIFACT_FIXED_STATIC_MATERIALS = _CONFIRM_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
-_STATIC_MATERIALS_PROFILE = 'flat-v2-off-worker-v1'
-_FIXED_STATIC_MATERIALS = _ARTIFACT_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/off_worker.py',)
+_OFF_WORKER_MATERIALS_PROFILE = 'flat-v2-off-worker-v1'
+_OFF_WORKER_STATIC_MATERIALS = _ARTIFACT_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/off_worker.py',)
+_STATIC_MATERIALS_PROFILE = 'flat-v2-vm-power-v1'
+_FIXED_STATIC_MATERIALS = _OFF_WORKER_STATIC_MATERIALS + (
+    "scripts/vm-power-service.py", "templates/vm-power-compose.yml", "systemd/remote-ops-vm-power@.service",
+)
 
 
 def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
@@ -158,6 +164,8 @@ def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
         return sorted(_CONFIRM_FIXED_STATIC_MATERIALS)
     if record['static_materials_profile']==_ARTIFACT_MATERIALS_PROFILE:
         return sorted(_ARTIFACT_FIXED_STATIC_MATERIALS)
+    if record['static_materials_profile'] == _OFF_WORKER_MATERIALS_PROFILE:
+        return sorted(_OFF_WORKER_STATIC_MATERIALS)
     if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")
@@ -928,6 +936,8 @@ def _static_sources(
         relative_path = Path(relative)
         if relative_path.parts[-2:] == ("p2-003", "docker-compose.yml"):
             target = Path("templates/docker-compose.yml")
+        elif relative == "deploy/vm-power/docker-compose.yml":
+            target = Path("templates/vm-power-compose.yml")
         elif relative_path.parts[-2:] == ("p2-003", ".env.example"):
             target = Path("templates/.env.example")
         elif relative_path.name in {"Dockerfile.app", "Dockerfile.gateway"}:
@@ -1636,7 +1646,7 @@ def verify_release(
         if graph is None:
             if contract["heads"] in (
                 ["20261016_0025"], ["20261019_0026"], ["20261029_0027"],
-                ["20261121_0028"], ["20261124_0029"], ["20261125_0030"], ["20261126_0031"], ["20261126_0032"], ["20261127_0033"],
+                ["20261121_0028"], ["20261124_0029"], ["20261125_0030"], ["20261126_0031"], ["20261126_0032"], ["20261127_0033"], ["20261127_0034"],
                 ["0004_fe010_collaboration"],
             ):
                 _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")

@@ -1,0 +1,16 @@
+[Unit]
+Description=RemoteOps Windows asset power worker (%i)
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /etc/remote-ops/runtime/%i/vm-power/runner.py %i
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=90
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -7,7 +7,7 @@ from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
 BACKEND_SCHEMA_REVISIONS = frozenset(
-    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
+    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}
 )
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
@@ -56,7 +56,7 @@ _ONBOARDING_UNIQUES = {
 }
 
 
-def require_onboarding_schema(inspector, connection):
+def require_onboarding_schema(inspector, connection, revision=None):
     """026 layout is strict; a legitimate active maintenance holder is valid.
 
     Migration initialization being idle is checked by the host transition,
@@ -65,6 +65,8 @@ def require_onboarding_schema(inspector, connection):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
+        if table == "resource_onboarding_operations" and revision == "20261127_0034":
+            names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
         columns = {c["name"]: c for c in inspector.get_columns(table)}
@@ -364,7 +366,7 @@ def require_backend_control_schema(
             or not _null_default(column.get("default"))
         ):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    require_onboarding_schema(inspector, connection)
+    require_onboarding_schema(inspector, connection, revision)
     from app.auth_schema import require_ldap_schema
     from app.settings_schema import require_settings_schema
     from app.vm_power_schema import require_power_schema

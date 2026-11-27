@@ -698,6 +698,8 @@ class WorkspaceInstance(TimestampMixin, Base):
     vm_ip: Mapped[str | None] = mapped_column(String(45))
     guacamole_connection_id: Mapped[str | None] = mapped_column(String(255))
     registration_source_marker: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    vm_power_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    vm_power_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     collaboration_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
@@ -874,6 +876,7 @@ class ResourceOnboardingOperation(TimestampMixin, Base):
         ),
     )
     metadata_fingerprint: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    vm_power_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     retry_of: Mapped[uuid.UUID | None] = mapped_column(
         UUIDBinary(),
         ForeignKey(

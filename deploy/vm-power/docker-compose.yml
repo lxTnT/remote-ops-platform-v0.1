@@ -1,6 +1,6 @@
 services:
   vm-power-worker:
-    image: ${VM_POWER_API_IMAGE:?bind the approved immutable candidate API image}
+    image: ${VM_POWER_API_IMAGE:?set the active API image ID}
     pull_policy: never
     restart: "no"
     read_only: true
@@ -8,13 +8,14 @@ services:
     security_opt: [no-new-privileges:true]
     entrypoint: ["/usr/local/bin/remote-ops-runtime-env"]
     command: ["python", "-B", "-m", "app.tasks.vm_power", "--config", "/run/remote-ops/vm-power.json"]
+    extra_hosts:
+      - "${VM_POWER_PVE_HOST:?set the approved PVE hostname}=${VM_POWER_PVE_ADDRESS:?set the approved PVE address}"
     environment:
       APP_HOSPITAL_ACCESS_ENFORCED: "true"
-      APP_LDAP_SELF_SERVICE_ENABLED: "true"
-      APP_DATABASE_HOST: ${VM_POWER_DB_HOST:?set isolated application database hostname}
+      APP_DATABASE_HOST: ${VM_POWER_DB_HOST:?set application database hostname}
       APP_DATABASE_PORT: ${VM_POWER_DB_PORT:-3306}
-      APP_DATABASE_NAME: ${VM_POWER_DB_NAME:?set isolated database name}
-      APP_DATABASE_USER: ${VM_POWER_DB_USER:?set isolated database user}
+      APP_DATABASE_NAME: ${VM_POWER_DB_NAME:?set application database name}
+      APP_DATABASE_USER: ${VM_POWER_DB_USER:?set application database user}
       APP_RUNTIME_DB_PASSWORD_FILE: /run/secrets/app_db_password
     volumes:
       - type: bind
@@ -43,7 +44,7 @@ services:
 networks:
   database:
     external: true
-    name: ${VM_POWER_DB_NETWORK:?set fixture database network}
+    name: ${VM_POWER_DB_NETWORK:?set application database network}
   pve-egress:
     external: true
     name: ${VM_POWER_EGRESS_NETWORK:?set approved PVE and RDP egress network}

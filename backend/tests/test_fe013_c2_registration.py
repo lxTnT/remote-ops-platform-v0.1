@@ -91,10 +91,19 @@ def test_sources_post_readback_and_consumed_declaration(c2):
         assert other_node["registered_instance_id"] is None
         assert other_node["items"] == []
         response = client.post(
-            "/api/v1/workspace-instances", json=selected_payload(env, marker, provider)
+            "/api/v1/workspace-instances",
+            json={**selected_payload(env, marker, provider), "vm_power_enabled": False},
         )
         assert response.status_code == 201, response.text
         body = response.json()
+        assert body["vm_power_enabled"] is False and body["vm_power_revision"] == 0
+        edit = client.patch("/api/v1/workspace-instances/" + body["id"], json={
+            "vm_power_enabled": True, "vm_power_revision": 0,
+        })
+        assert edit.json()["vm_power_enabled"] is True and edit.json()["vm_power_revision"] == 1
+        assert client.patch("/api/v1/workspace-instances/" + body["id"], json={
+            "vm_power_enabled": False, "vm_power_revision": 0,
+        }).status_code == 409
         assert (
             body["vm_name"] == "Source name"
             and body["vm_ip"] is None

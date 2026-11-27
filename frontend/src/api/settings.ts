@@ -50,6 +50,10 @@ export interface VmPowerPolicy {
 
 export interface VmPowerAsset {
   enabled: boolean
+  effective_status: 'ACTIVE' | 'DISABLED' | 'PENDING' | 'REVIEW'
+  effective_reason:
+    | 'WORKER_OR_TARGET_UNAVAILABLE' | 'TARGET_BINDING_CHANGED'
+    | 'DEDICATED_SCOPE_REQUIRED' | 'AWAITING_WORKER' | 'POWER_REVIEW_REQUIRED' | null
   phase:
     'ONLINE' | 'IDLE' | 'STOPPING' | 'PARKED' | 'STARTING' | 'READY' | 'REVIEW'
   revision: number

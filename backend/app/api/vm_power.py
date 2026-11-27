@@ -1,6 +1,7 @@
 """Administrative admission and recovery for the explicitly deployed VM power policy."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -12,17 +13,17 @@ from sqlalchemy.orm import Session
 from app.api.admin_access import AccessWriter, AdminUser, DBSession, _no_store
 from app.api.errors import AppError
 from app.api.schema import ApiModel
-from app.db.models import ProxmoxStatus, WorkspaceInstance, WorkspaceInstanceStatus, utcnow
+from app.db.models import WorkspaceInstance, utcnow
 from app.workspaces.onboarding import lock_maintenance_fence
 from app.workspaces.vm_power import (
     DEFAULT_IDLE_MINUTES,
     VmPowerControl,
-    VmPowerOperation,
     VmPowerPolicy,
     audit_power,
     dedicated_scope,
     matches,
     power_control,
+    set_asset_power_preference,
     worker_online,
 )
 
@@ -43,6 +44,8 @@ class Admission(ApiModel):
 
 
 class ControlView(Admission):
+    effective_status: Literal["ACTIVE", "DISABLED", "PENDING", "REVIEW"]
+    effective_reason: str | None
     phase: str
     worker_available: bool
     target_allowed: bool
@@ -64,19 +67,42 @@ def _instance(session: Session, instance_id: UUID, lock: bool = False) -> Worksp
     return row
 
 
-def _view(control: VmPowerControl | None, instance: WorkspaceInstance) -> ControlView:
+def _view(
+    session: Session, control: VmPowerControl | None, instance: WorkspaceInstance
+) -> ControlView:
     online = bool(control and worker_online(control, utcnow()))
+    scope = dedicated_scope(session, instance)
+    allowed = bool(
+        online
+        and control
+        and matches(control, instance)
+        and control.last_error != "POWER_SCOPE_CHANGED"
+    )
+    status: Literal["ACTIVE", "DISABLED", "PENDING", "REVIEW"]
+    if not instance.vm_power_enabled:
+        status, reason = "DISABLED", None
+    elif control and (
+        not matches(control, instance) or control.last_error == "POWER_SCOPE_CHANGED"
+    ):
+        status, reason = "REVIEW", "TARGET_BINDING_CHANGED"
+    elif control and control.phase == "REVIEW":
+        status, reason = "REVIEW", "POWER_REVIEW_REQUIRED"
+    elif scope is None:
+        status, reason = "PENDING", "DEDICATED_SCOPE_REQUIRED"
+    elif not allowed:
+        status, reason = "PENDING", "WORKER_OR_TARGET_UNAVAILABLE"
+    elif not control or not control.enabled or control.scope_environment_id != scope:
+        status, reason = "PENDING", "AWAITING_WORKER"
+    else:
+        status, reason = "ACTIVE", None
     return ControlView(
-        revision=control.revision if control else 0,
-        enabled=bool(control and control.enabled),
+        revision=instance.vm_power_revision,
+        enabled=instance.vm_power_enabled,
+        effective_status=status,
+        effective_reason=reason,
         phase=control.phase if control else "ONLINE",
         worker_available=online,
-        target_allowed=bool(
-            online
-            and control
-            and control.last_error != "POWER_SCOPE_CHANGED"
-            and matches(control, instance)
-        ),
+        target_allowed=allowed,
         idle_due_at=control.idle_due_at if control else None,
         last_error=control.last_error if control else None,
         operation_id=control.operation_id if control else None,
@@ -125,7 +151,7 @@ def edit_vm_power_policy(data: Policy, session: DBSession, admin: AccessWriter) 
 @router.get(CONTROL_PATH)
 def power_settings(instance_id: UUID, session: DBSession, _admin: AdminUser) -> ControlView:
     instance = _instance(session, instance_id)
-    return _view(power_control(session, instance_id), instance)
+    return _view(session, power_control(session, instance_id), instance)
 
 
 @router.put(CONTROL_PATH)
@@ -133,47 +159,6 @@ def set_power_settings(
     instance_id: UUID, data: Admission, session: DBSession, admin: AccessWriter
 ) -> ControlView:
     instance = _instance(session, instance_id, lock=True)
-    ctl = power_control(session, instance_id, lock=True)
-    if not ctl:
-        if not data.enabled and data.revision == 0:
-            return _view(None, instance)
-        raise AppError("POWER_WORKER_UNAVAILABLE", "Target has no verified power worker", 503)
-    if data.revision != ctl.revision:
-        raise _conflict()
-    if ctl.enabled == data.enabled:
-        return _view(ctl, instance)
-    op = session.get(VmPowerOperation, ctl.operation_id) if ctl.operation_id else None
-    if (
-        ctl.wake_request_id
-        or ctl.phase in {"STARTING", "STOPPING", "READY"}
-        or (op and op.state not in {"FAILED", "SUCCEEDED"})
-    ):
-        raise AppError("WORKSPACE_POWER_BUSY", "The existing power task must finish", 409)
-    scope_id = None
-    if data.enabled:
-        scope_id = dedicated_scope(session, instance)
-        if not _view(ctl, instance).target_allowed:
-            raise AppError("POWER_WORKER_UNAVAILABLE", "Target has no verified power worker", 503)
-        if (
-            scope_id is None
-            or instance.status != WorkspaceInstanceStatus.AVAILABLE
-            or instance.proxmox_status != ProxmoxStatus.RUNNING
-        ):
-            raise AppError(
-                "POWER_TARGET_INELIGIBLE", "An available dedicated running asset is required", 409
-            )
-    ctl.scope_environment_id = scope_id
-    ctl.revision += 1
-    ctl.enabled = data.enabled
-    ctl.phase = "ONLINE"
-    ctl.idle_due_at = ctl.operation_id = ctl.last_error = None
-    audit_power(
-        session,
-        "VM_POWER_MANAGEMENT_CHANGED",
-        instance_id,
-        "SUCCESS",
-        {"enabled": data.enabled, "revision": ctl.revision},
-        admin.id,
-    )
+    set_asset_power_preference(session, instance, data.enabled, admin.id, data.revision)
     session.commit()
-    return _view(ctl, instance)
+    return _view(session, power_control(session, instance_id), instance)

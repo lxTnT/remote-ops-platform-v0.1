@@ -221,6 +221,8 @@ class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
 
     workspace_instance_id: UUID
     collaboration_enabled: bool = Field(json_schema_extra={"deprecated": True})
+    vm_power_enabled: bool
+    vm_power_revision: int
     proxmox_node: str
     proxmox_vm_id: int
     vm_ip: str | None
@@ -348,6 +350,7 @@ class WorkspaceReuseVerificationRequest(ApiModel):
 class WorkspaceInstanceCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    vm_power_enabled: bool = Field(default=True, strict=True)
     pool_id: UUID | None = None
     dedicated_environment_id: UUID | None = None
     proxmox_node: str = Field(min_length=1, max_length=128)
@@ -411,6 +414,8 @@ class RegistrationRdpOptionsResponse(ApiModel):
 class WorkspaceInstancePatch(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    vm_power_enabled: bool | None = Field(default=None, strict=True)
+    vm_power_revision: int | None = Field(default=None, ge=0, strict=True)
     pool_id: UUID | None = None
     dedicated_environment_id: UUID | None = None
     proxmox_node: str | None = Field(default=None, min_length=1, max_length=128)
@@ -430,9 +435,14 @@ class WorkspaceInstancePatch(ApiModel):
 
     @model_validator(mode="after")
     def validate_status(self) -> WorkspaceInstancePatch:
+        if "vm_power_revision" in self.model_fields_set and self.vm_power_enabled is None:
+            raise ValueError("vm_power_revision requires vm_power_enabled")
         if "status" in self.model_fields_set and self.status is None:
             raise ValueError("status cannot be null")
-        required_fields = {"proxmox_node", "proxmox_vm_id", "vm_name", "collaboration_enabled"}
+        required_fields = {
+            "proxmox_node", "proxmox_vm_id", "vm_name", "collaboration_enabled",
+            "vm_power_enabled", "vm_power_revision",
+        }
         null_required_fields = {
             field
             for field in required_fields & self.model_fields_set
@@ -1000,6 +1010,8 @@ def serialize_workspace_instance_admin(
         **_instance_response(instance).model_dump(),
         workspace_instance_id=instance.id,
         collaboration_enabled=instance.collaboration_enabled,
+        vm_power_enabled=instance.vm_power_enabled,
+        vm_power_revision=instance.vm_power_revision,
         proxmox_node=instance.proxmox_node,
         proxmox_vm_id=instance.proxmox_vm_id,
         vm_ip=instance.vm_ip,
@@ -1972,6 +1984,7 @@ def create_workspace_instance(
             audit_fields=list(payload.model_fields_set),
             pve_selection_marker=payload.pve_selection_marker,
             source_version_marker=str(payload.rdp_source_version_marker),
+            vm_power_enabled=payload.vm_power_enabled,
         )
         session.commit()
     except IntegrityError as exc:
@@ -2006,11 +2019,27 @@ def update_workspace_instance(
         connection_id=target_snapshot.guacamole_connection_id,
     )
     instance = session.scalar(
-        select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id == instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     submitted_updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if "vm_power_enabled" in submitted_updates:
+        from app.workspaces.vm_power import set_asset_power_preference
+
+        set_asset_power_preference(
+            session,
+            instance,
+            submitted_updates.pop("vm_power_enabled"),
+            admin.id,
+            submitted_updates.pop("vm_power_revision", None),
+        )
+        if not submitted_updates:
+            session.commit()
+            return serialize_workspace_instance_admin(session, instance)
     if submitted_updates:
         from app.workspaces.wake_request import assert_power_edit_allowed
 

@@ -95,10 +95,11 @@ class Inspector:
                     else None,
                 }
                 for column in table.columns
+                if revision == "20261127_0034" or column.name not in {"vm_power_enabled", "vm_power_revision"}
                 if (
                     name != "ldap_identity_states"
                     or column.name != "self_enrolled_at"
-                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033"}
+                    or revision in {DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034"}
                 )
             ]
         self.missing_unique = False
@@ -450,7 +451,7 @@ def test_both_full_definition_sets_match_current_backend_and_original_onboarding
     assert host[1] == backend
     assert host[1]["BACKEND_SCHEMA_REVISIONS"] == frozenset({
         REVISION, COLLABORATION_REVISION, ASSET_LIST_REVISION, ACCESS_GROUP_REVISION,
-        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033",
+        DOMAIN_SELF_SERVICE_REVISION, "20261126_0032", "20261127_0033", "20261127_0034",
     })
     for name in CONSTANTS[1:]:
         assert host[1][name] == original[name]
@@ -480,7 +481,8 @@ def test_complete_business_settings_schema_consumers(mode, drift, tmp_path, monk
 
 @pytest.mark.parametrize("mode", ["host", "service"])
 @pytest.mark.parametrize("drift", ["none", "power_column", "retained_settings", "index", "fk"])
-def test_complete_backend33_consumers(mode, drift, tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", ["20261127_0033", "20261127_0034"])
+def test_complete_power_consumers(mode, drift, revision, tmp_path, monkeypatch):
     from app.integration_observation import BrowserCertificateObservation
     from app.workspaces.vm_power import VmPowerControl
     from app.workspaces.wake_request import WorkspaceWakeRequest
@@ -488,8 +490,8 @@ def test_complete_backend33_consumers(mode, drift, tmp_path, monkeypatch):
     assert all(model.__table__ is not None for model in (
         BrowserCertificateObservation, VmPowerControl, WorkspaceWakeRequest,
     ))
-    inspector, connection = Inspector(revision="20261127_0033"), Connection()
-    connection.revision = "20261127_0033"
+    inspector, connection = Inspector(revision=revision), Connection()
+    connection.revision = revision
     monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
     monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
     if drift == "power_column":

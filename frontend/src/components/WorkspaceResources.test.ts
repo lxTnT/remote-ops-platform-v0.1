@@ -335,6 +335,33 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it('edits an unassigned Windows asset preference in one request before its power worker is ready', async () => {
+    const asset = { ...instance, asset_is_unassigned: true, vm_power_enabled: true, vm_power_revision: 3 }
+    const api = apiWith({
+      getVmPowerAsset: vi.fn(),
+      updateVmPowerAsset: vi.fn(),
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(asset),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-windows-asset-id]').findAll('button')
+      .find((button) => button.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    const checkbox = dialog.get<HTMLInputElement>('[data-testid="vm-power-enabled"]')
+    expect(checkbox.element.checked).toBe(true)
+    await checkbox.setValue(false)
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.updateWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(asset.id, {
+      vm_power_enabled: false, vm_power_revision: 3,
+    })
+    expect(api.updateVmPowerAsset).not.toHaveBeenCalled()
+    expect(api.getVmPowerAsset).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('combines asset search and status, assignment and reuse filters without concealing an empty match', async () => {
     const items: WorkspaceInstanceAdmin[] = [
       { ...instance, vm_name: 'Ops Alpha', proxmox_vm_id: 112, linked_environment_ids: [] },

@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261127_0033"
+_BACKEND_HEAD = "20261127_0034"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1214,6 +1214,47 @@ def test_vm_power_head_preserves_settings_and_observations(tmp_path, monkeypatch
         command.downgrade(config, _BACKEND_SETTINGS)
         require_settings_schema(inspect(engine), _BACKEND_SETTINGS)
         assert not any(inspect(engine).has_table(t) for t in tables)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_asset_power_upgrade_preserves_pilot_opt_out_without_arming_idle_assets(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'asset-preferences.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    try:
+        command.upgrade(config, "20261127_0033")
+        _seed_terminal_migration_evidence(engine)
+        with engine.begin() as conn:
+            asset, env = conn.execute(text("SELECT id, dedicated_environment_id FROM workspace_instances")).one()
+            other = uuid.uuid4().bytes
+            conn.execute(text("""
+                INSERT INTO workspace_instances(id,dedicated_environment_id,proxmox_node,
+                  proxmox_vm_id,vm_name,status) VALUES(:id,:env,'pilot',45002,'synthetic','AVAILABLE')
+            """), {"id": other, "env": env})
+            for key, rev in ((asset, 2), (other, 0)):
+                conn.execute(text("""
+                    INSERT INTO vm_power_controls(instance_id,enabled,revision,node,vm_id,
+                      connection_id,target_digest,capability_observed_at,phase)
+                    VALUES(:key,0,:rev,'pilot',45002,'fixture',:digest,CURRENT_TIMESTAMP,'ONLINE')
+                """), {"key": key, "rev": rev, "digest": "a" * 64})
+            # Simulate MySQL having already committed the first additive DDL.
+            conn.execute(text("ALTER TABLE workspace_instances ADD COLUMN vm_power_enabled BOOLEAN NOT NULL DEFAULT 1"))
+        command.upgrade(config, _BACKEND_HEAD)
+        with engine.begin() as conn:
+            observed = conn.execute(text(
+                "SELECT id, vm_power_enabled, vm_power_revision FROM workspace_instances"
+            )).all()
+            assert {(key, bool(enabled), rev) for key, enabled, rev in observed} == {
+                (asset, False, 2), (other, True, 0),
+            }
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_power_controls WHERE idle_due_at IS NOT NULL")) == 0
+        with pytest.raises(RuntimeError, match="Stored asset power preferences"):
+            command.downgrade(config, "20261127_0033")
+        _assert_migration_revision(engine, _BACKEND_HEAD)
     finally:
         engine.dispose()
         get_settings.cache_clear()

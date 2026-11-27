@@ -129,8 +129,25 @@ class PowerProvider:
     ) -> object:
         if self._targets.get(target.instance_id) != target:
             raise PowerError("POWER_TARGET_NOT_ALLOWED")
+        return self._request("/nodes/" + quote(target.node, safe="") + "/" + path, body, envelope)
+
+    def check_capability(self, target: Target) -> None:
+        if self._targets.get(target.instance_id) != target:
+            raise PowerError("POWER_TARGET_NOT_ALLOWED")
+        for path, required in (
+            (f"/vms/{target.vm_id}", {"VM.Audit", "VM.PowerMgmt"}),
+            (f"/nodes/{target.node}", {"Sys.Audit"}),
+        ):
+            permissions = self._request("/access/permissions?" + urlencode({"path": path}))
+            rights = permissions.get(path) if isinstance(permissions, dict) else None
+            # The PVE value represents ACL propagation. Non-propagating rights are valid.
+            if not isinstance(rights, dict) or not required.issubset(rights):
+                raise PowerError("POWER_TARGET_NOT_AUTHORIZED")
+        self.state(target)  # includes the configured guest UUID and HA eligibility
+
+    def _request(self, path: str, body: bytes | None = None, envelope: bool = False) -> object:
         request = Request(
-            self.config.base_url.rstrip("/") + "/nodes/" + quote(target.node, safe="") + "/" + path,
+            self.config.base_url.rstrip("/") + path,
             data=body,
             method="POST" if body is not None else "GET",
             headers={"Accept": "application/json", "Authorization": self._auth},

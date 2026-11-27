@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -345,7 +345,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -455,7 +455,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision != "20261127_0033":
+    if revision not in {"20261127_0033", "20261127_0034"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -465,6 +465,14 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
+    if revision == "20261127_0034":
+        for name, specs in (
+            ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
+            ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
+        ):
+            observed_columns = {c["name"]: c for c in inspector.get_columns(name)}
+            for column, default in specs.items():
+                require_preference_column(observed_columns.get(column), dialect, column, default)
     for table, expected in columns.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
@@ -512,8 +520,17 @@ def require_power_schema(inspector, revision: str) -> None:
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
 
 
+def require_preference_column(column, dialect, name, default):
+    if column is None or column["nullable"] or str(column["default"]).strip("'") != default:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+    kind = column["type"].compile(dialect=dialect).lower()
+    expected = ("tinyint(1)", "boolean") if name == "vm_power_enabled" else ("integer", "int")
+    if kind not in expected:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+
+
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034"}:
         return
     from sqlalchemy import types
 
@@ -605,7 +622,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -681,7 +698,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
     if rows != [1]:
         raise RuntimeError("LDAP_SCHEMA_UNAVAILABLE")
 
-def require_onboarding_schema(inspector, connection):
+def require_onboarding_schema(inspector, connection, revision=None):
     """026 layout is strict; a legitimate active maintenance holder is valid.
 
     Migration initialization being idle is checked by the host transition,
@@ -690,6 +707,8 @@ def require_onboarding_schema(inspector, connection):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
+        if table == "resource_onboarding_operations" and revision == "20261127_0034":
+            names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
         columns = {c["name"]: c for c in inspector.get_columns(table)}
@@ -990,7 +1009,7 @@ def require_backend_control_schema(
                 or not _null_default(column.get("default"))
             ):
                 raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    require_onboarding_schema(inspector, connection)
+    require_onboarding_schema(inspector, connection, revision)
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
     require_power_schema(inspector, revision)
@@ -1030,7 +1049,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1046,7 +1065,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1255,7 +1274,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1365,7 +1384,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision != "20261127_0033":
+    if revision not in {"20261127_0033", "20261127_0034"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -1375,6 +1394,14 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
+    if revision == "20261127_0034":
+        for name, specs in (
+            ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
+            ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
+        ):
+            observed_columns = {c["name"]: c for c in inspector.get_columns(name)}
+            for column, default in specs.items():
+                require_preference_column(observed_columns.get(column), dialect, column, default)
     for table, expected in columns.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
@@ -1422,8 +1449,17 @@ def require_power_schema(inspector, revision: str) -> None:
             raise RuntimeError("VM_POWER_SCHEMA_INVALID")
 
 
+def require_preference_column(column, dialect, name, default):
+    if column is None or column["nullable"] or str(column["default"]).strip("'") != default:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+    kind = column["type"].compile(dialect=dialect).lower()
+    expected = ("tinyint(1)", "boolean") if name == "vm_power_enabled" else ("integer", "int")
+    if kind not in expected:
+        raise RuntimeError("VM_POWER_SCHEMA_INVALID")
+
+
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034"}:
         return
     from sqlalchemy import types
 
@@ -1515,7 +1551,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -1591,7 +1627,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
     if rows != [1]:
         raise RuntimeError("LDAP_SCHEMA_UNAVAILABLE")
 
-def require_onboarding_schema(inspector, connection):
+def require_onboarding_schema(inspector, connection, revision=None):
     """026 layout is strict; a legitimate active maintenance holder is valid.
 
     Migration initialization being idle is checked by the host transition,
@@ -1600,6 +1636,8 @@ def require_onboarding_schema(inspector, connection):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
+        if table == "resource_onboarding_operations" and revision == "20261127_0034":
+            names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
         columns = {c["name"]: c for c in inspector.get_columns(table)}
@@ -1900,7 +1938,7 @@ def require_backend_control_schema(
                 or not _null_default(column.get("default"))
             ):
                 raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
-    require_onboarding_schema(inspector, connection)
+    require_onboarding_schema(inspector, connection, revision)
     require_ldap_schema(inspector, connection, revision=revision)
     require_settings_schema(inspector, revision)
     require_power_schema(inspector, revision)
@@ -1940,7 +1978,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1956,7 +1994,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -2031,7 +2069,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034"})
     required = (
         {
             "gateway_event_outbox": {

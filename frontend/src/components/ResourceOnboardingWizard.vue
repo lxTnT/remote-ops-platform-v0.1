@@ -30,6 +30,7 @@ import {
   getEffectiveResourceOnboardingCertificatePolicy,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
+import AssetPowerPreference from './AssetPowerPreference.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -69,6 +70,7 @@ type ApprovedRegistration = {
   vm: RegistrationVm
   connectionId: string
   poolId: string
+  powerEnabled?: boolean
 }
 
 const registrationBlockedMessages: Record<string, string> = {
@@ -185,6 +187,7 @@ let operationRevision = 0
 
 const form = reactive({
   vmMarker: '',
+  powerEnabled: true,
   assignmentType: 'POOL' as 'POOL' | 'DEDICATED',
   poolId: '',
   dedicatedEnvironmentId: '',
@@ -252,6 +255,7 @@ watch(
     if (!unifiedRegistration.value) return
     clearCredentialFields()
     form.hostname = ''
+    form.powerEnabled = true
     form.port = '3389'
     inventoryPool.value = null
     form.poolId = ''
@@ -404,6 +408,7 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   inventoryPool.value = null
   assetResolution.value = null
   form.vmMarker = ''
+  form.powerEnabled = true
   form.assignmentType =
     mode === 'CREATE' ? 'POOL' : instance?.pool_id ? 'POOL' : 'DEDICATED'
   form.poolId = instance?.pool_id ?? ''
@@ -565,6 +570,7 @@ function createPayload(): ResourceOnboardingCreateInput {
   const payload: ResourceOnboardingCreateInput = {
     operation_key: ensureOperationKey(),
     mode: 'CREATE',
+    ...(props.api.getVmPowerAsset ? { vm_power_enabled: form.powerEnabled } : {}),
     proxmox_node: vm.node,
     proxmox_vm_id: vm.vm_id,
     pve_selection_marker: vm.selection_marker,
@@ -925,6 +931,7 @@ function matchingApprovedAsset(
   return (
     existingAssetAtVm(instance, expected.vm) &&
     instance.guacamole_connection_id === expected.connectionId &&
+    (expected.powerEnabled === undefined || instance.vm_power_enabled === expected.powerEnabled) &&
     instance.assignment_type === 'POOL' &&
     instance.pool_id === expected.poolId &&
     instance.dedicated_environment_id === null
@@ -1061,6 +1068,7 @@ async function registerApprovedAsset(): Promise<void> {
       vm,
       connectionId: resolution.option.connection_id,
       poolId: prepared.id,
+      powerEnabled: props.api.getVmPowerAsset ? form.powerEnabled : undefined,
     }
     const result = await create({
       pve_selection_marker: vm.selection_marker,
@@ -1072,6 +1080,7 @@ async function registerApprovedAsset(): Promise<void> {
       vm_name: vm.name,
       guacamole_connection_id: expected.connectionId,
       status: 'MAINTENANCE',
+      ...(expected.powerEnabled !== undefined ? { vm_power_enabled: expected.powerEnabled } : {}),
     })
     if (!result || !matchingApprovedAsset(result, expected))
       throw new Error('unexpected registration response')
@@ -1514,6 +1523,11 @@ watch([() => props.user.id, isAdmin], () => {
             </p>
           </template>
 
+          <AssetPowerPreference
+            v-if="api.getVmPowerAsset && (!unifiedRegistration || assetResolution?.kind === 'USE_APPROVED' || assetResolution?.kind === 'NEW_CONNECTION')"
+            v-model="form.powerEnabled"
+            :disabled="submitting || !!pendingApprovedRegistration"
+          />
           <label v-if="!inventoryRegistration" for="onboarding-assignment"
             >归属类型
             <select
@@ -1852,6 +1866,10 @@ watch([() => props.user.id, isAdmin], () => {
             <dd>{{ selectedAssignmentLabel }}</dd>
           </div>
           <template v-if="wizardMode === 'CREATE'">
+            <div v-if="api.getVmPowerAsset">
+              <dt>自动启停</dt>
+              <dd>{{ form.powerEnabled ? '开启' : '关闭' }}</dd>
+            </div>
             <div>
               <dt>主机地址</dt>
               <dd>{{ form.hostname.trim() }}</dd>

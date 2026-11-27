@@ -27,6 +27,7 @@ from runtime_release.schema_versions import (
     BACKEND_0031,
     BACKEND_0032,
     BACKEND_0033,
+    BACKEND_0034,
     SOURCE_0025_COMMIT,
     require_schema_source_commit,
     schema_pair,
@@ -46,6 +47,8 @@ def test_finite_schema_pairs_and_0025_source_commit_are_exact():
             (BACKEND_0030, BACKEND_0031),
             (BACKEND_0031, BACKEND_0032),
             (BACKEND_0032, BACKEND_0033),
+            (BACKEND_0032, BACKEND_0034),
+            (BACKEND_0033, BACKEND_0034),
         }
     )
     assert schema_pair(BACKEND_0024, BACKEND_0025) == (BACKEND_0024, BACKEND_0025)
@@ -150,7 +153,7 @@ def test_native_schema_does_not_read_026_tables_before_head26():
         probe.sql = lambda _query, head=head, marker=marker: (
             head.encode() + b"\n" + marker
         )
-        probe._validate_onboarding_schema = lambda: calls.append(True)
+        probe._validate_onboarding_schema = lambda revision: calls.append(True)
         result = probe.schema()
         assert result["head"] == head
         assert bool(calls) is should_validate_onboarding

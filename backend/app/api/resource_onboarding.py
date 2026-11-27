@@ -157,6 +157,7 @@ class ResourceOnboardingCreateRequest(ApiModel):
 
     operation_key: UUID
     mode: OnboardingMode
+    vm_power_enabled: bool = Field(default=True, strict=True)
     proxmox_node: str | None = Field(default=None, max_length=128)
     proxmox_vm_id: int | None = Field(default=None, ge=0, le=2**31 - 1, strict=True)
     pve_selection_marker: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -208,6 +209,8 @@ class ResourceOnboardingCreateRequest(ApiModel):
             if self.instance_id is not None:
                 raise ValueError("CREATE cannot include instance_id")
         else:
+            if "vm_power_enabled" in self.model_fields_set:
+                raise ValueError("CREDENTIAL_UPDATE cannot change power settings")
             if not isinstance(self.credentials, UpdateCredentials):
                 raise ValueError("CREDENTIAL_UPDATE requires update credentials")
             if self.instance_id is None:
@@ -556,6 +559,7 @@ def create_onboarding_operation(
         pool_config_version=payload.pool_config_version,
         instance_id=payload.instance_id,
         retry_of=payload.retry_of,
+        vm_power_enabled=payload.vm_power_enabled,
     )
     rpc = OnboardingRpcClient(settings)
     operation = submit_credentials(

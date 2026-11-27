@@ -184,6 +184,7 @@ describe('ResourceOnboardingWizard real API contract', () => {
       expect(posts[0]?.[0]).toBe('/api/v1/admin/resource-onboarding/operations')
       expect(JSON.parse(String(posts[0]?.[1]?.body))).toEqual({
         operation_key: expect.any(String),
+        vm_power_enabled: true,
         mode: 'CREATE',
         proxmox_node: vm.node,
         proxmox_vm_id: 111,

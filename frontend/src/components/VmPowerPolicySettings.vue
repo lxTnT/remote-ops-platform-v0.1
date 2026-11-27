@@ -45,9 +45,9 @@ onBeforeUnmount(() => owner.abort())
 </script>
 
 <template>
-  <section class="panel" aria-label="专属 VM 自动启停">
+  <section class="panel" aria-label="VM 自动启停">
     <div class="panel-heading">
-      <h2>专属 VM 自动启停</h2>
+      <h2>VM 自动启停</h2>
       <button
         class="secondary-button"
         type="button"
@@ -57,7 +57,7 @@ onBeforeUnmount(() => owner.abort())
         重新载入
       </button>
     </div>
-    <p>仅对已启用电源托管的资产生效。租约释放并清理完成后开始计时。</p>
+    <p>此等待时间适用于自动启停已生效的 Windows 资产，从租约释放并清理完成后开始计时。可在资产编辑页逐台调整启停设置。</p>
     <form class="filter-actions" @submit.prevent="run(true)">
       <label class="control-field">
         <span>空闲后关机等待时间（分钟）</span>
