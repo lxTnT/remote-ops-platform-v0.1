@@ -68,6 +68,10 @@ class Peer:
     def can_start(self, target, snapshot):
         return self.capacity
 
+    def verify_task_history(self, target, parked_upid):
+        if parked_upid:
+            assert self.submissions[-1] == "SHUTDOWN" and parked_upid == self.upid
+
     def submit(self, target, action):
         kind = "qmstart" if action == "START" else "qmshutdown"
         clock = int(utcnow().replace(tzinfo=timezone.utc).timestamp())
@@ -265,6 +269,50 @@ def test_stopped_manually_is_not_parked_and_policy_version_guards(lab):
         with pytest.raises(AppError, match=".*") as e:
             edit_vm_power_policy(Policy(idle_minutes=12, revision=0), s, admin)
         assert e.value.code == "POWER_POLICY_CONFLICT"
+
+
+def test_pve_task_guard_fences_shutdown_or_external_repark_without_a_second_post(lab, monkeypatch):
+    db, ids, target, w, peer = lab
+    idle(db, ids)
+    w.tick(target)
+    original = peer.upid
+    peer.running = False
+    peer.task_result = "ok"
+    w.tick(target)
+    with db() as s:
+        ctl = s.get(VmPowerControl, ids.asset)
+        previous = ctl.operation_id
+        assert ctl.phase == "PARKED"
+    wake(db, ids)
+    with db() as s:
+        assert s.get(VmPowerControl, ids.asset).operation_id == previous
+
+    def changed(_t, parked_upid):
+        assert parked_upid == original
+        raise PowerError("POWER_PARK_PROVENANCE_LOST")
+
+    monkeypatch.setattr(peer, "verify_task_history", changed)
+    w.tick(target)
+    w.tick(target)
+    assert peer.submissions == ["SHUTDOWN"]
+    with db() as s:
+        assert s.get(VmPowerControl, ids.asset).phase == "REVIEW"
+
+
+def test_external_task_prohibits_shutdown_post(lab, monkeypatch):
+    db, ids, target, w, peer = lab
+
+    def external(_t, parked_upid):
+        assert parked_upid is None
+        raise PowerError("POWER_EXTERNAL_TASK_ACTIVE")
+
+    monkeypatch.setattr(peer, "verify_task_history", external)
+    idle(db, ids)
+    w.tick(target)
+    assert peer.submissions == []
+    with db() as s:
+        ctl = s.get(VmPowerControl, ids.asset)
+        assert ctl.phase == "REVIEW" and ctl.last_error == "POWER_EXTERNAL_TASK_ACTIVE"
 
 
 def test_binding_changed_during_preflight_never_dispatches(lab, monkeypatch):

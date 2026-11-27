@@ -159,6 +159,7 @@ public final class LeaseTransferDiagnosticsSeamTest {
             raw.offer(new GuacamoleInstruction("end", "0"));
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            LeaseTransferDiagnostics.awaitIdle(diagnostics);
             Assert.assertTrue(sink.hasResult("CLEAR"));
             clock.advance(11L);
             Assert.assertEquals(0, factory.lastProtocol.metadataTerminalCount());

@@ -75,8 +75,7 @@ onBeforeUnmount(() => request?.abort())
     <p v-if="state" role="status">
       {{ state.enabled ? labels[state.phase] : '未启用托管' }}
       <span v-if="state.idle_due_at">
-        · 预计关机 {{ formatApiDateTime(state.idle_due_at) }}</span
-      >
+        · 预计关机 {{ formatApiDateTime(state.idle_due_at) }}</span>
     </p>
     <p v-if="state && !state.worker_available" class="muted">
       电源执行服务尚未就绪。
@@ -99,7 +98,7 @@ onBeforeUnmount(() => request?.abort())
       class="secondary-button compact-button"
       :disabled="
         busy ||
-        (!state.enabled && (!state.worker_available || !state.target_allowed))
+          (!state.enabled && (!state.worker_available || !state.target_allowed))
       "
       @click="update(true)"
     >

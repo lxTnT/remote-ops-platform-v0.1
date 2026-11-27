@@ -1,7 +1,7 @@
 import io
 import json
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -74,6 +74,99 @@ def test_pve_control_proves_stable_identity_and_scope(transport):
         p.state(t)
     with pytest.raises(PowerError):
         p.task_state(t, "START", replies["qemu/200/status/shutdown"])
+
+
+def test_task_window_needs_original_shutdown_and_full_auditor_visibility(transport, monkeypatch):
+    provider, target, _, _ = transport
+    upid = "UPID:qa-node:00000001:00000002:00000003:qmshutdown:200:synthetic@pve!power:"
+    anchor = {
+        "upid": upid,
+        "node": target.node,
+        "type": "qmshutdown",
+        "id": "200",
+        "status": "OK",
+        "starttime": 3,
+        "endtime": 6,
+    }
+    foreign = {
+        **anchor,
+        "upid": upid.replace(
+            "qmshutdown:200:synthetic@pve!power", "qmstart:200:console@pve"
+        ).replace("00000003:", "00000008:"),
+        "starttime": 8,
+        "endtime": 9,
+        "type": "qmstart",
+    }
+    history = [anchor]
+    active = []
+    permission = True
+    count_override = None
+
+    def read(t, path, body=None, *, envelope=False):
+        assert t is target and body is None
+        if path == "status":
+            if not permission:
+                raise PowerError("POWER_FORBIDDEN")
+            return {"memory": {"free": 100}}
+        assert envelope and path.startswith("tasks?")
+        q = parse_qs(path.split("?", 1)[1])
+        rows = active if q["source"] == ["active"] else history
+        if "since" in q:
+            assert q["since"] == ["3"]
+        if "vmid" in q:
+            assert q["vmid"] == ["200"]
+        return {
+            "data": rows,
+            **(
+                {"total": count_override if count_override is not None else len(rows)}
+                if rows
+                else {}
+            ),
+        }
+
+    monkeypatch.setattr(provider, "_call", read)
+    provider.verify_task_history(target, upid)
+    shell = {
+        **foreign,
+        "type": "vncshell",
+        "id": "",
+        "status": "RUNNING",
+        "upid": foreign["upid"].replace("qmstart:200:", "vncshell::"),
+    }
+    active.append(shell)
+    provider.verify_task_history(target, upid)
+    active[0] = {**shell, "id": "200", "upid": shell["upid"].replace("vncshell::", "vncshell:200:")}
+    with pytest.raises(PowerError, match="EXTERNAL_TASK"):
+        provider.verify_task_history(target, upid)
+    active[0] = {
+        **shell,
+        "type": "stopall",
+        "upid": shell["upid"].replace("vncshell::", "stopall::"),
+    }
+    with pytest.raises(PowerError, match="EXTERNAL_TASK"):
+        provider.verify_task_history(target, None)
+    active.clear()
+    history.append(foreign)
+    with pytest.raises(PowerError, match="PROVENANCE"):
+        provider.verify_task_history(target, upid)
+    history.clear()
+    with pytest.raises(PowerError, match="PROVENANCE"):
+        provider.verify_task_history(target, upid)
+    history.append(anchor)
+    count_override = 40
+    with pytest.raises(PowerError, match="HISTORY"):
+        provider.verify_task_history(target, upid)
+    count_override = 600
+    with pytest.raises(PowerError, match="HISTORY"):
+        provider.verify_task_history(target, upid)
+    count_override = None
+    active.append({**foreign, "status": "RUNNING"})
+    with pytest.raises(PowerError, match="EXTERNAL_TASK"):
+        provider.verify_task_history(target, None)
+    active.clear()
+    permission = False
+    with pytest.raises(PowerError, match="FORBIDDEN"):
+        provider.verify_task_history(target, None)
 
 
 @pytest.mark.parametrize(

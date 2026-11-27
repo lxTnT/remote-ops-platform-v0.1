@@ -7,10 +7,11 @@ import re
 import socket
 import ssl
 import struct
+import time
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
@@ -123,7 +124,9 @@ class PowerProvider:
         )
         self._targets = {item.instance_id: item for item in config.targets}
 
-    def _call(self, target: Target, path: str, body: bytes | None = None) -> object:
+    def _call(
+        self, target: Target, path: str, body: bytes | None = None, *, envelope: bool = False
+    ) -> object:
         if self._targets.get(target.instance_id) != target:
             raise PowerError("POWER_TARGET_NOT_ALLOWED")
         request = Request(
@@ -137,13 +140,114 @@ class PowerProvider:
                 raw = response.read(MAX_REPLY + 1)
             if len(raw) > MAX_REPLY:
                 raise PowerError("POWER_RESPONSE_INVALID")
-            return json.loads(raw)["data"]
+            reply = json.loads(raw)
+            return reply if envelope else reply["data"]
         except HTTPError as error:
             if error.code in (401, 403):
                 raise PowerRejected("POWER_FORBIDDEN") from None
             raise PowerError("POWER_HTTP_ERROR") from None
         except (URLError, OSError, ValueError, KeyError, TypeError):
             raise PowerError("POWER_RESPONSE_UNCONFIRMED") from None
+
+    def _task_window(
+        self, target: Target, query: dict[str, str | int], deadline: float
+    ) -> dict[str, dict[str, Any]]:
+        """Read a bounded complete window. PVE omits total for zero matching rows."""
+        rows: dict[str, dict[str, Any]] = {}
+        total = None
+        page_size = 64
+        while time.monotonic() < deadline:
+            params = urlencode({**query, "start": len(rows), "limit": page_size})
+            result = self._call(target, "tasks?" + params, envelope=True)
+            if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                break
+            items = result["data"]
+            count = result.get("total", 0 if not items else None)
+            if (
+                type(count) is not int
+                or not 0 <= count <= 512
+                or (total is not None and count != total)
+                or len(items) != min(page_size, count - len(rows))
+            ):
+                break
+            total = count
+            for item in items:
+                if not isinstance(item, dict) or item.get("node") != target.node:
+                    raise PowerError("POWER_TASK_HISTORY_UNCONFIRMED")
+                upid = item.get("upid")
+                if not isinstance(upid, str):
+                    raise PowerError("POWER_TASK_HISTORY_UNCONFIRMED")
+                parts = upid.split(":")
+                if (
+                    len(parts) != 9
+                    or parts[:2] != ["UPID", target.node]
+                    or parts[-1] != ""
+                    or not all(re.fullmatch("[a-fA-F0-9]{8,16}", field) for field in parts[2:5])
+                    or not parts[5]
+                    or parts[5] != item.get("type")
+                    or not parts[7]
+                    or parts[6] != str(item.get("id") or "")
+                    or int(parts[4], 16) != item.get("starttime")
+                    or upid in rows
+                ):
+                    raise PowerError("POWER_TASK_HISTORY_UNCONFIRMED")
+                rows[upid] = item
+            if len(rows) == total:
+                if time.monotonic() > deadline:
+                    break
+                return rows
+        raise PowerError("POWER_TASK_HISTORY_UNCONFIRMED")
+
+    @staticmethod
+    def _can_affect(item: dict[str, Any], target: Target) -> bool:
+        identifier = str(item.get("id") or "")
+        if identifier.isdecimal():
+            return int(identifier) == target.vm_id
+        # Node-wide or ambiguous IDs can include bulk shutdown, migration and backup.
+        # A node console without a guest ID is a terminal channel, not a VM console task.
+        if item["type"] == "vncshell" and item.get("id") in (None, ""):
+            return False
+        return str(item["type"]) != "aptupdate"
+
+    def verify_task_history(self, target: Target, parked_upid: str | None) -> None:
+        # PVE's task list silently limits non-auditors to their own tasks. The node
+        # status endpoint requires Sys.Audit on precisely this node for this token.
+        status = self._call(target, "status")
+        if not isinstance(status, dict) or not isinstance(status.get("memory"), dict):
+            raise PowerError("POWER_TASK_HISTORY_UNCONFIRMED")
+        deadline = time.monotonic() + 12
+        if parked_upid is not None:
+            if not check_upid(parked_upid, target, "SHUTDOWN", self.identity):
+                raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            since = int(parked_upid.split(":")[4], 16)
+            query: dict[str, str | int] = {"source": "all", "since": since}
+            targeted = self._task_window(target, {**query, "vmid": target.vm_id}, deadline)
+            if set(targeted) != {parked_upid}:
+                raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            anchor = targeted[parked_upid]
+            if (
+                anchor.get("status") != "OK"
+                or type(anchor.get("endtime")) is not int
+                or anchor["endtime"] < since
+            ):
+                raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            history = self._task_window(target, query, deadline)
+            if parked_upid not in history or any(
+                self._can_affect(item, target)
+                for upid, item in history.items()
+                if upid != parked_upid
+            ):
+                raise PowerError("POWER_PARK_PROVENANCE_LOST")
+        active = self._task_window(target, {"source": "active"}, deadline)
+        for item in active.values():
+            status = item.get("status")
+            if self._can_affect(item, target) and (
+                not isinstance(status, str)
+                or status.upper() in {"", "RUNNING", "UNKNOWN"}
+                or type(item.get("endtime")) is not int
+                or item["endtime"] < item["starttime"]
+            ):
+                raise PowerError("POWER_EXTERNAL_TASK_ACTIVE")
 
     def state(self, target: Target) -> ProxmoxVmSnapshot:
         conf = self._call(target, f"qemu/{target.vm_id}/config")

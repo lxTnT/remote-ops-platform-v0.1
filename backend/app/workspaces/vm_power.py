@@ -196,7 +196,6 @@ def reserve_wake(
     control.wake_request_id = request_id
     if control.phase == "PARKED":
         control.phase = "STARTING"
-        control.operation_id = None
 
 
 def release_wake(session: Session, instance_id: UUID, request_id: UUID) -> None:
@@ -204,8 +203,12 @@ def release_wake(session: Session, instance_id: UUID, request_id: UUID) -> None:
     if control is None or control.wake_request_id != request_id:
         return
     control.wake_request_id = None
-    if control.phase == "STARTING" and control.operation_id is None:
-        control.phase = "PARKED"
+    if control.phase == "STARTING":
+        operation = (
+            session.get(VmPowerOperation, control.operation_id) if control.operation_id else None
+        )
+        if operation and operation.action == "SHUTDOWN" and operation.state == "SUCCEEDED":
+            control.phase = "PARKED"
     if control.phase == "READY":
         control.phase = "ONLINE"
         instance = session.get(WorkspaceInstance, instance_id)

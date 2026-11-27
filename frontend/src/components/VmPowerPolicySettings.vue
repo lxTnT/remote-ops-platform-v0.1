@@ -69,7 +69,7 @@ onBeforeUnmount(() => owner.abort())
           step="1"
           required
           :disabled="!policy || busy"
-        />
+        >
       </label>
       <button class="primary-button" :disabled="!policy || busy">
         保存等待时间

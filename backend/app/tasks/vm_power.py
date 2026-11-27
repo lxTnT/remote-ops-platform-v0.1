@@ -4,6 +4,7 @@ import argparse
 import logging
 import signal
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -197,7 +198,14 @@ class PowerWorker:
             return
         if binding_changed:
             return
-        if phase in {"STOPPING", "STARTING", "REVIEW"} and op_id and action and issued:
+        awaiting_start = phase == "STARTING" and action == "SHUTDOWN" and state == "SUCCEEDED"
+        if (
+            phase in {"STOPPING", "STARTING", "REVIEW"}
+            and op_id
+            and action
+            and issued
+            and not awaiting_start
+        ):
             if state in {"TRACKING", "WAIT_RDP", "UNKNOWN"} and upid:
                 self._observe(target, digest, op_id, action, upid, issued)
             elif state == "ISSUING" and issued < now - timedelta(seconds=30):
@@ -269,9 +277,38 @@ class PowerWorker:
             _, ctl = _locked(db, target)
             if ctl is None:
                 return
-            original = (ctl.phase, ctl.wake_request_id, ctl.idle_due_at, ctl.target_digest)
+            original = (
+                ctl.phase,
+                ctl.wake_request_id,
+                ctl.idle_due_at,
+                ctl.target_digest,
+                ctl.operation_id,
+            )
+            previous = db.get(VmPowerOperation, ctl.operation_id) if ctl.operation_id else None
+            if (
+                action == "START"
+                and previous
+                and previous.action == "START"
+                and previous.state in {"ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN"}
+            ):
+                return
+            parked_upid = (
+                previous.task_upid
+                if (
+                    previous
+                    and previous.action == "SHUTDOWN"
+                    and previous.state == "SUCCEEDED"
+                    and previous.instance_id == target.instance_id
+                    and previous.target_digest == digest
+                    and previous.completed_at is not None
+                )
+                else None
+            )
         reason = None
         try:
+            if action == "START" and not parked_upid:
+                raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            self.provider.verify_task_history(target, parked_upid if action == "START" else None)
             snapshot = self.provider.state(target)
             if action == "START":
                 if snapshot.status != ProxmoxStatus.STOPPED:
@@ -282,13 +319,21 @@ class PowerWorker:
                 raise PowerError("POWER_VM_STATE_CHANGED")
         except PowerError as exc:
             reason = str(exc)
+        checked_at = time.monotonic()
         with self.factory.begin() as db:
             asset, ctl = _locked(db, target)
             if (
                 not ctl
                 or not ctl.enabled
                 or ctl.target_digest != digest
-                or (ctl.phase, ctl.wake_request_id, ctl.idle_due_at, ctl.target_digest) != original
+                or (
+                    ctl.phase,
+                    ctl.wake_request_id,
+                    ctl.idle_due_at,
+                    ctl.target_digest,
+                    ctl.operation_id,
+                )
+                != original
             ):
                 return
             now = utcnow()
@@ -296,9 +341,7 @@ class PowerWorker:
                 ctl.phase != "IDLE" or not ctl.idle_due_at or ctl.idle_due_at > now
             ):
                 return
-            if action == "START" and (
-                ctl.phase != "STARTING" or ctl.operation_id or not ctl.wake_request_id
-            ):
+            if action == "START" and (ctl.phase != "STARTING" or not ctl.wake_request_id):
                 return
             try:
                 _available(db, ctl, asset)
@@ -323,6 +366,10 @@ class PowerWorker:
                         return
                 if reason:
                     raise PowerError(reason)
+                # A contended database lock can outlive the external preflight. Repeat
+                # the reads on the next tick rather than issuing against stale facts.
+                if time.monotonic() - checked_at > 2:
+                    return
             except (PowerError, AppError) as exc:
                 _review(db, ctl, exc.code if isinstance(exc, AppError) else str(exc))
                 return
@@ -448,8 +495,6 @@ class PowerWorker:
                 ctl.last_error = None
                 if action == "SHUTDOWN":
                     ctl.phase = "STARTING" if ctl.wake_request_id else "PARKED"
-                    if ctl.wake_request_id:
-                        ctl.operation_id = None
                 elif ctl.wake_request_id:
                     ctl.phase = "READY"
                 else:
