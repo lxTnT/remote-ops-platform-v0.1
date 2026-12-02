@@ -49,6 +49,17 @@ describe('router query context', () => {
     expect(parseRoute()).toEqual({ name: 'dashboard' })
   })
 
+  it('round trips a manual chapter and supports the manual landing route', () => {
+    expect(parseRoute('/help/')).toEqual({ name: 'help' })
+    expect(parseRoute('/help?chapter=')).toEqual({ name: 'help' })
+    const route = { name: 'help', chapterId: 'sample + chapter' } as const
+    navigate(route)
+    expect(parseRoute()).toEqual(route)
+    navigate({ name: 'help' })
+    expect(window.location.search).toBe('')
+    expect(window.location.pathname).toBe('/help')
+  })
+
   it('opens the access management route directly and from app navigation', () => {
     expect(parseRoute('/admin/access')).toEqual({ name: 'admin-access' })
     expect(parseRoute('/admin/groups?group_id=group-4')).toEqual({ name: 'admin-groups', groupId: 'group-4' })

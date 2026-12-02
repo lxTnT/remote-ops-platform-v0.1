@@ -35,7 +35,7 @@ import {
 import type { ApiFreshness } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { navigate } from '@/router'
+import { helpPath, navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
 import AssetPowerPreference from './AssetPowerPreference.vue'
 import AssetSnapshotDialog from './AssetSnapshotDialog.vue'
@@ -2979,6 +2979,15 @@ onBeforeUnmount(() => {
           @open-existing="focusInventoryAsset($event, 'existing')"
           @asset-registered="focusInventoryAsset($event, 'registered')"
         />
+        <a
+          v-if="isAdmin && !hospitalResourceAction"
+          :href="helpPath('windows-assets')"
+          class="secondary-button compact-button"
+          data-testid="assets-manual-link"
+          @click.exact.prevent="navigate({ name: 'help', chapterId: 'windows-assets' })"
+        >
+          查看操作指南
+        </a>
         <button
           v-if="isAdmin && !hospitalResourceAction"
           :class="inventoryPage ? 'secondary-button' : 'primary-button'"

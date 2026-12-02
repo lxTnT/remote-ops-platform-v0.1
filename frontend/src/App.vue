@@ -27,8 +27,9 @@ import SyncAdmin from '@/components/SyncAdmin.vue'
 import SystemSettings from '@/components/SystemSettings.vue'
 import MySessions from '@/components/MySessions.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
+import UserManual from '@/components/UserManual.vue'
 import { useInvitationBadge } from '@/invitationBadge'
-import { navigate, useRouter } from '@/router'
+import { helpPath, navigate, useRouter } from '@/router'
 import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
 
@@ -84,6 +85,12 @@ async function switchLoginProvider() {
   loginUsernameInput.value?.focus()
 }
 const accessPending = computed(() => user.value?.access_pending === true)
+const canOpenManual = computed(
+  () =>
+    authState.value === 'ready' &&
+    user.value?.status === 'ACTIVE' &&
+    !user.value.password_change_required,
+)
 const sidebarVisible = computed(
   () =>
     authState.value === 'ready' &&
@@ -206,12 +213,10 @@ function routeLabel(): string {
 }
 
 function pageTitle(): string {
-  if (authState.value === 'signed-out') return '登录'
-  if (authState.value === 'ready' && accessPending.value) return '等待授权'
-  if (authState.value === 'ready' && user.value?.password_change_required) {
-    return '修改密码'
-  }
   if (authState.value !== 'ready') return '登录'
+  if (user.value?.password_change_required) return '修改密码'
+  if (route.value.name === 'help' && canOpenManual.value) return routeLabel()
+  if (accessPending.value) return '等待授权'
   return routeLabel()
 }
 
@@ -260,6 +265,16 @@ onBeforeUnmount(() => {
       <div v-if="authState === 'ready' && user" class="user-chip">
         <span>{{ user.name }}</span>
         <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
+        <a
+          v-if="canOpenManual"
+          :href="helpPath(accessPending ? 'sign-in' : undefined)"
+          :aria-current="route.name === 'help' ? 'page' : undefined"
+          class="secondary-button manual-header-link"
+          data-testid="app-manual-link"
+          @click.exact.prevent="navigate({ name: 'help', chapterId: accessPending ? 'sign-in' : undefined })"
+        >
+          使用手册
+        </a>
         <button
           class="secondary-button"
           type="button"
@@ -396,14 +411,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
-        <StatePanel
-          v-else-if="authState === 'ready' && accessPending"
-          class="state-panel--standalone"
-          title="已登录，等待授权"
-          message="当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。"
-          action-label="刷新权限"
-          @retry="loadSession"
-        />
         <section
           v-else-if="
             authState === 'ready' && user && user.password_change_required
@@ -446,6 +453,30 @@ onBeforeUnmount(() => {
             </div>
           </form>
         </section>
+        <UserManual
+          v-else-if="canOpenManual && user && route.name === 'help'"
+          :audience="accessPending ? 'OPERATOR' : user.role"
+          :chapter-id="route.chapterId"
+        />
+        <template v-else-if="authState === 'ready' && accessPending">
+          <StatePanel
+            class="state-panel--standalone"
+            title="已登录，等待授权"
+            message="当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。"
+            action-label="刷新权限"
+            @retry="loadSession"
+          />
+          <p v-if="canOpenManual" class="pending-manual-actions">
+            <a
+              :href="helpPath('sign-in')"
+              class="secondary-button compact-button"
+              data-testid="pending-manual-link"
+              @click.exact.prevent="navigate({ name: 'help', chapterId: 'sign-in' })"
+            >
+              查看登录与授权指南
+            </a>
+          </p>
+        </template>
         <HospitalDirectory
           v-else-if="user && route.name === 'directory'"
           :api="platformApi"
@@ -533,6 +564,28 @@ onBeforeUnmount(() => {
 <style scoped>
 .brand-mark {
   flex: 0 0 38px;
+}
+
+.manual-header-link {
+  white-space: nowrap;
+}
+
+.manual-header-link[aria-current='page'] {
+  color: var(--fe-brand-strong);
+  background: var(--fe-surface-soft);
+}
+
+.pending-manual-actions {
+  margin: 12px auto 0;
+  text-align: center;
+}
+
+@media (max-width: 760px) {
+  .user-chip {
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
 }
 
 .app-layout.auth-layout {

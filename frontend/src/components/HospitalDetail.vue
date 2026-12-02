@@ -15,7 +15,7 @@ import {
 } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
+import { helpPath, navigate, navigateToDirectoryPreservingSearch } from '@/router'
 import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 
@@ -601,6 +601,14 @@ onBeforeUnmount(() => {
           </p>
         </div>
         <div class="detail-heading-actions">
+          <a
+            :href="helpPath('request-workspace')"
+            class="secondary-button compact-button"
+            data-testid="hospital-manual-link"
+            @click.exact.prevent="navigate({ name: 'help', chapterId: 'request-workspace' })"
+          >
+            查看操作指南
+          </a>
           <button
             v-if="user.role === 'ADMIN'"
             class="manage-remote-access-button"

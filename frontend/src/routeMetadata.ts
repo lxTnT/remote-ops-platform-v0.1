@@ -18,6 +18,12 @@ export const routeMetadata = {
     activeName: 'dashboard',
     icon: 'dashboard',
   },
+  help: {
+    name: 'help',
+    label: '使用手册',
+    activeName: 'help',
+    icon: null,
+  },
   'admin-settings': {
     name: 'admin-settings',
     label: '系统设置',

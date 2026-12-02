@@ -14,7 +14,7 @@ import type {
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { navigate } from '@/router'
+import { helpPath, navigate } from '@/router'
 import { collaborationStateLabel, useSessionCollaboration } from '@/sessionCollaboration'
 import {
   clearRememberedLease,
@@ -973,6 +973,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="session-toolbar-actions">
           <span v-if="hasActiveLeases" class="status-pill session-activity">存在活动会话</span>
+          <a
+            :href="helpPath('session-lifecycle')"
+            class="secondary-button compact-button"
+            data-testid="sessions-manual-link"
+            @click.exact.prevent="navigate({ name: 'help', chapterId: 'session-lifecycle' })"
+          >
+            查看操作指南
+          </a>
           <button
             class="secondary-button"
             type="button"

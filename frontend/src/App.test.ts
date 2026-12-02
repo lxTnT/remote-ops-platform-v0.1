@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App.vue'
+import UserManual from './components/UserManual.vue'
 
 function response(body: unknown, ok = true, status = 200) {
   return { ok, status, json: async () => body }
@@ -38,6 +39,81 @@ afterEach(() => {
 })
 
 describe('App', () => {
+  it.each(['ADMIN', 'OPERATOR'] as const)('opens the manual for an active %s', async (role) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) return response({ ...testUser, role })
+      if (url.endsWith('/collaborations/pending-count')) return response({ pending_count: 0 })
+      return response({ items: [], offset: 0, limit: 20, total: 0 })
+    }))
+    window.history.replaceState({}, '', '/')
+    const wrapper = mount(App, { global: { stubs: { UserManual: true } } })
+    try {
+      await flushPromises()
+      const link = wrapper.get('[data-testid="app-manual-link"]')
+      expect(link.attributes('href')).toBe('/help')
+      await link.trigger('click')
+      expect(window.location.pathname).toBe('/help')
+      expect(wrapper.getComponent(UserManual).props('audience')).toBe(role)
+      expect(link.attributes('aria-current')).toBe('page')
+      expect(document.title).toBe('使用手册 · 联影智能远程管理平台')
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('opens the sign-in guide while the hospital grant is pending', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/auth/methods')
+        ? response(domainMethods)
+        : response({ ...testUser, auth_provider: 'LDAP', access_pending: true }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState({}, '', '/admin/resources')
+    const wrapper = mount(App, { global: { stubs: { UserManual: true } } })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="pending-manual-link"]').trigger('click')
+      expect(window.location.search).toBe('?chapter=sign-in')
+      expect(wrapper.getComponent(UserManual).props()).toEqual({ audience: 'OPERATOR', chapterId: 'sign-in' })
+      expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
+      expect(document.title).toBe('使用手册 · 联影智能远程管理平台')
+
+      await wrapper.get('button.brand').trigger('click')
+      expect(wrapper.findComponent(UserManual).exists()).toBe(false)
+      expect(wrapper.text()).toContain('已登录，等待授权')
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
+        '/api/v1/auth/methods', '/api/v1/auth/me',
+      ])
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it.each([
+    { user: null, title: '登录' },
+    { user: { ...testUser, password_change_required: true, access_pending: true }, title: '修改密码' },
+  ])('keeps the manual behind the $title gate on a direct chapter link', async ({ user, title }) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/auth/methods')) return response(domainMethods)
+      return user ? response(user) : authFailure('AUTHENTICATION_REQUIRED')
+    }))
+    window.history.replaceState({}, '', '/help?chapter=windows-assets')
+    const wrapper = mount(App, { global: { stubs: { UserManual: true } } })
+    try {
+      await flushPromises()
+      expect(wrapper.findComponent(UserManual).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="app-manual-link"]').exists()).toBe(false)
+      expect(document.title).toBe(`${title} · 联影智能远程管理平台`)
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
   it('loads the current user and renders operator directory', async () => {
     vi.stubGlobal(
       'fetch',

@@ -8,6 +8,7 @@ export type AuditView = (typeof auditViews)[number]
 export type Route =
   | { name: 'directory' }
   | { name: 'dashboard' }
+  | { name: 'help'; chapterId?: string }
   | { name: 'hospital'; id: string; initialEnvironmentId?: string }
   | { name: 'sessions'; initialLeaseId?: string; showInvitations?: boolean; showHistory?: boolean }
   | { name: 'sync'; initialRunId?: string }
@@ -38,6 +39,10 @@ export function parseRoute(
   const [path, queryString = ''] = pathname.split('?', 2)
   const normalized = path.replace(/\/+$/, '') || '/'
   if (normalized === '/dashboard') return { name: 'dashboard' }
+  if (normalized === '/help') {
+    const chapterId = new URLSearchParams(queryString).get('chapter')
+    return chapterId ? { name: 'help', chapterId } : { name: 'help' }
+  }
   const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
   if (hospitalMatch?.[1]) {
     const id = decodeURIComponent(hospitalMatch[1])
@@ -176,10 +181,16 @@ function sessionsPath(route: Extract<Route, { name: 'sessions' }>): string {
   return route.showHistory ? '/sessions?section=history' : '/sessions'
 }
 
+export function helpPath(chapterId?: string): string {
+  return chapterId ? `/help?chapter=${encodeURIComponent(chapterId)}` : '/help'
+}
+
 export function navigate(route: Route): void {
   const path =
     route.name === 'dashboard'
       ? '/dashboard'
+      : route.name === 'help'
+      ? helpPath(route.chapterId)
       : route.name === 'admin-settings'
       ? '/admin/settings'
       : route.name === 'directory'
