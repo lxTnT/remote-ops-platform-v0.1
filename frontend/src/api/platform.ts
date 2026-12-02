@@ -1976,6 +1976,26 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       signal,
     }),
 
+  previewHospitalGrants: (input, signal) =>
+    request(`${adminHospitalGrantsPath}/batch-preview`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  createHospitalGrants: (input, signal) =>
+    request(`${adminHospitalGrantsPath}/batch`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  previewAccessGroupJoin: (groupId, userId, signal) =>
+    request(
+      pathWithQuery(`${adminAccessGroupPath(groupId)}/join-preview`, { user_id: userId }),
+      { signal },
+    ),
+
   revokeHospitalGrant: (grantId, signal) =>
     request(`${adminHospitalGrantsPath}/${encodeURIComponent(grantId)}`, {
       method: 'DELETE',

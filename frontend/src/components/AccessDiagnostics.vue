@@ -9,6 +9,11 @@ const props = defineProps<{
   userId: string
   revision: number
 }>()
+const emit = defineEmits<{
+  snapshot: [
+    snapshot: { userId: string; revision: number; visibleTotal: number } | null,
+  ]
+}>()
 const offset = ref(0)
 watch(
   () => props.userId,
@@ -25,6 +30,21 @@ const { data, error, loading, reload } = useAccessRead((signal) => {
     signal,
   )
 }, '实际医院范围读取失败。')
+watch([data, error, loading], ([result, problem, pending]) => {
+  emit(
+    'snapshot',
+    !pending &&
+      !problem &&
+      result?.user_id === props.userId &&
+      !result.global_admin
+      ? {
+          userId: result.user_id,
+          revision: props.revision,
+          visibleTotal: result.visible_total,
+        }
+      : null,
+  )
+})
 const reasons: Record<string, string> = {
   HOSPITAL_DISABLED: '医院主数据已停用',
   NO_ENABLED_ENVIRONMENT: '医院没有启用的远程环境',

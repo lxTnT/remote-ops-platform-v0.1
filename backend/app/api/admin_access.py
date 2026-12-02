@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Annotated, Generic, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
-from pydantic import AwareDatetime, ConfigDict, StringConstraints, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_admin
+from app.api.auth import domain_access_pending, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
@@ -25,6 +32,7 @@ from app.auth.hospital_access import (
     hospital_grant_predicate,
     operator_hospital_visibility,
 )
+from app.core.config import get_settings
 from app.db.models import (
     AccessGroup,
     AccessGroupMember,
@@ -103,6 +111,30 @@ class ListedHospitalGrant(HospitalGrantResult):
     principal_provider: UserIdentityProvider | None
     effective_now: bool
     hospital_ready: bool
+
+
+class BatchGrantItem(ApiModel):
+    hospital_id: UUID
+    hospital_name: str
+    disposition: Literal["CREATE", "CREATED", "EXISTS"]
+    grant_id: UUID | None
+    starts_at: datetime | None
+    expires_at: datetime | None
+    effective_now: bool
+    hospital_ready: bool
+
+
+class BatchGrantResult(ApiModel):
+    items: list[BatchGrantItem]
+
+
+class GroupJoinPreview(ApiModel):
+    group_enabled: bool
+    already_member: bool
+    current_visible_total: int
+    projected_visible_total: int
+    added_visible_total: int
+    configured_hospital_total: int
 
 
 class AccessGroupSource(ApiModel):
@@ -198,23 +230,37 @@ def _utc(value: datetime | None) -> datetime | None:
     return utc
 
 
-class GrantCreate(ApiModel):
+class _GrantPrincipalAndWindow(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    hospital_id: UUID
     user_id: UUID | None = None
     group_id: UUID | None = None
     starts_at: AwareDatetime | None = None
     expires_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
-    def valid_grant(self) -> GrantCreate:
+    def valid_grant(self) -> _GrantPrincipalAndWindow:
         if (self.user_id is None) == (self.group_id is None):
             raise ValueError("Exactly one user or group is required")
         start, end = _utc(self.starts_at), _utc(self.expires_at)
         if start is not None and end is not None and end <= start:
             raise ValueError("Expiry must be later than the start")
         return self
+
+
+class GrantCreate(_GrantPrincipalAndWindow):
+    hospital_id: UUID
+
+
+class GrantBatchCreate(_GrantPrincipalAndWindow):
+    hospital_ids: Annotated[list[UUID], Field(min_length=1, max_length=100)]
+
+    @field_validator("hospital_ids")
+    @classmethod
+    def unique_hospitals(cls, ids: list[UUID]) -> list[UUID]:
+        if len(set(ids)) != len(ids):
+            raise ValueError("Each hospital may appear only once")
+        return ids
 
 
 def _lock_writer(session: DBSession, admin: AdminUser) -> User:
@@ -242,8 +288,8 @@ def _user(session: Session, user_id: UUID, *, lock: bool = False) -> User:
     return user
 
 
-def _operator(session: Session, user_id: UUID) -> User:
-    user = _user(session, user_id, lock=True)
+def _operator(session: Session, user_id: UUID, *, lock: bool = True) -> User:
+    user = _user(session, user_id, lock=lock)
     if user.role != UserRole.OPERATOR or user.status != UserStatus.ACTIVE:
         raise AppError("ACCESS_OPERATOR_REQUIRED", "An active operator is required", 422)
     return user
@@ -439,6 +485,54 @@ def list_members(
     )
 
 
+@router.get("/access-groups/{group_id}/join-preview", response_model=GroupJoinPreview)
+def preview_group_join(
+    group_id: UUID, user_id: UUID, session: DBSession, _admin: AdminUser
+) -> GroupJoinPreview:
+    group = _access_group(session, group_id)
+    user = _operator(session, user_id, lock=False)
+    already_member = session.get(AccessGroupMember, (group_id, user_id)) is not None
+    eligible = select(func.count()).select_from(Hospital).where(*operator_hospital_visibility())
+    configured = (
+        select(func.count())
+        .select_from(HospitalAccessGrant)
+        .where(HospitalAccessGrant.group_id == group_id)
+    )
+    configured_total = session.scalar(configured) or 0
+    settings = get_settings()
+    now = utcnow()
+    added = 0
+    if settings.hospital_access_enforced:
+        existing_scope = hospital_grant_predicate(user_id, Hospital.id, now)
+        current = session.scalar(eligible.where(existing_scope)) or 0
+        if group.enabled and not already_member:
+            group_scope = (
+                select(HospitalAccessGrant.id)
+                .where(
+                    HospitalAccessGrant.group_id == group_id,
+                    HospitalAccessGrant.hospital_id == Hospital.id,
+                    grant_in_effect_at(now),
+                )
+                .correlate(Hospital)
+                .exists()
+            )
+            added = session.scalar(eligible.where(group_scope, ~existing_scope)) or 0
+    else:
+        current = (
+            0
+            if domain_access_pending(session, user, settings, at=now)
+            else session.scalar(eligible) or 0
+        )
+    return GroupJoinPreview(
+        group_enabled=group.enabled,
+        already_member=already_member,
+        current_visible_total=current,
+        projected_visible_total=current + added,
+        added_visible_total=added,
+        configured_hospital_total=configured_total,
+    )
+
+
 @router.put("/access-groups/{group_id}/members/{user_id}", response_model=ChangeResult)
 def add_member(
     group_id: UUID, user_id: UUID, session: DBSession, admin: AccessWriter
@@ -588,6 +682,114 @@ def create_grant(
         _grant_audit_summary(grant),
     )
     result = _grant_response(grant, hospital.name)
+    session.commit()
+    return result
+
+
+def _batch_grants(
+    payload: GrantBatchCreate, session: Session, *, admin: User | None = None
+) -> BatchGrantResult:
+    writing = admin is not None
+    if payload.user_id is not None:
+        _operator(session, payload.user_id, lock=writing)
+        principal_filter = HospitalAccessGrant.user_id == payload.user_id
+        principal_enabled = True
+    else:
+        assert payload.group_id is not None  # Validated by the request model.
+        group = _access_group(session, payload.group_id, lock=writing)
+        principal_filter = HospitalAccessGrant.group_id == group.id
+        principal_enabled = group.enabled
+
+    hospitals = (
+        select(Hospital.id, Hospital.name, and_(*operator_hospital_visibility(locked=writing)))
+        .where(Hospital.id.in_(payload.hospital_ids), Hospital.feishu_record_id.is_not(None))
+        .order_by(Hospital.id)
+    )
+    grants = (
+        select(HospitalAccessGrant)
+        .where(principal_filter, HospitalAccessGrant.hospital_id.in_(payload.hospital_ids))
+        .order_by(HospitalAccessGrant.hospital_id)
+    )
+    if writing:
+        # The administrator check can establish an older MySQL snapshot before
+        # the writer fence. Read the current rows once it has been acquired.
+        hospitals = hospitals.with_for_update()
+        grants = grants.with_for_update()
+    hospital_details = {
+        hospital_id: (name, bool(ready)) for hospital_id, name, ready in session.execute(hospitals)
+    }
+    if len(hospital_details) != len(payload.hospital_ids):
+        raise AppError("HOSPITAL_NOT_FOUND", "One or more synced hospitals were not found", 404)
+
+    existing = {grant.hospital_id: grant for grant in session.scalars(grants)}
+    start, expiry = _utc(payload.starts_at), _utc(payload.expires_at)
+    new: dict[UUID, HospitalAccessGrant] = {}
+    if admin is not None:
+        new = {
+            hospital_id: HospitalAccessGrant(
+                hospital_id=hospital_id,
+                user_id=payload.user_id,
+                group_id=payload.group_id,
+                starts_at=start,
+                expires_at=expiry,
+            )
+            for hospital_id in hospital_details
+            if hospital_id not in existing
+        }
+        if new:
+            session.add_all(new.values())
+            _duplicate_flush(
+                session, "HOSPITAL_ACCESS_GRANT_CONFLICT", "Hospital grant already exists"
+            )
+            for created_grant in new.values():
+                _record_change(
+                    session,
+                    admin,
+                    "HOSPITAL_ACCESS_GRANT_CREATED",
+                    "HOSPITAL_ACCESS_GRANT",
+                    created_grant.id,
+                    _grant_audit_summary(created_grant),
+                )
+
+    now = utcnow()
+    missing_disposition: Literal["CREATE", "CREATED"] = "CREATED" if writing else "CREATE"
+    items = []
+    for hospital_id in payload.hospital_ids:
+        name, ready = hospital_details[hospital_id]
+        grant = existing.get(hospital_id) or new.get(hospital_id)
+        starts_at = grant.starts_at if grant is not None else start
+        expires_at = grant.expires_at if grant is not None else expiry
+        items.append(
+            BatchGrantItem(
+                hospital_id=hospital_id,
+                hospital_name=name,
+                disposition="EXISTS" if hospital_id in existing else missing_disposition,
+                grant_id=grant.id if grant is not None else None,
+                starts_at=starts_at,
+                expires_at=expires_at,
+                effective_now=(
+                    principal_enabled
+                    and (starts_at is None or starts_at <= now)
+                    and (expires_at is None or expires_at > now)
+                ),
+                hospital_ready=ready,
+            )
+        )
+    return BatchGrantResult(items=items)
+
+
+@router.post("/hospital-grants/batch-preview", response_model=BatchGrantResult)
+def preview_grant_batch(
+    payload: GrantBatchCreate, session: DBSession, _admin: AdminUser
+) -> BatchGrantResult:
+    return _batch_grants(payload, session)
+
+
+@router.post("/hospital-grants/batch", response_model=BatchGrantResult)
+def create_grant_batch(
+    payload: GrantBatchCreate, session: DBSession, admin: AccessWriter
+) -> BatchGrantResult:
+    result = _batch_grants(payload, session, admin=admin)
     session.commit()
     return result
 

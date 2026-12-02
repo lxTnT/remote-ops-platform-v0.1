@@ -4,6 +4,8 @@ import type {
   AccessGroup,
   AccessGroupMember,
   AccessPage,
+  HospitalGrantBatch,
+  HospitalGrantBatchInput,
   HospitalGrantInput,
   HospitalAccessGrant,
   HospitalAccessDiagnostics,
@@ -66,6 +68,12 @@ const groupRule: HospitalAccessGrant = {
   effective_now: true,
   hospital_ready: true,
 }
+const extraHospital: Hospital = {
+  ...hospital,
+  id: 'extra-hospital',
+  name: '第二家医院',
+  external_hospital_id: 'H2',
+}
 const page = <T>(items: T[]): AccessPage<T> => ({
   items,
   offset: 0,
@@ -75,8 +83,34 @@ const page = <T>(items: T[]): AccessPage<T> => ({
 function mockApi() {
   let member = false
   let direct = false
+  function batchItems(
+    input: HospitalGrantBatchInput,
+    commit: boolean,
+  ): HospitalGrantBatch {
+    return {
+      items: input.hospital_ids.map((id) => {
+        const existing =
+          id === hospital.id && (input.group_id === group.id || direct)
+        return {
+          hospital_id: id,
+          hospital_name:
+            id === hospital.id ? hospital.name : extraHospital.name,
+          disposition: existing ? 'EXISTS' : commit ? 'CREATED' : 'CREATE',
+          grant_id: existing ? groupRule.id : commit ? 'direct' : null,
+          starts_at: existing ? groupRule.starts_at : (input.starts_at ?? null),
+          expires_at: existing
+            ? '2035-05-13T12:00:00Z'
+            : (input.expires_at ?? null),
+          effective_now: true,
+          hospital_ready: id === hospital.id,
+        }
+      }),
+    }
+  }
   return {
-    listHospitals: vi.fn().mockResolvedValue(page([hospital])),
+    listHospitals: vi
+      .fn<ManagementClient['listHospitals']>()
+      .mockResolvedValue(page([hospital])),
     listAccessUsers: vi.fn().mockResolvedValue(page([operator])),
     listAccessGroups: vi
       .fn()
@@ -107,7 +141,10 @@ function mockApi() {
           })
         return page(
           grants.filter(
-            (rule) => !query?.user_id || rule.user_id === query.user_id,
+            (rule) =>
+              (!query?.user_id || rule.user_id === query.user_id) &&
+              (!query?.group_id || rule.group_id === query.group_id) &&
+              (!query?.hospital_id || rule.hospital_id === query.hospital_id),
           ),
         )
       },
@@ -116,6 +153,26 @@ function mockApi() {
       direct = true
       return { ...groupRule, ...input, id: 'direct' }
     }),
+    previewHospitalGrants: vi.fn(async (input: HospitalGrantBatchInput) =>
+      batchItems(input, false),
+    ),
+    createHospitalGrants: vi.fn(async (input: HospitalGrantBatchInput) => {
+      const batch = batchItems(input, true)
+      if (
+        input.user_id === operator.id &&
+        input.hospital_ids.includes(hospital.id)
+      )
+        direct = true
+      return batch
+    }),
+    previewAccessGroupJoin: vi.fn(async () => ({
+      group_enabled: true,
+      already_member: member,
+      configured_hospital_total: 1,
+      current_visible_total: member || direct ? 1 : 0,
+      projected_visible_total: 1,
+      added_visible_total: member || direct ? 0 : 1,
+    })),
     revokeHospitalGrant: vi.fn(async () => {
       direct = false
       return { changed: true }
@@ -237,22 +294,27 @@ describe('Hospital access management', () => {
     })
     await flushPromises()
     expect(w.text()).toContain(operator.username)
-    await button(w, '加入已有用户组').trigger('click')
+    expect(button(w, '加入已有用户组').attributes('aria-pressed')).toBe('true')
+    await button(w, group.name).trigger('click')
     await flushPromises()
-    await picker(w, '加入的用户组').get('select').setValue(group.id)
-    await flushPromises()
-    expect(w.text()).toContain('已生效，医院已就绪')
+    expect(w.get('[data-testid="join-group-preview"]').text()).toContain(
+      '预计新增可见 1 家',
+    )
     await button(w, '确认加入').trigger('click')
     await flushPromises()
+    expect(w.text()).toContain('保存后当前可见 1 家医院')
     await button(w, '单独授权医院').trigger('click')
     await flushPromises()
-    await picker(w, '授权医院').get('select').setValue(hospital.id)
+    await picker(w, '授权医院').get('input[type=checkbox]').setValue(true)
     await w.get('[data-testid="hospital-grant-form"]').trigger('submit')
     await flushPromises()
-    expect(api.createHospitalGrant).toHaveBeenCalledWith(
+    expect(api.createHospitalGrants).not.toHaveBeenCalled()
+    await button(w, '确认批量授权').trigger('click')
+    await flushPromises()
+    expect(api.createHospitalGrants).toHaveBeenCalledWith(
       {
         user_id: operator.id,
-        hospital_id: hospital.id,
+        hospital_ids: [hospital.id],
         starts_at: null,
         expires_at: null,
       },
@@ -273,47 +335,224 @@ describe('Hospital access management', () => {
     )
     w.unmount()
   })
-  it('preserves duplicate grant input and locates the matching existing rule', async () => {
+  it('retains selections across pages and search and distinguishes new, existing, and not ready', async () => {
     const api = mockApi()
-    api.createHospitalGrant.mockRejectedValueOnce(
-      new ApiError(409, 'HOSPITAL_ACCESS_GRANT_CONFLICT', 'unsafe details'),
+    api.listHospitals.mockImplementation(async (query) => {
+      const offset = query?.offset ?? 0
+      return query?.q
+        ? page([hospital])
+        : { ...page([offset ? extraHospital : hospital]), offset, total: 21 }
+    })
+    const w = mount(AccessManagement, {
+      props: { api, user: admin, groupId: group.id },
+    })
+    await flushPromises()
+    const hospitals = w.get('[data-testid="grant-hospital-picker"]')
+    await hospitals.get('input[type=checkbox]').setValue(true)
+    await button(w, '下一页').trigger('click')
+    await flushPromises()
+    await hospitals.get('input[type=checkbox]').setValue(true)
+    await hospitals.get('input[type=search]').setValue('示例')
+    await hospitals.get('form').trigger('submit')
+    await flushPromises()
+    expect(hospitals.text()).toContain('已选 2 家医院')
+    expect(hospitals.findAll('input[type=checkbox]')).toHaveLength(1)
+    expect(
+      hospitals.get<HTMLInputElement>('input[type=checkbox]').element.checked,
+    ).toBe(true)
+    await w.get('[data-testid="hospital-grant-form"]').trigger('submit')
+    await flushPromises()
+    const preview = w.get('[data-testid="batch-grant-preview"]')
+    expect(preview.text()).toContain('已授权（保留原有效期）')
+    expect(preview.text()).toContain('待新增')
+    expect(preview.text()).toContain('医院未就绪，暂不可见')
+    expect(preview.text()).toContain('2035')
+    await button(w, '确认批量授权').trigger('click')
+    await flushPromises()
+    expect(api.createHospitalGrants).toHaveBeenCalledTimes(1)
+    expect(api.createHospitalGrants).toHaveBeenCalledWith(
+      {
+        group_id: group.id,
+        hospital_ids: [hospital.id, extraHospital.id],
+        starts_at: null,
+        expires_at: null,
+      },
+      expect.any(AbortSignal),
+    )
+    const result = w.get('[data-testid="batch-grant-result"]')
+    expect(result.text()).toContain('已新增 1 家，已有授权 1 家，1 家尚未就绪')
+    expect(result.text()).toContain('2035')
+    expect(w.find('[data-testid="batch-grant-preview"]').exists()).toBe(false)
+    w.unmount()
+  })
+  it('invalidates a delayed preview when its effective date changes', async () => {
+    const api = mockApi()
+    let settle!: (result: HospitalGrantBatch) => void
+    api.listHospitals.mockResolvedValue(page([extraHospital]))
+    api.previewHospitalGrants.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settle = resolve
+        }),
     )
     const w = mount(AccessManagement, {
       props: { api, user: admin, groupId: group.id },
     })
     await flushPromises()
-    await picker(w, '授权医院').get('select').setValue(hospital.id)
+    await picker(w, '授权医院').get('input[type=checkbox]').setValue(true)
+    const form = w.get('[data-testid="hospital-grant-form"]')
+    await form.trigger('submit')
+    await form.get('input[type=datetime-local]').setValue('2035-05-13T12:00')
+    const fresh = await mockApi().previewHospitalGrants({
+      group_id: group.id,
+      hospital_ids: [extraHospital.id],
+    })
+    settle(fresh)
+    await flushPromises()
+    expect(w.find('[data-testid="batch-grant-preview"]').exists()).toBe(false)
+    expect(api.createHospitalGrants).not.toHaveBeenCalled()
+    await form.trigger('submit')
+    await flushPromises()
+    expect(button(w, '确认批量授权').element.disabled).toBe(false)
+    w.unmount()
+  })
+  it('retains the selection but requires another preview after a failed batch save', async () => {
+    const api = mockApi()
+    api.listHospitals.mockResolvedValue(page([extraHospital]))
+    api.createHospitalGrants.mockRejectedValueOnce(
+      new Error('write unavailable'),
+    )
+    const w = mount(AccessManagement, {
+      props: { api, user: admin, groupId: group.id },
+    })
+    await flushPromises()
+    const hospitals = picker(w, '授权医院')
+    await hospitals.get('input[type=checkbox]').setValue(true)
     await w.get('[data-testid="hospital-grant-form"]').trigger('submit')
     await flushPromises()
-    expect(w.text()).toContain('该医院的授权记录已存在')
-    expect(picker(w, '授权医院').get('select').element.value).toBe(hospital.id)
-    expect(api.listHospitalGrants).toHaveBeenLastCalledWith(
-      expect.objectContaining({ group_id: group.id, hospital_id: hospital.id }),
-      expect.any(AbortSignal),
-    )
-    expect(w.text()).not.toContain('unsafe details')
+    await button(w, '确认批量授权').trigger('click')
+    await flushPromises()
+    expect(
+      hospitals.get<HTMLInputElement>('input[type=checkbox]').element.checked,
+    ).toBe(true)
+    expect(w.find('[data-testid="batch-grant-preview"]').exists()).toBe(false)
+    expect(w.find('[data-testid="batch-grant-result"]').exists()).toBe(false)
+    expect(api.createHospitalGrant).not.toHaveBeenCalled()
     w.unmount()
   })
   it('suppresses completion of a prior subject write after navigation', async () => {
     const api = mockApi()
-    let settle!: () => void
-    api.createHospitalGrant.mockImplementationOnce(async (input) => {
-      await new Promise<void>((r) => {
-        settle = r
-      })
-      return { ...groupRule, ...input, id: 'g' }
-    })
+    api.listHospitals.mockResolvedValue(page([extraHospital]))
+    let settle!: (value: HospitalGrantBatch) => void
+    api.createHospitalGrants.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          settle = r
+        }),
+    )
     const w = mount(AccessManagement, {
       props: { api, user: admin, groupId: group.id },
     })
     await flushPromises()
-    await picker(w, '授权医院').get('select').setValue(hospital.id)
+    await picker(w, '授权医院').get('input[type=checkbox]').setValue(true)
     await w.get('[data-testid="hospital-grant-form"]').trigger('submit')
+    await flushPromises()
+    const confirm = button(w, '确认批量授权')
+    const repeated = confirm.trigger('click')
+    await confirm.trigger('click')
+    await repeated
+    expect(api.createHospitalGrants).toHaveBeenCalledTimes(1)
     await w.setProps({ groupId: undefined, userId: operator.id })
-    settle()
+    settle(
+      await mockApi().createHospitalGrants({
+        group_id: group.id,
+        hospital_ids: [extraHospital.id],
+      }),
+    )
     await flushPromises()
     expect(w.text()).toContain(operator.username)
-    expect(w.text()).not.toContain('医院授权已保存')
+    expect(w.find('[data-testid="batch-grant-result"]').exists()).toBe(false)
+    w.unmount()
+  })
+  it('does not combine the hospital view with a pinned subject or retain its filter', async () => {
+    const api = mockApi()
+    const w = mount(AccessManagement, {
+      props: { api, user: admin, userId: operator.id },
+    })
+    await flushPromises()
+    await button(w, '按医院查授权规则').trigger('click')
+    await flushPromises()
+    await button(w, '示例医院（H1）').trigger('click')
+    await flushPromises()
+    expect(api.listHospitalGrants).toHaveBeenLastCalledWith(
+      {
+        user_id: undefined,
+        group_id: undefined,
+        hospital_id: hospital.id,
+        offset: 0,
+        limit: 20,
+      },
+      expect.any(AbortSignal),
+    )
+    expect(w.text()).toContain('用户组 · 团队 A')
+    await button(w, '按对象办理').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain(operator.username)
+    expect(api.listHospitalGrants).toHaveBeenLastCalledWith(
+      expect.objectContaining({ user_id: operator.id, hospital_id: undefined }),
+      expect.any(AbortSignal),
+    )
+    api.listHospitalGrants.mockClear()
+    await button(w, '按医院查授权规则').trigger('click')
+    await flushPromises()
+    expect(api.listHospitalGrants).not.toHaveBeenCalled()
+    w.unmount()
+  })
+  it('distinguishes same-named operators and shows the effect of joining a stopped group', async () => {
+    const api = mockApi()
+    const otherOperator = {
+      ...operator,
+      id: 'other',
+      username: 'ops.local',
+      auth_provider: 'LOCAL',
+    }
+    const stoppedGroup = {
+      ...group,
+      id: 'stopped',
+      name: '已停用团队',
+      enabled: false,
+    }
+    api.listAccessUsers.mockResolvedValue(page([operator, otherOperator]))
+    api.listAccessGroups.mockResolvedValue({
+      ...page([stoppedGroup]),
+      enforced: true,
+    })
+    api.previewAccessGroupJoin.mockResolvedValue({
+      group_enabled: false,
+      already_member: false,
+      configured_hospital_total: 2,
+      current_visible_total: 0,
+      projected_visible_total: 0,
+      added_visible_total: 0,
+    })
+    const w = mount(AccessManagement, { props: { api, user: admin } })
+    await flushPromises()
+    await w.get('select').setValue('user')
+    await flushPromises()
+    expect(w.text()).toContain('样例运维（ops.local · 本地账号）')
+    await button(w, '样例运维（ops.demo · 域账号）').trigger('click')
+    await flushPromises()
+    await button(w, '已停用团队（已停用）').trigger('click')
+    await flushPromises()
+    expect(api.previewAccessGroupJoin).toHaveBeenCalledWith(
+      stoppedGroup.id,
+      operator.id,
+      expect.any(AbortSignal),
+    )
+    const preview = w.get('[data-testid="join-group-preview"]')
+    expect(preview.text()).toContain('预计新增可见 0 家')
+    expect(preview.text()).toContain('用户组已停用，当前不会增加医院访问范围')
+    expect(api.addAccessGroupMember).not.toHaveBeenCalled()
     w.unmount()
   })
   it('clears protected details on 403 and on actor change', async () => {

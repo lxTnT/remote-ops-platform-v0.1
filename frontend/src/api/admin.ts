@@ -364,12 +364,39 @@ export interface HospitalAccessGrant {
   hospital_ready?: boolean
 }
 
+type HospitalGrantSubject =
+  | { user_id: string; group_id?: never }
+  | { group_id: string; user_id?: never }
+
 export type HospitalGrantInput = Pick<HospitalAccessGrant, 'hospital_id'> &
-  (
-    | { user_id: string; group_id?: never }
-    | { group_id: string; user_id?: never }
-  ) &
+  HospitalGrantSubject &
   Partial<Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>>
+
+export type HospitalGrantBatchInput = HospitalGrantSubject & {
+  hospital_ids: string[]
+} & Partial<Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>>
+
+export interface HospitalGrantBatch {
+  items: {
+    hospital_id: string
+    hospital_name: string
+    disposition: 'CREATE' | 'CREATED' | 'EXISTS'
+    grant_id: string | null
+    starts_at: string | null
+    expires_at: string | null
+    effective_now: boolean
+    hospital_ready: boolean
+  }[]
+}
+
+export interface AccessGroupJoinPreview {
+  group_enabled: boolean
+  already_member: boolean
+  configured_hospital_total: number
+  current_visible_total: number
+  projected_visible_total: number
+  added_visible_total: number
+}
 
 export interface HospitalGrantQuery extends AccessPageQuery {
   user_id?: string
@@ -425,6 +452,19 @@ export interface AccessManagementApi {
     input: HospitalGrantInput,
     signal?: AbortSignal,
   ): Promise<HospitalAccessGrant>
+  previewHospitalGrants?(
+    input: HospitalGrantBatchInput,
+    signal?: AbortSignal,
+  ): Promise<HospitalGrantBatch>
+  createHospitalGrants?(
+    input: HospitalGrantBatchInput,
+    signal?: AbortSignal,
+  ): Promise<HospitalGrantBatch>
+  previewAccessGroupJoin?(
+    groupId: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<AccessGroupJoinPreview>
   revokeHospitalGrant(
     grantId: string,
     signal?: AbortSignal,

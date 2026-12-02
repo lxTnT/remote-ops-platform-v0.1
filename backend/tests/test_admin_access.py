@@ -1,19 +1,25 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import select
 
-from app.api import admin_access
+from app.api import access_diagnostics, admin_access
 from app.auth.local import hash_password
 from app.db.models import (
     AuditLog,
+    EnvironmentType,
     Hospital,
+    HospitalAccessGrant,
     LocalCredential,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
     User,
     UserIdentity,
     UserIdentityProvider,
     UserRole,
     UserStatus,
+    WorkspacePolicy,
 )
 
 ROOT = "/api/v1/admin"
@@ -87,6 +93,20 @@ def _preview(client, user_id, **query):
     return response.json()
 
 
+def _enable_hospitals(session, *hospital_ids):
+    session.add_all(
+        RemoteEnvironment(
+            hospital_id=UUID(hospital_id),
+            name="Synthetic",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        for hospital_id in hospital_ids
+    )
+    session.commit()
+
+
 def test_access_configuration_requires_admin_on_all_read_and_write_paths(local_context):
     client, session, admin = local_context
     actor = _operator(session, with_login=True)
@@ -102,6 +122,9 @@ def test_access_configuration_requires_admin_on_all_read_and_write_paths(local_c
         ("delete", _member(group, actor), None),
         ("get", GRANTS, None),
         ("post", GRANTS, {"hospital_id": hospital, "user_id": actor}),
+        ("post", f"{GRANTS}/batch-preview", {"hospital_ids": [hospital], "user_id": actor}),
+        ("post", f"{GRANTS}/batch", {"hospital_ids": [hospital], "user_id": actor}),
+        ("get", f"{GROUPS}/{group}/join-preview?user_id={actor}", None),
         ("delete", f"{GRANTS}/{grant}", None),
         ("get", f"{ROOT}/users/{admin.id}/hospital-access-preview", None),
         ("get", f"{ROOT}/access-users", None),
@@ -314,6 +337,185 @@ def test_grants_require_canonical_hospital_one_principal_and_valid_window(local_
     assert duplicate.status_code == 409
     assert duplicate.json()["error"]["code"] == "HOSPITAL_ACCESS_GRANT_CONFLICT"
     assert client.get(GRANTS).json()["total"] == 1
+
+
+@pytest.mark.parametrize("principal", ["user_id", "group_id"])
+def test_batch_grants_preserve_existing_windows_and_audit_each_new_rule(
+    local_context, monkeypatch, principal
+):
+    client, session, _admin = local_context
+    _login(client)
+    owner = _operator(session) if principal == "user_id" else _group(client, "Batch team")
+    old = _hospital(session, "Already configured")
+    live = _hospital(session, "Ready")
+    pending = _hospital(session, "No remote environment")
+    _enable_hospitals(session, old, live)
+    monkeypatch.setattr(admin_access, "utcnow", lambda: datetime(2026, 11, 25, 9, 0))
+    existing = _grant(client, old, **{principal: owner}, expires_at="2026-11-25T09:00:00Z")
+    body = {
+        principal: owner,
+        "hospital_ids": [pending, old, live],
+        "starts_at": "2026-11-25T17:00:00+08:00",
+        "expires_at": "2026-12-01T09:00:00Z",
+    }
+    preview = client.post(f"{GRANTS}/batch-preview", json=body)
+    assert preview.status_code == 200, preview.text
+    assert preview.headers["cache-control"] == "no-store"
+    rows = preview.json()["items"]
+    assert [row["hospital_id"] for row in rows] == [pending, old, live]
+    assert [row["disposition"] for row in rows] == ["CREATE", "EXISTS", "CREATE"]
+    assert [row["grant_id"] for row in rows] == [None, existing["id"], None]
+    assert [row["effective_now"] for row in rows] == [True, False, True]
+    assert [row["hospital_ready"] for row in rows] == [False, True, True]
+    assert rows[1]["starts_at"] is None
+    assert rows[1]["expires_at"] == existing["expires_at"]
+    assert len(session.scalars(select(HospitalAccessGrant)).all()) == 1
+
+    saved = client.post(f"{GRANTS}/batch", json=body)
+    assert saved.status_code == 200, saved.text
+    assert saved.headers["cache-control"] == "no-store"
+    results = saved.json()["items"]
+    assert results[1] == rows[1]
+    for index in (0, 2):
+        assert results[index]["grant_id"]
+        assert results[index] == {
+            **rows[index],
+            "disposition": "CREATED",
+            "grant_id": results[index]["grant_id"],
+        }
+        assert results[index]["starts_at"] == "2026-11-25T09:00:00Z"
+
+    # A lost response or retry with newly entered dates must preserve every original window.
+    repeated = client.post(f"{GRANTS}/batch", json={**body, "starts_at": None, "expires_at": None})
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["items"] == [{**row, "disposition": "EXISTS"} for row in results]
+    assert len(session.scalars(select(HospitalAccessGrant)).all()) == 3
+    audits = session.scalars(
+        select(AuditLog).where(AuditLog.action == "HOSPITAL_ACCESS_GRANT_CREATED")
+    ).all()
+    assert {str(audit.object_id) for audit in audits} == {row["grant_id"] for row in results}
+    assert len(audits) == 3
+    new_audit = next(audit for audit in audits if str(audit.object_id) == results[0]["grant_id"])
+    assert new_audit.change_summary == {
+        "hospital_id": pending,
+        "user_id": owner if principal == "user_id" else None,
+        "group_id": owner if principal == "group_id" else None,
+        "starts_at": "2026-11-25T09:00:00Z",
+        "expires_at": "2026-12-01T09:00:00Z",
+    }
+
+
+def test_batch_grant_validation_and_failed_audit_leave_no_partial_grants(
+    local_context, monkeypatch
+):
+    client, session, _admin = local_context
+    _login(client)
+    user = _operator(session)
+    first = _hospital(session, "First")
+    second = _hospital(session, "Second")
+    unsynced = _hospital(session, "Unsynced", synced=False)
+    body = {"user_id": user, "hospital_ids": [first, second]}
+    for endpoint in ("batch-preview", "batch"):
+        for overrides, status in [
+            ({"hospital_ids": []}, 422),
+            ({"hospital_ids": [first, first]}, 422),
+            ({"hospital_ids": [str(uuid4()) for _ in range(101)]}, 422),
+            ({"user_id": None}, 422),
+            ({"group_id": str(uuid4())}, 422),
+            ({"starts_at": "2026-11-25T09:00:00"}, 422),
+            (
+                {"starts_at": "2026-11-25T09:00:00Z", "expires_at": "2026-11-25T17:00:00+08:00"},
+                422,
+            ),
+            ({"hospital_ids": [first, unsynced]}, 404),
+            ({"hospital_ids": [first, str(uuid4())]}, 404),
+        ]:
+            response = client.post(f"{GRANTS}/{endpoint}", json={**body, **overrides})
+            assert response.status_code == status, response.text
+            if status == 404:
+                assert response.json()["error"]["code"] == "HOSPITAL_NOT_FOUND"
+    assert session.scalars(select(HospitalAccessGrant)).all() == []
+
+    # Fail after the grant rows and one audit have been staged.
+    record_change = admin_access._record_change
+    calls = 0
+
+    def fail_second_audit(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("Synthetic audit write failure")
+        record_change(*args)
+
+    monkeypatch.setattr(admin_access, "_record_change", fail_second_audit)
+    with pytest.raises(RuntimeError, match="Synthetic audit write failure"):
+        client.post(f"{GRANTS}/batch", json=body)
+    assert calls == 2
+    assert session.scalars(select(HospitalAccessGrant)).all() == []
+    assert not session.scalars(
+        select(AuditLog).where(AuditLog.action == "HOSPITAL_ACCESS_GRANT_CREATED")
+    ).all()
+
+
+def test_group_join_preview_matches_directory_and_never_counts_overlapping_sources(
+    local_context, monkeypatch
+):
+    client, session, _admin = local_context
+    monkeypatch.setattr(admin_access.get_settings(), "hospital_access_enforced", True)
+    now = datetime(2026, 11, 25, 9, 0)
+    monkeypatch.setattr(admin_access, "utcnow", lambda: now)
+    monkeypatch.setattr(access_diagnostics, "utcnow", lambda: now)
+    _login(client)
+    user = _operator(session)
+    direct = _hospital(session, "Direct access")
+    inherited = _hospital(session, "Inherited access")
+    added = _hospital(session, "New access")
+    pending = _hospital(session, "No remote environment")
+    future = _hospital(session, "Future grant")
+    expired = _hospital(session, "Expired grant")
+    _enable_hospitals(session, direct, inherited, added, future, expired)
+    old = _group(client, "Existing team")
+    new = _group(client, "New team")
+    client.put(_member(old, user)).raise_for_status()
+    _grant(client, direct, user_id=user)
+    _grant(client, inherited, group_id=old)
+    for hospital in (direct, inherited, added, pending):
+        _grant(client, hospital, group_id=new)
+    _grant(client, future, group_id=new, starts_at="2026-11-26T09:00:00Z")
+    _grant(client, expired, group_id=new, expires_at="2026-11-25T09:00:00Z")
+
+    path = f"{GROUPS}/{new}/join-preview"
+    expected = {
+        "group_enabled": True,
+        "already_member": False,
+        "current_visible_total": 2,
+        "projected_visible_total": 3,
+        "added_visible_total": 1,
+        "configured_hospital_total": 6,
+    }
+    result = client.get(path, params={"user_id": user})
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json() == expected
+    assert client.get(f"{GROUPS}/{new}/members").json()["items"] == []
+
+    client.patch(f"{GROUPS}/{new}", json={"enabled": False}).raise_for_status()
+    assert client.get(path, params={"user_id": user}).json() == {
+        **expected,
+        "group_enabled": False,
+        "projected_visible_total": 2,
+        "added_visible_total": 0,
+    }
+    client.patch(f"{GROUPS}/{new}", json={"enabled": True}).raise_for_status()
+    client.put(_member(new, user)).raise_for_status()
+    diagnosis = client.get(f"{ROOT}/users/{user}/hospital-access-diagnostics").json()
+    assert diagnosis["visible_total"] == expected["projected_visible_total"]
+    assert client.get(path, params={"user_id": user}).json() == {
+        **expected,
+        "already_member": True,
+        "current_visible_total": 3,
+        "added_visible_total": 0,
+    }
 
 
 def test_access_audit_projection_validates_types_and_never_returns_raw_summary(local_context):

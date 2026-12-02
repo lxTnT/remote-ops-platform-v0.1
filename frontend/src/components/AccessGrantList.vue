@@ -17,6 +17,7 @@ const props = defineProps<{
   hospitalId?: string
   revision: number
   title: string
+  emptyText?: string
   editable?: boolean
   disabled?: boolean
 }>()
@@ -54,7 +55,9 @@ const { data, error, loading, reload } = useAccessRead((signal) => {
     </p>
     <p v-else-if="loading" class="muted">正在读取医院规则…</p>
     <template v-else-if="data">
-      <p v-if="!data.items.length" class="muted">暂无授权配置。</p>
+      <p v-if="!data.items.length" class="muted">
+        {{ emptyText ?? '暂无授权配置。' }}
+      </p>
       <div v-else class="table-wrap">
         <table>
           <thead>
