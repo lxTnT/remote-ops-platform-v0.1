@@ -268,4 +268,11 @@ watch(() => props.chapterId, focusChapter)
     grid-column: 1 / -1;
   }
 }
+
+@media (max-width: 760px) {
+  .manual-heading h1,
+  .manual-article h2 {
+    scroll-margin-top: 1rem;
+  }
+}
 </style>

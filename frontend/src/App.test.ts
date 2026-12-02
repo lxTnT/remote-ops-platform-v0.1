@@ -53,9 +53,11 @@ describe('App', () => {
       await flushPromises()
       const link = wrapper.get('[data-testid="app-manual-link"]')
       expect(link.attributes('href')).toBe('/help')
+      expect(wrapper.get('.app-sidebar').classes()).not.toContain('manual-sidebar-static')
       await link.trigger('click')
       expect(window.location.pathname).toBe('/help')
       expect(wrapper.getComponent(UserManual).props('audience')).toBe(role)
+      expect(wrapper.get('.app-sidebar').classes()).toContain('manual-sidebar-static')
       expect(link.attributes('aria-current')).toBe('page')
       expect(document.title).toBe('使用手册 · 联影智能远程管理平台')
     } finally {

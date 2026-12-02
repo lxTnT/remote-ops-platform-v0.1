@@ -292,6 +292,7 @@ onBeforeUnmount(() => {
     >
       <AppSidebar
         v-if="sidebarVisible && user"
+        :class="{ 'manual-sidebar-static': route.name === 'help' }"
         :user="user"
         :route="route"
         :pending-invitation-count="pendingInvitationCount"
@@ -585,6 +586,10 @@ onBeforeUnmount(() => {
     max-width: 100%;
     flex-wrap: wrap;
     justify-content: flex-end;
+  }
+
+  .manual-sidebar-static {
+    position: static;
   }
 }
 
