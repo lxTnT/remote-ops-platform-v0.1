@@ -3,6 +3,7 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import type {
   HospitalAccessGrant,
   HospitalGrantBatch,
+  HospitalGrantBatchCommitInput,
   HospitalGrantBatchInput,
 } from '@/api/admin'
 import { navigate } from '@/router'
@@ -120,10 +121,29 @@ const previewResult = computed(() =>
     ? preview.data.value?.result
     : undefined,
 )
+const batchCommit = computed<HospitalGrantBatchCommitInput | null>(() => {
+  const request = batchRequest.value
+  const items = previewResult.value?.items
+  if (
+    !request ||
+    !items ||
+    items.length !== request.hospital_ids.length ||
+    !items.every((item, index) => item.hospital_id === request.hospital_ids[index])
+  )
+    return null
+  const expected = new Map<string, string>()
+  for (const item of items) {
+    if (item.disposition === 'CREATE') continue
+    if (item.disposition !== 'EXISTS' || !item.grant_id) return null
+    expected.set(item.hospital_id, item.grant_id)
+  }
+  return { ...request, expected_existing_grants: Object.fromEntries(expected) }
+})
 const mayConfirmBatch = computed(
   () =>
     !saving.value &&
     canWrite.value &&
+    !!batchCommit.value &&
     previewResult.value?.items.some((item) => item.disposition === 'CREATE'),
 )
 
@@ -277,7 +297,7 @@ function previewGrant() {
 }
 
 async function createGrant() {
-  const request = batchRequest.value
+  const request = batchCommit.value
   const create = props.api.createHospitalGrants
   if (!mayConfirmBatch.value || !request || !create) return
   batchRequest.value = null
@@ -623,7 +643,10 @@ async function revoke(grant: HospitalAccessGrant) {
               {{ previewResult.items.length }} 家医院
             </p>
             <HospitalGrantBatchTable :items="previewResult.items" />
-            <p v-if="!mayConfirmBatch" class="muted">
+            <p v-if="!batchCommit" class="form-error" role="alert">
+              预览结果与所选医院不一致，请重新预览。
+            </p>
+            <p v-else-if="!mayConfirmBatch" class="muted">
               所选医院均已有授权记录。
             </p>
             <button

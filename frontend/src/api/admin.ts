@@ -376,6 +376,10 @@ export type HospitalGrantBatchInput = HospitalGrantSubject & {
   hospital_ids: string[]
 } & Partial<Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>>
 
+export type HospitalGrantBatchCommitInput = HospitalGrantBatchInput & {
+  expected_existing_grants: Record<string, string>
+}
+
 export interface HospitalGrantBatch {
   items: {
     hospital_id: string
@@ -457,7 +461,7 @@ export interface AccessManagementApi {
     signal?: AbortSignal,
   ): Promise<HospitalGrantBatch>
   createHospitalGrants?(
-    input: HospitalGrantBatchInput,
+    input: HospitalGrantBatchCommitInput,
     signal?: AbortSignal,
   ): Promise<HospitalGrantBatch>
   previewAccessGroupJoin?(

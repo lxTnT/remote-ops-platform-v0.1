@@ -5,6 +5,7 @@ import type {
   AccessGroupMember,
   AccessPage,
   HospitalGrantBatch,
+  HospitalGrantBatchCommitInput,
   HospitalGrantBatchInput,
   HospitalGrantInput,
   HospitalAccessGrant,
@@ -156,7 +157,7 @@ function mockApi() {
     previewHospitalGrants: vi.fn(async (input: HospitalGrantBatchInput) =>
       batchItems(input, false),
     ),
-    createHospitalGrants: vi.fn(async (input: HospitalGrantBatchInput) => {
+    createHospitalGrants: vi.fn(async (input: HospitalGrantBatchCommitInput) => {
       const batch = batchItems(input, true)
       if (
         input.user_id === operator.id &&
@@ -315,6 +316,7 @@ describe('Hospital access management', () => {
       {
         user_id: operator.id,
         hospital_ids: [hospital.id],
+        expected_existing_grants: {},
         starts_at: null,
         expires_at: null,
       },
@@ -374,6 +376,7 @@ describe('Hospital access management', () => {
       {
         group_id: group.id,
         hospital_ids: [hospital.id, extraHospital.id],
+        expected_existing_grants: { [hospital.id]: groupRule.id },
         starts_at: null,
         expires_at: null,
       },
@@ -416,11 +419,11 @@ describe('Hospital access management', () => {
     expect(button(w, '确认批量授权').element.disabled).toBe(false)
     w.unmount()
   })
-  it('retains the selection but requires another preview after a failed batch save', async () => {
+  it('retains the selection but requires another preview if an existing grant changed', async () => {
     const api = mockApi()
     api.listHospitals.mockResolvedValue(page([extraHospital]))
     api.createHospitalGrants.mockRejectedValueOnce(
-      new Error('write unavailable'),
+      new ApiError(409, 'HOSPITAL_ACCESS_BATCH_PREVIEW_STALE', 'Changed after preview'),
     )
     const w = mount(AccessManagement, {
       props: { api, user: admin, groupId: group.id },
@@ -437,6 +440,7 @@ describe('Hospital access management', () => {
     ).toBe(true)
     expect(w.find('[data-testid="batch-grant-preview"]').exists()).toBe(false)
     expect(w.find('[data-testid="batch-grant-result"]').exists()).toBe(false)
+    expect(w.text()).toContain('预览后已有授权发生变化，本批尚未保存。请重新预览。')
     expect(api.createHospitalGrant).not.toHaveBeenCalled()
     w.unmount()
   })
@@ -467,6 +471,7 @@ describe('Hospital access management', () => {
       await mockApi().createHospitalGrants({
         group_id: group.id,
         hospital_ids: [extraHospital.id],
+        expected_existing_grants: {},
       }),
     )
     await flushPromises()

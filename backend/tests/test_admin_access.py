@@ -123,7 +123,11 @@ def test_access_configuration_requires_admin_on_all_read_and_write_paths(local_c
         ("get", GRANTS, None),
         ("post", GRANTS, {"hospital_id": hospital, "user_id": actor}),
         ("post", f"{GRANTS}/batch-preview", {"hospital_ids": [hospital], "user_id": actor}),
-        ("post", f"{GRANTS}/batch", {"hospital_ids": [hospital], "user_id": actor}),
+        (
+            "post",
+            f"{GRANTS}/batch",
+            {"hospital_ids": [hospital], "user_id": actor, "expected_existing_grants": {}},
+        ),
         ("get", f"{GROUPS}/{group}/join-preview?user_id={actor}", None),
         ("delete", f"{GRANTS}/{grant}", None),
         ("get", f"{ROOT}/users/{admin.id}/hospital-access-preview", None),
@@ -371,7 +375,8 @@ def test_batch_grants_preserve_existing_windows_and_audit_each_new_rule(
     assert rows[1]["expires_at"] == existing["expires_at"]
     assert len(session.scalars(select(HospitalAccessGrant)).all()) == 1
 
-    saved = client.post(f"{GRANTS}/batch", json=body)
+    saving_body = {**body, "expected_existing_grants": {old: existing["id"]}}
+    saved = client.post(f"{GRANTS}/batch", json=saving_body)
     assert saved.status_code == 200, saved.text
     assert saved.headers["cache-control"] == "no-store"
     results = saved.json()["items"]
@@ -386,7 +391,9 @@ def test_batch_grants_preserve_existing_windows_and_audit_each_new_rule(
         assert results[index]["starts_at"] == "2026-11-25T09:00:00Z"
 
     # A lost response or retry with newly entered dates must preserve every original window.
-    repeated = client.post(f"{GRANTS}/batch", json={**body, "starts_at": None, "expires_at": None})
+    repeated = client.post(
+        f"{GRANTS}/batch", json={**saving_body, "starts_at": None, "expires_at": None}
+    )
     assert repeated.status_code == 200, repeated.text
     assert repeated.json()["items"] == [{**row, "disposition": "EXISTS"} for row in results]
     assert len(session.scalars(select(HospitalAccessGrant)).all()) == 3
@@ -415,7 +422,13 @@ def test_batch_grant_validation_and_failed_audit_leave_no_partial_grants(
     second = _hospital(session, "Second")
     unsynced = _hospital(session, "Unsynced", synced=False)
     body = {"user_id": user, "hospital_ids": [first, second]}
+    assert client.post(f"{GRANTS}/batch", json=body).status_code == 422
+    saving_body = {**body, "expected_existing_grants": {}}
+    for invalid in ({unsynced: str(uuid4())}, {first: ""}, {first: None}, None):
+        invalid_body = {**saving_body, "expected_existing_grants": invalid}
+        assert client.post(f"{GRANTS}/batch", json=invalid_body).status_code == 422
     for endpoint in ("batch-preview", "batch"):
+        request_body = body if endpoint == "batch-preview" else saving_body
         for overrides, status in [
             ({"hospital_ids": []}, 422),
             ({"hospital_ids": [first, first]}, 422),
@@ -430,7 +443,7 @@ def test_batch_grant_validation_and_failed_audit_leave_no_partial_grants(
             ({"hospital_ids": [first, unsynced]}, 404),
             ({"hospital_ids": [first, str(uuid4())]}, 404),
         ]:
-            response = client.post(f"{GRANTS}/{endpoint}", json={**body, **overrides})
+            response = client.post(f"{GRANTS}/{endpoint}", json={**request_body, **overrides})
             assert response.status_code == status, response.text
             if status == 404:
                 assert response.json()["error"]["code"] == "HOSPITAL_NOT_FOUND"
@@ -449,12 +462,53 @@ def test_batch_grant_validation_and_failed_audit_leave_no_partial_grants(
 
     monkeypatch.setattr(admin_access, "_record_change", fail_second_audit)
     with pytest.raises(RuntimeError, match="Synthetic audit write failure"):
-        client.post(f"{GRANTS}/batch", json=body)
+        client.post(f"{GRANTS}/batch", json=saving_body)
     assert calls == 2
     assert session.scalars(select(HospitalAccessGrant)).all() == []
     assert not session.scalars(
         select(AuditLog).where(AuditLog.action == "HOSPITAL_ACCESS_GRANT_CREATED")
     ).all()
+
+
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_batch_save_rejects_preview_of_revoked_or_replaced_grant(local_context, replace_existing):
+    client, session, _admin = local_context
+    _login(client)
+    user = _operator(session)
+    already_granted = _hospital(session, "Existing")
+    selected_for_create = _hospital(session, "New")
+    existing = _grant(client, already_granted, user_id=user)
+    preview_body = {"user_id": user, "hospital_ids": [already_granted, selected_for_create]}
+    preview = client.post(f"{GRANTS}/batch-preview", json=preview_body)
+    assert preview.status_code == 200, preview.text
+    rows = preview.json()["items"]
+    assert [row["disposition"] for row in rows] == ["EXISTS", "CREATE"]
+    expected = {
+        row["hospital_id"]: row["grant_id"] for row in rows if row["disposition"] == "EXISTS"
+    }
+    client.delete(f"{GRANTS}/{existing['id']}").raise_for_status()
+    replacement = (
+        _grant(client, already_granted, user_id=user, expires_at="2026-12-01T09:00:00Z")
+        if replace_existing
+        else None
+    )
+    grant_ids_before = [str(grant.id) for grant in session.scalars(select(HospitalAccessGrant))]
+    if replacement is not None:
+        assert grant_ids_before == [replacement["id"]]
+        assert replacement["id"] != existing["id"]
+    else:
+        assert grant_ids_before == []
+    audits_before = session.scalars(select(AuditLog.id)).all()
+
+    saved = client.post(
+        f"{GRANTS}/batch", json={**preview_body, "expected_existing_grants": expected}
+    )
+    assert saved.status_code == 409, saved.text
+    assert saved.json()["error"]["code"] == "HOSPITAL_ACCESS_BATCH_PREVIEW_STALE"
+    assert [
+        str(grant.id) for grant in session.scalars(select(HospitalAccessGrant))
+    ] == grant_ids_before
+    assert set(session.scalars(select(AuditLog.id))) == set(audits_before)
 
 
 def test_group_join_preview_matches_directory_and_never_counts_overlapping_sources(

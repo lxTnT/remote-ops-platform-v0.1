@@ -116,6 +116,11 @@ export function useAccessWrite() {
         revision.value++
       } else if (
         cause instanceof ApiError &&
+        cause.code === 'HOSPITAL_ACCESS_BATCH_PREVIEW_STALE'
+      ) {
+        error.value = '预览后已有授权发生变化，本批尚未保存。请重新预览。'
+      } else if (
+        cause instanceof ApiError &&
         cause.code === 'ACCESS_GROUP_NAME_CONFLICT'
       ) {
         error.value = '用户组名称已存在。'

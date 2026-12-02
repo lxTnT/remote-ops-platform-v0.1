@@ -263,6 +263,16 @@ class GrantBatchCreate(_GrantPrincipalAndWindow):
         return ids
 
 
+class GrantBatchSave(GrantBatchCreate):
+    expected_existing_grants: Annotated[dict[UUID, UUID], Field(max_length=100)]
+
+    @model_validator(mode="after")
+    def expected_hospitals_are_selected(self) -> GrantBatchSave:
+        if self.expected_existing_grants.keys() - set(self.hospital_ids):
+            raise ValueError("Expected existing grants must refer to selected hospitals")
+        return self
+
+
 def _lock_writer(session: DBSession, admin: AdminUser) -> User:
     lock_admin_guard(session)
     require_locked_admin(session, admin.id)
@@ -725,6 +735,16 @@ def _batch_grants(
     start, expiry = _utc(payload.starts_at), _utc(payload.expires_at)
     new: dict[UUID, HospitalAccessGrant] = {}
     if admin is not None:
+        assert isinstance(payload, GrantBatchSave)
+        if any(
+            hospital_id not in existing or existing[hospital_id].id != grant_id
+            for hospital_id, grant_id in payload.expected_existing_grants.items()
+        ):
+            raise AppError(
+                "HOSPITAL_ACCESS_BATCH_PREVIEW_STALE",
+                "An existing hospital grant changed after preview",
+                409,
+            )
         new = {
             hospital_id: HospitalAccessGrant(
                 hospital_id=hospital_id,
@@ -787,7 +807,7 @@ def preview_grant_batch(
 
 @router.post("/hospital-grants/batch", response_model=BatchGrantResult)
 def create_grant_batch(
-    payload: GrantBatchCreate, session: DBSession, admin: AccessWriter
+    payload: GrantBatchSave, session: DBSession, admin: AccessWriter
 ) -> BatchGrantResult:
     result = _batch_grants(payload, session, admin=admin)
     session.commit()
