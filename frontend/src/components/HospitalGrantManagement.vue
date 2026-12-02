@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import type {
   HospitalAccessGrant,
   HospitalGrantBatch,
   HospitalGrantBatchCommitInput,
   HospitalGrantBatchInput,
+  HospitalGrantChangeInput,
+  HospitalGrantWindow,
 } from '@/api/admin'
 import { navigate } from '@/router'
 import AccessDiagnostics from './AccessDiagnostics.vue'
 import AccessGrantList from './AccessGrantList.vue'
 import AccessPicker from './AccessPicker.vue'
+import GrantChangeDialog from './GrantChangeDialog.vue'
 import HospitalGrantBatchTable from './HospitalGrantBatchTable.vue'
 import {
   type AccessChoice,
   type ManagementClient,
-  grantLabel,
   groupLabel,
   userLabel,
   useAccessRead,
@@ -40,7 +42,14 @@ const intent = ref<'grant' | 'join'>('join')
 const batchRequest = shallowRef<HospitalGrantBatchInput | null>(null)
 const batchResult = shallowRef<HospitalGrantBatch | null>(null)
 const formError = ref('')
-const writeAction = ref<'batch' | 'join' | 'revoke' | null>(null)
+const writeAction = ref<'batch' | 'join' | null>(null)
+const ruleChange = shallowRef<{
+  grant: HospitalAccessGrant
+  action: HospitalGrantChangeInput['action']
+  opener: HTMLElement | null
+} | null>(null)
+const changeNotice = ref('')
+const changeFeedback = ref<HTMLElement | null>(null)
 const actualScope = ref<{
   userId: string
   revision: number
@@ -50,6 +59,10 @@ const { saving, error: writeError, notice, revision, save } = useAccessWrite()
 const pinned = computed(() => !!(props.userId || props.groupId))
 const batchAvailable = computed(
   () => !!props.api.previewHospitalGrants && !!props.api.createHospitalGrants,
+)
+const ruleChangesAvailable = computed(
+  () =>
+    !!props.api.previewHospitalGrantChange && !!props.api.changeHospitalGrant,
 )
 
 const policy = useAccessRead(
@@ -128,16 +141,27 @@ const batchCommit = computed<HospitalGrantBatchCommitInput | null>(() => {
     !request ||
     !items ||
     items.length !== request.hospital_ids.length ||
-    !items.every((item, index) => item.hospital_id === request.hospital_ids[index])
+    !items.every(
+      (item, index) => item.hospital_id === request.hospital_ids[index],
+    )
   )
     return null
   const expected = new Map<string, string>()
+  const windows = new Map<string, HospitalGrantWindow>()
   for (const item of items) {
     if (item.disposition === 'CREATE') continue
     if (item.disposition !== 'EXISTS' || !item.grant_id) return null
     expected.set(item.hospital_id, item.grant_id)
+    windows.set(item.hospital_id, {
+      starts_at: item.starts_at,
+      expires_at: item.expires_at,
+    })
   }
-  return { ...request, expected_existing_grants: Object.fromEntries(expected) }
+  return {
+    ...request,
+    expected_existing_grants: Object.fromEntries(expected),
+    expected_existing_windows: Object.fromEntries(windows),
+  }
 })
 const mayConfirmBatch = computed(
   () =>
@@ -194,6 +218,7 @@ function resetFeedback() {
   notice.value = ''
   writeError.value = ''
   formError.value = ''
+  changeNotice.value = ''
 }
 
 function switchView(next: typeof view.value) {
@@ -331,20 +356,39 @@ async function addToGroup() {
   if (writeError.value) revision.value++
 }
 
-async function revoke(grant: HospitalAccessGrant) {
-  if (
-    saving.value ||
-    !window.confirm(
-      `撤销「${grantLabel(grant)}」对「${grant.hospital_name}」的这条授权？其他有效来源仍可提供访问。`,
-    )
-  )
-    return
+function startRuleChange(
+  grant: HospitalAccessGrant,
+  action: HospitalGrantChangeInput['action'],
+  event: MouseEvent,
+) {
+  if (saving.value || ruleChange.value || !ruleChangesAvailable.value) return
+  changeNotice.value = ''
+  const opener = event.currentTarget
+  ruleChange.value = {
+    grant,
+    action,
+    opener: opener instanceof HTMLElement ? opener : null,
+  }
+}
+
+function closeRuleChange() {
+  const opener = ruleChange.value?.opener
+  ruleChange.value = null
+  void nextTick(() => opener?.isConnected && opener.focus())
+}
+
+function readBackRuleChange(changed: boolean) {
+  const action = ruleChange.value?.action
+  ruleChange.value = null
   batchRequest.value = null
   resetFeedback()
-  writeAction.value = 'revoke'
-  await save(async (signal) => {
-    await props.api.revokeHospitalGrant(grant.id, signal)
-  }, '已撤销该授权来源。')
+  revision.value++
+  changeNotice.value = changed
+    ? action === 'REVOKE'
+      ? '已撤销该授权来源。'
+      : '授权有效期已修改。'
+    : '授权规则未变更。'
+  void nextTick(() => changeFeedback.value?.focus())
 }
 </script>
 
@@ -398,15 +442,14 @@ async function revoke(grant: HospitalAccessGrant) {
         重试
       </button>
     </p>
-    <p v-if="notice && writeAction === 'revoke'" role="status" class="notice">
-      {{ notice }}
-    </p>
     <p
-      v-if="writeError && writeAction === 'revoke'"
-      role="alert"
-      class="form-error"
+      v-if="changeNotice"
+      ref="changeFeedback"
+      role="status"
+      class="notice"
+      tabindex="-1"
     >
-      {{ writeError }}
+      {{ changeNotice }}
     </p>
 
     <template v-if="view === 'object'">
@@ -699,9 +742,9 @@ async function revoke(grant: HospitalAccessGrant) {
         :title="
           principal ? principal.label + '的直接授权规则' : '已配置的授权规则'
         "
-        editable
+        :editable="ruleChangesAvailable"
         :disabled="saving"
-        @revoke="revoke"
+        @change="startRuleChange"
       />
     </template>
 
@@ -726,11 +769,19 @@ async function revoke(grant: HospitalAccessGrant) {
         :revision="revision"
         :title="ruleHospital.label + '的授权规则'"
         empty-text="该医院暂无授权规则。"
-        editable
+        :editable="ruleChangesAvailable"
         :disabled="saving"
-        @revoke="revoke"
+        @change="startRuleChange"
       />
     </template>
+    <GrantChangeDialog
+      v-if="ruleChange"
+      :api="api"
+      :grant="ruleChange.grant"
+      :action="ruleChange.action"
+      @close="closeRuleChange"
+      @saved="readBackRuleChange"
+    />
   </section>
 </template>
 

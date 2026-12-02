@@ -413,6 +413,47 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         assert time_filtered.json()["total"] >= 1
 
 
+def test_admin_audit_displays_only_valid_grant_windows(admin_context) -> None:
+    factory, admin, operator = admin_context
+    action = "HOSPITAL_ACCESS_GRANT_RESCHEDULED"
+    with factory.begin() as session:
+        hospital_id = session.scalar(select(Hospital.id))
+        good = {
+            "user_id": str(operator.id),
+            "hospital_id": str(hospital_id),
+            "before_starts_at": None,
+            "before_expires_at": "2030-01-01T00:00:00Z",
+            "starts_at": None,
+            "expires_at": "2030-02-01T00:00:00Z",
+            "private_diagnostic": "internal-sentinel",
+        }
+        IDs = [uuid.uuid4(), uuid.uuid4()]
+        for object_id, summary in zip(
+            IDs, (good, {**good, "before_expires_at": "malformed"}), strict=True
+        ):
+            session.add(
+                AuditLog(
+                    actor_user_id=admin.id,
+                    action=action,
+                    object_type="HOSPITAL_ACCESS_GRANT",
+                    object_id=object_id,
+                    result="SUCCESS",
+                    change_summary=summary,
+                )
+            )
+    with _client(factory, admin=admin) as client:
+        result = client.get(
+            "/api/v1/admin/audit-logs", params={"category": "OPERATION", "action": action}
+        )
+        assert result.status_code == 200
+        rows = {row["object_id"]: row for row in result.json()["items"]}
+        assert rows[str(IDs[0])]["access_change"]["before_starts_at"] is None
+        assert rows[str(IDs[0])]["access_change"]["before_expires_at"] == "2030-01-01T00:00:00Z"
+        assert rows[str(IDs[0])]["access_change"]["expires_at"] == "2030-02-01T00:00:00Z"
+        assert rows[str(IDs[1])]["access_change"] is None
+        assert "internal-sentinel" not in result.text
+
+
 def test_admin_audit_categories_filter_before_pagination_and_allowlist_metadata(
     admin_context,
 ) -> None:

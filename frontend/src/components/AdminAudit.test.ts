@@ -171,6 +171,50 @@ describe('AdminAudit', () => {
     wrapper.unmount()
   })
 
+  it('shows before and after grant validity in a reschedule audit record', async () => {
+    window.history.replaceState({}, '', '/admin/audit?view=operation')
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: apiWith(vi.fn().mockResolvedValue({
+          items: [{
+            id: 'audit-reschedule-test',
+            actor_user_id: 'admin-test',
+            actor_name: '测试管理员',
+            action: 'HOSPITAL_ACCESS_GRANT_RESCHEDULED',
+            object_type: 'HOSPITAL_ACCESS_GRANT',
+            object_id: 'grant-test',
+            result: 'SUCCESS',
+            occurred_at: '2026-12-02T08:00:00Z',
+            access_change: {
+              user_id: 'user-test',
+              group_id: null,
+              hospital_id: 'hospital-test',
+              enabled_before: null,
+              enabled_after: null,
+              before_starts_at: null,
+              before_expires_at: null,
+              starts_at: null,
+              expires_at: '2026-12-25T08:00:00Z',
+            },
+          }],
+          offset: 0,
+          limit: 20,
+          total: 1,
+        })),
+        user: admin,
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('修改医院授权有效期')
+    await wrapper.get('.audit-detail-button').trigger('click')
+    const detail = wrapper.get('.audit-record-detail').text()
+    expect(detail).toContain('原到期时间')
+    expect(detail).toContain('长期有效')
+    expect(detail).toContain('修改后到期时间')
+    expect(detail).toContain('2026')
+    wrapper.unmount()
+  })
+
   it('shows discarded observations as neutral and keeps the fixed raw result', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [

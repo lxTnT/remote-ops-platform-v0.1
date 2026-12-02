@@ -183,6 +183,8 @@ export interface AdminAuditLog {
     enabled_after: boolean | null
     starts_at: string | null
     expires_at: string | null
+    before_starts_at?: string | null
+    before_expires_at?: string | null
   } | null
 }
 
@@ -378,6 +380,40 @@ export type HospitalGrantBatchInput = HospitalGrantSubject & {
 
 export type HospitalGrantBatchCommitInput = HospitalGrantBatchInput & {
   expected_existing_grants: Record<string, string>
+  expected_existing_windows?: Record<string, HospitalGrantWindow>
+}
+
+export type HospitalGrantWindow = Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>
+
+export type HospitalGrantChangeInput =
+  | ({ action: 'RESCHEDULE' } & HospitalGrantWindow)
+  | { action: 'REVOKE'; starts_at?: never; expires_at?: never }
+
+export type HospitalGrantChangeCommitInput = HospitalGrantChangeInput & {
+  preview_token: string
+}
+
+export interface HospitalGrantChangePerson {
+  user_id: string
+  name: string
+  username: string | null
+}
+
+export interface HospitalGrantChangePreview {
+  grant_id: string
+  hospital_id: string
+  hospital_name: string
+  action: HospitalGrantChangeInput['action']
+  previous: HospitalGrantWindow
+  proposed: HospitalGrantWindow | null
+  as_of: string
+  preview_token: string
+  lost: HospitalGrantChangePerson[]
+  retained: HospitalGrantChangePerson[]
+  gained: HospitalGrantChangePerson[]
+  future_effects: { at: string; lost: HospitalGrantChangePerson[] }[]
+  affected_active_leases: number
+  affected_active_collaborations: number
 }
 
 export interface HospitalGrantBatch {
@@ -464,6 +500,16 @@ export interface AccessManagementApi {
     input: HospitalGrantBatchCommitInput,
     signal?: AbortSignal,
   ): Promise<HospitalGrantBatch>
+  previewHospitalGrantChange?(
+    grantId: string,
+    input: HospitalGrantChangeInput,
+    signal?: AbortSignal,
+  ): Promise<HospitalGrantChangePreview>
+  changeHospitalGrant?(
+    grantId: string,
+    input: HospitalGrantChangeCommitInput,
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean }>
   previewAccessGroupJoin?(
     groupId: string,
     userId: string,

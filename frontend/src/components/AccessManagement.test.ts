@@ -7,6 +7,9 @@ import type {
   HospitalGrantBatch,
   HospitalGrantBatchCommitInput,
   HospitalGrantBatchInput,
+  HospitalGrantChangeCommitInput,
+  HospitalGrantChangeInput,
+  HospitalGrantChangePreview,
   HospitalGrantInput,
   HospitalAccessGrant,
   HospitalAccessDiagnostics,
@@ -81,9 +84,10 @@ const page = <T>(items: T[]): AccessPage<T> => ({
   limit: 20,
   total: items.length,
 })
-function mockApi() {
+function mockApi(initialGroupGrant = groupRule) {
   let member = false
   let direct = false
+  let groupGrant: HospitalAccessGrant | null = { ...initialGroupGrant }
   function batchItems(
     input: HospitalGrantBatchInput,
     commit: boolean,
@@ -131,7 +135,7 @@ function mockApi() {
     }),
     listHospitalGrants: vi.fn<ManagementClient['listHospitalGrants']>(
       async (query) => {
-        const grants = [groupRule]
+        const grants = groupGrant ? [groupGrant] : []
         if (direct)
           grants.push({
             ...groupRule,
@@ -157,15 +161,17 @@ function mockApi() {
     previewHospitalGrants: vi.fn(async (input: HospitalGrantBatchInput) =>
       batchItems(input, false),
     ),
-    createHospitalGrants: vi.fn(async (input: HospitalGrantBatchCommitInput) => {
-      const batch = batchItems(input, true)
-      if (
-        input.user_id === operator.id &&
-        input.hospital_ids.includes(hospital.id)
-      )
-        direct = true
-      return batch
-    }),
+    createHospitalGrants: vi.fn(
+      async (input: HospitalGrantBatchCommitInput) => {
+        const batch = batchItems(input, true)
+        if (
+          input.user_id === operator.id &&
+          input.hospital_ids.includes(hospital.id)
+        )
+          direct = true
+        return batch
+      },
+    ),
     previewAccessGroupJoin: vi.fn(async () => ({
       group_enabled: true,
       already_member: member,
@@ -178,6 +184,59 @@ function mockApi() {
       direct = false
       return { changed: true }
     }),
+    previewHospitalGrantChange: vi.fn(
+      async (
+        grantId: string,
+        input: HospitalGrantChangeInput,
+      ): Promise<HospitalGrantChangePreview> => ({
+        grant_id: grantId,
+        hospital_id: hospital.id,
+        hospital_name: hospital.name,
+        action: input.action,
+        previous: {
+          starts_at: groupGrant?.starts_at ?? null,
+          expires_at: groupGrant?.expires_at ?? null,
+        },
+        proposed:
+          input.action === 'REVOKE'
+            ? null
+            : {
+                starts_at: input.starts_at ?? null,
+                expires_at: input.expires_at ?? null,
+              },
+        as_of: '2026-12-02T13:55:00Z',
+        preview_token: 'f'.repeat(64),
+        lost: [],
+        retained: member
+          ? [
+              {
+                user_id: operator.id,
+                name: operator.name,
+                username: operator.username,
+              },
+            ]
+          : [],
+        gained: [],
+        future_effects: [],
+        affected_active_leases: 0,
+        affected_active_collaborations: 0,
+      }),
+    ),
+    changeHospitalGrant: vi.fn(
+      async (grantId: string, input: HospitalGrantChangeCommitInput) => {
+        if (input.action === 'REVOKE') {
+          if (grantId === 'direct') direct = false
+          else groupGrant = null
+        } else if (groupGrant && grantId === groupGrant.id) {
+          groupGrant = {
+            ...groupGrant,
+            starts_at: input.starts_at ?? null,
+            expires_at: input.expires_at ?? null,
+          }
+        }
+        return { changed: true }
+      },
+    ),
     previewHospitalAccess: vi.fn(),
     diagnoseHospitalAccess: vi.fn<ManagementClient['diagnoseHospitalAccess']>(
       async () => {
@@ -317,6 +376,7 @@ describe('Hospital access management', () => {
         user_id: operator.id,
         hospital_ids: [hospital.id],
         expected_existing_grants: {},
+        expected_existing_windows: {},
         starts_at: null,
         expires_at: null,
       },
@@ -325,9 +385,26 @@ describe('Hospital access management', () => {
     expect(w.get('[data-testid="access-diagnostics"]').text()).toContain(
       '个人授权',
     )
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     await button(w, '撤销').trigger('click')
     await flushPromises()
+    expect(api.previewHospitalGrantChange).toHaveBeenCalledWith(
+      'direct',
+      { action: 'REVOKE' },
+      expect.any(AbortSignal),
+    )
+    const dialog = w.get('[data-testid="grant-change-dialog"]')
+    expect(
+      dialog.get('[data-testid="grant-change-retained"]').text(),
+    ).toContain(operator.username)
+    expect(api.changeHospitalGrant).not.toHaveBeenCalled()
+    await dialog.get('[data-testid="grant-change-confirm"]').trigger('click')
+    await flushPromises()
+    expect(api.changeHospitalGrant).toHaveBeenCalledWith(
+      'direct',
+      { action: 'REVOKE', preview_token: 'f'.repeat(64) },
+      expect.any(AbortSignal),
+    )
+    expect(api.revokeHospitalGrant).not.toHaveBeenCalled()
     expect(w.text()).toContain('已撤销该授权来源')
     expect(w.get('[data-testid="access-diagnostics"]').text()).toContain(
       group.name,
@@ -335,6 +412,119 @@ describe('Hospital access management', () => {
     expect(w.get('[data-testid="access-diagnostics"]').text()).not.toContain(
       '个人授权',
     )
+    w.unmount()
+  })
+  it('extends the existing rule after a fresh preview and preserves its exact unchanged start', async () => {
+    const previous = {
+      ...groupRule,
+      starts_at: '2026-01-02T13:33:12.123456Z',
+      expires_at: '2035-05-13T12:00:17.654321Z',
+    }
+    const api = mockApi(previous)
+    const w = mount(AccessManagement, {
+      props: { api, user: admin, groupId: group.id },
+    })
+    await flushPromises()
+    await button(w, '修改有效期').trigger('click')
+    const dialog = w.get('[data-testid="grant-change-dialog"]')
+    const newEnd = '2036-05-13T12:30'
+    const expected = {
+      action: 'RESCHEDULE',
+      starts_at: previous.starts_at,
+      expires_at: new Date(newEnd).toISOString(),
+    }
+    await dialog.get('[data-testid="grant-change-end"]').setValue(newEnd)
+    expect(
+      dialog.get('[data-testid="grant-change-preview-button"]').text(),
+    ).toBe('保存有效期')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.previewHospitalGrantChange).toHaveBeenCalledWith(
+      groupRule.id,
+      expected,
+      expect.any(AbortSignal),
+    )
+    expect(api.changeHospitalGrant).toHaveBeenCalledWith(
+      groupRule.id,
+      { ...expected, preview_token: 'f'.repeat(64) },
+      expect.any(AbortSignal),
+    )
+    expect(w.find('[data-testid="grant-change-dialog"]').exists()).toBe(false)
+    expect(w.text()).toContain('授权有效期已修改。')
+    expect(w.get('table').text()).toContain('2036')
+    w.unmount()
+  })
+  it('shows immediate and future impact and starts a fresh preview after conflicting confirmation', async () => {
+    const api = mockApi({
+      ...groupRule,
+      expires_at: '2035-05-13T12:00:17Z',
+    })
+    const person = {
+      user_id: operator.id,
+      name: operator.name,
+      username: operator.username,
+    }
+    const buildPreview = api.previewHospitalGrantChange.getMockImplementation()!
+    api.previewHospitalGrantChange.mockImplementation(
+      async (grantId, input) => ({
+        ...(await buildPreview(grantId, input)),
+        lost: [person],
+        retained: [
+          {
+            user_id: 'alternate',
+            name: '其他成员',
+            username: 'alternate.demo',
+          },
+        ],
+        future_effects: [{ at: '2027-10-05T12:30:00Z', lost: [person] }],
+        affected_active_leases: 2,
+        affected_active_collaborations: 1,
+      }),
+    )
+    api.changeHospitalGrant.mockRejectedValueOnce(
+      new ApiError(409, 'HOSPITAL_ACCESS_CHANGE_PREVIEW_STALE', 'Changed'),
+    )
+    const w = mount(AccessManagement, {
+      props: { api, user: admin, groupId: group.id },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    const opener = button(w, '修改有效期')
+    await opener.trigger('click')
+    const dialog = w.get('[data-testid="grant-change-dialog"]')
+    const end = dialog.get<HTMLInputElement>('[data-testid="grant-change-end"]')
+    const newEnd = '2027-10-05T12:30'
+    await end.setValue(newEnd)
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(dialog.get('[data-testid="grant-change-lost"]').text()).toContain(
+      person.username,
+    )
+    expect(
+      dialog.get('[data-testid="grant-change-retained"]').text(),
+    ).toContain('alternate.demo')
+    expect(dialog.get('[data-testid="grant-change-future"]').text()).toContain(
+      '预计失权 1 人',
+    )
+    expect(
+      dialog.get('[data-testid="grant-change-activity"]').text(),
+    ).toContain('活动租约 2 条，协作 1 条')
+    expect(api.changeHospitalGrant).not.toHaveBeenCalled()
+    await dialog.get('[data-testid="grant-change-confirm"]').trigger('click')
+    await flushPromises()
+    expect(dialog.get('[role="alert"]').text()).toContain('请重新预览')
+    expect(end.element.value).toBe(newEnd)
+    expect(dialog.find('[data-testid="grant-change-impact"]').exists()).toBe(
+      false,
+    )
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.previewHospitalGrantChange).toHaveBeenCalledTimes(2)
+    expect(api.changeHospitalGrant).toHaveBeenCalledTimes(1)
+    await dialog.get('header button').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="grant-change-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(opener.element)
     w.unmount()
   })
   it('retains selections across pages and search and distinguishes new, existing, and not ready', async () => {
@@ -377,6 +567,12 @@ describe('Hospital access management', () => {
         group_id: group.id,
         hospital_ids: [hospital.id, extraHospital.id],
         expected_existing_grants: { [hospital.id]: groupRule.id },
+        expected_existing_windows: {
+          [hospital.id]: {
+            starts_at: null,
+            expires_at: '2035-05-13T12:00:00Z',
+          },
+        },
         starts_at: null,
         expires_at: null,
       },
@@ -423,7 +619,11 @@ describe('Hospital access management', () => {
     const api = mockApi()
     api.listHospitals.mockResolvedValue(page([extraHospital]))
     api.createHospitalGrants.mockRejectedValueOnce(
-      new ApiError(409, 'HOSPITAL_ACCESS_BATCH_PREVIEW_STALE', 'Changed after preview'),
+      new ApiError(
+        409,
+        'HOSPITAL_ACCESS_BATCH_PREVIEW_STALE',
+        'Changed after preview',
+      ),
     )
     const w = mount(AccessManagement, {
       props: { api, user: admin, groupId: group.id },
@@ -440,7 +640,9 @@ describe('Hospital access management', () => {
     ).toBe(true)
     expect(w.find('[data-testid="batch-grant-preview"]').exists()).toBe(false)
     expect(w.find('[data-testid="batch-grant-result"]').exists()).toBe(false)
-    expect(w.text()).toContain('预览后已有授权发生变化，本批尚未保存。请重新预览。')
+    expect(w.text()).toContain(
+      '预览后已有授权发生变化，本批尚未保存。请重新预览。',
+    )
     expect(api.createHospitalGrant).not.toHaveBeenCalled()
     w.unmount()
   })

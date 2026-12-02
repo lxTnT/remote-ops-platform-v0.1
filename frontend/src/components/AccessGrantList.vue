@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { formatApiDateTime } from '@/dateTime'
-import type { HospitalAccessGrant } from '@/api/admin'
+import type { HospitalAccessGrant, HospitalGrantChangeInput } from '@/api/admin'
 import AccessPagination from './AccessPagination.vue'
 import {
   grantLabel,
@@ -21,10 +21,16 @@ const props = defineProps<{
   editable?: boolean
   disabled?: boolean
 }>()
-const emit = defineEmits<{ revoke: [grant: HospitalAccessGrant] }>()
+const emit = defineEmits<{
+  change: [
+    grant: HospitalAccessGrant,
+    action: HospitalGrantChangeInput['action'],
+    event: MouseEvent,
+  ]
+}>()
 const offset = ref(0)
 watch(
-  () => [props.groupId, props.userId, props.hospitalId, props.revision],
+  () => [props.groupId, props.userId, props.hospitalId],
   () => {
     offset.value = 0
   },
@@ -43,6 +49,11 @@ const { data, error, loading, reload } = useAccessRead((signal) => {
     signal,
   )
 }, '医院规则读取失败。')
+watch(data, (result) => {
+  if (result && offset.value > 0 && offset.value >= result.total)
+    offset.value =
+      Math.floor(Math.max(0, result.total - 1) / pageSize) * pageSize
+})
 </script>
 <template>
   <section class="panel" :aria-label="title">
@@ -100,21 +111,40 @@ const { data, error, loading, reload } = useAccessRead((signal) => {
                 }}
               </td>
               <td v-if="editable">
-                <button
-                  class="secondary-button compact-button"
-                  type="button"
-                  :disabled="disabled"
-                  :aria-label="
-                    '撤销' +
-                      grantLabel(grant) +
-                      '对' +
-                      grant.hospital_name +
-                      '的授权'
-                  "
-                  @click="emit('revoke', grant)"
-                >
-                  撤销
-                </button>
+                <div class="grant-row-actions">
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="grant-change-open-edit"
+                    :disabled="disabled"
+                    :aria-label="
+                      '修改' +
+                        grantLabel(grant) +
+                        '对' +
+                        grant.hospital_name +
+                        '的授权有效期'
+                    "
+                    @click="emit('change', grant, 'RESCHEDULE', $event)"
+                  >
+                    修改有效期
+                  </button>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="grant-change-open-revoke"
+                    :disabled="disabled"
+                    :aria-label="
+                      '撤销' +
+                        grantLabel(grant) +
+                        '对' +
+                        grant.hospital_name +
+                        '的授权'
+                    "
+                    @click="emit('change', grant, 'REVOKE', $event)"
+                  >
+                    撤销
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -129,3 +159,11 @@ const { data, error, loading, reload } = useAccessRead((signal) => {
     </template>
   </section>
 </template>
+
+<style scoped>
+.grant-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+</style>

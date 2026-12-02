@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hmac import compare_digest
 from typing import Annotated, Generic, Literal, TypeVar
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
 from app.auth.admin_guard import lock_admin_guard, require_locked_admin
+from app.auth.grant_change import GrantAction, GrantChangePreview, GrantWindow, grant_change_impact
 from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
@@ -263,14 +265,67 @@ class GrantBatchCreate(_GrantPrincipalAndWindow):
         return ids
 
 
+class _ExpectedGrantWindow(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    starts_at: AwareDatetime | None
+    expires_at: AwareDatetime | None
+
+    @model_validator(mode="after")
+    def valid_window(self) -> _ExpectedGrantWindow:
+        start, end = _utc(self.starts_at), _utc(self.expires_at)
+        if start is not None and end is not None and end <= start:
+            raise ValueError("Expiry must be later than the start")
+        return self
+
+
 class GrantBatchSave(GrantBatchCreate):
     expected_existing_grants: Annotated[dict[UUID, UUID], Field(max_length=100)]
+    expected_existing_windows: (
+        Annotated[dict[UUID, _ExpectedGrantWindow], Field(max_length=100)] | None
+    ) = None
 
     @model_validator(mode="after")
     def expected_hospitals_are_selected(self) -> GrantBatchSave:
         if self.expected_existing_grants.keys() - set(self.hospital_ids):
             raise ValueError("Expected existing grants must refer to selected hospitals")
+        if (
+            self.expected_existing_windows is not None
+            and self.expected_existing_windows.keys() != self.expected_existing_grants.keys()
+        ):
+            raise ValueError("Expected grant windows must match the expected grant records")
         return self
+
+
+class GrantChangeRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: GrantAction
+    starts_at: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def valid_action(self) -> GrantChangeRequest:
+        dates = self.model_fields_set & {"starts_at", "expires_at"}
+        if self.action == "REVOKE":
+            if dates:
+                raise ValueError("A revoke request cannot include grant dates")
+        else:
+            if len(dates) != 2:
+                raise ValueError("Both grant dates must be supplied when rescheduling")
+            start, end = _utc(self.starts_at), _utc(self.expires_at)
+            if start is not None and end is not None and end <= start:
+                raise ValueError("Expiry must be later than the start")
+        return self
+
+    def proposed_window(self) -> GrantWindow | None:
+        if self.action == "REVOKE":
+            return None
+        return GrantWindow(starts_at=_utc(self.starts_at), expires_at=_utc(self.expires_at))
+
+
+class GrantChangeConfirm(GrantChangeRequest):
+    preview_token: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 
 def _lock_writer(session: DBSession, admin: AdminUser) -> User:
@@ -736,8 +791,17 @@ def _batch_grants(
     new: dict[UUID, HospitalAccessGrant] = {}
     if admin is not None:
         assert isinstance(payload, GrantBatchSave)
+        windows = payload.expected_existing_windows
         if any(
-            hospital_id not in existing or existing[hospital_id].id != grant_id
+            hospital_id not in existing
+            or existing[hospital_id].id != grant_id
+            or (
+                windows is not None
+                and (
+                    existing[hospital_id].starts_at != _utc(windows[hospital_id].starts_at)
+                    or existing[hospital_id].expires_at != _utc(windows[hospital_id].expires_at)
+                )
+            )
             for hospital_id, grant_id in payload.expected_existing_grants.items()
         ):
             raise AppError(
@@ -814,11 +878,7 @@ def create_grant_batch(
     return result
 
 
-@router.delete("/hospital-grants/{grant_id}", response_model=ChangeResult)
-def revoke_grant(grant_id: UUID, session: DBSession, admin: AccessWriter) -> ChangeResult:
-    grant = session.get(HospitalAccessGrant, grant_id, with_for_update=True)
-    if grant is None:
-        return ChangeResult(changed=False)
+def _delete_grant(session: Session, admin: User, grant: HospitalAccessGrant) -> None:
     _record_change(
         session,
         admin,
@@ -828,6 +888,66 @@ def revoke_grant(grant_id: UUID, session: DBSession, admin: AccessWriter) -> Cha
         _grant_audit_summary(grant),
     )
     session.delete(grant)
+
+
+@router.post("/hospital-grants/{grant_id}/change-preview", response_model=GrantChangePreview)
+def preview_grant_change(
+    grant_id: UUID, payload: GrantChangeRequest, session: DBSession, admin: AdminUser
+) -> GrantChangePreview:
+    grant = session.get(HospitalAccessGrant, grant_id)
+    if grant is None:
+        raise AppError("HOSPITAL_ACCESS_GRANT_NOT_FOUND", "Hospital grant not found", 404)
+    return grant_change_impact(session, grant, payload.action, payload.proposed_window(), admin.id)
+
+
+def _stale_change() -> AppError:
+    return AppError(
+        "HOSPITAL_ACCESS_CHANGE_PREVIEW_STALE",
+        "Hospital grant impact changed after preview",
+        409,
+    )
+
+
+@router.post("/hospital-grants/{grant_id}/change", response_model=ChangeResult)
+def confirm_grant_change(
+    grant_id: UUID, payload: GrantChangeConfirm, session: DBSession, admin: AccessWriter
+) -> ChangeResult:
+    grant = session.get(HospitalAccessGrant, grant_id, with_for_update=True, populate_existing=True)
+    if grant is None:
+        raise _stale_change()
+    proposed = payload.proposed_window()
+    impact = grant_change_impact(session, grant, payload.action, proposed, admin.id, locked=True)
+    if not compare_digest(impact.preview_token, payload.preview_token):
+        raise _stale_change()
+    if proposed is None:
+        _delete_grant(session, admin, grant)
+    else:
+        if proposed == impact.previous:
+            return ChangeResult(changed=False)
+        previous = _grant_audit_summary(grant)
+        grant.starts_at, grant.expires_at = proposed.starts_at, proposed.expires_at
+        _record_change(
+            session,
+            admin,
+            "HOSPITAL_ACCESS_GRANT_RESCHEDULED",
+            "HOSPITAL_ACCESS_GRANT",
+            grant.id,
+            {
+                **_grant_audit_summary(grant),
+                "before_starts_at": previous["starts_at"],
+                "before_expires_at": previous["expires_at"],
+            },
+        )
+    session.commit()
+    return ChangeResult(changed=True)
+
+
+@router.delete("/hospital-grants/{grant_id}", response_model=ChangeResult)
+def revoke_grant(grant_id: UUID, session: DBSession, admin: AccessWriter) -> ChangeResult:
+    grant = session.get(HospitalAccessGrant, grant_id, with_for_update=True)
+    if grant is None:
+        return ChangeResult(changed=False)
+    _delete_grant(session, admin, grant)
     session.commit()
     return ChangeResult(changed=True)
 

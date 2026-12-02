@@ -95,6 +95,7 @@ const classifiedActions: Record<string, string> = {
   ACCESS_GROUP_MEMBER_REMOVED: '移除组成员',
   HOSPITAL_ACCESS_GRANT_CREATED: '新增医院授权',
   HOSPITAL_ACCESS_GRANT_REVOKED: '撤销医院授权',
+  HOSPITAL_ACCESS_GRANT_RESCHEDULED: '修改医院授权有效期',
   REMOTE_ENVIRONMENT_CREATED: '创建远程环境',
   REMOTE_ENVIRONMENT_UPDATED: '更新远程环境',
   WORKSPACE_INSTANCE_CREATED: '登记工作空间资产',
@@ -211,9 +212,24 @@ function accessChangeDetails(log: AdminAuditLog): [string, string][] {
     ['医院编号', change.hospital_id],
     ['原组状态', change.enabled_before == null ? null : change.enabled_before ? '启用' : '停用'],
     ['变更后组状态', change.enabled_after == null ? null : change.enabled_after ? '启用' : '停用'],
-    ['授权生效时间', change.starts_at ? formatDate(change.starts_at) : null],
-    ['授权到期时间', change.expires_at ? formatDate(change.expires_at) : null],
   ]
+  if (
+    log.action === 'HOSPITAL_ACCESS_GRANT_RESCHEDULED' &&
+    change.before_starts_at !== undefined &&
+    change.before_expires_at !== undefined
+  ) {
+    details.push(
+      ['原生效时间', change.before_starts_at ? formatDate(change.before_starts_at) : '立即生效'],
+      ['原到期时间', change.before_expires_at ? formatDate(change.before_expires_at) : '长期有效'],
+      ['修改后生效时间', change.starts_at ? formatDate(change.starts_at) : '立即生效'],
+      ['修改后到期时间', change.expires_at ? formatDate(change.expires_at) : '长期有效'],
+    )
+  } else {
+    details.push(
+      ['授权生效时间', change.starts_at ? formatDate(change.starts_at) : null],
+      ['授权到期时间', change.expires_at ? formatDate(change.expires_at) : null],
+    )
+  }
   return details.filter((entry): entry is [string, string] => entry[1] != null)
 }
 

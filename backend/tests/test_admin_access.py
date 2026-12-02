@@ -129,6 +129,12 @@ def test_access_configuration_requires_admin_on_all_read_and_write_paths(local_c
             {"hospital_ids": [hospital], "user_id": actor, "expected_existing_grants": {}},
         ),
         ("get", f"{GROUPS}/{group}/join-preview?user_id={actor}", None),
+        ("post", f"{GRANTS}/{grant}/change-preview", {"action": "REVOKE"}),
+        (
+            "post",
+            f"{GRANTS}/{grant}/change",
+            {"action": "REVOKE", "preview_token": "a" * 64},
+        ),
         ("delete", f"{GRANTS}/{grant}", None),
         ("get", f"{ROOT}/users/{admin.id}/hospital-access-preview", None),
         ("get", f"{ROOT}/access-users", None),

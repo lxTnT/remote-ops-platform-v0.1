@@ -83,6 +83,7 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "ACCESS_GROUP_MEMBER_REMOVED",
         "HOSPITAL_ACCESS_GRANT_CREATED",
         "HOSPITAL_ACCESS_GRANT_REVOKED",
+        "HOSPITAL_ACCESS_GRANT_RESCHEDULED",
         "LDAP_USER_APPROVED",
         "AUTH_USER_SELF_ENROLLED",
         "LDAP_SESSIONS_REVOKED",
@@ -314,6 +315,11 @@ class AccessAuditChange(ApiModel):
     expires_at: datetime | None = None
 
 
+class AccessAuditReschedule(AccessAuditChange):
+    before_starts_at: datetime | None
+    before_expires_at: datetime | None
+
+
 class AdminAuditLogResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -329,7 +335,7 @@ class AdminAuditLogResponse(ApiModel):
     auth_method: AuditAuthMethod | None = None
     reason_code: str | None = None
     detail_fields: list[str] = Field(default_factory=list)
-    access_change: AccessAuditChange | None = None
+    access_change: AccessAuditReschedule | AccessAuditChange | None = None
 
 
 class AdminAuditLogListResponse(ApiModel):
@@ -964,6 +970,7 @@ def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
     if audit.object_type == "HOSPITAL_ACCESS_GRANT" and audit.action in (
         "HOSPITAL_ACCESS_GRANT_CREATED",
         "HOSPITAL_ACCESS_GRANT_REVOKED",
+        "HOSPITAL_ACCESS_GRANT_RESCHEDULED",
     ):
         user = _audit_uuid(summary.get("user_id"))
         group = _audit_uuid(summary.get("group_id"))
@@ -971,6 +978,33 @@ def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
         if hospital is None or (user is None) == (group is None):
             return None
         start, end = _audit_utc(summary.get("starts_at")), _audit_utc(summary.get("expires_at"))
+        if audit.action == "HOSPITAL_ACCESS_GRANT_RESCHEDULED":
+            before_start = _audit_utc(summary.get("before_starts_at"))
+            before_end = _audit_utc(summary.get("before_expires_at"))
+            fields = {
+                "starts_at": start,
+                "expires_at": end,
+                "before_starts_at": before_start,
+                "before_expires_at": before_end,
+            }
+            if any(
+                key not in summary or (summary[key] is not None and value is None)
+                for key, value in fields.items()
+            ):
+                return None
+            if (start is not None and end is not None and end <= start) or (
+                before_start is not None and before_end is not None and before_end <= before_start
+            ):
+                return None
+            return AccessAuditReschedule(
+                user_id=user,
+                group_id=group,
+                hospital_id=hospital,
+                starts_at=start,
+                expires_at=end,
+                before_starts_at=before_start,
+                before_expires_at=before_end,
+            )
         if start is not None and end is not None and end <= start:
             start, end = None, None
         return AccessAuditChange(

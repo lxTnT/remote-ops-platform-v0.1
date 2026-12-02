@@ -1990,6 +1990,20 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       signal,
     }),
 
+  previewHospitalGrantChange: (grantId, input, signal) =>
+    request(`${adminHospitalGrantsPath}/${encodeURIComponent(grantId)}/change-preview`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
+  changeHospitalGrant: (grantId, input, signal) =>
+    request(`${adminHospitalGrantsPath}/${encodeURIComponent(grantId)}/change`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+
   previewAccessGroupJoin: (groupId, userId, signal) =>
     request(
       pathWithQuery(`${adminAccessGroupPath(groupId)}/join-preview`, { user_id: userId }),
