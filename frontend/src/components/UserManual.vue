@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { navigate } from '@/router'
 import { manualChapters } from '@/userManualContent'
@@ -10,6 +10,7 @@ const props = defineProps<{
 }>()
 
 const search = ref('')
+const manualHeading = ref<HTMLElement | null>(null)
 const chapterHeading = ref<HTMLElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 const groups = [
@@ -49,8 +50,9 @@ const selectedChapter = computed(() =>
 
 function focusChapter(): void {
   void nextTick(() => {
-    chapterHeading.value?.focus({ preventScroll: true })
-    chapterHeading.value?.scrollIntoView?.({ block: 'start' })
+    const heading = props.chapterId && chapterHeading.value ? chapterHeading.value : manualHeading.value
+    heading?.focus({ preventScroll: true })
+    heading?.scrollIntoView?.({ block: 'start' })
   })
 }
 
@@ -64,13 +66,14 @@ function clearSearch(): void {
   searchInput.value?.focus()
 }
 
+onMounted(focusChapter)
 watch(() => props.chapterId, focusChapter)
 </script>
 
 <template>
   <section class="manual-page" aria-labelledby="manual-title">
     <div class="section-heading manual-heading">
-      <h1 id="manual-title">使用手册</h1>
+      <h1 id="manual-title" ref="manualHeading" tabindex="-1">使用手册</h1>
     </div>
     <div class="manual-layout">
       <aside class="panel manual-sidebar" aria-label="手册导航">
@@ -132,6 +135,11 @@ watch(() => props.chapterId, focusChapter)
 <style scoped>
 .manual-heading {
   margin-bottom: 18px;
+}
+
+.manual-heading h1,
+.manual-article h2 {
+  scroll-margin-top: 5.5rem;
 }
 
 .manual-layout {
@@ -201,7 +209,6 @@ watch(() => props.chapterId, focusChapter)
 .manual-article h2 {
   margin: 0 0 8px;
   font-size: 1.28rem;
-  scroll-margin-top: 5.5rem;
 }
 
 .manual-summary {
