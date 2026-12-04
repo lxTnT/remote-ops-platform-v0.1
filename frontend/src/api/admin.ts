@@ -175,6 +175,7 @@ export interface AdminAuditLog {
   auth_method?: 'LOCAL' | 'LDAP' | 'FEISHU' | null
   reason_code?: string | null
   detail_fields?: string[]
+  access_operation_id?: string | null
   access_change?: {
     user_id: string | null
     group_id: string | null
@@ -185,6 +186,12 @@ export interface AdminAuditLog {
     expires_at: string | null
     before_starts_at?: string | null
     before_expires_at?: string | null
+    from_user_id?: string | null
+    from_group_id?: string | null
+    to_user_id?: string | null
+    to_group_id?: string | null
+    source_grant_id?: string
+    target_grant_id?: string
   } | null
 }
 
@@ -385,6 +392,40 @@ export type HospitalGrantBatchCommitInput = HospitalGrantBatchInput & {
 
 export type HospitalGrantWindow = Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>
 
+export type HospitalScopeSubject = HospitalGrantSubject
+export type HospitalScopeInput =
+  | ({
+      kind: 'SCOPE'
+      subject: HospitalScopeSubject
+      add_hospital_ids: string[]
+      remove_grant_ids: string[]
+    } & HospitalGrantWindow)
+  | {
+      kind: 'TRANSFER'
+      source_grant_id: string
+      target: HospitalScopeSubject
+      conflict_policy?: 'KEEP_TARGET' | 'USE_SOURCE'
+    }
+export type HospitalScopeCommitInput = HospitalScopeInput & { preview_token: string }
+export interface HospitalScopePreview {
+  requires_choice: boolean
+  preview_token: string
+  as_of: string
+  rows: (HospitalGrantWindow & {
+    hospital_id: string
+    hospital_name: string
+    disposition: 'ADD' | 'REMOVE' | 'KEEP' | 'UPDATE'
+    grant_id: string | null
+    user_id: string | null
+    group_id: string | null
+  })[]
+  conflict: { source_window: HospitalGrantWindow; target_window: HospitalGrantWindow } | null
+  impact: (Pick<HospitalGrantChangePreview, 'gained' | 'lost' | 'retained' | 'affected_active_leases' | 'affected_active_collaborations'> & {
+    hospital_id: string
+    hospital_name: string
+  })[]
+}
+
 export type HospitalGrantChangeInput =
   | ({ action: 'RESCHEDULE' } & HospitalGrantWindow)
   | { action: 'REVOKE'; starts_at?: never; expires_at?: never }
@@ -456,6 +497,8 @@ export interface HospitalAccessPreview extends AccessPage<{
 }
 
 export interface AccessManagementApi {
+  previewHospitalGrantScope?(input: HospitalScopeInput, signal?: AbortSignal): Promise<HospitalScopePreview>
+  applyHospitalGrantScope?(input: HospitalScopeCommitInput, signal?: AbortSignal): Promise<{ changed: boolean; operation_id: string | null }>
   listAccessGroups(
     query?: AccessPageQuery & { q?: string; group_id?: string },
     signal?: AbortSignal,

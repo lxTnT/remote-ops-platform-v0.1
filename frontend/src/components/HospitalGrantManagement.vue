@@ -7,16 +7,19 @@ import type {
   HospitalGrantBatchInput,
   HospitalGrantChangeInput,
   HospitalGrantWindow,
+  HospitalScopeSubject,
 } from '@/api/admin'
 import { navigate } from '@/router'
 import AccessDiagnostics from './AccessDiagnostics.vue'
 import AccessGrantList from './AccessGrantList.vue'
 import AccessPicker from './AccessPicker.vue'
 import GrantChangeDialog from './GrantChangeDialog.vue'
+import GrantScopeEditor from './GrantScopeEditor.vue'
 import HospitalGrantBatchTable from './HospitalGrantBatchTable.vue'
 import {
   type AccessChoice,
   type ManagementClient,
+  grantLabel,
   groupLabel,
   userLabel,
   useAccessRead,
@@ -50,6 +53,17 @@ const ruleChange = shallowRef<{
 } | null>(null)
 const changeNotice = ref('')
 const changeFeedback = ref<HTMLElement | null>(null)
+const scopeEditor = shallowRef<{
+  subject?: HospitalScopeSubject
+  label: string
+  grant?: HospitalAccessGrant
+  opener: HTMLElement | null
+} | null>(null)
+const scopeAvailable = computed(
+  () =>
+    !!props.api.previewHospitalGrantScope &&
+    !!props.api.applyHospitalGrantScope,
+)
 const actualScope = ref<{
   userId: string
   revision: number
@@ -390,6 +404,48 @@ function readBackRuleChange(changed: boolean) {
     : '授权规则未变更。'
   void nextTick(() => changeFeedback.value?.focus())
 }
+
+function editScope(event: MouseEvent) {
+  if (
+    !canWrite.value ||
+    !principal.value ||
+    !scopeAvailable.value ||
+    saving.value
+  )
+    return
+  const id = principal.value.id
+  scopeEditor.value = {
+    subject: kind.value === 'user' ? { user_id: id } : { group_id: id },
+    label: principal.value.label,
+    opener:
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+  }
+}
+
+function transfer(grant: HospitalAccessGrant, event: MouseEvent) {
+  if (!scopeAvailable.value || saving.value) return
+  scopeEditor.value = {
+    grant,
+    label: grantLabel(grant),
+    opener:
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+  }
+}
+
+function closeScope() {
+  const opener = scopeEditor.value?.opener
+  scopeEditor.value = null
+  void nextTick(() => opener?.isConnected && opener.focus())
+}
+
+function readBackScope(changed: boolean) {
+  scopeEditor.value = null
+  batchRequest.value = null
+  resetFeedback()
+  revision.value++
+  changeNotice.value = changed ? '授权范围已保存。' : '授权范围未变更。'
+  void nextTick(() => changeFeedback.value?.focus())
+}
 </script>
 
 <template>
@@ -514,6 +570,16 @@ function readBackRuleChange(changed: boolean) {
         aria-label="办理医院权限"
       >
         <h2>为{{ principal.label }}办理权限</h2>
+        <button
+          v-if="scopeAvailable"
+          type="button"
+          class="secondary-button"
+          data-testid="grant-scope-open"
+          :disabled="saving"
+          @click="editScope"
+        >
+          编辑医院范围
+        </button>
         <div
           v-if="selectedUserId"
           class="filter-actions"
@@ -743,7 +809,9 @@ function readBackRuleChange(changed: boolean) {
           principal ? principal.label + '的直接授权规则' : '已配置的授权规则'
         "
         :editable="ruleChangesAvailable"
+        :transferable="scopeAvailable"
         :disabled="saving"
+        @transfer="transfer"
         @change="startRuleChange"
       />
     </template>
@@ -770,10 +838,21 @@ function readBackRuleChange(changed: boolean) {
         :title="ruleHospital.label + '的授权规则'"
         empty-text="该医院暂无授权规则。"
         :editable="ruleChangesAvailable"
+        :transferable="scopeAvailable"
         :disabled="saving"
+        @transfer="transfer"
         @change="startRuleChange"
       />
     </template>
+    <GrantScopeEditor
+      v-if="scopeEditor"
+      :api="api"
+      :subject="scopeEditor.subject"
+      :subject-label="scopeEditor.label"
+      :grant="scopeEditor.grant"
+      @close="closeScope"
+      @saved="readBackScope"
+    />
     <GrantChangeDialog
       v-if="ruleChange"
       :api="api"

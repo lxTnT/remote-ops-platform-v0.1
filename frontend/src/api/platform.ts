@@ -1969,6 +1969,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   listHospitalGrants: (query = {}, signal) =>
     request(pathWithQuery(adminHospitalGrantsPath, { ...query }), { signal }),
 
+  previewHospitalGrantScope: (input, signal) =>
+    request(`${adminHospitalGrantsPath}/scope-preview`, { method: 'POST', body: JSON.stringify(input), signal }),
+
+  applyHospitalGrantScope: (input, signal) =>
+    request(`${adminHospitalGrantsPath}/scope-apply`, { method: 'POST', body: JSON.stringify(input), signal }),
+
   createHospitalGrant: (input, signal) =>
     request(adminHospitalGrantsPath, {
       method: 'POST',

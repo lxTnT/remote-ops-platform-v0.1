@@ -9,7 +9,7 @@ from json import dumps
 from typing import Literal, TypeVar
 from uuid import UUID
 
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import Nullable, Select, and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
@@ -82,6 +82,26 @@ def _current(statement: Select[Row], locked: bool) -> Select[Row]:
     # The auth dependency can establish a MySQL repeatable-read snapshot before
     # the common writer fence. Reconfirmation must read current rows under it.
     return statement.with_for_update(read=True) if locked else statement
+
+
+def _impact_actors(
+    candidates: set[UUID],
+) -> Select[tuple[UUID, str, UserStatus, UserRole, str | None, str | None, bool]]:
+    return (
+        select(
+            User.id,
+            User.name,
+            User.status,
+            User.role,
+            Nullable(LocalCredential.username),
+            Nullable(LdapIdentityState.login_name),
+            LdapIdentityState.self_enrolled_at.is_not(None),
+        )
+        .outerjoin(LocalCredential, LocalCredential.user_id == User.id)
+        .outerjoin(LdapIdentityState, LdapIdentityState.user_id == User.id)
+        .where(User.id.in_(candidates))
+        .order_by(User.name, User.id)
+    )
 
 
 def _activity(
@@ -232,26 +252,7 @@ def grant_change_impact(
             group_id: enabled for group_id, enabled in session.execute(_current(statement, locked))
         }
     actors = (
-        session.execute(
-            _current(
-                select(
-                    User.id,
-                    User.name,
-                    User.status,
-                    User.role,
-                    LocalCredential.username,
-                    LdapIdentityState.login_name,
-                    LdapIdentityState.self_enrolled_at.is_not(None),
-                )
-                .outerjoin(LocalCredential, LocalCredential.user_id == User.id)
-                .outerjoin(LdapIdentityState, LdapIdentityState.user_id == User.id)
-                .where(User.id.in_(candidates))
-                .order_by(User.name, User.id),
-                locked,
-            )
-        ).all()
-        if candidates
-        else []
+        session.execute(_current(_impact_actors(candidates), locked)).all() if candidates else []
     )
 
     previous = GrantWindow.from_grant(grant)

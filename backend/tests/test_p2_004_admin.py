@@ -413,6 +413,46 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         assert time_filtered.json()["total"] >= 1
 
 
+def test_admin_audit_links_both_sides_of_a_grant_transfer(admin_context) -> None:
+    factory, admin, operator = admin_context
+    operation_id, source_grant, target_grant, source_group = (uuid.uuid4() for _ in range(4))
+    action = "HOSPITAL_ACCESS_GRANT_TRANSFERRED"
+    with factory.begin() as session:
+        session.add(
+            AuditLog(
+                actor_user_id=admin.id,
+                action=action,
+                object_type="HOSPITAL_ACCESS_GRANT",
+                object_id=source_grant,
+                result="SUCCESS",
+                change_summary={
+                    "hospital_id": str(session.scalar(select(Hospital.id))),
+                    "from_group_id": str(source_group),
+                    "from_user_id": None,
+                    "to_user_id": str(operator.id),
+                    "to_group_id": None,
+                    "source_grant_id": str(source_grant),
+                    "target_grant_id": str(target_grant),
+                    "operation_id": str(operation_id),
+                    "unused_field": "internal-transfer-data",
+                },
+            )
+        )
+    with _client(factory, admin=admin) as client:
+        response = client.get(
+            "/api/v1/admin/audit-logs", params={"category": "OPERATION", "action": action}
+        )
+        assert response.status_code == 200
+        (row,) = response.json()["items"]
+        assert row["access_operation_id"] == str(operation_id)
+        change = row["access_change"]
+        assert change["from_group_id"] == str(source_group)
+        assert change["to_user_id"] == str(operator.id)
+        assert change["source_grant_id"] == str(source_grant)
+        assert change["target_grant_id"] == str(target_grant)
+        assert "internal-transfer-data" not in response.text
+
+
 def test_admin_audit_displays_only_valid_grant_windows(admin_context) -> None:
     factory, admin, operator = admin_context
     action = "HOSPITAL_ACCESS_GRANT_RESCHEDULED"

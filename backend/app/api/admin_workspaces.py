@@ -84,6 +84,7 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "HOSPITAL_ACCESS_GRANT_CREATED",
         "HOSPITAL_ACCESS_GRANT_REVOKED",
         "HOSPITAL_ACCESS_GRANT_RESCHEDULED",
+        "HOSPITAL_ACCESS_GRANT_TRANSFERRED",
         "LDAP_USER_APPROVED",
         "AUTH_USER_SELF_ENROLLED",
         "LDAP_SESSIONS_REVOKED",
@@ -320,6 +321,15 @@ class AccessAuditReschedule(AccessAuditChange):
     before_expires_at: datetime | None
 
 
+class AccessAuditTransfer(AccessAuditChange):
+    from_user_id: UUID | None
+    from_group_id: UUID | None
+    to_user_id: UUID | None
+    to_group_id: UUID | None
+    source_grant_id: UUID
+    target_grant_id: UUID
+
+
 class AdminAuditLogResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -335,7 +345,8 @@ class AdminAuditLogResponse(ApiModel):
     auth_method: AuditAuthMethod | None = None
     reason_code: str | None = None
     detail_fields: list[str] = Field(default_factory=list)
-    access_change: AccessAuditReschedule | AccessAuditChange | None = None
+    access_change: AccessAuditTransfer | AccessAuditReschedule | AccessAuditChange | None = None
+    access_operation_id: UUID | None = None
 
 
 class AdminAuditLogListResponse(ApiModel):
@@ -949,6 +960,34 @@ def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
     summary = audit.change_summary
     if not isinstance(summary, dict) or audit.object_id is None:
         return None
+    if (
+        audit.object_type == "HOSPITAL_ACCESS_GRANT"
+        and audit.action == "HOSPITAL_ACCESS_GRANT_TRANSFERRED"
+    ):
+        hospital = _audit_uuid(summary.get("hospital_id"))
+        source = _audit_uuid(summary.get("source_grant_id"))
+        target = _audit_uuid(summary.get("target_grant_id"))
+        if hospital is None or source != audit.object_id or target is None:
+            return None
+        from_user, from_group = (
+            _audit_uuid(summary.get("from_user_id")),
+            _audit_uuid(summary.get("from_group_id")),
+        )
+        to_user, to_group = (
+            _audit_uuid(summary.get("to_user_id")),
+            _audit_uuid(summary.get("to_group_id")),
+        )
+        if (from_user is None) == (from_group is None) or (to_user is None) == (to_group is None):
+            return None
+        return AccessAuditTransfer(
+            hospital_id=hospital,
+            source_grant_id=source,
+            target_grant_id=target,
+            from_user_id=from_user,
+            from_group_id=from_group,
+            to_user_id=to_user,
+            to_group_id=to_group,
+        )
     if audit.object_type == "ACCESS_GROUP":
         if audit.action == "ACCESS_GROUP_CREATED":
             enabled = summary.get("enabled_after")
@@ -1116,6 +1155,12 @@ def list_audit_logs(
                 reason_code=reason_code,
                 detail_fields=detail_fields,
                 access_change=_access_audit_change(audit),
+                access_operation_id=(
+                    _audit_uuid(audit.change_summary.get("operation_id"))
+                    if audit.object_type == "HOSPITAL_ACCESS_GRANT"
+                    and isinstance(audit.change_summary, dict)
+                    else None
+                ),
             )
         )
     return AdminAuditLogListResponse(items=items, offset=offset, limit=limit, total=total)

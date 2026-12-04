@@ -96,6 +96,7 @@ const classifiedActions: Record<string, string> = {
   HOSPITAL_ACCESS_GRANT_CREATED: '新增医院授权',
   HOSPITAL_ACCESS_GRANT_REVOKED: '撤销医院授权',
   HOSPITAL_ACCESS_GRANT_RESCHEDULED: '修改医院授权有效期',
+  HOSPITAL_ACCESS_GRANT_TRANSFERRED: '变更医院授权对象',
   REMOTE_ENVIRONMENT_CREATED: '创建远程环境',
   REMOTE_ENVIRONMENT_UPDATED: '更新远程环境',
   WORKSPACE_INSTANCE_CREATED: '登记工作空间资产',
@@ -207,12 +208,23 @@ function accessChangeDetails(log: AdminAuditLog): [string, string][] {
   const change = log.access_change
   if (!change) return []
   const details: [string, string | null][] = [
+    ['变更操作编号', log.access_operation_id ?? null],
     ['用户编号', change.user_id],
     ['用户组编号', change.group_id],
     ['医院编号', change.hospital_id],
     ['原组状态', change.enabled_before == null ? null : change.enabled_before ? '启用' : '停用'],
     ['变更后组状态', change.enabled_after == null ? null : change.enabled_after ? '启用' : '停用'],
   ]
+  if (log.action === 'HOSPITAL_ACCESS_GRANT_TRANSFERRED') {
+    details.push(
+      ['原用户编号', change.from_user_id ?? null],
+      ['原用户组编号', change.from_group_id ?? null],
+      ['新用户编号', change.to_user_id ?? null],
+      ['新用户组编号', change.to_group_id ?? null],
+      ['原授权编号', change.source_grant_id ?? null],
+      ['目标授权编号', change.target_grant_id ?? null],
+    )
+  }
   if (
     log.action === 'HOSPITAL_ACCESS_GRANT_RESCHEDULED' &&
     change.before_starts_at !== undefined &&

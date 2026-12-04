@@ -171,6 +171,35 @@ describe('AdminAudit', () => {
     wrapper.unmount()
   })
 
+  it('identifies both principals and the shared operation in a handoff', async () => {
+    window.history.replaceState({}, '', '/admin/audit?view=operation')
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: apiWith(vi.fn().mockResolvedValue({
+          items: [{
+            id: 'transfer-audit', actor_name: '示例管理员', actor_user_id: 'admin',
+            action: 'HOSPITAL_ACCESS_GRANT_TRANSFERRED', object_type: 'HOSPITAL_ACCESS_GRANT',
+            object_id: 'old-rule', occurred_at: '2026-12-04T02:00:00Z', result: 'SUCCESS',
+            access_operation_id: 'scope-operation',
+            access_change: {
+              hospital_id: 'demo-hospital', from_group_id: 'source-group', to_user_id: 'target-user',
+              source_grant_id: 'old-rule', target_grant_id: 'new-rule',
+            },
+          }], offset: 0, limit: 20, total: 1,
+        })),
+        user: admin,
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('变更医院授权对象')
+    await wrapper.get('.audit-detail-button').trigger('click')
+    const detail = wrapper.get('.audit-record-detail').text()
+    for (const value of ['scope-operation', 'source-group', 'target-user', 'old-rule', 'new-rule']) {
+      expect(detail).toContain(value)
+    }
+    wrapper.unmount()
+  })
+
   it('shows before and after grant validity in a reschedule audit record', async () => {
     window.history.replaceState({}, '', '/admin/audit?view=operation')
     const wrapper = mount(AdminAudit, {

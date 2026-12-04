@@ -19,9 +19,11 @@ const props = defineProps<{
   title: string
   emptyText?: string
   editable?: boolean
+  transferable?: boolean
   disabled?: boolean
 }>()
 const emit = defineEmits<{
+  transfer: [grant: HospitalAccessGrant, event: MouseEvent]
   change: [
     grant: HospitalAccessGrant,
     action: HospitalGrantChangeInput['action'],
@@ -78,7 +80,7 @@ watch(data, (result) => {
               <th scope="col">当前状态</th>
               <th scope="col">生效时间</th>
               <th scope="col">到期时间</th>
-              <th v-if="editable" scope="col">操作</th>
+              <th v-if="editable || transferable" scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -110,9 +112,27 @@ watch(data, (result) => {
                     : '长期有效'
                 }}
               </td>
-              <td v-if="editable">
+              <td v-if="editable || transferable">
                 <div class="grant-row-actions">
                   <button
+                    v-if="transferable"
+                    type="button"
+                    class="secondary-button compact-button"
+                    data-testid="grant-transfer-open"
+                    :disabled="disabled"
+                    :aria-label="
+                      '变更' +
+                        grantLabel(grant) +
+                        '对' +
+                        grant.hospital_name +
+                        '的授权对象'
+                    "
+                    @click="emit('transfer', grant, $event)"
+                  >
+                    变更授权对象
+                  </button>
+                  <button
+                    v-if="editable"
                     class="secondary-button compact-button"
                     type="button"
                     data-testid="grant-change-open-edit"
@@ -129,6 +149,7 @@ watch(data, (result) => {
                     修改有效期
                   </button>
                   <button
+                    v-if="editable"
                     class="secondary-button compact-button"
                     type="button"
                     data-testid="grant-change-open-revoke"

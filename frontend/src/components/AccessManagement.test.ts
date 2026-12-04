@@ -10,6 +10,8 @@ import type {
   HospitalGrantChangeCommitInput,
   HospitalGrantChangeInput,
   HospitalGrantChangePreview,
+  HospitalScopeInput,
+  HospitalScopePreview,
   HospitalGrantInput,
   HospitalAccessGrant,
   HospitalAccessDiagnostics,
@@ -299,6 +301,287 @@ function picker(wrapper: VueWrapper, label: string) {
 }
 afterEach(() => vi.restoreAllMocks())
 describe('Hospital access management', () => {
+  it('edits an entire scope with explicit diffs across existing rule and hospital pages', async () => {
+    const api = mockApi()
+    const retainedRule = {
+      ...groupRule,
+      id: 'other-grant',
+      hospital_id: 'other',
+      hospital_name: '保留医院',
+    }
+    api.listHospitalGrants.mockImplementation(async (query = {}) => ({
+      items: query.offset ? [retainedRule] : [groupRule],
+      offset: query.offset ?? 0,
+      total: 2,
+      limit: 1,
+    }))
+    api.listHospitals.mockImplementation(async (query) =>
+      page(query?.q ? [extraHospital] : [hospital]),
+    )
+    const response: HospitalScopePreview = {
+      as_of: '2026-12-03T12:00:00Z',
+      preview_token: 'f'.repeat(64),
+      requires_choice: false,
+      conflict: null,
+      rows: [
+        { ...groupRule, disposition: 'REMOVE', grant_id: groupRule.id },
+        { ...retainedRule, disposition: 'KEEP', grant_id: retainedRule.id },
+        {
+          ...groupRule,
+          disposition: 'ADD',
+          grant_id: null,
+          hospital_id: extraHospital.id,
+          hospital_name: extraHospital.name,
+        },
+      ],
+      impact: [
+        {
+          hospital_id: hospital.id,
+          hospital_name: hospital.name,
+          gained: [],
+          retained: [],
+          lost: [
+            {
+              user_id: operator.id,
+              name: operator.name,
+              username: operator.username,
+            },
+          ],
+          affected_active_leases: 1,
+          affected_active_collaborations: 0,
+        },
+      ],
+    }
+    const preview = vi.fn<NonNullable<ManagementClient['previewHospitalGrantScope']>>()
+      .mockResolvedValue(response)
+    const apply = vi.fn<NonNullable<ManagementClient['applyHospitalGrantScope']>>()
+      .mockResolvedValue({ changed: true, operation_id: 'op' })
+    const w = mount(AccessManagement, {
+      props: {
+        api: {
+          ...api,
+          previewHospitalGrantScope: preview,
+          applyHospitalGrantScope: apply,
+        },
+        user: admin,
+        groupId: group.id,
+      },
+    })
+    await flushPromises()
+    await w.get('[data-testid="grant-scope-open"]').trigger('click')
+    await flushPromises()
+    const editor = w.get('[data-testid="grant-scope-dialog"]')
+    const hospitals = editor.get('[data-testid="scope-hospital-picker"]')
+    expect(api.listHospitalGrants).toHaveBeenCalledWith(
+      { group_id: group.id, offset: 1, limit: 100 },
+      expect.any(AbortSignal),
+    )
+    expect(hospitals.text()).toContain('已有授权（2 家）')
+    const available = () =>
+      hospitals
+        .get('[aria-label="医院搜索结果"]')
+        .get<HTMLInputElement>('input[type=checkbox]')
+    expect(available().element.checked).toBe(true)
+    await available().setValue(false)
+    await hospitals.get('input[type=search]').setValue('第二')
+    await hospitals.get('form').trigger('submit')
+    await flushPromises()
+    await available().setValue(true)
+    await editor.get('[data-testid="scope-preview"]').trigger('click')
+    await flushPromises()
+    const input = {
+      kind: 'SCOPE',
+      subject: { group_id: group.id },
+      add_hospital_ids: [extraHospital.id],
+      remove_grant_ids: [groupRule.id],
+      starts_at: null,
+      expires_at: null,
+    }
+    expect(preview).toHaveBeenCalledWith(input, expect.any(AbortSignal))
+    expect(editor.get('[data-testid="scope-review"]').text()).toContain(
+      '保留医院',
+    )
+    expect(editor.get('[data-testid="scope-impact"]').text()).toContain(
+      operator.name,
+    )
+    const confirm = editor.get('[data-testid="scope-confirm"]')
+    await confirm.trigger('click')
+    await flushPromises()
+    expect(apply).toHaveBeenCalledExactlyOnceWith(
+      { ...input, preview_token: response.preview_token },
+      expect.any(AbortSignal),
+    )
+    expect(w.text()).toContain('授权范围已保存')
+    w.unmount()
+  })
+
+  it('requires an explicit destination window and a fresh preview for a transfer', async () => {
+    const api = mockApi()
+    const sourceWindow = { starts_at: null, expires_at: null }
+    const targetWindow = { starts_at: null, expires_at: '2035-01-01T08:00:00Z' }
+    const preview = vi.fn(
+      async (input: HospitalScopeInput): Promise<HospitalScopePreview> => ({
+        as_of: '2026-12-03T12:00:00Z',
+        preview_token: 'a'.repeat(64),
+        requires_choice: input.kind === 'TRANSFER' && !input.conflict_policy,
+        conflict: { source_window: sourceWindow, target_window: targetWindow },
+        rows: [
+          { ...groupRule, disposition: 'REMOVE', grant_id: groupRule.id },
+          {
+            ...groupRule,
+            user_id: operator.id,
+            group_id: null,
+            disposition: 'KEEP',
+            grant_id: 'personal',
+            ...targetWindow,
+          },
+        ],
+        impact: [],
+      }),
+    )
+    const apply = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(409, 'HOSPITAL_ACCESS_SCOPE_PREVIEW_STALE', 'changed'),
+      )
+    const w = mount(AccessManagement, {
+      props: {
+        api: {
+          ...api,
+          previewHospitalGrantScope: preview,
+          applyHospitalGrantScope: apply,
+        },
+        user: admin,
+        groupId: group.id,
+      },
+    })
+    await flushPromises()
+    await w.get('[data-testid="grant-transfer-open"]').trigger('click')
+    const editor = w.get('[data-testid="grant-scope-dialog"]')
+    await editor.get('[data-testid="transfer-kind"]').setValue('user')
+    await flushPromises()
+    await editor
+      .get(
+        '[data-testid="transfer-picker"] [aria-label="新运维账号搜索结果"] button',
+      )
+      .trigger('click')
+    await editor.get('[data-testid="scope-preview"]').trigger('click')
+    await flushPromises()
+    expect(editor.get('[data-testid="scope-conflict"]').text()).toContain(
+      '2035',
+    )
+    expect(editor.find('[data-testid="scope-confirm"]').exists()).toBe(false)
+    await editor.get('input[value="KEEP_TARGET"]').setValue(true)
+    await editor.get('[data-testid="scope-preview"]').trigger('click')
+    await flushPromises()
+    expect(preview).toHaveBeenLastCalledWith(
+      {
+        kind: 'TRANSFER',
+        source_grant_id: groupRule.id,
+        target: { user_id: operator.id },
+        conflict_policy: 'KEEP_TARGET',
+      },
+      expect.any(AbortSignal),
+    )
+    await editor.get('input[value="USE_SOURCE"]').setValue(true)
+    expect(editor.find('[data-testid="scope-confirm"]').exists()).toBe(false)
+    await editor.get('[data-testid="scope-preview"]').trigger('click')
+    await flushPromises()
+    await editor.get('[data-testid="scope-confirm"]').trigger('click')
+    await flushPromises()
+    expect(editor.text()).toContain('重新预览')
+    expect(editor.find('[data-testid="scope-confirm"]').exists()).toBe(false)
+    expect(editor.get('[data-testid="transfer-picker"]').text()).toContain(
+      operator.name,
+    )
+    expect(api.revokeHospitalGrant).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('discards a late scope preview when the administrator changes an added hospital period', async () => {
+    const api = mockApi()
+    api.listHospitals.mockResolvedValue(page([extraHospital]))
+    let settle!: (response: HospitalScopePreview) => void
+    const preview = vi.fn(
+      () =>
+        new Promise<HospitalScopePreview>((resolve) => {
+          settle = resolve
+        }),
+    )
+    const apply = vi.fn()
+    const w = mount(AccessManagement, {
+      props: {
+        api: {
+          ...api,
+          previewHospitalGrantScope: preview,
+          applyHospitalGrantScope: apply,
+        },
+        user: admin,
+        groupId: group.id,
+      },
+    })
+    await flushPromises()
+    await w.get('[data-testid="grant-scope-open"]').trigger('click')
+    await flushPromises()
+    const editor = w.get('[data-testid="grant-scope-dialog"]')
+    await editor
+      .get('[aria-label="医院搜索结果"] input[type=checkbox]')
+      .setValue(true)
+    await editor.get('[data-testid="scope-preview"]').trigger('click')
+    await editor.get('input[type=datetime-local]').setValue('2035-01-02T12:00')
+    settle({
+      requires_choice: false,
+      preview_token: 'f'.repeat(64),
+      as_of: '2026-12-03T12:00:00Z',
+      conflict: null,
+      impact: [],
+      rows: [
+        {
+          ...groupRule,
+          hospital_id: extraHospital.id,
+          hospital_name: extraHospital.name,
+          grant_id: null,
+          disposition: 'ADD',
+        },
+      ],
+    })
+    await flushPromises()
+    expect(editor.find('[data-testid="scope-confirm"]').exists()).toBe(false)
+    expect(apply).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('prevents saving if initial grant pagination is incomplete', async () => {
+    const api = mockApi()
+    api.listHospitalGrants.mockImplementation(async (query = {}) => ({
+      items: query.offset ? [] : [groupRule],
+      offset: query.offset ?? 0,
+      limit: 1,
+      total: 2,
+    }))
+    const preview = vi.fn()
+    const w = mount(AccessManagement, {
+      props: {
+        api: {
+          ...api,
+          previewHospitalGrantScope: preview,
+          applyHospitalGrantScope: vi.fn(),
+        },
+        user: admin,
+        groupId: group.id,
+      },
+    })
+    await flushPromises()
+    await w.get('[data-testid="grant-scope-open"]').trigger('click')
+    await flushPromises()
+    const editor = w.get('[data-testid="grant-scope-dialog"]')
+    expect(editor.text()).toContain('已有授权范围读取不完整')
+    expect(
+      editor.get('[data-testid="scope-preview"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(preview).not.toHaveBeenCalled()
+    w.unmount()
+  })
   it('requires an active administrator before loading any data', async () => {
     const api = mockApi()
     const w = mount(AccessManagement, { props: { api, user: operator } })

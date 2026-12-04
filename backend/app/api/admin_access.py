@@ -878,14 +878,19 @@ def create_grant_batch(
     return result
 
 
-def _delete_grant(session: Session, admin: User, grant: HospitalAccessGrant) -> None:
+def _delete_grant(
+    session: Session, admin: User, grant: HospitalAccessGrant, *, operation_id: UUID | None = None
+) -> None:
+    summary = _grant_audit_summary(grant)
+    if operation_id is not None:
+        summary["operation_id"] = str(operation_id)
     _record_change(
         session,
         admin,
         "HOSPITAL_ACCESS_GRANT_REVOKED",
         "HOSPITAL_ACCESS_GRANT",
         grant.id,
-        _grant_audit_summary(grant),
+        summary,
     )
     session.delete(grant)
 
