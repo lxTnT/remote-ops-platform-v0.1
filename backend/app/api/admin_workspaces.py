@@ -85,6 +85,8 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "HOSPITAL_ACCESS_GRANT_REVOKED",
         "HOSPITAL_ACCESS_GRANT_RESCHEDULED",
         "HOSPITAL_ACCESS_GRANT_TRANSFERRED",
+        "HOSPITAL_GRANT_RULE_CREATED",
+        "HOSPITAL_GRANT_RULE_UPDATED",
         "LDAP_USER_APPROVED",
         "AUTH_USER_SELF_ENROLLED",
         "LDAP_SESSIONS_REVOKED",
@@ -330,6 +332,21 @@ class AccessAuditTransfer(AccessAuditChange):
     target_grant_id: UUID
 
 
+class GrantRuleAuditState(ApiModel):
+    name: str
+    user_id: UUID | None
+    group_id: UUID | None
+    starts_at: datetime | None
+    expires_at: datetime | None
+
+
+class GrantRuleAuditChange(ApiModel):
+    before: GrantRuleAuditState | None
+    after: GrantRuleAuditState
+    added_hospital_ids: list[UUID]
+    removed_hospital_ids: list[UUID]
+
+
 class AdminAuditLogResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -347,6 +364,7 @@ class AdminAuditLogResponse(ApiModel):
     detail_fields: list[str] = Field(default_factory=list)
     access_change: AccessAuditTransfer | AccessAuditReschedule | AccessAuditChange | None = None
     access_operation_id: UUID | None = None
+    rule_change: GrantRuleAuditChange | None = None
 
 
 class AdminAuditLogListResponse(ApiModel):
@@ -956,6 +974,26 @@ def _audit_utc(value: object) -> datetime | None:
     return parsed
 
 
+def _rule_audit_change(audit: AuditLog) -> GrantRuleAuditChange | None:
+    if audit.object_type != "HOSPITAL_GRANT_RULE" or audit.action not in {
+        "HOSPITAL_GRANT_RULE_CREATED",
+        "HOSPITAL_GRANT_RULE_UPDATED",
+    }:
+        return None
+    summary = audit.change_summary
+    if (
+        not isinstance(summary, dict)
+        or not audit.object_id
+        or _audit_uuid(summary.get("rule_id")) != audit.object_id
+    ):
+        return None
+    try:
+        change = GrantRuleAuditChange.model_validate(summary)
+    except ValueError:
+        return None
+    return change
+
+
 def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
     summary = audit.change_summary
     if not isinstance(summary, dict) or audit.object_id is None:
@@ -1155,9 +1193,10 @@ def list_audit_logs(
                 reason_code=reason_code,
                 detail_fields=detail_fields,
                 access_change=_access_audit_change(audit),
+                rule_change=_rule_audit_change(audit),
                 access_operation_id=(
                     _audit_uuid(audit.change_summary.get("operation_id"))
-                    if audit.object_type == "HOSPITAL_ACCESS_GRANT"
+                    if audit.object_type in {"HOSPITAL_ACCESS_GRANT", "HOSPITAL_GRANT_RULE"}
                     and isinstance(audit.change_summary, dict)
                     else None
                 ),

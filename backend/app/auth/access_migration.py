@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -33,7 +33,19 @@ if TYPE_CHECKING:
 
 LEGACY_HEAD = "20261124_0029"
 GRANTS_HEAD = "20261125_0030"
-GRANT_SCHEMA_HEADS = frozenset({GRANTS_HEAD, "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"})
+NAMED_RULES_HEAD = "20261204_0037"
+GRANT_SCHEMA_HEADS = frozenset(
+    {
+        GRANTS_HEAD,
+        "20261126_0031",
+        "20261126_0032",
+        "20261127_0033",
+        "20261127_0034",
+        "20261127_0035",
+        "20261127_0036",
+        NAMED_RULES_HEAD,
+    }
+)
 GROUP_NAME = "迁移前运维访问范围"
 GROUP_ID = uuid5(NAMESPACE_URL, "urn:remote-ops:legacy-hospital-access:v1")
 ACTION = "HOSPITAL_ACCESS_BASELINE_IMPORTED"
@@ -71,7 +83,11 @@ class LegacyAccessSnapshot:
 
 def _schema(session: Session) -> str:
     heads = session.scalars(text("SELECT version_num FROM alembic_version")).all()
-    if len(heads) == 1 and (heads[0] == LEGACY_HEAD or heads[0] in GRANT_SCHEMA_HEADS):
+    if (
+        len(heads) == 1
+        and isinstance(heads[0], str)
+        and (heads[0] == LEGACY_HEAD or heads[0] in GRANT_SCHEMA_HEADS)
+    ):
         return heads[0]
     raise AccessMigrationBlocked("ACCESS_BASELINE_SCHEMA_UNSUPPORTED")
 
@@ -116,7 +132,7 @@ def _configured_group_matches(
         .where(HospitalAccessGrant.group_id == GROUP_ID)
         .order_by(HospitalAccessGrant.hospital_id)
     ).all()
-    return users == snapshot.user_ids and grants == [
+    return users == snapshot.user_ids and [tuple(row) for row in grants] == [
         (hospital_id, None, None) for hospital_id in snapshot.hospital_ids
     ]
 
@@ -125,7 +141,8 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
     """Import exactly the previewed scope in a drained, pre-enforcement window."""
 
     lock_admin_guard(session)
-    if _schema(session) not in GRANT_SCHEMA_HEADS:
+    head = _schema(session)
+    if head not in GRANT_SCHEMA_HEADS:
         raise AccessMigrationBlocked("ACCESS_BASELINE_MIGRATION_REQUIRED")
     from app.auth.hospital_access import access_group_name_key
     from app.db.models import AccessGroup, AccessGroupMember, HospitalAccessGrant
@@ -170,10 +187,18 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
     session.add_all(
         AccessGroupMember(group_id=GROUP_ID, user_id=user) for user in snapshot.user_ids
     )
-    session.add_all(
-        HospitalAccessGrant(group_id=GROUP_ID, hospital_id=hospital)
-        for hospital in snapshot.hospital_ids
-    )
+    if snapshot.hospital_ids:
+        from app.auth.grant_rule_storage import default_rule_id
+
+        grants = [
+            {"group_id": GROUP_ID, "hospital_id": hospital} for hospital in snapshot.hospital_ids
+        ]
+        if head == NAMED_RULES_HEAD:
+            owner = default_rule_id(session, None, GROUP_ID, None, None)
+            for grant in grants:
+                grant["rule_id"] = owner
+        # The input for pre-0037 schemas uses only the columns present at that head.
+        session.execute(insert(HospitalAccessGrant), grants)
     session.add(
         AuditLog(
             action=ACTION,

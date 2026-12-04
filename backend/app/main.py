@@ -18,6 +18,7 @@ from app.api.errors import error_response, register_error_handlers
 from app.api.feishu_sync_settings import router as feishu_sync_settings_router
 from app.api.file_transfer_audit import router as file_transfer_audit_router
 from app.api.file_transfers import router as file_transfers_router
+from app.api.grant_rules import router as grant_rules_router
 from app.api.grant_scope import router as grant_scope_router
 from app.api.health import router as health_router
 from app.api.hospital_access_control import router as hospital_access_control_router
@@ -115,6 +116,7 @@ def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> Fa
     application.include_router(collaboration_router)
     application.include_router(admin_access_router)
     application.include_router(grant_scope_router)
+    application.include_router(grant_rules_router)
     application.include_router(access_diagnostics_router)
     application.include_router(admin_workspaces_router)
     application.include_router(audit_timeline_router)

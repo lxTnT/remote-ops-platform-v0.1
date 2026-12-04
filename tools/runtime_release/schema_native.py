@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -690,23 +690,23 @@ class NativeSchemaTransition:
             return {"head": BACKEND_0024, "marker": None}
         if rows[0] in {
             BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
-            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037,
         } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema(rows[0])
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_ldap_schema(revision=rows[0])
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_asset_lists_layout()
-            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
-                self._validate_hospital_access_layout()
+            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
+                self._validate_hospital_access_layout(named_rules=rows[0] == BACKEND_0037)
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
                     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
@@ -714,16 +714,23 @@ class NativeSchemaTransition:
                 ).strip()
                 if existing != b"0":
                     fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
-            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_settings_layout()
-            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_power_layout()
-            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_power_preferences()
-            if rows[0] in {BACKEND_0035, BACKEND_0036}:
+            if rows[0] in {BACKEND_0035, BACKEND_0036, BACKEND_0037}:
                 self._validate_snapshot_layout()
-            if rows[0] == BACKEND_0036:
+            if rows[0] in {BACKEND_0036, BACKEND_0037}:
                 self._validate_snapshot_scope()
+            if rows[0] == BACKEND_0036 and getattr(self, "target_head", None) == BACKEND_0037:
+                partial = self.sql(
+                    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                    "AND TABLE_NAME='hospital_grant_rules';"
+                )
+                if partial.strip() != b"0":
+                    fail("SCHEMA_GRANT_RULE_SOURCE_LAYOUT_CHANGED")
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
 
@@ -860,13 +867,15 @@ class NativeSchemaTransition:
                     "workspace_instance_id\tbinary(16)\tNO\tPRI", "2"]:
             fail("SCHEMA_ASSET_LIST_LAYOUT_INVALID")
 
-    def _validate_hospital_access_layout(self):
-        table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+    def _validate_hospital_access_layout(self, *, named_rules=False):
+        expected_tables = (*HOSPITAL_ACCESS_TABLES, "hospital_grant_rules") if named_rules else HOSPITAL_ACCESS_TABLES
+        table_sql = ",".join(f"'{table}'" for table in expected_tables)
+        table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + table_sql + ")"
         tables = self.sql(
             "SELECT TABLE_NAME FROM information_schema.TABLES WHERE " + table_filter
             + " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND TABLE_COLLATION LIKE 'utf8mb4%';"
         ).decode().splitlines()
-        if sorted(tables) != sorted(HOSPITAL_ACCESS_TABLES):
+        if sorted(tables) != sorted(expected_tables):
             fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
 
         key = ("binary(16)", "no", "<null>")
@@ -886,6 +895,13 @@ class NativeSchemaTransition:
                 "starts_at": optional_instant, "expires_at": optional_instant, "created_at": instant,
             },
         }
+        if named_rules:
+            columns["hospital_access_grants"]["rule_id"] = optional_key
+            columns["hospital_grant_rules"] = {
+                "id": key, "name": ("varchar(120)", "no", "<null>"),
+                "user_id": optional_key, "group_id": optional_key, "starts_at": optional_instant,
+                "expires_at": optional_instant, "is_default": ("tinyint(1)", "no", "0"),
+            }
         expected_columns = ["\t".join((table, field, *definition))
                             for table, fields in columns.items() for field, definition in fields.items()]
         observed_columns = self.sql(
@@ -906,6 +922,14 @@ class NativeSchemaTransition:
                 "ix_hospital_access_grants_hospital": (1, "hospital_id"),
             },
         }
+        regular_indexes = ["ix_access_group_memberships_user_group", "ix_hospital_access_grants_hospital"]
+        if named_rules:
+            indexes["hospital_access_grants"]["ix_hospital_access_grants_rule"] = (1, "rule_id")
+            indexes["hospital_grant_rules"] = {
+                "PRIMARY": (0, "id"), "ix_hospital_grant_rules_user": (1, "user_id"),
+                "ix_hospital_grant_rules_group": (1, "group_id"),
+            }
+            regular_indexes.extend(["ix_hospital_access_grants_rule", "ix_hospital_grant_rules_user", "ix_hospital_grant_rules_group"])
         expected_indexes = [f"{table}\t{name}\t{non_unique}\t{index}\t{field}\t<NULL>"
                             for table, fields in indexes.items() for name, (non_unique, *keys) in fields.items()
                             for index, field in enumerate(keys, 1)]
@@ -913,7 +937,7 @@ class NativeSchemaTransition:
             "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COALESCE(COLUMN_NAME,'<NULL>'),"
             "COALESCE(SUB_PART,'<NULL>') FROM information_schema.STATISTICS WHERE " + table_filter
             + " AND (NON_UNIQUE=0 OR INDEX_NAME IN "
-              "('ix_access_group_memberships_user_group','ix_hospital_access_grants_hospital'));"
+            + "(" + ",".join(f"'{name}'" for name in regular_indexes) + "));"
         ).decode().splitlines()
         if sorted(observed_indexes) != sorted(expected_indexes):
             fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
@@ -925,7 +949,7 @@ class NativeSchemaTransition:
             "FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
             "ON k.CONSTRAINT_SCHEMA=r.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME=r.CONSTRAINT_NAME "
             "AND k.TABLE_NAME=r.TABLE_NAME WHERE k.TABLE_SCHEMA=DATABASE() "
-            "AND k.TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ");"
+            "AND k.TABLE_NAME IN (" + table_sql + ");"
         ).decode().splitlines()
         expected_references = [
             f"{table}\tfk_{table}_{name}\t{field}\t{target}\tid\t1\t1"
@@ -937,6 +961,12 @@ class NativeSchemaTransition:
                 ("hospital_access_grants", "group", "group_id", "access_groups"),
             )
         ]
+        if named_rules:
+            expected_references.extend([
+                "hospital_access_grants\tfk_hospital_access_grants_rule\trule_id\thospital_grant_rules\tid\t1\t1",
+                "hospital_grant_rules\tfk_hospital_grant_rules_user\tuser_id\tusers\tid\t1\t1",
+                "hospital_grant_rules\tfk_hospital_grant_rules_group\tgroup_id\taccess_groups\tid\t1\t1",
+            ])
         if sorted(references) != sorted(expected_references):
             fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
 
@@ -945,7 +975,7 @@ class NativeSchemaTransition:
             "FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c "
             "ON t.CONSTRAINT_SCHEMA=c.CONSTRAINT_SCHEMA AND t.CONSTRAINT_NAME=c.CONSTRAINT_NAME "
             "WHERE t.TABLE_SCHEMA=DATABASE() AND t.CONSTRAINT_TYPE='CHECK' "
-            "AND t.TABLE_NAME IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ");"
+            "AND t.TABLE_NAME IN (" + table_sql + ");"
         ).decode().splitlines()
         expected_checks = [
             "hospital_access_grants\tck_hospital_access_grants_principal\tYES\t"
@@ -953,6 +983,8 @@ class NativeSchemaTransition:
             "hospital_access_grants\tck_hospital_access_grants_window\tYES\t"
             "((`starts_at` is null) or (`expires_at` is null) or (`starts_at` < `expires_at`))",
         ]
+        if named_rules:
+            expected_checks += [row.replace("hospital_access_grants", "hospital_grant_rules") for row in expected_checks]
         if sorted(checks) != sorted(expected_checks):
             fail("SCHEMA_HOSPITAL_ACCESS_LAYOUT_INVALID")
 
@@ -1049,7 +1081,7 @@ class NativeSchemaTransition:
             "('resource_onboarding_operations','guacamole_maintenance_fence') "
             "ORDER BY TABLE_NAME,ORDINAL_POSITION;"
         ).decode().splitlines()
-        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
             names["resource_onboarding_operations"].add("vm_power_enabled")
         columns = {table: {} for table in names}
         for line in raw:
@@ -1148,7 +1180,7 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
-        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}:
+        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
             expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
@@ -1245,7 +1277,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         if getattr(self, "source_head", SOURCE_HEAD) in {
-            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036,
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037,
         }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
@@ -1260,9 +1292,9 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036} or (
-            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode()}
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037} or (
+            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode()}
         ):
             # A release may keep a known parked VM, but cannot overtake a dispatched
             # command or a reservation still waiting for its original lease.
@@ -1275,9 +1307,9 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM workspace_lease_acquisitions WHERE lease_id IS NULL "
                 "AND BINARY result_error_code='WORKSPACE_STARTING'",
             ])
-        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036} or (
-            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode()}
+        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037} or (
+            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode()}
         ):
             queries.append(
                 "SELECT COUNT(*) FROM vm_snapshot_operations WHERE active_instance_id IS NOT NULL "
@@ -1322,6 +1354,9 @@ class NativeSchemaTransition:
             )
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        if (source_head, self.target_head) == (BACKEND_0036, BACKEND_0037):
+            return (" AND TABLE_NAME<>'hospital_grant_rules'"
+                    " AND NOT (TABLE_NAME='hospital_access_grants' AND COLUMN_NAME='rule_id')")
         if self.target_head == BACKEND_0036 and source_head in {BACKEND_0034, BACKEND_0035}:
             new_tables = "'vm_snapshot_scope_bindings'"
             if source_head == BACKEND_0034:
@@ -2399,6 +2434,16 @@ class NativeSchemaTransition:
             if known is None and self.sql("SELECT COUNT(*) FROM vm_snapshot_scope_bindings;").strip() != b"0":
                 fail("SCHEMA_SNAPSHOT_SCOPE_INITIAL_STATE_INVALID")
             receipt["snapshot_scope_initial_state"] = "EMPTY"
+        if (self.source_head, self.target_head) == (BACKEND_0036, BACKEND_0037):
+            if known is None:
+                invalid = self.sql(
+                    "SELECT COUNT(*) FROM hospital_access_grants g LEFT JOIN hospital_grant_rules r ON r.id=g.rule_id "
+                    "WHERE r.id IS NULL OR NOT (r.user_id <=> g.user_id) OR NOT (r.group_id <=> g.group_id) "
+                    "OR NOT (r.starts_at <=> g.starts_at) OR NOT (r.expires_at <=> g.expires_at);"
+                )
+                if invalid.strip() != b"0":
+                    fail("SCHEMA_GRANT_RULE_BACKFILL_INVALID")
+            receipt["grant_rule_backfill_verified"] = True
         if known is not None:
             receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
             if known != receipt or read_ordinary(output_path, private=True) != output:
@@ -2758,7 +2803,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036], [BACKEND_0037]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session

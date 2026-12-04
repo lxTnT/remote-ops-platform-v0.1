@@ -34,6 +34,7 @@ from app.api.admin_access import (
 from app.api.errors import AppError
 from app.api.schema import ApiModel
 from app.auth.grant_change import GrantWindow
+from app.auth.grant_rule_storage import default_rule_id, prune_default_rule, set_grant_window
 from app.auth.grant_scope_impact import ScopeHospitalImpact, ScopeRuleEdit, scope_impact
 from app.db.models import Hospital, HospitalAccessGrant, utcnow
 
@@ -339,13 +340,20 @@ def apply_scope(
 
     operation_id = uuid4()
     transfer_target_id: UUID | None = None
+    new_owner_id: UUID | None = None
+    removed_owners: set[UUID] = set()
     for row in plan.rows:
         if row.disposition == "KEEP":
             transfer_target_id = row.grant_id
             continue
         if row.disposition == "ADD":
+            if new_owner_id is None:
+                new_owner_id = default_rule_id(
+                    session, row.user_id, row.group_id, row.starts_at, row.expires_at
+                )
             grant = HospitalAccessGrant(
                 id=uuid4(),
+                rule_id=new_owner_id,
                 hospital_id=row.hospital_id,
                 user_id=row.user_id,
                 group_id=row.group_id,
@@ -360,10 +368,12 @@ def apply_scope(
             assert row.grant_id is not None
             grant = plan.existing[row.grant_id]
             if row.disposition == "REMOVE":
-                _delete_grant(session, admin, grant, operation_id=operation_id)
+                if grant.rule_id is not None:
+                    removed_owners.add(grant.rule_id)
+                _delete_grant(session, admin, grant, operation_id=operation_id, cleanup_rule=False)
                 continue
             previous = _grant_audit_summary(grant)
-            grant.starts_at, grant.expires_at = row.starts_at, row.expires_at
+            set_grant_window(session, grant, row.starts_at, row.expires_at)
             transfer_target_id = grant.id
             action = "HOSPITAL_ACCESS_GRANT_RESCHEDULED"
             summary = {
@@ -403,5 +413,7 @@ def apply_scope(
     _duplicate_flush(
         session, "HOSPITAL_ACCESS_SCOPE_PREVIEW_STALE", "Access scope changed after preview"
     )
+    for owner in sorted(removed_owners):
+        prune_default_rule(session, owner)
     session.commit()
     return ScopeResult(changed=True, operation_id=operation_id)

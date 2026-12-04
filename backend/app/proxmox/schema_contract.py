@@ -7,7 +7,7 @@ from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
 BACKEND_SCHEMA_REVISIONS = frozenset(
-    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}
+    {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}
 )
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
@@ -65,7 +65,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -367,6 +367,7 @@ def require_backend_control_schema(
         ):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection, revision)
+    from app.hospital_grant_rule_schema import require_hospital_grant_rule_schema
     from app.auth_schema import require_ldap_schema
     from app.settings_schema import require_settings_schema
     from app.vm_power_schema import require_power_schema
@@ -377,3 +378,4 @@ def require_backend_control_schema(
     require_power_schema(inspector, revision)
     require_vm_snapshot_schema(inspector, revision)
     require_snapshot_scope_schema(inspector, revision)
+    require_hospital_grant_rule_schema(inspector, revision)

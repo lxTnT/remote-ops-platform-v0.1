@@ -26,6 +26,7 @@ from app.api.errors import AppError
 from app.api.schema import ApiModel
 from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.auth.grant_change import GrantAction, GrantChangePreview, GrantWindow, grant_change_impact
+from app.auth.grant_rule_storage import default_rule_id, prune_default_rule, set_grant_window
 from app.auth.hospital_access import (
     access_group_name_key,
     active_hospital_grants,
@@ -736,6 +737,9 @@ def create_grant(
         starts_at=_utc(payload.starts_at),
         expires_at=_utc(payload.expires_at),
     )
+    grant.rule_id = default_rule_id(
+        session, grant.user_id, grant.group_id, grant.starts_at, grant.expires_at
+    )
     session.add(grant)
     _duplicate_flush(session, "HOSPITAL_ACCESS_GRANT_CONFLICT", "Hospital grant already exists")
     _record_change(
@@ -821,6 +825,9 @@ def _batch_grants(
             if hospital_id not in existing
         }
         if new:
+            owner = default_rule_id(session, payload.user_id, payload.group_id, start, expiry)
+            for grant_to_create in new.values():
+                grant_to_create.rule_id = owner
             session.add_all(new.values())
             _duplicate_flush(
                 session, "HOSPITAL_ACCESS_GRANT_CONFLICT", "Hospital grant already exists"
@@ -879,7 +886,12 @@ def create_grant_batch(
 
 
 def _delete_grant(
-    session: Session, admin: User, grant: HospitalAccessGrant, *, operation_id: UUID | None = None
+    session: Session,
+    admin: User,
+    grant: HospitalAccessGrant,
+    *,
+    operation_id: UUID | None = None,
+    cleanup_rule: bool = True,
 ) -> None:
     summary = _grant_audit_summary(grant)
     if operation_id is not None:
@@ -893,6 +905,8 @@ def _delete_grant(
         summary,
     )
     session.delete(grant)
+    if cleanup_rule:
+        prune_default_rule(session, grant.rule_id)
 
 
 @router.post("/hospital-grants/{grant_id}/change-preview", response_model=GrantChangePreview)
@@ -930,7 +944,7 @@ def confirm_grant_change(
         if proposed == impact.previous:
             return ChangeResult(changed=False)
         previous = _grant_audit_summary(grant)
-        grant.starts_at, grant.expires_at = proposed.starts_at, proposed.expires_at
+        set_grant_window(session, grant, proposed.starts_at, proposed.expires_at)
         _record_change(
             session,
             admin,

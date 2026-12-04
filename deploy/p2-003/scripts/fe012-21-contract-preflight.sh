@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -344,10 +344,11 @@ known_reasons = {
     "VM_POWER_SCHEMA_INVALID",
     "VM_SNAPSHOT_SCHEMA_INVALID",
     "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID",
+    "HOSPITAL_GRANT_RULE_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -442,7 +443,7 @@ def snapshot_schema_definition() -> tuple[
 
 
 def require_vm_snapshot_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0035", "20261127_0036"}:
+    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -510,8 +511,105 @@ def require_vm_snapshot_schema(inspector, revision: str) -> None:
             raise RuntimeError("VM_SNAPSHOT_SCHEMA_INVALID")
 
 
+def require_hospital_grant_rule_schema(inspector, revision):
+    import re
+    HEAD = '20261204_0037'
+    RULES = 'hospital_grant_rules'
+    GRANTS = 'hospital_access_grants'
+    ERROR = 'HOSPITAL_GRANT_RULE_SCHEMA_INVALID'
+    if revision != HEAD:
+        return
+    mysql = inspector.bind.dialect.name == "mysql"
+    if not inspector.has_table(RULES) or not inspector.has_table(GRANTS):
+        raise RuntimeError(ERROR)
+    id_type = "binary(16)" if mysql else "blob"
+    date_type = "datetime(6)" if mysql else "datetime"
+    expected = {
+        "id": (id_type, False),
+        "name": ("varchar(120)", False),
+        "user_id": (id_type, True),
+        "group_id": (id_type, True),
+        "starts_at": (date_type, True),
+        "expires_at": (date_type, True),
+        "is_default": ("tinyint(1)" if mysql else "boolean", False),
+    }
+    columns = inspector.get_columns(RULES)
+    if {c["name"] for c in columns} != set(expected):
+        raise RuntimeError(ERROR)
+    for col in columns:
+        typ = col["type"].compile(dialect=inspector.bind.dialect).lower()
+        if expected[col["name"]] != (typ, col["nullable"]):
+            raise RuntimeError(ERROR)
+        if col["name"] == "is_default":
+            if str(col.get("default")).strip("'") != "0":
+                raise RuntimeError(ERROR)
+        elif col.get("default") is not None:
+            raise RuntimeError(ERROR)
+    child = next((c for c in inspector.get_columns(GRANTS) if c["name"] == "rule_id"), None)
+    if (
+        not child
+        or not child["nullable"]
+        or child["default"] is not None
+        or (child["type"].compile(dialect=inspector.bind.dialect).lower() != id_type)
+    ):
+        raise RuntimeError(ERROR)
+    if inspector.get_pk_constraint(RULES)["constrained_columns"] != ["id"]:
+        raise RuntimeError(ERROR)
+    for table, name, field in (
+        (RULES, "ix_hospital_grant_rules_user", "user_id"),
+        (RULES, "ix_hospital_grant_rules_group", "group_id"),
+        (GRANTS, "ix_hospital_access_grants_rule", "rule_id"),
+    ):
+        if not any(
+            i["name"] == name
+            and not i.get("unique")
+            and i["column_names"] == [field]
+            and not i.get("dialect_options", {}).get("mysql_length")
+            for i in inspector.get_indexes(table)
+        ):
+            raise RuntimeError(ERROR)
+    if mysql:
+        options = inspector.get_table_options(RULES)
+        if str(options.get("mysql_engine")).lower() != "innodb" or not str(
+            options.get("mysql_collate", options.get("mysql_charset", ""))
+        ).startswith("utf8mb4"):
+            raise RuntimeError(ERROR)
+    for table, field, parent in (
+        (RULES, "user_id", "users"),
+        (RULES, "group_id", "access_groups"),
+        (GRANTS, "rule_id", RULES),
+    ):
+        edges = [
+            fk for fk in inspector.get_foreign_keys(table) if field in fk["constrained_columns"]
+        ]
+        if len(edges) != 1:
+            raise RuntimeError(ERROR)
+        fk = edges[0]
+        if (
+            fk["constrained_columns"] != [field]
+            or fk["referred_table"] != parent
+            or fk["referred_columns"] != ["id"]
+            or fk.get("referred_schema") not in {None, inspector.default_schema_name}
+            or any(
+                fk.get("options", {}).get(key) not in {None, "RESTRICT", "NO ACTION"}
+                for key in ("onupdate", "ondelete")
+            )
+        ):
+            raise RuntimeError(ERROR)
+    checks = {
+        entry["name"]: re.sub(r"[\s`\(\)]+", "", entry["sqltext"]).lower()
+        for entry in inspector.get_check_constraints(RULES)
+    }
+    if checks != {
+        "ck_hospital_grant_rules_principal": (
+            "user_idisnotnullandgroup_idisnulloruser_idisnullandgroup_idisnotnull"
+        ),
+        "ck_hospital_grant_rules_window": "starts_atisnullorexpires_atisnullorstarts_at<expires_at",
+    }:
+        raise RuntimeError(ERROR)
+
 def require_snapshot_scope_schema(inspector, revision: str) -> None:
-    if revision != "20261127_0036":
+    if revision not in {"20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -622,7 +720,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -632,7 +730,7 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    if revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         for name, specs in (
             ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
             ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
@@ -697,7 +795,7 @@ def require_preference_column(column, dialect, name, default):
 
 
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy import types
 
@@ -789,7 +887,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -874,7 +972,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -1182,6 +1280,7 @@ def require_backend_control_schema(
     require_power_schema(inspector, revision)
     require_vm_snapshot_schema(inspector, revision)
     require_snapshot_scope_schema(inspector, revision)
+    require_hospital_grant_rule_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -1218,7 +1317,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1234,7 +1333,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1442,10 +1541,11 @@ known_reasons = {
     "VM_POWER_SCHEMA_INVALID",
     "VM_SNAPSHOT_SCHEMA_INVALID",
     "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID",
+    "HOSPITAL_GRANT_RULE_SCHEMA_INVALID",
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1540,7 +1640,7 @@ def snapshot_schema_definition() -> tuple[
 
 
 def require_vm_snapshot_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0035", "20261127_0036"}:
+    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -1608,8 +1708,105 @@ def require_vm_snapshot_schema(inspector, revision: str) -> None:
             raise RuntimeError("VM_SNAPSHOT_SCHEMA_INVALID")
 
 
+def require_hospital_grant_rule_schema(inspector, revision):
+    import re
+    HEAD = '20261204_0037'
+    RULES = 'hospital_grant_rules'
+    GRANTS = 'hospital_access_grants'
+    ERROR = 'HOSPITAL_GRANT_RULE_SCHEMA_INVALID'
+    if revision != HEAD:
+        return
+    mysql = inspector.bind.dialect.name == "mysql"
+    if not inspector.has_table(RULES) or not inspector.has_table(GRANTS):
+        raise RuntimeError(ERROR)
+    id_type = "binary(16)" if mysql else "blob"
+    date_type = "datetime(6)" if mysql else "datetime"
+    expected = {
+        "id": (id_type, False),
+        "name": ("varchar(120)", False),
+        "user_id": (id_type, True),
+        "group_id": (id_type, True),
+        "starts_at": (date_type, True),
+        "expires_at": (date_type, True),
+        "is_default": ("tinyint(1)" if mysql else "boolean", False),
+    }
+    columns = inspector.get_columns(RULES)
+    if {c["name"] for c in columns} != set(expected):
+        raise RuntimeError(ERROR)
+    for col in columns:
+        typ = col["type"].compile(dialect=inspector.bind.dialect).lower()
+        if expected[col["name"]] != (typ, col["nullable"]):
+            raise RuntimeError(ERROR)
+        if col["name"] == "is_default":
+            if str(col.get("default")).strip("'") != "0":
+                raise RuntimeError(ERROR)
+        elif col.get("default") is not None:
+            raise RuntimeError(ERROR)
+    child = next((c for c in inspector.get_columns(GRANTS) if c["name"] == "rule_id"), None)
+    if (
+        not child
+        or not child["nullable"]
+        or child["default"] is not None
+        or (child["type"].compile(dialect=inspector.bind.dialect).lower() != id_type)
+    ):
+        raise RuntimeError(ERROR)
+    if inspector.get_pk_constraint(RULES)["constrained_columns"] != ["id"]:
+        raise RuntimeError(ERROR)
+    for table, name, field in (
+        (RULES, "ix_hospital_grant_rules_user", "user_id"),
+        (RULES, "ix_hospital_grant_rules_group", "group_id"),
+        (GRANTS, "ix_hospital_access_grants_rule", "rule_id"),
+    ):
+        if not any(
+            i["name"] == name
+            and not i.get("unique")
+            and i["column_names"] == [field]
+            and not i.get("dialect_options", {}).get("mysql_length")
+            for i in inspector.get_indexes(table)
+        ):
+            raise RuntimeError(ERROR)
+    if mysql:
+        options = inspector.get_table_options(RULES)
+        if str(options.get("mysql_engine")).lower() != "innodb" or not str(
+            options.get("mysql_collate", options.get("mysql_charset", ""))
+        ).startswith("utf8mb4"):
+            raise RuntimeError(ERROR)
+    for table, field, parent in (
+        (RULES, "user_id", "users"),
+        (RULES, "group_id", "access_groups"),
+        (GRANTS, "rule_id", RULES),
+    ):
+        edges = [
+            fk for fk in inspector.get_foreign_keys(table) if field in fk["constrained_columns"]
+        ]
+        if len(edges) != 1:
+            raise RuntimeError(ERROR)
+        fk = edges[0]
+        if (
+            fk["constrained_columns"] != [field]
+            or fk["referred_table"] != parent
+            or fk["referred_columns"] != ["id"]
+            or fk.get("referred_schema") not in {None, inspector.default_schema_name}
+            or any(
+                fk.get("options", {}).get(key) not in {None, "RESTRICT", "NO ACTION"}
+                for key in ("onupdate", "ondelete")
+            )
+        ):
+            raise RuntimeError(ERROR)
+    checks = {
+        entry["name"]: re.sub(r"[\s`\(\)]+", "", entry["sqltext"]).lower()
+        for entry in inspector.get_check_constraints(RULES)
+    }
+    if checks != {
+        "ck_hospital_grant_rules_principal": (
+            "user_idisnotnullandgroup_idisnulloruser_idisnullandgroup_idisnotnull"
+        ),
+        "ck_hospital_grant_rules_window": "starts_atisnullorexpires_atisnullorstarts_at<expires_at",
+    }:
+        raise RuntimeError(ERROR)
+
 def require_snapshot_scope_schema(inspector, revision: str) -> None:
-    if revision != "20261127_0036":
+    if revision not in {"20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -1720,7 +1917,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -1730,7 +1927,7 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    if revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         for name, specs in (
             ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
             ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
@@ -1795,7 +1992,7 @@ def require_preference_column(column, dialect, name, default):
 
 
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     from sqlalchemy import types
 
@@ -1887,7 +2084,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -1972,7 +2169,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036"}:
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -2280,6 +2477,7 @@ def require_backend_control_schema(
     require_power_schema(inspector, revision)
     require_vm_snapshot_schema(inspector, revision)
     require_snapshot_scope_schema(inspector, revision)
+    require_hospital_grant_rule_schema(inspector, revision)
 
 
 def _schema_indexes(inspector, table):
@@ -2316,7 +2514,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -2332,7 +2530,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -2407,7 +2605,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037"})
     required = (
         {
             "gateway_event_outbox": {

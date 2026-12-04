@@ -413,6 +413,49 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         assert time_filtered.json()["total"] >= 1
 
 
+def test_admin_audit_reads_only_public_named_rule_changes(admin_context) -> None:
+    factory, admin, operator = admin_context
+    rule_id, operation_id = uuid.uuid4(), uuid.uuid4()
+    metadata = {
+        "name": "规则新名",
+        "user_id": str(operator.id),
+        "group_id": None,
+        "starts_at": None,
+        "expires_at": None,
+        "private_note": "internal-named-rule-sentinel",
+    }
+    with factory.begin() as session:
+        hospital = str(session.scalar(select(Hospital.id)))
+        session.add(
+            AuditLog(
+                actor_user_id=admin.id,
+                action="HOSPITAL_GRANT_RULE_UPDATED",
+                object_type="HOSPITAL_GRANT_RULE",
+                object_id=rule_id,
+                result="SUCCESS",
+                change_summary={
+                    "rule_id": str(rule_id),
+                    "operation_id": str(operation_id),
+                    "before": {**metadata, "name": "规则原名"},
+                    "after": metadata,
+                    "added_hospital_ids": [hospital],
+                    "removed_hospital_ids": [],
+                },
+            )
+        )
+    with _client(factory, admin=admin) as client:
+        response = client.get(
+            "/api/v1/admin/audit-logs", params={"category": "OPERATION", "object_id": str(rule_id)}
+        )
+        assert response.status_code == 200
+        (row,) = response.json()["items"]
+        assert row["access_operation_id"] == str(operation_id)
+        assert row["rule_change"]["before"]["name"] == "规则原名"
+        assert row["rule_change"]["after"]["name"] == "规则新名"
+        assert row["rule_change"]["added_hospital_ids"] == [hospital]
+        assert "internal-named-rule-sentinel" not in response.text
+
+
 def test_admin_audit_links_both_sides_of_a_grant_transfer(admin_context) -> None:
     factory, admin, operator = admin_context
     operation_id, source_grant, target_grant, source_group = (uuid.uuid4() for _ in range(4))

@@ -97,6 +97,8 @@ const classifiedActions: Record<string, string> = {
   HOSPITAL_ACCESS_GRANT_REVOKED: '撤销医院授权',
   HOSPITAL_ACCESS_GRANT_RESCHEDULED: '修改医院授权有效期',
   HOSPITAL_ACCESS_GRANT_TRANSFERRED: '变更医院授权对象',
+  HOSPITAL_GRANT_RULE_CREATED: '新建医院授权规则',
+  HOSPITAL_GRANT_RULE_UPDATED: '编辑医院授权规则',
   REMOTE_ENVIRONMENT_CREATED: '创建远程环境',
   REMOTE_ENVIRONMENT_UPDATED: '更新远程环境',
   WORKSPACE_INSTANCE_CREATED: '登记工作空间资产',
@@ -160,6 +162,7 @@ const objectTypeLabels: Record<string, string> = {
   WORKSPACE_POOL: '共享池',
   ACCESS_GROUP: '用户组',
   HOSPITAL_ACCESS_GRANT: '医院授权',
+  HOSPITAL_GRANT_RULE: '医院授权规则',
   FILE_TRANSFER_AUDIT: '文件传输审计',
   FEISHU_SYNC_SCHEDULE: '飞书同步计划',
   WORKSPACE_DURATION_POLICY: '工作空间时长策略',
@@ -205,6 +208,22 @@ function formatDate(value: string): string {
 }
 
 function accessChangeDetails(log: AdminAuditLog): [string, string][] {
+  if (log.rule_change) {
+    const rule = log.rule_change
+    const details: [string, string][] = []
+    if (log.access_operation_id) details.push(['变更操作编号', log.access_operation_id])
+    for (const [label, item] of [['原', rule.before], ['保存后', rule.after]] as const) {
+      if (!item) continue
+      details.push(
+        [label + '规则名称', item.name],
+        [label + '授权对象', item.group_id ? '用户组 · ' + item.group_id : '个人 · ' + item.user_id],
+        [label + '有效期', (item.starts_at ? formatDate(item.starts_at) : '立即生效') + ' 至 ' +
+          (item.expires_at ? formatDate(item.expires_at) : '长期有效')],
+      )
+    }
+    details.push(['新增医院', rule.added_hospital_ids.join('、') || '无'], ['移除医院', rule.removed_hospital_ids.join('、') || '无'])
+    return details
+  }
   const change = log.access_change
   if (!change) return []
   const details: [string, string | null][] = [

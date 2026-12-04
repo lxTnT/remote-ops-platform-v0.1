@@ -399,6 +399,39 @@ class AccessGroupMember(Base):
     )
 
 
+class HospitalGrantRule(Base):
+    """Administrator-facing identity of a set of hospital grants with one principal and window."""
+
+    __tablename__ = "hospital_grant_rules"
+    __table_args__ = table_args(
+        CheckConstraint(
+            "(user_id IS NOT NULL AND group_id IS NULL) "
+            "OR (user_id IS NULL AND group_id IS NOT NULL)",
+            name="ck_hospital_grant_rules_principal",
+        ),
+        CheckConstraint(
+            "starts_at IS NULL OR expires_at IS NULL OR starts_at < expires_at",
+            name="ck_hospital_grant_rules_window",
+        ),
+        Index("ix_hospital_grant_rules_user", "user_id"),
+        Index("ix_hospital_grant_rules_group", "group_id"),
+    )
+
+    id = uuid_column()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", name="fk_hospital_grant_rules_user")
+    )
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("access_groups.id", name="fk_hospital_grant_rules_group")
+    )
+    starts_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+
+
 class HospitalAccessGrant(Base):
     """An explicit hospital grant for exactly one user or one access group."""
 
@@ -420,9 +453,14 @@ class HospitalAccessGrant(Base):
             "group_id", "hospital_id", name="uq_hospital_access_grants_group_hospital"
         ),
         Index("ix_hospital_access_grants_hospital", "hospital_id"),
+        Index("ix_hospital_access_grants_rule", "rule_id"),
     )
 
     id = uuid_column()
+    rule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("hospital_grant_rules.id", name="fk_hospital_access_grants_rule"),
+    )
     hospital_id: Mapped[uuid.UUID] = mapped_column(
         UUIDBinary(),
         ForeignKey("hospitals.id", name="fk_hospital_access_grants_hospital", ondelete="RESTRICT"),

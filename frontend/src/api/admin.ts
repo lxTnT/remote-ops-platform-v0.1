@@ -176,6 +176,12 @@ export interface AdminAuditLog {
   reason_code?: string | null
   detail_fields?: string[]
   access_operation_id?: string | null
+  rule_change?: {
+    before: GrantRuleAuditState | null
+    after: GrantRuleAuditState
+    added_hospital_ids: string[]
+    removed_hospital_ids: string[]
+  } | null
   access_change?: {
     user_id: string | null
     group_id: string | null
@@ -196,6 +202,14 @@ export interface AdminAuditLog {
 }
 
 export type AdminAuditCategory = 'LOGIN' | 'PASSWORD' | 'OPERATION'
+
+type GrantRuleAuditState = {
+  name: string
+  user_id: string | null
+  group_id: string | null
+  starts_at: string | null
+  expires_at: string | null
+}
 
 export interface AdminAuditLogQuery {
   category?: AdminAuditCategory
@@ -393,6 +407,36 @@ export type HospitalGrantBatchCommitInput = HospitalGrantBatchInput & {
 export type HospitalGrantWindow = Pick<HospitalAccessGrant, 'starts_at' | 'expires_at'>
 
 export type HospitalScopeSubject = HospitalGrantSubject
+export type GrantRuleHospital = { id: string; name: string }
+export interface NamedGrantRule extends HospitalGrantWindow {
+  id: string
+  name: string
+  user_id: string | null
+  group_id: string | null
+  subject_name: string
+  hospital_count: number
+}
+export interface NamedGrantRuleDetail extends NamedGrantRule {
+  revision_token: string
+  hospitals: GrantRuleHospital[]
+}
+export interface NamedGrantRuleInput extends HospitalGrantWindow {
+  rule_id?: string
+  expected_revision?: string
+  name: string
+  subject: HospitalScopeSubject
+  hospital_ids: string[]
+}
+export interface NamedGrantRulePreview {
+  rule_id: string | null
+  as_of: string
+  preview_token: string
+  added: GrantRuleHospital[]
+  removed: GrantRuleHospital[]
+  retained: GrantRuleHospital[]
+  impact: HospitalScopePreview['impact']
+}
+
 export type HospitalScopeInput =
   | ({
       kind: 'SCOPE'
@@ -497,6 +541,10 @@ export interface HospitalAccessPreview extends AccessPage<{
 }
 
 export interface AccessManagementApi {
+  listGrantRules?(query?: AccessPageQuery & { q?: string }, signal?: AbortSignal): Promise<AccessPage<NamedGrantRule>>
+  getGrantRule?(id: string, signal?: AbortSignal): Promise<NamedGrantRuleDetail>
+  previewGrantRule?(input: NamedGrantRuleInput, signal?: AbortSignal): Promise<NamedGrantRulePreview>
+  applyGrantRule?(input: NamedGrantRuleInput & { preview_token: string }, signal?: AbortSignal): Promise<{ rule_id: string; changed: boolean }>
   previewHospitalGrantScope?(input: HospitalScopeInput, signal?: AbortSignal): Promise<HospitalScopePreview>
   applyHospitalGrantScope?(input: HospitalScopeCommitInput, signal?: AbortSignal): Promise<{ changed: boolean; operation_id: string | null }>
   listAccessGroups(
