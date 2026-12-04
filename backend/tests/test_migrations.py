@@ -1910,7 +1910,11 @@ def test_snapshot_migration_resumes_safely_and_downgrade_retains_owned_history(t
                          dict(id=key,digest="c"*64))
         with pytest.raises(RuntimeError,match="ownership bindings"):
             command.downgrade(config,"20261127_0035")
-        _assert_migration_revision(engine,_BACKEND_HEAD)
+        # The empty named-rule layer can be removed. The 0036 snapshot ownership guard
+        # then stops the next downgrade at the revision that still owns these bindings.
+        _assert_migration_revision(engine,"20261127_0036")
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_scope_bindings")) == 1
     finally:
         engine.dispose()
         get_settings.cache_clear()
