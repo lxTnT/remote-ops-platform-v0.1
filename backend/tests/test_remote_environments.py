@@ -873,15 +873,26 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(
         event.remove(engine, "before_cursor_execute", observe_pool_queries)
     assert len(statements) == 1
     assert response.status_code == 200
+    self_occupant = {
+        "display_name": "你",
+        "is_self": True,
+        "status": "DISCONNECTED",
+        "expected_end_at": second.expected_end_at.isoformat() + "Z",
+    }
     for environment in response.json()["remote_environments"]:
         occupancy = environment["occupancy"]
         assert occupancy["state"] == "CAPACITY"
         assert occupancy["capacity_available"] == 0
         details = occupancy["pool_details"]
-        expected_occupants = [{"display_name": "你", "is_self": True, "status": "DISCONNECTED"}]
+        expected_occupants = [self_occupant]
         if not scoped:
             expected_occupants.append(
-                {"display_name": "跨院运维甲", "is_self": False, "status": "IN_USE"}
+                {
+                    "display_name": "跨院运维甲",
+                    "is_self": False,
+                    "status": "IN_USE",
+                    "expected_end_at": first.expected_end_at.isoformat() + "Z",
+                }
             )
         assert details["unavailable"] == ([{"reason": "OCCUPIED", "count": 1}] if scoped else [])
         assert sorted(details["occupants"], key=lambda occupant: occupant["status"]) == (
@@ -910,13 +921,14 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(
         details = item["occupancy"]["pool_details"]
         if scoped:
             assert details["unavailable"] == [{"reason": "OCCUPIED", "count": 1}]
-            assert details["occupants"] == [
-                {"display_name": "你", "is_self": True, "status": "DISCONNECTED"}
-            ]
+            assert details["occupants"] == [self_occupant]
         else:
-            assert {"display_name": None, "is_self": False, "status": "RELEASING"} in (
-                details["occupants"]
-            )
+            assert {
+                "display_name": None,
+                "is_self": False,
+                "status": "RELEASING",
+                "expected_end_at": None,
+            } in details["occupants"]
     assert all(item["occupancy"].get("pool_details") is None for item in listing.json())
     with _client(factory, user=admin, admin=admin) as client:
         admin_detail = client.get(detail_url)
@@ -940,7 +952,17 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(
     )
 
 
-def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(remote_context) -> None:
+@pytest.mark.parametrize(
+    ("lease_status", "expired"),
+    [
+        (WorkspaceLeaseStatus.LEASED, False),
+        (WorkspaceLeaseStatus.LEASED, True),
+        (WorkspaceLeaseStatus.RELEASING, False),
+    ],
+)
+def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(
+    remote_context, lease_status: WorkspaceLeaseStatus, expired: bool
+) -> None:
     factory, hospital, operator, _admin = remote_context
     with factory() as session:
         occupant = User(name="确认运维", role=UserRole.OPERATOR)
@@ -951,7 +973,12 @@ def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(remote
         other_environment = _pool_environment(hospital, wrong_pool, "归属冲突环境")
         session.add_all([occupant, conflicting, environment, other_environment])
         session.flush()
-        _pool_lease(session, _pool_member(pool, 3511), environment, occupant)
+        confirmed = _pool_lease(
+            session, _pool_member(pool, 3511), environment, occupant, status=lease_status
+        )
+        if expired:
+            confirmed.started_at -= timedelta(hours=2)
+            confirmed.expected_end_at -= timedelta(hours=2)
         ambiguous = _pool_member(pool, 3512)
         _pool_lease(session, ambiguous, environment, conflicting)
         _pool_lease(session, ambiguous, environment, occupant, with_slot=False)
@@ -977,7 +1004,16 @@ def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(remote
     )
     details = result["occupancy"]["pool_details"]
     assert details["occupants"] == [
-        {"display_name": "确认运维", "is_self": False, "status": "LEASED"}
+        {
+            "display_name": "确认运维",
+            "is_self": False,
+            "status": lease_status.value,
+            "expected_end_at": (
+                confirmed.expected_end_at.isoformat() + "Z"
+                if not expired and lease_status != WorkspaceLeaseStatus.RELEASING
+                else None
+            ),
+        }
     ]
     assert {row["reason"]: row["count"] for row in details["unavailable"]} == {
         "MAINTENANCE": 1,
@@ -1006,7 +1042,12 @@ def test_pool_details_clear_after_release_and_viewer_can_acquire(remote_context)
         assert first_response.status_code == 201, first_response.text
         busy = next_user.get(detail_url).json()["remote_environments"][0]["occupancy"]
         assert busy["pool_details"]["occupants"] == [
-            {"display_name": "先申请的运维", "is_self": False, "status": "LEASED"}
+            {
+                "display_name": "先申请的运维",
+                "is_self": False,
+                "status": "LEASED",
+                "expected_end_at": first_response.json()["expected_end_at"],
+            }
         ]
         release = first.post(f"/api/v1/leases/{first_response.json()['id']}/release")
         assert release.status_code == 200, release.text
@@ -1915,6 +1956,7 @@ def test_windows_asset_lists_overlap_and_refresh_requires_cleanup_confirmation(
 
     with factory() as session:
         second_id = uuid.UUID(second.json()["id"])
+        expected_end_at = utcnow() + timedelta(hours=1)
         for item_id in (overlap, first):
             now = utcnow()
             instance = session.get(WorkspaceInstance, item_id)
@@ -1926,7 +1968,7 @@ def test_windows_asset_lists_overlap_and_refresh_requires_cleanup_confirmation(
                 user_id=admin.id,
                 status=WorkspaceLeaseStatus.LEASED,
                 started_at=now,
-                expected_end_at=now + timedelta(hours=1),
+                expected_end_at=expected_end_at,
             )
             session.add(lease)
             session.flush()
@@ -1939,7 +1981,10 @@ def test_windows_asset_lists_overlap_and_refresh_requires_cleanup_confirmation(
         assert details["occupancy"]["capacity_available"] == 0
         occupants = details["occupancy"]["pool_details"]["occupants"]
         assert len(occupants) == 2
-        assert {item["display_name"] for item in occupants} == {None, admin.name}
+        assert {item["display_name"]: item["expected_end_at"] for item in occupants} == {
+            None: None,
+            admin.name: expected_end_at.isoformat() + "Z",
+        }
 
 
 def test_windows_asset_dedicated_binding_respects_test_certificate_policy(

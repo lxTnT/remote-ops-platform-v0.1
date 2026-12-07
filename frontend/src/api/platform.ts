@@ -342,6 +342,7 @@ export interface WorkspacePoolOccupancyDetails {
     display_name: string | null
     is_self: boolean
     status: 'LEASED' | 'IN_USE' | 'DISCONNECTED' | 'RELEASING'
+    expected_end_at?: string | null
   }>
   unavailable: Array<{
     reason: 'OFFLINE' | 'MAINTENANCE' | 'REUSE_PENDING' | 'OCCUPIED' | 'UNKNOWN' | 'UNAVAILABLE'

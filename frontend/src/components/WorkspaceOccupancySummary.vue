@@ -5,7 +5,7 @@ import type {
   RemoteEnvironment,
   WorkspacePoolOccupancyDetails,
 } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import { navigate } from '@/router'
 import { blockedPoolDetails } from '@/workspaceOccupancy'
 
@@ -15,6 +15,13 @@ const props = defineProps<{
 }>()
 
 const occupancy = computed(() => props.environment.occupancy)
+const dedicatedReleaseTime = computed(() => {
+  const current = occupancy.value
+  if (!props.poolDetailsCurrent || !current?.expected_end_at) return null
+  const end = parseApiDateTime(current.expected_end_at)
+  const observed = parseApiDateTime(current.observed_at)
+  return end && observed && end > observed ? formatApiDateTime(current.expected_end_at) : null
+})
 const poolDetails = computed(() =>
   props.poolDetailsCurrent ? blockedPoolDetails(props.environment) : null,
 )
@@ -72,10 +79,8 @@ const showSessions = computed(
           : occupancy.display_name || '其他用户'
       }}正在使用
       <span v-if="occupancy.phase"> · {{ occupancy.phase }}</span>
-      <span v-if="occupancy.expected_end_at">
-        · 预计结束（仅供参考）：{{
-          formatApiDateTime(occupancy.expected_end_at)
-        }}
+      <span v-if="dedicatedReleaseTime">
+        · 预计释放（仅供参考）：{{ dedicatedReleaseTime }}
       </span>
     </template>
     <template v-else-if="occupancy.state === 'RELEASING'">释放处理中</template>
@@ -94,6 +99,9 @@ const showSessions = computed(
               occupant.is_self ? '你' : occupant.display_name || '其他用户'
             }}
             · {{ occupantLabels[occupant.status] ?? '状态待确认' }}
+            <span v-if="occupant.status !== 'RELEASING' && occupant.expected_end_at">
+              · 预计释放（仅供参考）：{{ formatApiDateTime(occupant.expected_end_at) }}
+            </span>
           </li>
         </ul>
         <ul

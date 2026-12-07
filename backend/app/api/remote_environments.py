@@ -146,6 +146,7 @@ class PoolOccupantResponse(ApiModel):
     display_name: str | None
     is_self: bool
     status: PoolOccupantStatus
+    expected_end_at: datetime | None = None
 
 
 class PoolUnavailableResponse(ApiModel):
@@ -442,6 +443,7 @@ def _pool_member_occupant(
     pool_id: UUID | None,
     viewer_user_id: UUID,
     *,
+    observed_at: datetime,
     hospital_id: UUID | None = None,
 ) -> PoolOccupantResponse | None:
     if len(rows) != 1:
@@ -466,10 +468,20 @@ def _pool_member_occupant(
         return None
     is_self = row["lease_user_id"] == viewer_user_id
     name_visible = hospital_id is None or row["lease_hospital_id"] == hospital_id
+    display_name = "你" if is_self else (row["visible_name"] if name_visible else None)
+    expected_end_at = row["lease_expected_end_at"]
+    # Lease DATETIME values in storage use naive UTC.
+    show_expected_end = (
+        display_name is not None
+        and row["lease_status"] != WorkspaceLeaseStatus.RELEASING.value
+        and expected_end_at is not None
+        and expected_end_at > observed_at
+    )
     return PoolOccupantResponse(
-        display_name="你" if is_self else (row["visible_name"] if name_visible else None),
+        display_name=display_name,
         is_self=is_self,
         status=row["lease_status"],
+        expected_end_at=expected_end_at if show_expected_end else None,
     )
 
 
@@ -511,6 +523,7 @@ def _blocked_pool_details(
     evaluations: dict[UUID, RemoteEnvironmentEvaluation],
     *,
     viewer_user_id: UUID,
+    observed_at: datetime,
 ) -> dict[UUID, PoolDetailsResponse]:
     memberships: dict[UUID, tuple[RemoteEnvironment, tuple[ResourceMemberEvaluation, ...]]] = {}
     for environment in environments:
@@ -603,6 +616,7 @@ def _blocked_pool_details(
             WorkspaceLease.id.label("lease_id"),
             WorkspaceLease.user_id.label("lease_user_id"),
             lease_status.label("lease_status"),
+            WorkspaceLease.expected_end_at.label("lease_expected_end_at"),
             RemoteEnvironment.workspace_pool_id.label("lease_pool_id"),
             RemoteEnvironment.hospital_id.label("lease_hospital_id"),
             cast(RemoteEnvironment.workspace_policy, String).label("lease_policy"),
@@ -653,6 +667,7 @@ def _blocked_pool_details(
                 member_rows,
                 pool_id,
                 viewer_user_id,
+                observed_at=observed_at,
                 hospital_id=environment.hospital_id if environment.asset_list_enabled else None,
             )
             if occupant is not None:
@@ -749,8 +764,17 @@ def build_occupancy_summaries(
         )
 
     observed = observed_at or datetime.now(timezone.utc)
+    observed_utc_naive = (
+        observed.astimezone(timezone.utc).replace(tzinfo=None) if observed.tzinfo else observed
+    )
     pool_details = (
-        _blocked_pool_details(session, environments, evaluations, viewer_user_id=viewer_user_id)
+        _blocked_pool_details(
+            session,
+            environments,
+            evaluations,
+            viewer_user_id=viewer_user_id,
+            observed_at=observed_utc_naive,
+        )
         if include_pool_details
         else {}
     )

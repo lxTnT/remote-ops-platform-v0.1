@@ -8,6 +8,7 @@ import {
   type PlatformApi,
   type RemoteEnvironment,
 } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 
 import HospitalDetail from './HospitalDetail.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -90,6 +91,22 @@ function occupiedPool(overrides: Partial<RemoteEnvironment> = {}): RemoteEnviron
     },
     ...overrides,
   }
+}
+
+function availablePool(): RemoteEnvironment {
+  const environment = occupiedPool({
+    computed_state: 'READY',
+    requestable: true,
+    availability_error_code: null,
+    occupancy: null,
+  })
+  environment.availability_summary = {
+    ...environment.availability_summary!,
+    state: 'AVAILABLE',
+    capacity_confirmed_available: 1,
+    capacity_unavailable: 1,
+  }
+  return environment
 }
 
 function detailWith(environment: RemoteEnvironment): HospitalDetailsResponse {
@@ -539,7 +556,7 @@ describe('HospitalDetail', () => {
 
     const summary = wrapper.get('[data-testid="environment-occupancy-summary"]')
     expect(summary.text()).toContain('你正在使用')
-    expect(summary.text()).toContain('预计结束（仅供参考）')
+    expect(summary.text()).toContain('预计释放（仅供参考）')
     expect(summary.text()).toContain('RDP 已连接')
     expect(
       summary
@@ -628,51 +645,91 @@ describe('HospitalDetail', () => {
     ])
   })
 
-  it('shows exact modern capacity next to availability and occupancy', async () => {
-    const environment = occupiedPool({ asset_list_enabled: true, workspace_policy: 'DEDICATED' })
-    environment.occupancy!.pool_details = {
-      occupants: [{ display_name: null, is_self: false, status: 'IN_USE' }],
-      unavailable: [{ reason: 'OFFLINE', count: 1 }],
-    }
-    const wrapper = mount(HospitalDetail, {
-      props: { api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))), user: operator, id: operatorHospital.id },
-    })
-    await flushPromises()
+  it.each(['exact capacity summary', 'legacy asset occupancy'])(
+    'blocks direct and shortcut requests with zero slots reported by %s',
+    async (source) => {
+      const expectedEndAt = new Date(Date.now() + 60 * 60_000).toISOString()
+      const environment = occupiedPool({
+        asset_list_enabled: true,
+        workspace_policy: 'DEDICATED',
+        availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+      })
+      if (source === 'legacy asset occupancy') environment.availability_summary = null
+      environment.occupancy!.pool_details = {
+        occupants: [
+          { display_name: '运维甲', is_self: false, status: 'IN_USE', expected_end_at: expectedEndAt },
+          { display_name: null, is_self: false, status: 'IN_USE' },
+        ],
+        unavailable: [],
+      }
+      const api = apiWith(vi.fn().mockResolvedValue(detailWith(environment)))
+      const wrapper = mount(HospitalDetail, {
+        props: {
+          api,
+          user: operator,
+          id: operatorHospital.id,
+          initialEnvironmentId: environment.id,
+        },
+      })
+      await flushPromises()
 
-    expect(wrapper.get('[data-testid="workspace-asset-capacity"]').text()).toBe('当前可申请 0 台 / 已配置 2 台')
-    expect(wrapper.get('[aria-label="资产当前占用"]').text()).toContain('其他用户 · 使用中')
-    expect(wrapper.text()).not.toContain('工作空间策略')
-  })
+      const card = wrapper.get('.environment-card')
+      expect(card.get('[data-testid="workspace-asset-capacity"]').text()).toBe(
+        '当前可申请 0 台 / 已配置 2 台',
+      )
+      const occupants = card.findAll('[aria-label="资产当前占用"] li')
+      expect(occupants[0]!.text()).toContain('运维甲 · 使用中')
+      expect(occupants[0]!.text()).toContain('预计释放（仅供参考）')
+      expect(occupants[0]!.text()).toContain(formatApiDateTime(expectedEndAt))
+      expect(occupants[1]!.text()).toBe('其他用户 · 使用中')
+      expect(card.text()).not.toContain('工作空间策略')
+      expect(wrapper.find('[data-testid="request-shortcut-recovery"]').exists()).toBe(true)
+      const apply = card.get<HTMLButtonElement>('button.primary-button')
+      expect(apply.element.disabled).toBe(true)
+      await apply.trigger('click')
+      expect(wrapper.findComponent(WorkspaceRequestModal).exists()).toBe(false)
+      expect(api.acquireLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
 
-  it('updates capacity in an open request from the same environment readback', async () => {
-    const capacity = occupiedPool().availability_summary!
-    const environment = {
-      ...operatorHospital.remote_environments[0],
-      asset_list_enabled: true,
-      availability_summary: {
-        ...capacity,
-        state: 'AVAILABLE' as const,
-        capacity_confirmed_available: 2,
-        capacity_unavailable: 0,
-      },
-    }
+  it('blocks an open request if its refreshed capacity falls to zero', async () => {
+    const environment = { ...availablePool(), asset_list_enabled: true }
+    const expectedEndAt = new Date(Date.now() + 60 * 60_000).toISOString()
+    const blocked = occupiedPool({ asset_list_enabled: true })
+    blocked.occupancy!.pool_details!.occupants[0]!.expected_end_at = expectedEndAt
     const getHospital = vi.fn()
       .mockResolvedValueOnce(detailWith(environment))
-      .mockResolvedValue(detailWith({
-        ...environment,
-        availability_summary: { ...environment.availability_summary, capacity_confirmed_available: 1, capacity_unavailable: 1 },
-      }))
+      .mockResolvedValueOnce(detailWith(blocked))
+      .mockResolvedValueOnce(detailWith(environment))
+    const api = apiWith(getHospital)
     const wrapper = mount(HospitalDetail, {
-      props: { api: apiWith(getHospital), user: operator, id: operatorHospital.id },
+      props: { api, user: operator, id: operatorHospital.id },
     })
     await flushPromises()
-    const apply = wrapper.findAll('button').find((button) => button.text() === '申请工作空间')!
-    await apply.trigger('click')
-    const selector = '[aria-labelledby="workspace-request-title"] [data-testid="workspace-asset-capacity"]'
-    expect(wrapper.get(selector).text()).toBe('当前可申请 2 台 / 已配置 2 台')
+    await wrapper.get('.environment-card button.primary-button').trigger('click')
+    const modal = wrapper.getComponent(WorkspaceRequestModal)
+    const submit = () => modal.get<HTMLButtonElement>('button[type="submit"]')
+    const capacity = () => modal.get('[data-testid="workspace-asset-capacity"]').text()
+    await modal.get('textarea').setValue('处理报修')
+    expect(capacity()).toBe('当前可申请 1 台 / 已配置 2 台')
+    expect(submit().element.disabled).toBe(false)
+
     await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get(selector).text()).toBe('当前可申请 1 台 / 已配置 2 台')
+    expect(capacity()).toBe('当前可申请 0 台 / 已配置 2 台')
+    expect(modal.text()).toContain('预计释放（仅供参考）')
+    expect(modal.text()).toContain(formatApiDateTime(expectedEndAt))
+    expect(submit().element.disabled).toBe(true)
+    await modal.get('form').trigger('submit.prevent')
+    expect(api.acquireLease).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(capacity()).toBe('当前可申请 1 台 / 已配置 2 台')
+    expect(modal.text()).not.toContain(formatApiDateTime(expectedEndAt))
+    expect(submit().element.disabled).toBe(false)
+    expect(modal.get('textarea').element.value).toBe('处理报修')
     wrapper.unmount()
   })
 
@@ -716,12 +773,11 @@ describe('HospitalDetail', () => {
 
   it('does not infer an occupant from WORKSPACE_BUSY and clears the old list when a member becomes available', async () => {
     const occupied = occupiedPool()
+    occupied.occupancy!.pool_details!.occupants[0]!.expected_end_at = new Date(Date.now() + 60 * 60_000).toISOString()
     const unavailable = occupiedPool()
     unavailable.occupancy!.pool_details!.occupants = []
     unavailable.occupancy!.pool_details!.unavailable.push({ reason: 'UNKNOWN', count: 1 })
-    const available = occupiedPool({ requestable: true })
-    available.occupancy!.capacity_available = 1
-    available.availability_summary!.capacity_confirmed_available = 1
+    const available = availablePool()
     const getHospital = vi.fn()
       .mockResolvedValueOnce(detailWith(occupied))
       .mockResolvedValueOnce(detailWith(unavailable))
@@ -731,23 +787,28 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('运维甲')
+    expect(wrapper.text()).toContain('预计释放（仅供参考）')
 
-    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    const card = wrapper.get('.environment-card')
+    const refresh = () => card.findAll('button').find((button) => button.text() === '刷新状态')
+    await refresh()!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('运维甲')
+    expect(wrapper.text()).not.toContain('预计释放（仅供参考）')
     expect(wrapper.text()).toContain('状态待确认 1 台')
-    expect(wrapper.get('button.primary-button').text()).toBe('暂不可用')
+    expect(wrapper.get('button.primary-button').text()).toBe('暂无可申请资产')
 
-    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await refresh()!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('运维甲')
     expect(wrapper.get('button.primary-button').text()).toBe('申请工作空间')
     expect(wrapper.get('button.primary-button').attributes('disabled')).toBeUndefined()
+    expect(refresh()).toBeUndefined()
     wrapper.unmount()
   })
 
   it('reads the same environment after an explicit busy rejection without resubmitting', async () => {
-    const initiallyAvailable = occupiedPool({ requestable: true, occupancy: null })
+    const initiallyAvailable = availablePool()
     let finishReadback!: (result: HospitalDetailsResponse) => void
     const getHospital = vi.fn()
       .mockResolvedValueOnce(detailWith(initiallyAvailable))
@@ -770,9 +831,14 @@ describe('HospitalDetail', () => {
     expect(getHospital.mock.calls).toEqual([[operatorHospital.id], [operatorHospital.id]])
     expect(vi.mocked(api.acquireLease).mock.calls[0]?.[0]).toBe(initiallyAvailable.id)
 
-    finishReadback(detailWith(occupiedPool()))
+    const occupied = occupiedPool()
+    const expectedEndAt = new Date(Date.now() + 60 * 60_000).toISOString()
+    occupied.occupancy!.pool_details!.occupants[0]!.expected_end_at = expectedEndAt
+    finishReadback(detailWith(occupied))
     await flushPromises()
     expect(readback().text()).toContain('运维甲 · 使用中')
+    expect(readback().text()).toContain('预计释放（仅供参考）')
+    expect(readback().text()).toContain(formatApiDateTime(expectedEndAt))
     expect(wrapper.get('[data-environment-id] [data-testid="environment-occupancy-summary"]').text()).toContain('运维甲')
     expect(modal.find('[data-testid="copy-workspace-report"]').exists()).toBe(true)
     expect(modal.get('button[type="submit"]').attributes('disabled')).toBeDefined()
@@ -783,13 +849,14 @@ describe('HospitalDetail', () => {
     await flushPromises()
     expect(readback().text()).toContain('暂无法确认当前占用')
     expect(wrapper.text()).not.toContain('运维甲')
+    expect(wrapper.text()).not.toContain(formatApiDateTime(expectedEndAt))
     wrapper.unmount()
   })
 
   it.each(['request superseded', 'account changed', 'hidden environment', 'member released'] as const)(
     'does not show names from busy readback when %s',
     async (change) => {
-      const initiallyAvailable = occupiedPool({ requestable: true, occupancy: null })
+      const initiallyAvailable = availablePool()
       const visible = detailWith(initiallyAvailable)
       let finishReadback!: (result: HospitalDetailsResponse) => void
       const getHospital = vi.fn()
@@ -931,7 +998,7 @@ describe('HospitalDetail', () => {
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
   })
 
-  it('shows fresh NOT_RUNNING from the summary and keeps its reason with refreshable action', async () => {
+  it('keeps the VM status reason visible and disables requests when exactly zero assets are eligible', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       ...operatorHospital,
       remote_environments: [
@@ -973,8 +1040,37 @@ describe('HospitalDetail', () => {
     expect(card.text()).toContain('VM 当前未处于运行状态。')
     expect(card.text()).toContain('状态码：VM_EXTERNAL_STATUS_UNSAFE')
     const button = card.get('button.primary-button')
-    expect(button.attributes('disabled')).toBeUndefined()
-    expect(button.text()).toContain('申请时自动刷新状态')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('暂无可申请资产')
+    await button.trigger('click')
+    expect(wrapper.findComponent(WorkspaceRequestModal).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('allows an application when a stopped asset can be woken', async () => {
+    const environment = availablePool()
+    environment.asset_list_enabled = true
+    environment.availability_summary = {
+      ...environment.availability_summary!,
+      state: 'WAKEABLE',
+      capacity_confirmed_available: 0,
+      capacity_wakeable: 1,
+    }
+    const api = apiWith(vi.fn().mockResolvedValue(detailWith(environment)))
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+
+    const card = wrapper.get('.environment-card')
+    expect(card.get('[data-testid="workspace-asset-capacity"]').text()).toContain('1 台需启动')
+    const apply = card.get<HTMLButtonElement>('button.primary-button')
+    expect(apply.element.disabled).toBe(false)
+    await apply.trigger('click')
+    const modal = wrapper.getComponent(WorkspaceRequestModal)
+    await modal.get('textarea').setValue('处理报修')
+    expect(modal.get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(false)
+    wrapper.unmount()
   })
 
   it('keeps the request disabled when the workspace VM is offline', async () => {

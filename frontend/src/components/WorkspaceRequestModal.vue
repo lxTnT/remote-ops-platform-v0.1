@@ -24,7 +24,7 @@ import {
 } from '@/workspaceSupportReport'
 import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
-import type { WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
+import { workspaceAssetCapacity, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
@@ -76,6 +76,10 @@ const busyRejected = computed(() =>
   supportReport.value?.action === 'acquire' &&
   supportReport.value.outcome === 'rejected' &&
   supportReport.value.code === 'WORKSPACE_BUSY',
+)
+const currentEnvironment = computed(() => props.capacityEnvironment ?? props.environment)
+const capacityBlocked = computed(() =>
+  !lease.value && workspaceAssetCapacity(currentEnvironment.value, true).empty,
 )
 const dialog = ref<HTMLElement | null>(null)
 const submitting = computed(
@@ -149,7 +153,7 @@ async function connect(): Promise<void> {
 }
 
 async function submit(): Promise<void> {
-  if (submitting.value || busyRejected.value) return
+  if (submitting.value || busyRejected.value || capacityBlocked.value) return
   clearFailure()
   // A failed handoff must never acquire a second lease. It reuses the same
   // lease and operation key until the handoff succeeds or the user releases it.
@@ -327,9 +331,17 @@ onMounted(async () => {
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
           <WorkspaceAssetCapacity
             v-if="requestState === 'EDITING' && !(busyRejected && busyReadback)"
-            :environment="capacityEnvironment ?? environment"
+            :environment="currentEnvironment"
             :current="capacityCurrent ?? true"
           />
+          <div v-if="requestState === 'EDITING' && capacityBlocked && !busyRejected" role="status">
+            <p class="muted">{{ capacityCurrent !== false ? '暂无可申请资产。' : '请先刷新环境状态。' }}</p>
+            <WorkspaceOccupancySummary
+              v-if="capacityCurrent !== false && currentEnvironment.occupancy"
+              :environment="currentEnvironment"
+              :pool-details-current="true"
+            />
+          </div>
           <p
             v-if="requestState !== 'EDITING'"
             class="notice"
@@ -475,7 +487,7 @@ onMounted(async () => {
           >
             前往我的会话
           </button>
-          <button class="primary-button" type="submit" :disabled="submitting || busyRejected || (!lease && !policy)">
+          <button class="primary-button" type="submit" :disabled="submitting || busyRejected || capacityBlocked || (!lease && !policy)">
             {{
               requestState === 'CONNECT_FAILED'
                 ? '重试连接'

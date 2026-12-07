@@ -16,7 +16,11 @@ import {
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { helpPath, navigate, navigateToDirectoryPreservingSearch } from '@/router'
-import { blockedPoolDetails, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
+import {
+  blockedPoolDetails,
+  workspaceAssetCapacity,
+  type WorkspaceOccupancyReadback,
+} from '@/workspaceOccupancy'
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
@@ -66,7 +70,7 @@ let availabilityPollStartedAt: number | null = null
 let availabilityPollAttempts = 0
 
 type WorkspaceAvailability =
-  'loading' | 'available' | 'refreshable' | 'busy' | 'offline' | 'unknown'
+  'loading' | 'available' | 'refreshable' | 'busy' | 'empty' | 'offline' | 'unknown'
 
 const environmentTypeLabels: Record<EnvironmentType, string> = {
   PRODUCTION: '生产',
@@ -86,6 +90,7 @@ const availabilityLabels: Record<WorkspaceAvailability, string> = {
   available: '可申请',
   refreshable: '申请工作空间（申请时自动刷新状态）',
   busy: '当前占用',
+  empty: '暂无可申请资产',
   offline: '暂不可用',
   unknown: '状态待确认',
 }
@@ -133,6 +138,10 @@ function transferPolicyLabel(
 function environmentAvailability(
   environment: RemoteEnvironment,
 ): WorkspaceAvailability {
+  const hasOccupants = poolDetailsCurrent.value && blockedPoolDetails(environment)?.occupants.length
+  if (workspaceAssetCapacity(environment, true).empty) {
+    return hasOccupants ? 'busy' : 'empty'
+  }
   if (environment.requestable === true) return 'available'
   if (environment.requestable === false) {
     if (
@@ -141,9 +150,7 @@ function environmentAvailability(
     ) {
       return 'refreshable'
     }
-    if (poolDetailsCurrent.value && blockedPoolDetails(environment)?.occupants.length) {
-      return 'busy'
-    }
+    if (hasOccupants) return 'busy'
     return environment.computed_state === 'CONFIGURATION_ERROR'
       ? 'unknown'
       : 'offline'
@@ -290,12 +297,11 @@ function updateShortcutNotice(environment?: RemoteEnvironment): void {
     shortcutNotice.value = '该环境当前未启用，暂不可申请。'
   } else if (canRequest(environment)) {
     shortcutNotice.value = ''
-  } else if (
-    environment.workspace_policy === 'POOL'
-      ? environmentAvailability(environment) === 'busy'
-      : environment.availability_error_code === 'WORKSPACE_BUSY'
-  ) {
+  } else if (environmentAvailability(environment) === 'busy' ||
+             environment.availability_error_code === 'WORKSPACE_BUSY') {
     shortcutNotice.value = '工作空间当前占用，请稍后再试。'
+  } else if (environmentAvailability(environment) === 'empty') {
+    shortcutNotice.value = '暂无可申请资产，请刷新状态后再试。'
   } else {
     shortcutNotice.value = `当前暂不可申请：${environmentAvailabilityLabel(environment)}。`
   }
@@ -728,6 +734,15 @@ onBeforeUnmount(() => {
                         ? '申请工作空间'
                         : availabilityLabels[environmentAvailability(environment)]
                     }}
+                  </button>
+                  <button
+                    v-if="workspaceAssetCapacity(environment, true).empty"
+                    class="secondary-button"
+                    type="button"
+                    :disabled="refreshing"
+                    @click="polling.refreshManually"
+                  >
+                    {{ refreshing ? '刷新中…' : '刷新状态' }}
                   </button>
                   <button
                     class="secondary-button"
