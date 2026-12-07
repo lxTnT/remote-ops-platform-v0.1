@@ -122,7 +122,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
       await wrapper.get('#resource-name-filter').setValue('synthetic')
       await wrapper.get('#resource-status-filter').setValue('ENABLED')
       await apply(wrapper, 'AVAILABLE')
-      expect(wrapper.text()).toMatch(/不支持.*筛选.*尚未应用/)
+      expect(wrapper.get('[data-testid="resource-summary-query-unsupported"]').text()).toContain('当前条件尚未应用')
       expect(
         wrapper.get('#resource-summary-filter').attributes('disabled'),
       ).toBeDefined()
@@ -162,7 +162,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
       expect(list).toHaveBeenCalledTimes(2)
       expect(wrapper.text()).toContain('legacy-record')
       expect(wrapper.text()).not.toContain('unconfirmed')
-      expect(wrapper.text()).toMatch(/不支持.*筛选.*尚未应用/)
+      expect(wrapper.get('[data-testid="resource-summary-query-unsupported"]').text()).toContain('当前条件尚未应用')
       expect(list).toHaveBeenLastCalledWith({
         name: undefined,
         status: undefined,
@@ -190,7 +190,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
       expect(
         wrapper.get('#resource-summary-filter').attributes('disabled'),
       ).toBeUndefined()
-      expect(wrapper.text()).not.toContain('当前后端不支持')
+      expect(wrapper.find('[data-testid="resource-summary-query-unsupported"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )
@@ -253,7 +253,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
     expect(
       wrapper.get('#resource-summary-filter').attributes('disabled'),
     ).toBeUndefined()
-    expect(wrapper.text()).not.toContain('当前后端不支持')
+    expect(wrapper.find('[data-testid="resource-summary-query-unsupported"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -309,7 +309,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
     expect(wrapper.get('[data-testid="resource-page-summary"]').text()).toBe(
       stamp,
     )
-    expect(wrapper.text()).not.toContain('当前后端不支持')
+    expect(wrapper.find('[data-testid="resource-summary-query-unsupported"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -335,7 +335,7 @@ describe('S3-COMPAT applied summary query acknowledgement', () => {
       expect(wrapper.text()).toContain('new-result')
       expect(wrapper.text()).not.toContain('old-result')
       expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-      expect(wrapper.text()).not.toContain('当前后端不支持')
+      expect(wrapper.find('[data-testid="resource-summary-query-unsupported"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )

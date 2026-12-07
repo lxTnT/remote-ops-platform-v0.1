@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Hospital } from '@/api/platform'
-import { navigate } from '@/router'
+import { navigate, routePath } from '@/router'
 
 defineProps<{
   hospital: Hospital
@@ -13,7 +13,7 @@ defineEmits<{ favorite: [id: string] }>()
 <template>
   <div>
     <button
-      class="secondary-button compact-button"
+      class="ghost-button compact-button"
       type="button"
       data-testid="hospital-favorite-toggle"
       :data-hospital-id="hospital.id"
@@ -23,24 +23,24 @@ defineEmits<{ favorite: [id: string] }>()
     >
       {{ favorite ? '已收藏' : '收藏' }}
     </button>
-    <button
-      class="secondary-button compact-button"
-      type="button"
-      @click="navigate({ name: 'hospital', id: hospital.id })"
+    <a
+      class="ghost-button compact-button"
+      :href="routePath({ name: 'hospital', id: hospital.id })"
+      @click.left.exact.prevent="navigate({ name: 'hospital', id: hospital.id })"
     >
       查看医院详情
-    </button>
-    <button
+    </a>
+    <a
       v-if="admin"
-      class="secondary-button compact-button"
-      type="button"
+      class="ghost-button compact-button"
+      :href="routePath({ name: 'admin-resources', initialHospitalId: hospital.id })"
       data-testid="configure-directory-hospital"
-      @click="
+      @click.left.exact.prevent="
         navigate({ name: 'admin-resources', initialHospitalId: hospital.id })
       "
     >
       配置远程访问
-    </button>
+    </a>
   </div>
 </template>
 

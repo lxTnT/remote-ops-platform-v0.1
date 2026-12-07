@@ -578,6 +578,38 @@ describe('MySessions', () => {
     expect(wrapper.text()).toContain('时间格式异常')
   })
 
+  it('uses the service timestamp for remaining time and highlights a lease within 15 minutes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-08-09T04:44:58Z'))
+    const listMyLeases = vi.fn().mockResolvedValue({
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+      freshness: {
+        server_time: '2026-08-11T04:44:58Z',
+        last_successful_refresh_at: '2026-08-11T04:44:58Z',
+        data_updated_at: '2026-08-11T04:44:58Z',
+      },
+    })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="lease-remaining"]').text()).toBe('剩余 15 分钟')
+    expect(wrapper.text()).toContain('3 小时 44 分钟')
+    expect(wrapper.text()).not.toContain('即将到期')
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    const renewal = wrapper.get('.lease-renewal')
+    expect(renewal.classes()).toContain('lease-renewal-warning')
+    expect(renewal.get('button').text()).toBe('续用 4 小时')
+    expect(wrapper.get('.status-pill.tone-warning').text()).toBe('即将到期')
+    expect(listMyLeases).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
   it('keeps an unknown status visible without exposing lifecycle actions', async () => {
     const unknownLease = {
       ...activeLease,
@@ -600,7 +632,8 @@ describe('MySessions', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('状态待确认')
-    expect(wrapper.text()).toContain('UNKNOWN')
+    expect(wrapper.text()).not.toContain('UNKNOWN')
+    expect(wrapper.get('.status-pill').classes()).toContain('tone-warning')
     expect(wrapper.find('.session-actions').findAll('button')).toHaveLength(0)
     expect(wrapper.get('[data-testid="unknown-lease-hint"]').text()).toContain(
       '请联系管理员',
@@ -624,7 +657,7 @@ describe('MySessions', () => {
     expect(api.launchLease).toHaveBeenCalledOnce()
     expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain(
-      '请切换到该标签页使用 RDP，断开和释放仍在当前页面管理。',
+      '请切换标签页使用远程桌面，在此页管理断开与释放。',
     )
     expect(
       wrapper
@@ -762,7 +795,7 @@ describe('MySessions', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('连接中')
+    expect(wrapper.text()).toContain('使用中')
     const disconnectingButton = wrapper
       .findAll('button')
       .find((button) => button.text() === '断开中…')
@@ -1025,7 +1058,7 @@ describe('MySessions', () => {
     expect(listMyLeases).toHaveBeenNthCalledWith(2, 0, 20, 'history')
     expect(wrapper.find('[data-testid="history-table"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('实际结束')
-    expect(wrapper.text()).toContain('2026年8月11日')
+    expect(wrapper.get('[data-testid="history-table"] time').text()).toMatch(/^2026-08-11 \d{2}:\d{2}$/)
     expect(wrapper.text()).not.toContain('到期自动断开')
   })
 
@@ -1179,7 +1212,7 @@ describe('MySessions', () => {
     expect(
       wrapper.get('[data-testid="history-to-filter"]').attributes(),
     ).toMatchObject({ min: '1000-01-01', max: '9999-12-31' })
-    expect(wrapper.text()).toContain('1000-01-01')
+    expect(wrapper.text()).toContain('结束日期按 UTC 筛选，列表按本地时间显示。')
     await wrapper
       .get('[data-testid="history-status-filter"]')
       .setValue('RELEASED')

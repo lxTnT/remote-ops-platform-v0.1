@@ -2,7 +2,8 @@ import type { AuditView, Route } from '@/router'
 
 export type SidebarRouteName = Exclude<Route['name'], 'hospital'>
 export type SidebarIcon =
-  'building' | 'monitor' | 'dashboard' | 'sliders' | 'sync' | 'users' | 'audit'
+  'building' | 'monitor' | 'dashboard' | 'sliders' | 'sync' | 'users' | 'audit' |
+  'user' | 'access' | 'sessions' | 'assets' | 'health'
 
 type RouteMeta = {
   name: Route['name']
@@ -52,19 +53,19 @@ export const routeMetadata = {
     name: 'admin-dashboard',
     label: '工作空间看板',
     activeName: 'admin-dashboard',
-    icon: 'dashboard',
+    icon: 'sessions',
   },
   'admin-resources': {
     name: 'admin-resources',
     label: 'Windows 资产',
     activeName: 'admin-resources',
-    icon: 'sliders',
+    icon: 'assets',
   },
   'admin-ops-health': {
     name: 'admin-ops-health',
     label: '系统健康总览',
     activeName: 'admin-ops-health',
-    icon: 'monitor',
+    icon: 'health',
   },
   sync: {
     name: 'sync',
@@ -76,7 +77,7 @@ export const routeMetadata = {
     name: 'admin-users',
     label: '用户管理',
     activeName: 'admin-users',
-    icon: 'users',
+    icon: 'user',
   },
   'admin-groups': {
     name: 'admin-groups',
@@ -88,7 +89,7 @@ export const routeMetadata = {
     name: 'admin-access',
     label: '授权管理',
     activeName: 'admin-access',
-    icon: 'users',
+    icon: 'access',
   },
   'admin-audit': {
     name: 'admin-audit',
@@ -146,14 +147,17 @@ const adminGroups = [
   },
   {
     label: '运维管理',
-    items: [routeMetadata['admin-dashboard'], routeMetadata['admin-resources']],
+    items: [
+      routeMetadata['admin-dashboard'],
+      routeMetadata['admin-resources'],
+      routeMetadata['admin-ops-health'],
+    ],
     showAuditAfter: true,
   },
   {
     label: '系统管理',
     items: [
       routeMetadata['admin-settings'],
-      routeMetadata['admin-ops-health'],
       routeMetadata.sync,
     ],
   },

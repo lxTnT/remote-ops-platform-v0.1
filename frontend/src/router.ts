@@ -185,33 +185,39 @@ export function helpPath(chapterId?: string): string {
   return chapterId ? `/help?chapter=${encodeURIComponent(chapterId)}` : '/help'
 }
 
+export function routePath(route: Route): string {
+  switch (route.name) {
+    case 'directory':
+      return '/'
+    case 'dashboard':
+      return '/dashboard'
+    case 'help':
+      return helpPath(route.chapterId)
+    case 'hospital':
+      return `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
+    case 'sessions':
+      return sessionsPath(route)
+    case 'sync':
+      return `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`
+    case 'admin-users':
+      return '/admin/users'
+    case 'admin-groups':
+    case 'admin-access':
+      return accessPath(route)
+    case 'admin-dashboard':
+      return dashboardPath(route)
+    case 'admin-ops-health':
+      return route.showLeaseReleases ? '/admin/ops-health?section=release' : '/admin/ops-health'
+    case 'admin-settings':
+      return '/admin/settings'
+    case 'admin-audit':
+      return auditPath(route)
+    case 'admin-resources':
+      return resourcesPath(route)
+  }
+}
+
 export function navigate(route: Route): void {
-  const path =
-    route.name === 'dashboard'
-      ? '/dashboard'
-      : route.name === 'help'
-      ? helpPath(route.chapterId)
-      : route.name === 'admin-settings'
-      ? '/admin/settings'
-      : route.name === 'directory'
-      ? '/'
-      : route.name === 'sync'
-        ? `/admin/sync${route.initialRunId ? `?run_id=${encodeURIComponent(route.initialRunId)}` : ''}`
-        : route.name === 'sessions'
-          ? sessionsPath(route)
-          : route.name === 'admin-access' || route.name === 'admin-groups'
-            ? accessPath(route)
-            : route.name === 'admin-users'
-              ? '/admin/users'
-              : route.name === 'admin-dashboard'
-                ? dashboardPath(route)
-                : route.name === 'admin-ops-health'
-                  ? route.showLeaseReleases ? '/admin/ops-health?section=release' : '/admin/ops-health'
-                  : route.name === 'admin-audit'
-                    ? auditPath(route)
-                    : route.name === 'admin-resources'
-                      ? resourcesPath(route)
-                      : `/hospitals/${encodeURIComponent(route.id)}${route.initialEnvironmentId ? `?environment_id=${encodeURIComponent(route.initialEnvironmentId)}` : ''}`
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
       ? { directorySearch: window.location.search }
@@ -220,7 +226,7 @@ export function navigate(route: Route): void {
           window.location.pathname === '/admin/workspaces'
         ? { dashboardSearch: window.location.search }
         : {}
-  window.history.pushState(state, '', path)
+  window.history.pushState(state, '', routePath(route))
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
@@ -235,13 +241,14 @@ export function navigateToDashboardPreservingSearch(): void {
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
+export function directoryPathWithPreservedSearch(): string {
+  const search = window.history.state?.directorySearch
+  return typeof search === 'string' && search.startsWith('?') ? `/${search}` : '/'
+}
+
 /** Return to the directory while preserving its last query/filter context. */
 export function navigateToDirectoryPreservingSearch(): void {
-  const search =
-    typeof window.history.state?.directorySearch === 'string'
-      ? window.history.state.directorySearch
-      : ''
-  window.history.pushState({}, '', `/${search.replace(/^\?/, '?')}`)
+  window.history.pushState({}, '', directoryPathWithPreservedSearch())
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 

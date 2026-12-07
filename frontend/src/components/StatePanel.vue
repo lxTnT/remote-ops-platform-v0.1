@@ -4,13 +4,14 @@ defineProps<{
   message?: string
   actionLabel?: string
   actionDisabled?: boolean
+  severity?: 'error'
 }>()
 
 const emit = defineEmits<{ retry: [] }>()
 </script>
 
 <template>
-  <section class="state-panel" role="status">
+  <section class="state-panel" :role="severity === 'error' ? 'alert' : 'status'">
     <h2>{{ title }}</h2>
     <p v-if="message">{{ message }}</p>
     <button

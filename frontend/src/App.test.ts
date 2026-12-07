@@ -39,6 +39,57 @@ afterEach(() => {
 })
 
 describe('App', () => {
+  it('opens mobile navigation as a dialog and returns focus when it closes', async () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })))
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/auth/methods')) return response(domainMethods)
+      if (url.endsWith('/auth/me')) return response(testUser)
+      return response({ pending_count: 0 })
+    }))
+    window.history.replaceState({}, '', '/help')
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { stubs: { UserManual: true, PortalDashboard: true } },
+    })
+    try {
+      await flushPromises()
+      const menu = wrapper.get<HTMLButtonElement>('[aria-controls="mobile-task-navigation"]')
+      const drawer = wrapper.get<HTMLDialogElement>('#mobile-task-navigation')
+      const close = drawer.get<HTMLButtonElement>('[aria-label="关闭导航菜单"]')
+      drawer.element.showModal = () => {
+        drawer.element.open = true
+        close.element.focus()
+      }
+      drawer.element.close = () => {
+        drawer.element.open = false
+        drawer.element.dispatchEvent(new Event('close'))
+      }
+      expect(drawer.element.open).toBe(false)
+      expect(wrapper.get('.mobile-page-title').text()).toBe('使用手册')
+      expect(wrapper.get('details.user-menu').find('[data-testid="app-manual-link"]').exists())
+        .toBe(true)
+
+      await menu.trigger('click')
+      expect(drawer.element.open).toBe(true)
+      expect(menu.attributes('aria-expanded')).toBe('true')
+      expect(document.activeElement).toBe(close.element)
+      await drawer.get('a[href="/dashboard"]').trigger('click')
+      expect(window.location.pathname).toBe('/dashboard')
+      expect(drawer.element.open).toBe(false)
+      expect(menu.attributes('aria-expanded')).toBe('false')
+      expect(document.activeElement).toBe(menu.element)
+      expect(wrapper.get('.mobile-page-title').text()).toBe('仪表盘')
+    } finally {
+      wrapper.unmount()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
   it.each(['ADMIN', 'OPERATOR'] as const)('opens the manual for an active %s', async (role) => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -83,7 +134,7 @@ describe('App', () => {
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
       expect(document.title).toBe('使用手册 · 联影智能远程管理平台')
 
-      await wrapper.get('button.brand').trigger('click')
+      await wrapper.get('a.brand').trigger('click')
       expect(wrapper.findComponent(UserManual).exists()).toBe(false)
       expect(wrapper.text()).toContain('已登录，等待授权')
       expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
@@ -239,7 +290,7 @@ describe('App', () => {
       )
 
       accessPending = true
-      await wrapper.get('button.brand').trigger('click')
+      await wrapper.get('a.brand').trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
       expect(wrapper.text()).not.toContain('测试医院')
@@ -462,7 +513,7 @@ describe('App', () => {
     expect(wrapper.get(loginForm).attributes('data-provider')).toBe('LDAP')
     expect(wrapper.find(`${loginForm} select`).exists()).toBe(false)
     expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('off')
-    expect(wrapper.get('h1').text()).toBe('登录')
+    expect(wrapper.get('h1').text()).toBe('登录远程管理平台')
     expect(wrapper.get(`${loginForm} button[type="submit"]`).text()).toBe('登录')
     expect(wrapper.text()).toContain('联影智能远程管理平台')
     expect(wrapper.text()).not.toContain('受控工作空间入口')

@@ -679,7 +679,7 @@ describe('AdminDashboard', () => {
     })
   })
 
-  it('puts disconnect and release status in the active list before summary and opens the release section', async () => {
+  it('shows the summary before the active list and opens the release section', async () => {
     const api = apiWith({
       listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
         items: [
@@ -697,7 +697,7 @@ describe('AdminDashboard', () => {
     expect(active.text()).toContain('已断开，仍占用')
     expect(active.text()).toContain('释放中')
     expect(active.text()).toContain('预计结束')
-    expect(wrapper.text().indexOf('当前占用')).toBeLessThan(wrapper.text().indexOf('工作空间总数'))
+    expect(wrapper.text().indexOf('工作空间总数')).toBeLessThan(wrapper.text().indexOf('当前占用'))
     await active.get('[data-testid="dashboard-release-issues"]').trigger('click')
     expect(window.location.pathname + window.location.search).toBe('/admin/ops-health?section=release')
     wrapper.unmount()

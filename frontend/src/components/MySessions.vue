@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
+/* eslint-disable vue/html-self-closing */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type {
@@ -14,8 +14,10 @@ import type {
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { estimatedServerTime, leaseRemaining } from '@/leaseRemaining'
 import { helpPath, navigate } from '@/router'
 import { collaborationStateLabel, useSessionCollaboration } from '@/sessionCollaboration'
+import { statusTone } from '@/statusTone'
 import {
   clearRememberedLease,
   closeHandoffWindow,
@@ -34,8 +36,8 @@ import {
   type WorkspaceSupportReport,
   workspaceEntryAction,
 } from '@/workspaceSupportReport'
-import LeaseSupportReference from './LeaseSupportReference.vue'
 import { durationLabel, useWorkspaceDuration } from '@/workspaceRequestDuration'
+import SessionActionFeedback from './SessionActionFeedback.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -81,8 +83,18 @@ const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
-const actionNotice = ref('')
+const actionErrorLeaseId = ref<string | null>(null)
+const actionNotice = ref<{ leaseId: string; message: string } | null>(null)
 const failedAction = ref<{ leaseId: string; report: WorkspaceSupportReport } | null>(null)
+const visibleLeaseIds = computed(() => new Set(
+  scope.value === 'current' ? leases.value.map(({ id }) => id) : [],
+))
+const showPageNotice = computed(() =>
+  actionNotice.value !== null && !visibleLeaseIds.value.has(actionNotice.value.leaseId),
+)
+const showPageError = computed(() =>
+  actionErrorLeaseId.value === null || !visibleLeaseIds.value.has(actionErrorLeaseId.value),
+)
 const sessionSection = ref<HTMLElement | null>(null)
 const invitationHeading = ref<HTMLHeadingElement | null>(null)
 let pendingShortcutLeaseId: string | undefined
@@ -107,6 +119,7 @@ let releaseReturnFocus: HTMLElement | null = null
 let disconnectReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
+const clockNow = ref(Date.now())
 let mutationRevision = 0
 let actionViewRevision = 0
 let activeLoadCount = 0
@@ -211,12 +224,21 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '暂无记录'
 }
 
+const tableDateFormatter = new Intl.DateTimeFormat('sv-SE', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+})
+function formatTableDate(value: string | null): string {
+  if (!value) return '暂无记录'
+  const date = parseApiDateTime(value)
+  return date ? tableDateFormatter.format(date) : '时间格式异常'
+}
+
 function duration(lease: WorkspaceLease): string {
   const historical = scope.value === 'history'
   if (historical && !lease.released_at) return '未记录'
   const end = lease.released_at
     ? parseApiDateTime(lease.released_at)
-    : new Date()
+    : new Date(estimatedServerTime(freshness.value, freshnessReceivedAt.value, clockNow.value) ?? clockNow.value)
   const start = parseApiDateTime(lease.started_at)
   if (!start || !end) return '时间格式异常'
   const elapsed = end.getTime() - start.getTime()
@@ -295,8 +317,8 @@ function statusLabel(lease: WorkspaceLease): string {
   }
   return (
     {
-      LEASED: '已占用',
-      IN_USE: '连接中',
+      LEASED: '已分配，未连接',
+      IN_USE: '使用中',
       DISCONNECTED: '已断开（可重连）',
       RELEASING: '释放中',
       RELEASED: '已释放',
@@ -336,6 +358,11 @@ function canEnter(lease: WorkspaceLease): boolean {
   )
 }
 
+function showEnterButton(lease: WorkspaceLease): boolean {
+  const collaboration = ownedCollaborations.value.get(lease.id)
+  return canEnter(lease) && (!collaboration || collaboration.state === 'invited')
+}
+
 function isDisconnecting(lease: WorkspaceLease): boolean {
   return Boolean(lease.disconnect_requested_at)
 }
@@ -355,6 +382,24 @@ function canRenew(lease: WorkspaceLease): boolean {
     ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
   )
 }
+
+const remainingByLeaseId = computed(() => {
+  const result = new Map<string, NonNullable<ReturnType<typeof leaseRemaining>>>()
+  if (scope.value !== 'current') return result
+  for (const lease of leases.value) {
+    if (!canRenew(lease)) continue
+    const remaining = leaseRemaining(lease.expected_end_at, freshness.value,
+      freshnessReceivedAt.value, clockNow.value)
+    if (remaining) result.set(lease.id, remaining)
+  }
+  return result
+})
+watch(() => scope.value === 'current' && leases.value.some(canRenew), (showRemaining, _, cleanup) => {
+  if (!showRemaining) return
+  clockNow.value = Date.now()
+  const timer = window.setInterval(() => { clockNow.value = Date.now() }, 1_000)
+  cleanup(() => window.clearInterval(timer))
+})
 
 const pageNumber = computed(() => Math.floor(offset.value / pageSize) + 1)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
@@ -388,16 +433,19 @@ function updateLifecycleNotice(
       !after.disconnect_requested_at &&
       after.status === 'DISCONNECTED'
     ) {
-      actionNotice.value = after.hospital_access_revoked
-        ? '远程桌面已断开。'
-        : '远程桌面已断开，租约仍保留，可按需重连。'
+      actionNotice.value = {
+        leaseId: after.id,
+        message: after.hospital_access_revoked
+          ? '远程桌面已断开。'
+          : '远程桌面已断开，租约仍保留，可按需重连。',
+      }
       return
     }
     if (
       before.status === 'RELEASING' &&
       ['RELEASED', 'FORCE_RELEASED'].includes(after.status)
     ) {
-      actionNotice.value = '工作空间已释放。'
+      actionNotice.value = { leaseId: after.id, message: '工作空间已释放。' }
       return
     }
   }
@@ -475,8 +523,9 @@ async function load(
     if (requestedScope === 'history') appliedHistoryFilters.value = filters
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
+    clockNow.value = Date.now()
     state.value = 'ready'
-    if (!failedAction.value) actionError.value = ''
+    if (!failedAction.value) clearActionError()
     if (requestedScope === 'current' && pendingShortcutLeaseId) {
       await nextTick()
       if (!isCurrent()) return false
@@ -487,7 +536,10 @@ async function load(
     if (!isCurrent()) return false
     const message = workspaceErrorMessage(error)
     if (hasVisibleLeases) {
-      if (!failedAction.value) actionError.value = message
+      if (!failedAction.value) {
+        actionError.value = message
+        actionErrorLeaseId.value = null
+      }
     } else {
       state.value = 'error'
       errorMessage.value = message
@@ -509,6 +561,7 @@ function markMutationStarted(): void {
 
 function clearActionError(): void {
   actionError.value = ''
+  actionErrorLeaseId.value = null
   failedAction.value = null
 }
 
@@ -537,7 +590,7 @@ function changeScope(nextScope: LeaseScope): void {
   scope.value = nextScope
   offset.value = 0
   invalidateActionView()
-  actionNotice.value = ''
+  actionNotice.value = null
   pendingShortcutLeaseId = undefined
   historyFilterError.value = ''
   void load(
@@ -549,6 +602,17 @@ function changeScope(nextScope: LeaseScope): void {
   )
 }
 
+function handleScopeKeydown(event: KeyboardEvent): void {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  if (!(event.currentTarget instanceof HTMLElement)) return
+  const nextScope = event.key === 'Home' || event.key === 'End'
+    ? (event.key === 'Home' ? 'current' : 'history')
+    : (scope.value === 'current' ? 'history' : 'current')
+  event.preventDefault()
+  changeScope(nextScope)
+  event.currentTarget.querySelector<HTMLElement>(`[data-testid="scope-${nextScope}"]`)?.focus()
+}
+
 function applyHistoryFilters(): void {
   if (scope.value !== 'history') return
   if (historyDateRangeInvalid.value) {
@@ -556,7 +620,7 @@ function applyHistoryFilters(): void {
     return
   }
   invalidateActionView()
-  actionNotice.value = ''
+  actionNotice.value = null
   historyFilterError.value = ''
   // Passing no filters here means clearing them, even when a previous page
   // was loaded with filters. Keep the successful selection until the readback.
@@ -616,6 +680,7 @@ async function finishLeaseAction(
   if (action.viewStillCurrent()) await readBackAfterMutation()
   if (error && action.resultStillCurrent()) {
     actionError.value = error
+    actionErrorLeaseId.value = leaseId
     failedAction.value = report ? { leaseId, report } : null
   }
   setWorking(leaseId, false)
@@ -629,7 +694,7 @@ async function enter(lease: WorkspaceLease) {
     working.value.has(lease.id)
   ) return
   const action = beginLeaseAction(lease.id)
-  actionNotice.value = ''
+  actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
   try {
@@ -673,7 +738,9 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (action.resultStillCurrent()) actionNotice.value = `工作空间租约已续用 ${durationLabel(minutes)}。`
+    if (action.resultStillCurrent()) actionNotice.value = {
+      leaseId: lease.id, message: `工作空间租约已续用 ${durationLabel(minutes)}。`,
+    }
   } catch (error) {
     operationError = workspaceErrorMessage(error)
   } finally {
@@ -769,7 +836,7 @@ async function confirmRelease(): Promise<void> {
   ) return
   releasePending.value = null
   const action = beginLeaseAction(lease.id)
-  actionNotice.value = ''
+  actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
   try {
@@ -783,7 +850,9 @@ async function confirmRelease(): Promise<void> {
     )
     syncHandoffLeaseIds()
     rememberedLeaseId.value = getRememberedLeaseId()
-    if (action.resultStillCurrent()) actionNotice.value = '工作空间已进入释放流程。'
+    if (action.resultStillCurrent()) actionNotice.value = {
+      leaseId: lease.id, message: '工作空间已进入释放流程。',
+    }
   } catch (error) {
     report = createWorkspaceSupportReport('release', error, lease.id)
     operationError = workspaceErrorMessage(error)
@@ -802,7 +871,7 @@ async function confirmDisconnect(): Promise<void> {
   ) return
   disconnectPending.value = null
   const action = beginLeaseAction(lease.id)
-  actionNotice.value = ''
+  actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
   try {
@@ -820,10 +889,12 @@ async function confirmDisconnect(): Promise<void> {
     )
     syncHandoffLeaseIds()
     if (action.resultStillCurrent()) {
-      actionNotice.value =
-        updated.status === 'DISCONNECTED'
+      actionNotice.value = {
+        leaseId: lease.id,
+        message: updated.status === 'DISCONNECTED'
           ? '远程桌面已断开，租约仍保留，可按需重连。'
-          : '已请求断开远程桌面，正在等待服务端确认。'
+          : '已请求断开远程桌面，正在等待服务端确认。',
+      }
     }
   } catch (error) {
     report = createWorkspaceSupportReport('disconnect', error, lease.id)
@@ -900,7 +971,7 @@ watch(
       total.value = 0
       freshness.value = null
       freshnessReceivedAt.value = null
-      actionNotice.value = ''
+      actionNotice.value = null
       appliedHistoryFilters.value = undefined
       historyStatus.value = ''
       historyFrom.value = ''
@@ -939,15 +1010,10 @@ onBeforeUnmount(() => {
   <section ref="sessionSection" class="content-section" aria-labelledby="sessions-title">
     <div class="section-heading sessions-heading">
       <div class="sessions-heading-copy">
-        <p class="eyebrow">工作空间</p>
         <h1 id="sessions-title">我的会话</h1>
-        <p class="muted">
-          这里只展示当前账号的租约。连接凭据由受控 Gateway
-          管理，不会显示在页面或地址栏。
-        </p>
       </div>
       <div class="session-toolbar">
-        <div class="session-scope-tabs" role="tablist" aria-label="会话范围">
+        <div class="session-scope-tabs segmented-control" role="tablist" aria-label="会话范围" @keydown="handleScopeKeydown">
           <button
             class="secondary-button"
             :class="{ 'active-tab': scope === 'current' }"
@@ -955,6 +1021,7 @@ onBeforeUnmount(() => {
             role="tab"
             data-testid="scope-current"
             :aria-selected="scope === 'current'"
+            :tabindex="scope === 'current' ? 0 : -1"
             @click="changeScope('current')"
           >
             当前会话
@@ -966,23 +1033,23 @@ onBeforeUnmount(() => {
             role="tab"
             data-testid="scope-history"
             :aria-selected="scope === 'history'"
+            :tabindex="scope === 'history' ? 0 : -1"
             @click="changeScope('history')"
           >
             历史记录
           </button>
         </div>
         <div class="session-toolbar-actions">
-          <span v-if="hasActiveLeases" class="status-pill session-activity">存在活动会话</span>
           <a
             :href="helpPath('session-lifecycle')"
-            class="secondary-button compact-button"
+            class="ghost-button"
             data-testid="sessions-manual-link"
             @click.exact.prevent="navigate({ name: 'help', chapterId: 'session-lifecycle' })"
           >
             查看操作指南
           </a>
           <button
-            class="secondary-button"
+            class="ghost-button"
             type="button"
             :disabled="requestInFlight"
             @click="refreshSessions"
@@ -1061,9 +1128,9 @@ onBeforeUnmount(() => {
       class="source-state freshness-status"
       data-testid="session-freshness"
     >
-      最近成功刷新：{{
+      更新于 {{
         formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+      }}
       <span v-if="freshnessIsStale" class="form-error">
         状态可能陈旧，请点击“刷新状态”重试。
       </span>
@@ -1072,33 +1139,15 @@ onBeforeUnmount(() => {
     <p v-if="durationError && leases.some(canRenew)" class="notice" role="status">
       {{ durationError }} <button class="secondary-button" type="button" @click="reloadDuration">重新读取续用时长</button>
     </p>
-    <div v-if="actionNotice" class="notice" role="status">
-      {{ actionNotice }}
-    </div>
+    <SessionActionFeedback
+      :notice="showPageNotice ? actionNotice?.message : undefined"
+      :error="showPageError ? actionError : undefined"
+      :report="showPageError && user.role === 'OPERATOR' ? failedAction?.report : undefined"
+      @dismiss="clearActionError"
+    />
     <p v-if="shortcutMissing" class="notice" role="status">
       未在当前会话中读到该租约。请刷新状态或查看历史记录。
     </p>
-    <div v-if="actionError" class="notice error-notice action-failure-notice" role="alert">
-      <span>{{ actionError }}</span>
-      <LeaseSupportReference
-        v-if="user.role === 'OPERATOR' && failedAction"
-        :report="failedAction.report"
-        class="action-failure-reference"
-      />
-      <button
-        v-if="connectionFailureLeaseId"
-        class="secondary-button"
-        type="button"
-        :disabled="working.has(connectionFailureLeaseId)"
-        @click="retryFailedConnection"
-      >
-        {{ working.has(connectionFailureLeaseId) ? '重试中…' : '重试连接' }}
-      </button>
-      <button class="secondary-button" type="button" @click="clearActionError">
-        关闭
-      </button>
-    </div>
-
     <form
       v-if="scope === 'history'"
       class="session-history-filters control-grid"
@@ -1106,9 +1155,9 @@ onBeforeUnmount(() => {
       @submit.prevent="applyHistoryFilters"
     >
       <label class="control-field">
-        <span>终态</span>
+        <span>结束状态</span>
         <select v-model="historyStatus" data-testid="history-status-filter">
-          <option value="">全部终态</option>
+          <option value="">全部结束状态</option>
           <option value="RELEASED">已释放</option>
           <option value="EXPIRED">已过期</option>
           <option value="FORCE_RELEASED">已被管理员释放</option>
@@ -1143,7 +1192,7 @@ onBeforeUnmount(() => {
           筛选
         </button>
         <button
-          class="secondary-button"
+          class="ghost-button"
           type="button"
           :disabled="!historyHasFilters && !historyFilterError"
           data-testid="history-clear-filters"
@@ -1153,8 +1202,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="source-state session-history-filter-help">
-        日期按 UTC 日历日筛选实际结束时间（范围 1000-01-01 至
-        9999-12-31）；缺少实际结束时间的记录仅在未设置日期时显示。
+        结束日期按 UTC 筛选，列表按本地时间显示。清空日期可查看未记录结束时间的会话。
       </p>
       <p
         v-if="historyFilterError"
@@ -1184,6 +1232,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-else-if="state === 'error'"
       title="我的会话加载失败"
+      severity="error"
       :message="errorMessage"
       action-label="重试"
       @retry="load"
@@ -1201,43 +1250,51 @@ onBeforeUnmount(() => {
         scope === 'current'
           ? '从医院详情选择一个已启用的远程环境，即可申请工作空间。'
           : appliedHistoryFilters
-            ? '请调整终态或实际结束日期后重试。'
-            : '完成一次工作空间使用后，终态记录会显示在这里。'
+            ? '请调整结束状态或日期后重试。'
+            : '工作空间使用结束后，记录会显示在这里。'
       "
+      :action-label="scope === 'current' && isActiveOperator ? '去医院目录' : undefined"
+      @retry="navigate({ name: 'directory' })"
     />
     <div
       v-else-if="scope === 'history'"
       class="session-history-table-wrap"
       data-testid="history-table-wrap"
     >
-      <table class="session-history-table" data-testid="history-table">
+      <table class="session-history-table responsive-table" role="table" data-testid="history-table">
         <thead>
           <tr>
             <th scope="col">医院和环境</th>
-            <th scope="col">实际结束</th>
-            <th scope="col">实际占用</th>
+            <th scope="col" class="history-number">实际结束</th>
+            <th scope="col" class="history-number">实际占用</th>
             <th scope="col">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="lease in historicalLeases" :key="lease.id">
-            <td>
+            <td class="history-identity">
               <span v-if="lease.hospital_access_revoked" class="muted">访问授权已失效</span>
               <template v-else>
-                <strong>{{ lease.hospital_name || '医院信息待同步' }}</strong>
+                <span class="history-title">
+                  <strong>{{ lease.hospital_name || '医院信息待同步' }}</strong>
+                  <span :class="['status-pill', statusTone(lease.status)]">{{ statusLabel(lease) }}</span>
+                </span>
                 <span class="history-secondary">{{ lease.environment_name || '远程环境未记录' }}</span>
               </template>
             </td>
-            <td>
-              {{ formatDate(lease.released_at) }}
-              <span class="history-secondary">
-                {{ historyEndMethod(lease) === '未记录' ? '结束方式未记录' : historyEndMethod(lease) }}
-              </span>
+            <td class="history-number" data-label="实际结束">
+              <div>
+                <time v-if="lease.released_at" :datetime="lease.released_at">{{ formatTableDate(lease.released_at) }}</time>
+                <template v-else>暂无记录</template>
+                <span class="history-secondary">
+                  {{ historyEndMethod(lease) === '未记录' ? '结束方式未记录' : historyEndMethod(lease) }}
+                </span>
+              </div>
             </td>
-            <td>{{ duration(lease) }}</td>
-            <td>
+            <td class="history-number" data-label="实际占用"><span>{{ duration(lease) }}</span></td>
+            <td class="history-action-cell">
               <div class="history-actions">
-                <button type="button" class="secondary-button compact-button" @click="openHistoryDetail(lease, $event)">
+                <button type="button" class="ghost-button compact-button" @click="openHistoryDetail(lease, $event)">
                   查看详情
                 </button>
                 <button v-if="canReapply(lease)" type="button" class="secondary-button compact-button" @click="reapply(lease)">
@@ -1260,68 +1317,43 @@ onBeforeUnmount(() => {
           { highlighted: lease.id === rememberedLeaseId || lease.id === initialLeaseId },
         ]"
       >
-        <div class="card-topline">
-          <span
-            :class="['status-pill', `status-${lease.status.toLowerCase()}`]"
+        <header class="lease-card-heading">
+          <div class="lease-card-identity">
+            <h2>{{ lease.hospital_name || '医院信息待同步' }}</h2>
+            <p class="session-environment">
+              {{ lease.environment_name || '远程环境' }} ·
+              {{ lease.workspace_name || '工作空间' }}
+            </p>
+          </div>
+          <div class="lease-card-status">
+            <span :class="['status-pill', statusTone(lease.status)]">{{ statusLabel(lease) }}</span>
+            <span v-if="remainingByLeaseId.get(lease.id)?.expiringSoon" class="status-pill tone-warning">
+              即将到期
+            </span>
+          </div>
+        </header>
+        <div v-if="canRenew(lease)" class="lease-renewal" :class="{ 'lease-renewal-warning': remainingByLeaseId.get(lease.id)?.expiringSoon }">
+          <div class="lease-renewal-time">
+            <p v-if="remainingByLeaseId.has(lease.id)" class="lease-remaining" data-testid="lease-remaining">
+              {{ remainingByLeaseId.get(lease.id)?.label }}
+            </p>
+            <p class="source-state">
+              预计结束 {{ formatDate(lease.expected_end_at) }} · 到期自动断开
+            </p>
+          </div>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="working.has(lease.id) || !durationPolicy"
+            @click="renew(lease)"
           >
-            {{ statusLabel(lease) }}
-          </span>
-          <span class="status-code">{{ lease.status }}</span>
-          <span class="source-state">{{ duration(lease) }}</span>
+            续用{{ durationPolicy ? ' ' + durationLabel(durationPolicy.default_renew_minutes) : '' }}
+          </button>
         </div>
-        <h2>{{ lease.hospital_name || '医院信息待同步' }}</h2>
-        <p class="session-environment">
-          {{ lease.environment_name || '远程环境' }} ·
-          {{ lease.workspace_name || '工作空间' }}
-        </p>
-        <dl class="compact-details">
-          <div>
-            <dt>开始时间</dt>
-            <dd>{{ formatDate(lease.started_at) }}</dd>
-          </div>
-          <div v-if="scope === 'current'">
-            <dt>预计结束</dt>
-            <dd>
-              <template v-if="lease.status === 'UNKNOWN'">
-                状态待确认
-              </template>
-              <template v-else>
-                {{ formatDate(lease.expected_end_at) }}
-                <span class="muted">（到期自动断开）</span>
-              </template>
-            </dd>
-          </div>
-          <div v-else>
-            <dt>实际结束</dt>
-            <dd>{{ formatDate(lease.released_at) }}</dd>
-          </div>
-          <div v-if="lease.ticket_no">
-            <dt>工单号</dt>
-            <dd>{{ lease.ticket_no }}</dd>
-          </div>
-          <div v-if="lease.reason">
-            <dt>使用原因</dt>
-            <dd>{{ lease.reason }}</dd>
-          </div>
-          <div v-if="!lease.hospital_access_revoked">
-            <dt>文件中转</dt>
-            <dd>
-              {{ transferPolicyLabel(lease) }}
-              <span
-                v-if="
-                  lease.file_transfer_available === false &&
-                  lease.file_transfer_reason_code
-                "
-                class="muted"
-                >（{{ lease.file_transfer_reason_code }}）</span
-              >
-            </dd>
-          </div>
-        </dl>
         <p v-if="lease.hospital_access_revoked" class="muted">医院访问授权已失效。</p>
         <div v-if="scope === 'current'" class="session-actions">
           <button
-            v-if="canEnter(lease) && (!ownedCollaborations.has(lease.id) || ownedCollaborations.get(lease.id)?.state === 'invited')"
+            v-if="showEnterButton(lease)"
             class="primary-button"
             type="button"
             :disabled="working.has(lease.id)"
@@ -1336,15 +1368,6 @@ onBeforeUnmount(() => {
                     ? '重连'
                     : '进入工作空间'
             }}
-          </button>
-          <button
-            v-if="canRenew(lease)"
-            class="secondary-button"
-            type="button"
-            :disabled="working.has(lease.id) || !durationPolicy"
-            @click="renew(lease)"
-          >
-            续用{{ durationPolicy ? ' ' + durationLabel(durationPolicy.default_renew_minutes) : '' }}
           </button>
           <button
             v-if="canDisconnect(lease)"
@@ -1373,6 +1396,43 @@ onBeforeUnmount(() => {
             {{ working.has(lease.id) ? '释放中…' : '释放' }}
           </button>
         </div>
+        <SessionActionFeedback
+          v-if="actionNotice?.leaseId === lease.id || actionErrorLeaseId === lease.id"
+          :notice="actionNotice?.leaseId === lease.id ? actionNotice.message : undefined"
+          :error="actionErrorLeaseId === lease.id ? actionError : undefined"
+          :report="user.role === 'OPERATOR' && failedAction?.leaseId === lease.id ? failedAction.report : undefined"
+          :can-retry="connectionFailureLeaseId === lease.id && !showEnterButton(lease)"
+          :retrying="working.has(lease.id)"
+          @retry="retryFailedConnection"
+          @dismiss="clearActionError"
+        />
+        <dl class="compact-details">
+          <div>
+            <dt>开始时间</dt>
+            <dd>{{ formatDate(lease.started_at) }}</dd>
+          </div>
+          <div>
+            <dt>已用时长</dt>
+            <dd>{{ duration(lease) }}</dd>
+          </div>
+          <div v-if="lease.ticket_no">
+            <dt>工单号</dt>
+            <dd>{{ lease.ticket_no }}</dd>
+          </div>
+          <div v-if="lease.reason">
+            <dt>使用原因</dt>
+            <dd>{{ lease.reason }}</dd>
+          </div>
+          <div v-if="!lease.hospital_access_revoked">
+            <dt>文件中转</dt>
+            <dd>
+              {{ transferPolicyLabel(lease) }}
+              <span v-if="lease.file_transfer_available === false && transferPolicyLabel(lease) !== '未启用'" class="muted">
+                · 暂不可用
+              </span>
+            </dd>
+          </div>
+        </dl>
         <template v-if="scope === 'current'">
           <div v-if="ownedCollaborations.has(lease.id)" class="collaboration-panel">
             <template v-for="session in [ownedCollaborations.get(lease.id)!]" :key="session.id">
@@ -1541,8 +1601,7 @@ onBeforeUnmount(() => {
           class="handoff-actions"
         >
           <p class="muted" role="status">
-            远程桌面已在新标签页打开；请切换到该标签页使用
-            RDP，断开和释放仍在当前页面管理。
+            远程桌面已在新标签页打开。请切换标签页使用远程桌面，在此页管理断开与释放。
           </p>
         </div>
       </article>
@@ -1660,7 +1719,7 @@ onBeforeUnmount(() => {
       >
         <h2 id="disconnect-confirm-title">确认断开远程桌面？</h2>
         <p class="muted">
-          只关闭当前 RDP
+          只关闭当前远程桌面
           连接，租约会保留并进入“已断开（可重连）”；如需释放工作空间，请在断开后单独执行释放。
         </p>
         <div class="form-actions">
@@ -1711,7 +1770,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .sessions-heading {
   flex-wrap: wrap;
-  gap: 1rem 1.5rem;
+  gap: var(--space-4) var(--space-6);
 }
 .sessions-heading-copy {
   flex: 1 1 20rem;
@@ -1722,20 +1781,58 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: var(--space-2);
 }
 .session-scope-tabs {
   flex-wrap: nowrap;
 }
-.session-scope-tabs .active-tab {
-  background: var(--fe-brand-soft);
-}
-.session-toolbar button,
-.session-activity {
+.session-toolbar button {
   white-space: nowrap;
 }
-.session-activity {
-  font-size: 0.75rem;
+.lease-card-heading,
+.lease-card-status,
+.lease-renewal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2) var(--space-3);
+}
+.lease-card-heading,
+.lease-renewal {
+  justify-content: space-between;
+}
+.lease-card-identity {
+  min-width: 0;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+.lease-card-heading h2,
+.lease-card-heading p,
+.lease-renewal p {
+  margin: 0;
+}
+.lease-card-heading .session-environment {
+  margin-top: var(--space-1);
+}
+.lease-renewal {
+  align-items: center;
+  margin-block: var(--space-4);
+  padding: var(--space-3);
+  background: var(--fe-page);
+  border-radius: var(--fe-radius);
+  font-variant-numeric: tabular-nums;
+}
+.lease-renewal-time {
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+.lease-remaining {
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.lease-renewal-warning {
+  background: var(--tone-warning-bg);
+  color: var(--tone-warning-fg);
 }
 .session-history-filter-help,
 .session-history-filters .form-error {
@@ -1746,52 +1843,63 @@ onBeforeUnmount(() => {
   table-layout: fixed;
 }
 .session-history-table th:first-child {
-  width: 31%;
+  width: 38%;
 }
 .session-history-table th:last-child {
-  width: 27%;
+  width: 26%;
 }
 .session-history-table td {
   overflow-wrap: anywhere;
 }
 .history-secondary {
   display: block;
-  margin-top: 3px;
+  margin-top: var(--space-1);
   color: var(--fe-subtle);
+}
+.history-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+.history-number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.history-number time {
+  white-space: nowrap;
 }
 .history-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.375rem;
-}
-.history-dialog::backdrop {
-  background: rgb(17 40 37 / 38%);
+  gap: var(--space-2);
 }
 .history-dialog-actions {
-  margin-top: 1rem;
+  margin-top: var(--space-4);
 }
-@media (max-width: 760px) {
+@media (max-width: 640px) {
   .sessions-heading-copy {
-    flex-basis: auto;
+    flex-basis: 100%;
   }
-}
-@media (max-width: 540px) {
-  .session-history-table th,
-  .session-history-table td {
-    padding: 0.5rem 0.25rem;
+  .session-history-table-wrap {
+    border: 0;
+    background: transparent;
   }
-  .history-actions button {
-    min-width: 0;
-    padding-inline: 0.375rem;
-    white-space: normal;
+  .session-history-table.responsive-table tbody {
+    display: grid;
+    gap: var(--space-3);
   }
-}
-.action-failure-notice {
-  flex-wrap: wrap;
-}
-.action-failure-reference {
-  flex-basis: 100%;
-  order: 1;
+  .session-history-table.responsive-table tbody tr {
+    border: 1px solid var(--fe-border);
+    border-radius: var(--fe-radius);
+    background: var(--fe-surface);
+  }
+  .history-number::before {
+    text-align: start;
+  }
+  .history-action-cell .history-actions {
+    width: 100%;
+  }
 }
 .collaboration-panel {
   margin-block: 0.75rem;

@@ -508,7 +508,7 @@ onBeforeUnmount(() => {
       </div>
       <button
         v-if="showLogPanel && state === 'ready'"
-        class="secondary-button"
+        class="ghost-button"
         type="button"
         :disabled="requestInFlight"
         @click="() => load()"
@@ -523,12 +523,12 @@ onBeforeUnmount(() => {
         class="audit-navigation-group"
       >
         <strong>{{ group.label }}</strong>
-        <div class="audit-view-actions">
+        <div class="audit-view-actions tabs-bar">
           <button
             v-for="view in group.items"
             :key="view.id"
             type="button"
-            class="secondary-button compact-button audit-nav-link"
+            class="ghost-button audit-nav-link"
             :aria-current="view.id === auditView ? 'page' : undefined"
             :data-testid="`audit-view-${view.id}`"
             @click="openView(view.id)"
@@ -574,6 +574,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-else-if="state === 'error'"
       title="审计查询失败"
+      severity="error"
       :message="errorMessage"
       action-label="重试"
       @retry="load()"
@@ -862,12 +863,10 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .audit-navigation {
-  gap: 14px 24px;
-  margin-bottom: 20px;
-  padding: 14px 16px;
-  border: 1px solid var(--fe-border);
-  border-radius: var(--fe-radius);
-  background: var(--fe-surface);
+  gap: var(--space-3) var(--space-6);
+  margin-bottom: var(--space-5);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--fe-border);
 }
 .audit-navigation-group {
   display: grid;
@@ -881,11 +880,6 @@ onBeforeUnmount(() => {
 }
 .audit-nav-link {
   white-space: nowrap;
-}
-.audit-nav-link[aria-current='page'] {
-  border-color: var(--fe-brand);
-  color: var(--fe-brand-strong);
-  background: var(--fe-brand-soft);
 }
 .dashboard-filters > .audit-shortcuts {
   justify-content: flex-start;

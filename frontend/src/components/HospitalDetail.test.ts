@@ -226,7 +226,7 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).toContain('时间格式异常')
     expect(wrapper.text()).toContain('已配置')
     expect(wrapper.text()).toContain('未配置')
-    expect(wrapper.text()).toContain('待后端返回')
+    expect(wrapper.text()).toContain('待确认')
     expect(wrapper.text()).toContain('VPN 入口')
     expect(wrapper.text()).toContain('堡垒机 URL（仅状态）')
     expect(wrapper.text()).not.toContain('password-redacted')
@@ -270,7 +270,7 @@ describe('HospitalDetail', () => {
     await flushPromises()
 
     expect(getHospital).toHaveBeenCalledTimes(2)
-    expect(wrapper.text()).toContain('最近成功刷新')
+    expect(wrapper.text()).toContain('最近刷新')
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
   })
 
@@ -443,7 +443,7 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('远程环境数据待后端契约')
+    expect(wrapper.text()).toContain('远程环境暂时无法读取')
     expect(wrapper.text()).not.toContain('暂无远程环境')
     expect(
       wrapper.get('[data-testid="manage-hospital-remote-access"]').text(),
@@ -472,7 +472,7 @@ describe('HospitalDetail', () => {
         },
       })
       await flushPromises()
-      expect(wrapper.text()).toContain('远程环境数据待后端契约')
+      expect(wrapper.text()).toContain('远程环境暂时无法读取')
       expect(wrapper.text()).toContain('该环境的申请状态待确认')
       expect(wrapper.text()).not.toContain('暂无远程环境')
       expect(wrapper.find('.environment-card').exists()).toBe(false)
@@ -520,9 +520,7 @@ describe('HospitalDetail', () => {
     expect(
       wrapper.get('[data-testid="environment-availability-message"]').text(),
     ).toContain('工作空间状态待确认，请稍后重试。')
-    expect(
-      wrapper.get('[data-testid="environment-availability-code"]').text(),
-    ).toBe('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+    expect(wrapper.text()).not.toContain('VM_EXTERNAL_STATUS_UNSAFE')
   })
 
   it('renders a redacted occupancy summary for operators', async () => {
@@ -943,7 +941,7 @@ describe('HospitalDetail', () => {
       '检查失败',
     )
     expect(card.text()).toContain('工作空间状态检查失败，请稍后重试。')
-    expect(card.text()).toContain('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+    expect(card.text()).not.toContain('VM_EXTERNAL_STATUS_UNSAFE')
     const button = card.get('button.primary-button')
     expect(button.attributes('disabled')).toBeUndefined()
     expect(button.text()).toContain('申请时自动刷新状态')
@@ -1038,7 +1036,7 @@ describe('HospitalDetail', () => {
       '确定不可用',
     )
     expect(card.text()).toContain('VM 当前未处于运行状态。')
-    expect(card.text()).toContain('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+    expect(card.text()).not.toContain('VM_EXTERNAL_STATUS_UNSAFE')
     const button = card.get('button.primary-button')
     expect(button.attributes('disabled')).toBeDefined()
     expect(button.text()).toBe('暂无可申请资产')

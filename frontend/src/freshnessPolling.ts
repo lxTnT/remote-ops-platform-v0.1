@@ -5,7 +5,8 @@ export type PollRefreshSource = 'auto' | 'manual' | 'visible'
 export interface BoundedPollingOptions {
   isActive: () => boolean
   intervalMs: () => number
-  refresh: (source: PollRefreshSource) => Promise<boolean>
+  /** Return null when a refresh is superseded and has no result to count. */
+  refresh: (source: PollRefreshSource) => Promise<boolean | null>
   document?: Document
 }
 
@@ -70,10 +71,11 @@ export function createBoundedPolling(options: BoundedPollingOptions) {
     clearTimer()
     let success = false
     try {
-      success = await options.refresh(source)
+      const result = await options.refresh(source)
+      success = result === true
       if (success) {
         markFresh()
-      } else {
+      } else if (result === false) {
         failureCount.value += 1
         stale.value = true
         circuitOpen.value = failureCount.value >= 3

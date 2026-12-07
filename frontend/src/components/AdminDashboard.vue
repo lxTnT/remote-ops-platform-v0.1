@@ -20,7 +20,9 @@ import type {
 } from '@/api/admin'
 import type { ApiFreshness } from '@/api/platform'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { leaseRemaining } from '@/leaseRemaining'
 import { navigate } from '@/router'
+import { statusTone } from '@/statusTone'
 import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
 
@@ -96,6 +98,14 @@ let returnFocus: HTMLElement | null = null
 let recoveryReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
+const leaseClock = ref(Date.now())
+let leaseClockTimer: number | undefined
+const remainingByLease = computed(() => new Map(leases.value.map((lease) => [
+  lease.lease_id,
+  lease.expected_end_at && lease.status !== 'RELEASING'
+    ? leaseRemaining(lease.expected_end_at, freshness.value, freshnessReceivedAt.value, leaseClock.value)
+    : null,
+])))
 let mutationRevision = 0
 let activeLoadCount = 0
 let transferReadGeneration = 0
@@ -884,6 +894,7 @@ watch(
 
 onMounted(() => {
   mounted = true
+  leaseClockTimer = window.setInterval(() => { leaseClock.value = Date.now() }, 15_000)
   readUrlState()
   if (props.initialLeaseId !== undefined) applyLeaseTarget()
   void loadTransferSettings()
@@ -894,6 +905,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   mounted = false
+  window.clearInterval(leaseClockTimer)
   lookupGeneration += 1
   transferReadGeneration += 1
   polling.stop()
@@ -928,14 +940,24 @@ onBeforeUnmount(() => {
       <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
         工作空间看板
       </h1>
-      <button
-        class="secondary-button"
-        type="button"
-        :disabled="requestInFlight || forceReleaseInFlight"
-        @click="polling.refreshManually"
-      >
-        {{ refreshing ? '刷新中…' : '刷新' }}
-      </button>
+      <div class="dashboard-header-actions">
+        <button
+          v-if="api.getFileTransferSettings || showTransferSettings"
+          class="ghost-button"
+          type="button"
+          @click="transferSettingsHeading?.focus()"
+        >
+          文件中转 · {{ !transferSettings?.state_available ? '待确认' : transferSettings.kill_switch_enabled ? '已紧急关闭' : '正常' }}
+        </button>
+        <button
+          class="ghost-button"
+          type="button"
+          :disabled="requestInFlight || forceReleaseInFlight"
+          @click="polling.refreshManually"
+        >
+          {{ refreshing ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
     </div>
 
     <p
@@ -951,110 +973,32 @@ onBeforeUnmount(() => {
       </span>
     </p>
 
-    <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
-
-    <section class="panel lease-lookup-panel" aria-labelledby="lease-lookup-title">
-      <h2 id="lease-lookup-title" ref="leaseLookupHeading" tabindex="-1">按租约定位</h2>
-      <form
-        class="lease-lookup-form"
-        data-testid="lease-lookup-form"
-        @submit.prevent="findLease()"
-      >
-        <label class="control-field">
-          租约编号
-          <input
-            v-model="lookupInput"
-            data-testid="lease-lookup-input"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-          />
-        </label>
-        <button
-          class="primary-button"
-          type="submit"
-          :disabled="leaseLookup.kind === 'loading'"
-        >
-          {{ leaseLookup.kind === 'loading' ? '查询中…' : '查找租约' }}
-        </button>
-      </form>
-      <p v-if="leaseLookup.kind === 'error'" class="form-error" role="alert">
-        {{ leaseLookup.message }}
-      </p>
-      <p v-else-if="leaseLookup.kind === 'empty'" role="status">未找到该租约。</p>
-      <div v-else-if="leaseLookup.kind === 'ready'" data-testid="lease-lookup-result">
-        <dl class="compact-details">
-          <div>
-            <dt>租约编号</dt>
-            <dd class="lease-lookup-value">{{ leaseLookup.lease.lease_id }}</dd>
-          </div>
-          <div>
-            <dt>医院 / 环境</dt>
-            <dd>{{ leaseLookup.lease.hospital_name }} / {{ leaseLookup.lease.remote_environment_name }}</dd>
-          </div>
-          <div>
-            <dt>工作空间</dt>
-            <dd>{{ leaseLookup.lease.vm_name || '原目标未记录' }}</dd>
-          </div>
-          <div><dt>使用人</dt><dd>{{ leaseLookup.lease.user_name }}</dd></div>
-          <div>
-            <dt>状态</dt>
-            <dd>{{ leaseStatusLabel(leaseLookup.lease.status) ?? '状态待确认' }}</dd>
-          </div>
-          <div><dt>开始时间</dt><dd>{{ formatDate(leaseLookup.lease.started_at) }}</dd></div>
-          <div><dt>释放时间</dt><dd>{{ formatDate(leaseLookup.lease.released_at) }}</dd></div>
-        </dl>
-        <div class="form-actions">
-          <button
-            v-if="api.getReleaseRecovery"
-            class="secondary-button"
-            type="button"
-            data-testid="lease-lookup-diagnosis"
-            :disabled="lookupRecoveryLoading"
-            @click="readLookupRecovery"
-          >
-            {{ lookupRecoveryLoading ? '读取中…' : '查看释放诊断' }}
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            data-testid="open-lease-audit-timeline"
-            @click="openLeaseTimeline(leaseLookup.lease.lease_id)"
-          >
-            查看租约详情
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            data-testid="lease-lookup-audit"
-            @click="openLeaseAudit"
-          >
-            查看租约对象审计
-          </button>
-        </div>
-        <p class="muted">审计入口仅筛选该租约对象的记录。</p>
-        <p v-if="lookupRecoveryError" class="form-error" role="alert">{{ lookupRecoveryError }}</p>
-        <section
-          v-if="lookupRecovery"
-          aria-labelledby="lease-lookup-diagnosis-title"
-          data-testid="lease-lookup-diagnosis-result"
-        >
-          <h3 id="lease-lookup-diagnosis-title">释放状态诊断</h3>
-          <dl class="compact-details">
-            <div><dt>租约状态</dt><dd>{{ leaseStatusLabel(lookupRecovery.lease_status) ?? '状态待确认' }}</dd></div>
-            <div><dt>释放状态</dt><dd>{{ lookupRecovery.release_delivery_status ? recoveryStatusLabel(lookupRecovery.release_delivery_status) : '—' }}</dd></div>
-            <div><dt>阻断原因</dt><dd>{{ recoveryBlockerLabel(lookupRecovery.blocker_reason) }}</dd></div>
-            <div>
-              <dt>撤销计数</dt>
-              <dd>
-                必需 {{ lookupRecovery.required_count }}、成功 {{ lookupRecovery.succeeded_count }}、
-                待处理 {{ lookupRecovery.pending_count }}、失败 {{ lookupRecovery.failed_count }}
-              </dd>
-            </div>
-          </dl>
-        </section>
-      </div>
-    </section>
+    <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
+      <article class="stat-card">
+        <span>工作空间总数</span><strong>{{ summary.workspace_total }}</strong>
+      </article>
+      <article class="stat-card">
+        <span>当前占用</span><strong>{{ summary.occupied_count }}</strong>
+      </article>
+      <article class="stat-card">
+        <span>可用</span><strong>{{ summary.available_count }}</strong>
+      </article>
+      <article class="stat-card">
+        <span>维护/离线</span
+        ><strong>{{
+          summary.maintenance_count + summary.offline_count
+        }}</strong>
+      </article>
+      <article class="stat-card" :class="{ 'dashboard-stat-warning': summary.abnormal_count > 0 }">
+        <span>异常</span><strong>{{ summary.abnormal_count }}</strong>
+      </article>
+      <article class="stat-card" :class="{ 'dashboard-stat-danger': summary.error_count > 0 }">
+        <span>错误</span><strong>{{ summary.error_count }}</strong>
+      </article>
+      <article class="stat-card" :class="{ 'dashboard-stat-warning': summary.snapshot_stale_count > 0 }">
+        <span>快照异常</span><strong>{{ summary.snapshot_stale_count }}</strong>
+      </article>
+    </div>
 
     <section class="panel active-lease-panel" aria-labelledby="active-lease-title">
       <div class="panel-heading active-lease-heading">
@@ -1062,15 +1006,19 @@ onBeforeUnmount(() => {
           <h2 id="active-lease-title">当前占用</h2>
           <span class="source-state">{{ total }} 条租约</span>
         </div>
+        <div class="dashboard-header-actions">
+        <button class="ghost-button" type="button" @click="leaseLookupHeading?.focus()">按租约定位</button>
         <button
-          class="secondary-button"
+          class="ghost-button"
           type="button"
           data-testid="dashboard-release-issues"
           @click="navigate({ name: 'admin-ops-health', showLeaseReleases: true })"
         >
           释放异常
         </button>
+        </div>
       </div>
+      <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
       <form
         class="toolbar dashboard-filters"
         data-testid="dashboard-filter-form"
@@ -1183,13 +1131,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="lease-state" headers="active-lease-status" role="cell">
                 <span
-                  :class="[
-                    'status-pill',
-                    {
-                      'status-enabled': lease.status === 'IN_USE',
-                      'status-configuring': lease.status === 'RELEASING' || lease.status === 'DISCONNECTED',
-                    },
-                  ]"
+                  :class="['status-pill', statusTone(lease.status)]"
                 >
                   {{ lease.status === 'DISCONNECTED' && lease.current_occupancy
                     ? '已断开，仍占用'
@@ -1199,11 +1141,12 @@ onBeforeUnmount(() => {
                 <small
                   v-if="lease.consistency !== 'CONSISTENT'"
                   class="form-error"
-                  >{{ lease.consistency }}</small
+                  >租约状态异常</small
                 >
                 <details class="lease-runtime-details">
                   <summary>运行详情</summary>
                   <small class="status-code">{{ lease.status }}</small>
+                  <small v-if="lease.consistency !== 'CONSISTENT'" class="status-code">{{ lease.consistency }}</small>
                   <small>开始时间 {{ formatDate(lease.started_at) }}</small>
                   <small>最后活动 {{ formatDate(lease.last_activity_at) }}</small>
                   <small v-if="lease.historical_binding">
@@ -1224,15 +1167,19 @@ onBeforeUnmount(() => {
                   <small v-else>Proxmox 观测未记录 / 不适用</small>
                 </details>
               </td>
-              <td class="lease-expiry" headers="active-lease-expected-end" role="cell">
+              <td class="lease-expiry table-numeric" headers="active-lease-expected-end" role="cell">
                 <span class="lease-mobile-label" aria-hidden="true">预计结束</span>
+                <strong
+                  v-if="remainingByLease.get(lease.lease_id)?.label"
+                  :class="{ 'dashboard-expiry-warning': remainingByLease.get(lease.lease_id)?.expiringSoon }"
+                >{{ remainingByLease.get(lease.lease_id)?.label }}</strong>
                 <span>{{ formatDate(lease.expected_end_at) }}</span>
-                <small v-if="lease.expected_end_at">到期自动断开</small>
+                <small v-if="lease.expected_end_at && !remainingByLease.get(lease.lease_id)">到期自动断开</small>
               </td>
               <td class="lease-actions" headers="active-lease-actions" role="cell">
                 <div class="table-actions">
                 <button
-                  class="secondary-button"
+                  class="ghost-button compact-button"
                   type="button"
                   data-testid="open-lease-audit-timeline"
                   @click="openLeaseTimeline(lease.lease_id)"
@@ -1240,7 +1187,7 @@ onBeforeUnmount(() => {
                   查看租约详情
                 </button>
                 <button
-                  class="secondary-button"
+                  class="secondary-button danger-button compact-button"
                   type="button"
                   :disabled="
                     lease.status === 'RELEASING' || forceReleaseInFlight
@@ -1251,7 +1198,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   v-if="lease.status === 'RELEASING' && api.getReleaseRecovery"
-                  class="secondary-button"
+                  class="ghost-button compact-button"
                   type="button"
                   data-testid="release-recovery-open"
                   :disabled="forceReleaseInFlight || recoveryLoading"
@@ -1302,32 +1249,108 @@ onBeforeUnmount(() => {
       </nav>
     </section>
 
-    <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
-      <article class="stat-card">
-        <span>工作空间总数</span><strong>{{ summary.workspace_total }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>当前占用</span><strong>{{ summary.occupied_count }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>可用</span><strong>{{ summary.available_count }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>维护/离线</span
-        ><strong>{{
-          summary.maintenance_count + summary.offline_count
-        }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>异常</span><strong>{{ summary.abnormal_count }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>错误</span><strong>{{ summary.error_count }}</strong>
-      </article>
-      <article class="stat-card">
-        <span>快照异常</span><strong>{{ summary.snapshot_stale_count }}</strong>
-      </article>
-    </div>
+    <section class="panel lease-lookup-panel" aria-labelledby="lease-lookup-title">
+      <h2 id="lease-lookup-title" ref="leaseLookupHeading" tabindex="-1">按租约定位</h2>
+      <form
+        class="lease-lookup-form"
+        data-testid="lease-lookup-form"
+        @submit.prevent="findLease()"
+      >
+        <label class="control-field">
+          租约编号
+          <input
+            v-model="lookupInput"
+            data-testid="lease-lookup-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        <button
+          class="primary-button"
+          type="submit"
+          :disabled="leaseLookup.kind === 'loading'"
+        >
+          {{ leaseLookup.kind === 'loading' ? '查询中…' : '查找租约' }}
+        </button>
+      </form>
+      <p v-if="leaseLookup.kind === 'error'" class="form-error" role="alert">
+        {{ leaseLookup.message }}
+      </p>
+      <p v-else-if="leaseLookup.kind === 'empty'" role="status">未找到该租约。</p>
+      <div v-else-if="leaseLookup.kind === 'ready'" data-testid="lease-lookup-result">
+        <dl class="compact-details">
+          <div>
+            <dt>租约编号</dt>
+            <dd class="lease-lookup-value">{{ leaseLookup.lease.lease_id }}</dd>
+          </div>
+          <div>
+            <dt>医院 / 环境</dt>
+            <dd>{{ leaseLookup.lease.hospital_name }} / {{ leaseLookup.lease.remote_environment_name }}</dd>
+          </div>
+          <div>
+            <dt>工作空间</dt>
+            <dd>{{ leaseLookup.lease.vm_name || '原目标未记录' }}</dd>
+          </div>
+          <div><dt>使用人</dt><dd>{{ leaseLookup.lease.user_name }}</dd></div>
+          <div>
+            <dt>状态</dt>
+            <dd>{{ leaseStatusLabel(leaseLookup.lease.status) ?? '状态待确认' }}</dd>
+          </div>
+          <div><dt>开始时间</dt><dd>{{ formatDate(leaseLookup.lease.started_at) }}</dd></div>
+          <div><dt>释放时间</dt><dd>{{ formatDate(leaseLookup.lease.released_at) }}</dd></div>
+        </dl>
+        <div class="form-actions">
+          <button
+            v-if="api.getReleaseRecovery"
+            class="secondary-button"
+            type="button"
+            data-testid="lease-lookup-diagnosis"
+            :disabled="lookupRecoveryLoading"
+            @click="readLookupRecovery"
+          >
+            {{ lookupRecoveryLoading ? '读取中…' : '查看释放诊断' }}
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="open-lease-audit-timeline"
+            @click="openLeaseTimeline(leaseLookup.lease.lease_id)"
+          >
+            查看租约详情
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="lease-lookup-audit"
+            @click="openLeaseAudit"
+          >
+            查看租约对象审计
+          </button>
+        </div>
+        <p class="muted">审计入口仅筛选该租约对象的记录。</p>
+        <p v-if="lookupRecoveryError" class="form-error" role="alert">{{ lookupRecoveryError }}</p>
+        <section
+          v-if="lookupRecovery"
+          aria-labelledby="lease-lookup-diagnosis-title"
+          data-testid="lease-lookup-diagnosis-result"
+        >
+          <h3 id="lease-lookup-diagnosis-title">释放状态诊断</h3>
+          <dl class="compact-details">
+            <div><dt>租约状态</dt><dd>{{ leaseStatusLabel(lookupRecovery.lease_status) ?? '状态待确认' }}</dd></div>
+            <div><dt>释放状态</dt><dd>{{ lookupRecovery.release_delivery_status ? recoveryStatusLabel(lookupRecovery.release_delivery_status) : '—' }}</dd></div>
+            <div><dt>阻断原因</dt><dd>{{ recoveryBlockerLabel(lookupRecovery.blocker_reason) }}</dd></div>
+            <div>
+              <dt>撤销计数</dt>
+              <dd>
+                必需 {{ lookupRecovery.required_count }}、成功 {{ lookupRecovery.succeeded_count }}、
+                待处理 {{ lookupRecovery.pending_count }}、失败 {{ lookupRecovery.failed_count }}
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </section>
 
     <section
       v-if="api.getFileTransferSettings || showTransferSettings"
@@ -1535,6 +1558,32 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.dashboard-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.dashboard-stat-warning {
+  color: var(--tone-warning-fg);
+  background: var(--tone-warning-bg);
+}
+
+.dashboard-stat-danger {
+  color: var(--tone-danger-fg);
+  background: var(--tone-danger-bg);
+}
+
+.dashboard-stat-warning strong,
+.dashboard-stat-danger strong {
+  color: inherit;
+}
+
+.dashboard-expiry-warning {
+  color: var(--tone-warning-fg);
+}
+
 .dashboard-heading {
   align-items: center;
   flex-direction: row;

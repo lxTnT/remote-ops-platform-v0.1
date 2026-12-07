@@ -15,7 +15,8 @@ import {
 } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { helpPath, navigate, navigateToDirectoryPreservingSearch } from '@/router'
+import { directoryPathWithPreservedSearch, helpPath, navigate, navigateToDirectoryPreservingSearch } from '@/router'
+import { statusTone } from '@/statusTone'
 import {
   blockedPoolDetails,
   workspaceAssetCapacity,
@@ -121,14 +122,14 @@ function applyFreshness(value: ApiFreshness | null | undefined): void {
 function configuredLabel(value: boolean | null | undefined): string {
   if (value === true) return '已配置'
   if (value === false) return '未配置'
-  return '待后端返回'
+  return '待确认'
 }
 
 function transferPolicyLabel(
   upload: boolean | undefined,
   download: boolean | undefined,
 ): string {
-  if (upload === undefined || download === undefined) return '待后端返回'
+  if (upload === undefined || download === undefined) return '待确认'
   if (upload && download) return '双向'
   if (upload) return '仅上传'
   if (download) return '仅下载'
@@ -532,13 +533,13 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="detailSection" class="content-section" aria-labelledby="detail-title">
-    <button
+    <a
       class="back-link"
-      type="button"
-      @click="navigateToDirectoryPreservingSearch"
+      :href="directoryPathWithPreservedSearch()"
+      @click.left.exact.prevent="navigateToDirectoryPreservingSearch"
     >
       ← 返回医院目录
-    </button>
+    </a>
 
     <div
       v-if="canUseOperatorGuidance && shortcutNotice"
@@ -598,9 +599,9 @@ onBeforeUnmount(() => {
             v-if="freshness || freshnessIsStale"
             class="source-state freshness-status"
           >
-            最近成功刷新：{{
+            最近刷新 {{
               formatDate(freshness?.last_successful_refresh_at)
-            }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at) }}
+            }}<span v-if="user.role === 'ADMIN'"> · 数据更新 {{ formatDate(freshness?.data_updated_at) }}</span>
             <span v-if="freshnessIsStale" class="form-error">
               状态可能陈旧，请点击“刷新状态”重试。
             </span>
@@ -609,7 +610,7 @@ onBeforeUnmount(() => {
         <div class="detail-heading-actions">
           <a
             :href="helpPath('request-workspace')"
-            class="secondary-button compact-button"
+            class="ghost-button"
             data-testid="hospital-manual-link"
             @click.exact.prevent="navigate({ name: 'help', chapterId: 'request-workspace' })"
           >
@@ -617,7 +618,7 @@ onBeforeUnmount(() => {
           </a>
           <button
             v-if="user.role === 'ADMIN'"
-            class="manage-remote-access-button"
+            class="primary-button"
             type="button"
             data-testid="manage-hospital-remote-access"
             @click="
@@ -632,7 +633,7 @@ onBeforeUnmount(() => {
           <span
             :class="[
               'status-pill',
-              `status-${hospital.remote_status.toLowerCase()}`,
+              statusTone(hospital.remote_status),
             ]"
           >
             {{
@@ -662,32 +663,17 @@ onBeforeUnmount(() => {
                 {{ user.role === 'ADMIN' ? '远程环境配置' : '可申请远程环境' }}
               </h2>
             </div>
-            <button
-              v-if="user.role === 'ADMIN'"
-              class="primary-button compact-button"
-              type="button"
-              @click="
-                navigate({
-                  name: 'admin-resources',
-                  initialHospitalId: hospital.id,
-                })
-              "
-            >
-              配置远程环境
-            </button>
           </div>
 
-          <div
-            v-if="user.role === 'ADMIN' && !contractAvailable"
-            class="notice warning-notice"
-          >
-            当前后端详情接口尚未返回远程环境扩展字段，VPN 入口和堡垒机 URL
-            字段也待后端契约明确；配置入口将在契约合入后启用，不会回显原始地址。
-          </div>
+          <p v-if="requestNotice" class="notice" role="status">{{ requestNotice }}</p>
           <StatePanel
             v-if="!contractAvailable"
-            title="远程环境数据待后端契约"
-            message="当前详情接口没有返回可核对的远程环境列表，请刷新后再试。"
+            title="远程环境暂时无法读取"
+            message="请刷新后重试。如持续出现，请联系平台管理员。"
+            severity="error"
+            action-label="刷新状态"
+            :action-disabled="refreshing"
+            @retry="polling.refreshManually"
           />
           <StatePanel
             v-else-if="environments.length === 0"
@@ -703,7 +689,7 @@ onBeforeUnmount(() => {
               :tabindex="initialEnvironmentId === environment.id ? -1 : undefined"
             >
               <div class="card-topline">
-                <span class="status-pill">{{
+                <span :class="['status-pill', statusTone(environment.status)]">{{
                   statusLabels[environment.status]
                 }}</span>
                 <span class="source-state">
@@ -737,7 +723,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="workspaceAssetCapacity(environment, true).empty"
-                    class="secondary-button"
+                    class="ghost-button"
                     type="button"
                     :disabled="refreshing"
                     @click="polling.refreshManually"
@@ -760,13 +746,6 @@ onBeforeUnmount(() => {
                 data-testid="environment-availability-message"
               >
                 {{ environment.availability_message }}
-                <span
-                  v-if="environment.availability_error_code"
-                  class="source-state availability-code"
-                  data-testid="environment-availability-code"
-                >
-                  状态码：{{ environment.availability_error_code }}
-                </span>
               </p>
               <WorkspaceOccupancySummary
                 v-if="user.role === 'OPERATOR' && environment.occupancy"
@@ -837,7 +816,7 @@ onBeforeUnmount(() => {
               </details>
               <button
                 v-if="user.role === 'ADMIN'"
-                class="secondary-button"
+                class="ghost-button"
                 type="button"
                 data-testid="edit-exact-hospital-environment"
                 @click="
@@ -864,7 +843,7 @@ onBeforeUnmount(() => {
               <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
             </div>
             <button
-              class="secondary-button"
+              class="ghost-button"
               type="button"
               :disabled="refreshing"
               data-testid="refresh-hospital"
@@ -894,14 +873,11 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
-      <p v-if="requestNotice" class="notice" role="status">
-        {{ requestNotice }}
-      </p>
-
       <WorkspaceRequestModal
         v-if="requestEnvironment"
         :api="api"
         :environment="requestEnvironment"
+        :hospital-name="hospital.name"
         :capacity-environment="requestCapacityEnvironment"
         :capacity-current="poolDetailsCurrent && Boolean(requestCapacityEnvironment)"
         :user-id="user.id"
@@ -917,6 +893,29 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.environment-panel .environment-list {
+  gap: 0;
+}
+
+.environment-panel .environment-card {
+  border: 0;
+  border-top: 1px solid var(--fe-border);
+  border-radius: 0;
+  box-shadow: none;
+  padding: var(--space-4) 0;
+}
+
+@media (min-width: 1280px) {
+  .detail-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    align-items: start;
+  }
+  .environment-panel,
+  .master-data-panel {
+    grid-column: auto;
+  }
+}
+
 .environment-overview {
   display: flex;
   flex-wrap: wrap;

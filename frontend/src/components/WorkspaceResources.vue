@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
+import { statusTone } from '@/statusTone'
 import {
   computed,
   nextTick,
@@ -3151,7 +3152,7 @@ onBeforeUnmount(() => {
       role="status"
       data-testid="resource-summary-query-unsupported"
     >
-      当前后端不支持此筛选/排序，尚未应用。可用性摘要筛选和容量排序已停用；
+      可用性筛选和容量排序暂不可用，当前条件尚未应用。
       <template v-if="showingLegacyEnvironmentPage"
         >当前展示原有条件下的列表计数和顺序。</template
       >
@@ -3787,7 +3788,7 @@ onBeforeUnmount(() => {
           <p v-if="poolMembersNeedReadback" class="muted" role="status">
             这里只展示已读回的实例，其他成员暂待确认。
           </p>
-          <table class="data-table">
+          <table class="data-table responsive-table" role="table">
             <thead>
               <tr>
                 <th>名称</th>
@@ -3812,7 +3813,7 @@ onBeforeUnmount(() => {
                   inventoryPage || hospitalResourceAction?.kind === 'instance' ? -1 : undefined
                 "
               >
-                <td>
+                <td data-label="名称">
                   <button
                     v-if="inventoryPage"
                     class="link-button asset-name-link"
@@ -3826,7 +3827,7 @@ onBeforeUnmount(() => {
                     VM {{ instance.proxmox_vm_id }}
                   </small>
                 </td>
-                <td>
+                <td :data-label="inventoryPage ? '关联环境' : '归属'">
                   <template v-if="inventoryPage">
                     <button
                       v-if="instance.linked_environment_ids?.length"
@@ -3843,29 +3844,21 @@ onBeforeUnmount(() => {
                     ? poolLabel(instance.pool_id)
                     : environmentLabel(instance.dedicated_environment_id) }}</template>
                 </td>
-                <td>
+                <td data-label="状态">
                   <span
-                    :class="[
-                      'status-pill',
-                      instance.status === 'ERROR' ? 'audit-failure' : '',
-                      instance.status === 'MAINTENANCE' ||
-                      instance.status === 'RELEASING'
-                        ? 'status-configuring'
-                        : '',
-                    ]"
+                    :class="['status-pill', statusTone(instance.status)]"
                   >
                     {{
-                      instanceStatusLabels[instance.status] ?? instance.status
+                      instanceStatusLabels[instance.status] ?? '状态待确认'
                     }}
                   </span>
-                  <small class="status-code">{{ instance.status }}</small>
                 </td>
-                <td>
+                <td data-label="复用状态">
                   <span
                     :class="[
                       'status-pill',
                       instance.reuse_status === 'READY'
-                        ? ''
+                        ? 'tone-success'
                         : instance.reuse_status === 'BLOCKED'
                           ? 'audit-failure'
                           : 'status-configuring',
@@ -3877,7 +3870,7 @@ onBeforeUnmount(() => {
                     }}</span
                   >
                 </td>
-                <td>
+                <td data-label="运行观测">
                   <span>{{ inventoryPage ? assetObservationLabel(instance) : proxmoxStatusLabel(instance.proxmox_status) }}</span>
                   <small v-if="!inventoryPage && instance.proxmox_status" class="status-code">{{
                     instance.proxmox_status
@@ -3886,7 +3879,7 @@ onBeforeUnmount(() => {
                     PVE观测：{{ formatDate(instance.proxmox_last_synced_at) }}
                   </small>
                 </td>
-                <td class="actions-cell">
+                <td class="actions-cell" data-label="操作">
                   <button
                     v-if="
                       !hospitalResourceAction &&

@@ -33,7 +33,9 @@ describe('AppSidebar', () => {
     expect(wrapper.find('[data-testid="sidebar-audit"]').exists()).toBe(false)
     expect(wrapper.get('[aria-current="page"]').text()).toContain('我的会话')
     expect(wrapper.findAll('.sidebar-group')).toHaveLength(1)
-    await wrapper.get('button[data-route="dashboard"]').trigger('click')
+    const dashboardLink = wrapper.get('a[data-route="dashboard"]')
+    expect(dashboardLink.attributes('href')).toBe('/dashboard')
+    await dashboardLink.trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'dashboard' })
     await wrapper.setProps({ route: { name: 'dashboard' } })
     expect(wrapper.get('[aria-current="page"]').text()).toBe('仪表盘')
@@ -49,7 +51,7 @@ describe('AppSidebar', () => {
       '核心工作', '运维管理', '审计中心', '系统管理', '用户与权限',
     ])
     expect(wrapper.text()).toContain('用户与权限')
-    await wrapper.get('button[data-route="admin-groups"]').trigger('click')
+    await wrapper.get('a[data-route="admin-groups"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-groups' })
     expect(wrapper.text()).toContain('运维管理')
     expect(wrapper.text()).toContain('系统管理')
@@ -63,11 +65,12 @@ describe('AppSidebar', () => {
     expect(audit.findAll('h3').map((heading) => heading.text())).toEqual([
       '会话审计', '日志审计', '任务审计',
     ])
-    await audit.get('button[data-audit-view="files"]').trigger('click')
+    await audit.get('a[data-audit-view="files"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit', auditView: 'files' })
     await wrapper.setProps({ route: { name: 'admin-audit', auditView: 'files', leaseTimelineId: 'lease-ref' } })
     expect(audit.get('[aria-current="page"]').text()).toBe('文件传输')
-    await wrapper.get('button[data-route="admin-ops-health"]').trigger('click')
+    expect(audit.attributes('open')).toBeDefined()
+    await wrapper.get('a[data-route="admin-ops-health"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-ops-health' })
   })
 
@@ -88,6 +91,7 @@ describe('AppSidebar', () => {
     })
     const sessionsLink = wrapper.get('[data-route="sessions"]')
     expect(sessionsLink.attributes('aria-label')).toBe('我的会话，2 条待处理协作邀请')
+    expect(sessionsLink.attributes('href')).toBe('/sessions?section=invitations')
     expect(sessionsLink.get('[data-testid="collaboration-invite-badge"]').text()).toBe('2')
     await sessionsLink.trigger('click')
     expect(navigate).toHaveBeenLastCalledWith({ name: 'sessions', showInvitations: true })

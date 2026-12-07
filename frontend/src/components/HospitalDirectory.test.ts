@@ -134,6 +134,56 @@ describe('HospitalDirectory', () => {
     wrapper.unmount()
   })
 
+  it('keeps search editable and preserves its draft during a background refresh', async () => {
+    vi.useFakeTimers()
+    const configuring = { ...favoriteFixture(1), remote_status: 'CONFIGURING' as const }
+    let completeRefresh: (page: ReturnType<typeof hospitalPage>) => void = () => undefined
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(hospitalPage([configuring]))
+      .mockImplementationOnce(() => new Promise((resolve) => { completeRefresh = resolve }))
+    const wrapper = mount(HospitalDirectory, { attachTo: document.body, props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+
+    const input = wrapper.get<HTMLInputElement>('input[type="search"]')
+    input.element.focus()
+    await input.setValue('正在输入的关键词')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(listHospitals).toHaveBeenCalledTimes(2)
+    expect(input.element.disabled).toBe(false)
+    expect(document.activeElement).toBe(input.element)
+    expect(wrapper.text()).toContain('正在更新医院状态')
+
+    completeRefresh(hospitalPage([favoriteFixture(1)]))
+    await flushPromises()
+    expect(input.element.value).toBe('正在输入的关键词')
+    expect(wrapper.text()).toContain('已接入')
+    wrapper.unmount()
+  })
+
+  it('keeps a successful search fresh when it replaces an in-flight background refresh', async () => {
+    vi.useFakeTimers()
+    const configuring = { ...favoriteFixture(1), remote_status: 'CONFIGURING' as const }
+    let completeRefresh: (page: ReturnType<typeof hospitalPage>) => void = () => undefined
+    const listHospitals = vi.fn()
+      .mockResolvedValueOnce(hospitalPage([configuring]))
+      .mockImplementationOnce(() => new Promise((resolve) => { completeRefresh = resolve }))
+      .mockResolvedValueOnce(hospitalPage([favoriteFixture(2)]))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    await wrapper.get('input[type="search"]').setValue('医院 2')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listHospitals.mock.calls[1]?.[1].aborted).toBe(true)
+    completeRefresh(hospitalPage([configuring]))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('合成医院 2')
+    expect(wrapper.text()).not.toContain('状态可能陈旧')
+    wrapper.unmount()
+  })
+
   it('does not poll a configuring directory while hidden, then refreshes on visibility', async () => {
     vi.useFakeTimers()
     Object.defineProperty(document, 'hidden', {
@@ -244,7 +294,7 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     expect(listHospitals).toHaveBeenCalledTimes(2)
-    expect(wrapper.text()).toContain('最近成功刷新')
+    expect(wrapper.text()).toContain('最近刷新')
     expect(wrapper.get('input[type="search"]').element).toHaveProperty(
       'value',
       '',
@@ -387,7 +437,9 @@ describe('HospitalDirectory', () => {
       expect.objectContaining({ hospitalIds: [first.id, second.id], q: '合成' }),
       expect.any(AbortSignal),
     )
-    await reopened.get('.directory-actions button:last-child').trigger('click')
+    const detailLink = reopened.get('.directory-actions a')
+    expect(detailLink.attributes('href')).toBe(`/hospitals/${first.id}`)
+    await detailLink.trigger('click')
     expect(window.location.pathname).toBe(`/hospitals/${first.id}`)
     reopened.unmount()
   })
@@ -703,7 +755,7 @@ describe('HospitalDirectory', () => {
     const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
     await flushPromises()
     expect(wrapper.text()).toContain(item.name)
-    expect(wrapper.text()).toContain('最近成功刷新')
+    expect(wrapper.text()).toContain('最近刷新')
 
     await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
     await flushPromises()
@@ -783,7 +835,8 @@ describe('HospitalDirectory', () => {
     await input.setValue('旧查询')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(input.attributes('disabled')).toBeDefined()
+    expect(input.attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('form button[type="submit"]').attributes('disabled')).toBeDefined()
 
     window.history.replaceState({}, '', '/?q=新查询')
     window.dispatchEvent(new PopStateEvent('popstate'))

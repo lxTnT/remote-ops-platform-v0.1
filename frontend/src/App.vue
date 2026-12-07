@@ -71,7 +71,54 @@ const passwordSubmitting = ref(false)
 const passwordError = ref('')
 const route = useRouter()
 const sessionNavigationId = ref(0)
-watch(route, () => { sessionNavigationId.value += 1 })
+const compactLayout = ref(false)
+const mobileNavigation = ref<HTMLDialogElement | null>(null)
+const mobileMenuTrigger = ref<HTMLButtonElement | null>(null)
+const mobileNavigationOpen = ref(false)
+const accountActions = ref<HTMLElement | null>(null)
+let compactMedia: MediaQueryList | undefined
+
+function syncCompactLayout() {
+  compactLayout.value = compactMedia?.matches ?? false
+}
+
+function openMobileNavigation() {
+  const dialog = mobileNavigation.value
+  if (!dialog || dialog.open) return
+  closeAccountMenu()
+  dialog.showModal()
+  mobileNavigationOpen.value = true
+}
+
+function closeMobileNavigation() {
+  if (mobileNavigation.value?.open) mobileNavigation.value.close()
+  mobileNavigationOpen.value = false
+}
+
+function restoreMobileNavigationFocus() {
+  mobileNavigationOpen.value = false
+  mobileMenuTrigger.value?.focus()
+}
+
+function closeAccountMenu(restoreFocus = false) {
+  const details = accountActions.value
+  if (!(details instanceof HTMLDetailsElement) || !details.open) return
+  details.open = false
+  if (restoreFocus) details.querySelector('summary')?.focus()
+}
+
+function closeAccountMenuOutside(event: PointerEvent) {
+  if (event.target instanceof Node && !accountActions.value?.contains(event.target)) {
+    closeAccountMenu()
+  }
+}
+
+watch(route, () => {
+  sessionNavigationId.value += 1
+  closeMobileNavigation()
+  closeAccountMenu()
+})
+
 function resetLoginCredentials() {
   loginPassword.value = ''
   loginError.value = ''
@@ -98,6 +145,9 @@ const sidebarVisible = computed(
     !user.value.password_change_required &&
     !accessPending.value,
 )
+watch([compactLayout, sidebarVisible], ([isCompact, hasSidebar]) => {
+  if (!isCompact || !hasSidebar) closeMobileNavigation()
+})
 const { count: pendingInvitationCount, refresh: refreshInvitationCount } = useInvitationBadge(
   () => sidebarVisible.value && user.value?.role === 'OPERATOR' && user.value.status === 'ACTIVE'
     ? user.value.id
@@ -234,6 +284,10 @@ watch(
 )
 
 onMounted(async () => {
+  compactMedia = window.matchMedia?.('(max-width: 760px)')
+  syncCompactLayout()
+  compactMedia?.addEventListener('change', syncCompactLayout)
+  document.addEventListener('pointerdown', closeAccountMenuOutside)
   if (platformApi.getAuthMethods) {
     try {
       authMethods.value = await platformApi.getAuthMethods()
@@ -246,6 +300,8 @@ onMounted(async () => {
 setSessionExpiredHandler(handleSessionExpired)
 setAccessPendingHandler(handleAccessPending)
 onBeforeUnmount(() => {
+  compactMedia?.removeEventListener('change', syncCompactLayout)
+  document.removeEventListener('pointerdown', closeAccountMenuOutside)
   setSessionExpiredHandler(null)
   setAccessPendingHandler(null)
 })
@@ -253,37 +309,67 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="app-header">
+    <header class="app-header" :class="{ 'app-header--authenticated': authState === 'ready' && user }">
       <button
-        class="brand"
+        v-if="compactLayout && sidebarVisible"
+        ref="mobileMenuTrigger"
+        class="shell-icon-button mobile-menu-trigger"
         type="button"
-        @click="navigate({ name: 'directory' })"
+        aria-label="打开导航菜单"
+        aria-haspopup="dialog"
+        aria-controls="mobile-task-navigation"
+        :aria-expanded="mobileNavigationOpen"
+        @click="openMobileNavigation"
+      >
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 5h13M3.5 10h13M3.5 15h13" /></svg>
+      </button>
+      <a
+        class="brand"
+        href="/"
+        :aria-label="platformName"
+        @click.left.exact.prevent="navigate({ name: 'directory' })"
       >
         <span class="brand-mark" aria-hidden="true">远</span>
         <strong>{{ platformName }}</strong>
-      </button>
-      <div v-if="authState === 'ready' && user" class="user-chip">
-        <span>{{ user.name }}</span>
-        <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
-        <a
-          v-if="canOpenManual"
-          :href="helpPath(accessPending ? 'sign-in' : undefined)"
-          :aria-current="route.name === 'help' ? 'page' : undefined"
-          class="secondary-button manual-header-link"
-          data-testid="app-manual-link"
-          @click.exact.prevent="navigate({ name: 'help', chapterId: accessPending ? 'sign-in' : undefined })"
-        >
-          使用手册
-        </a>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="logoutSubmitting"
-          @click="submitLogout"
-        >
-          {{ logoutSubmitting ? '退出中…' : '退出登录' }}
-        </button>
-      </div>
+      </a>
+      <span v-if="compactLayout && authState === 'ready' && user" class="mobile-page-title">
+        {{ pageTitle() }}
+      </span>
+      <component
+        :is="compactLayout ? 'details' : 'div'"
+        v-if="authState === 'ready' && user"
+        ref="accountActions"
+        :class="compactLayout ? 'user-menu' : 'user-chip'"
+        @keydown.esc.stop="closeAccountMenu(true)"
+      >
+        <summary v-if="compactLayout" class="shell-icon-button" aria-label="用户菜单">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M10 9a2.8 2.8 0 1 0 0-5.6 2.8 2.8 0 0 0 0 5.6ZM4.5 16.5a5.5 5.5 0 0 1 11 0" />
+          </svg>
+        </summary>
+        <div class="account-controls">
+          <span>{{ user.name }}</span>
+          <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
+          <a
+            v-if="canOpenManual"
+            :href="helpPath(accessPending ? 'sign-in' : undefined)"
+            :aria-current="route.name === 'help' ? 'page' : undefined"
+            class="secondary-button manual-header-link"
+            data-testid="app-manual-link"
+            @click.left.exact.prevent="navigate({ name: 'help', chapterId: accessPending ? 'sign-in' : undefined })"
+          >
+            使用手册
+          </a>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="logoutSubmitting"
+            @click="submitLogout"
+          >
+            {{ logoutSubmitting ? '退出中…' : '退出登录' }}
+          </button>
+        </div>
+      </component>
     </header>
 
     <div
@@ -291,19 +377,44 @@ onBeforeUnmount(() => {
       :class="{ 'with-sidebar': sidebarVisible, 'auth-layout': authState === 'signed-out' }"
     >
       <AppSidebar
-        v-if="sidebarVisible && user"
+        v-if="sidebarVisible && user && !compactLayout"
         :class="{ 'manual-sidebar-static': route.name === 'help' }"
         :user="user"
         :route="route"
         :pending-invitation-count="pendingInvitationCount"
       />
+      <dialog
+        v-if="sidebarVisible && user && compactLayout"
+        id="mobile-task-navigation"
+        ref="mobileNavigation"
+        class="mobile-navigation"
+        aria-labelledby="mobile-navigation-title"
+        @click.self="closeMobileNavigation"
+        @close="restoreMobileNavigationFocus"
+      >
+        <div class="mobile-navigation-heading">
+          <h2 id="mobile-navigation-title">导航菜单</h2>
+          <button
+            class="shell-icon-button"
+            type="button"
+            aria-label="关闭导航菜单"
+            autofocus
+            @click="closeMobileNavigation"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10m0-10L5 15" /></svg>
+          </button>
+        </div>
+        <AppSidebar
+          :user="user"
+          :route="route"
+          :pending-invitation-count="pendingInvitationCount"
+          @navigated="closeMobileNavigation"
+        />
+      </dialog>
       <main
         class="main-content"
         :class="{ 'without-sidebar': !sidebarVisible, 'auth-main': authState === 'signed-out' }"
       >
-        <div v-if="authState === 'ready' && user && !accessPending" class="breadcrumb">
-          {{ platformName }} <span>/</span> {{ routeLabel() }}
-        </div>
         <p v-if="logoutError" class="form-error" role="alert">
           {{ logoutError }}
         </p>
@@ -325,7 +436,7 @@ onBeforeUnmount(() => {
           v-else-if="authState === 'disabled'"
           class="state-panel--standalone"
           title="账号已被禁用"
-          message="当前飞书账号已被平台禁用，请联系管理员处理。"
+          message="当前账号已被平台停用，请联系平台管理员。"
         />
         <StatePanel
           v-else-if="authState === 'forbidden'"
@@ -335,90 +446,95 @@ onBeforeUnmount(() => {
           action-label="重试"
           @retry="loadSession"
         />
-        <section
+        <div
           v-else-if="authState === 'signed-out'"
-          class="signed-out-panel login-panel"
-          aria-labelledby="login-title"
+          class="login-layout"
         >
-          <h1 id="login-title">登录</h1>
-          <p class="muted login-help" aria-live="polite">
-            {{ loginProvider === 'LDAP' ? '可输入 Windows 短账号或完整域登录名。' : '使用已开通的本地账号登录。' }}
-          </p>
-          <form
-            class="environment-form"
-            data-testid="login-form"
-            :data-provider="loginProvider"
-            @submit.prevent="submitLogin"
-          >
-            <label class="full-width">
-              用户名
-              <input
-                ref="loginUsernameInput"
-                v-model="loginUsername"
-                type="text"
-                autocomplete="username"
-                placeholder="请输入用户名"
-                required
-              />
-            </label>
-            <label class="full-width">
-              密码
-              <input
-                v-model="loginPassword"
-                type="password"
-                :autocomplete="
-                  loginProvider === 'LDAP' ? 'off' : 'current-password'
-                "
-                required
-              />
-            </label>
-            <p v-if="loginError" class="form-error full-width" role="alert">
-              {{ loginError }}
-            </p>
-            <div class="form-actions">
-              <button
-                class="primary-button login-submit"
-                type="submit"
-                :disabled="loginSubmitting"
-              >
-                {{ loginSubmitting ? '登录中…' : '登录' }}
-              </button>
-            </div>
-          </form>
-          <div v-if="canSwitchLoginProvider" class="login-provider-options">
-            <button
-              v-if="loginProvider === 'LDAP'"
-              type="button"
-              class="login-provider-disclosure"
-              data-testid="login-provider-disclosure"
-              aria-controls="login-provider-options"
-              :aria-expanded="loginOptionsOpen"
-              :disabled="loginSubmitting"
-              @click="loginOptionsOpen = !loginOptionsOpen"
-            >
-              其他登录方式
-            </button>
-            <div id="login-provider-options">
-              <button
-                v-if="loginOptionsOpen || loginProvider === 'LOCAL'"
-                type="button"
-                class="login-provider-switch"
-                data-testid="login-provider-switch"
-                :disabled="loginSubmitting"
-                @click="switchLoginProvider"
-              >
-                {{ loginProvider === 'LDAP' ? '本地账号登录' : '返回域账号登录' }}
-              </button>
-            </div>
+          <div class="login-introduction">
+            <p class="login-platform-name">{{ platformName }}</p>
+            <p>集中管理医院远程环境，在授权范围内申请工作空间。</p>
           </div>
-        </section>
+          <section class="signed-out-panel login-panel" aria-labelledby="login-title">
+            <h1 id="login-title">登录远程管理平台</h1>
+            <p class="muted login-help" aria-live="polite">
+              {{ loginProvider === 'LDAP' ? '可输入 Windows 短账号或完整域登录名。' : '使用已开通的本地账号登录。' }}
+            </p>
+            <form
+              class="environment-form"
+              data-testid="login-form"
+              :data-provider="loginProvider"
+              @submit.prevent="submitLogin"
+            >
+              <label class="full-width">
+                用户名
+                <input
+                  ref="loginUsernameInput"
+                  v-model="loginUsername"
+                  type="text"
+                  autocomplete="username"
+                  placeholder="请输入用户名"
+                  required
+                />
+              </label>
+              <label class="full-width">
+                密码
+                <input
+                  v-model="loginPassword"
+                  type="password"
+                  :autocomplete="
+                    loginProvider === 'LDAP' ? 'off' : 'current-password'
+                  "
+                  required
+                />
+              </label>
+              <p v-if="loginError" class="form-error full-width" role="alert">
+                {{ loginError }}
+              </p>
+              <div class="form-actions">
+                <button
+                  class="primary-button login-submit"
+                  type="submit"
+                  :disabled="loginSubmitting"
+                >
+                  {{ loginSubmitting ? '登录中…' : '登录' }}
+                </button>
+              </div>
+            </form>
+            <div v-if="canSwitchLoginProvider" class="login-provider-options">
+              <button
+                v-if="loginProvider === 'LDAP'"
+                type="button"
+                class="login-provider-disclosure"
+                data-testid="login-provider-disclosure"
+                aria-controls="login-provider-options"
+                :aria-expanded="loginOptionsOpen"
+                :disabled="loginSubmitting"
+                @click="loginOptionsOpen = !loginOptionsOpen"
+              >
+                其他登录方式
+              </button>
+              <div id="login-provider-options">
+                <button
+                  v-if="loginOptionsOpen || loginProvider === 'LOCAL'"
+                  type="button"
+                  class="login-provider-switch"
+                  data-testid="login-provider-switch"
+                  :disabled="loginSubmitting"
+                  @click="switchLoginProvider"
+                >
+                  {{ loginProvider === 'LDAP' ? '本地账号登录' : '返回域账号登录' }}
+                </button>
+              </div>
+            </div>
+            <p class="login-contact">登录或授权遇到问题，请联系平台管理员。</p>
+          </section>
+        </div>
         <section
           v-else-if="
             authState === 'ready' && user && user.password_change_required
           "
           class="signed-out-panel"
         >
-          <p class="eyebrow">首次登录</p>
           <h1>请先修改密码</h1>
           <p class="muted">
             管理员初始化或重置密码后，必须先设置新的个人密码。
@@ -439,10 +555,14 @@ onBeforeUnmount(() => {
                 v-model="newPassword"
                 type="password"
                 autocomplete="new-password"
+                aria-describedby="new-password-policy"
                 required
               />
             </label>
-            <p v-if="passwordError" class="form-error">{{ passwordError }}</p>
+            <p id="new-password-policy" class="muted full-width">
+              至少 12 位，包含大写字母、小写字母、数字和特殊符号。
+            </p>
+            <p v-if="passwordError" class="form-error" role="alert">{{ passwordError }}</p>
             <div class="form-actions">
               <button
                 class="primary-button"
@@ -563,8 +683,16 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.brand {
+  text-decoration: none;
+}
+
 .brand-mark {
   flex: 0 0 38px;
+}
+
+.user-chip .account-controls {
+  display: contents;
 }
 
 .manual-header-link {
@@ -582,15 +710,195 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 760px) {
-  .user-chip {
-    max-width: 100%;
-    flex-wrap: wrap;
-    justify-content: flex-end;
+  .app-header {
+    position: sticky;
+    flex-wrap: nowrap;
+    gap: 8px;
+    height: 56px;
+    min-height: 0;
+    padding: 0 12px;
   }
 
-  .manual-sidebar-static {
-    position: static;
+  .app-header--authenticated .brand strong {
+    display: none;
   }
+
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+    border-radius: 8px;
+  }
+
+  .mobile-page-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--fe-ink);
+    font-size: var(--text-md, 0.875rem);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.shell-icon-button {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--fe-control-radius);
+  color: var(--fe-ink);
+  background: transparent;
+  cursor: pointer;
+}
+
+.shell-icon-button:hover,
+.user-menu[open] .shell-icon-button {
+  background: var(--fe-surface-soft);
+}
+
+.shell-icon-button svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.user-menu {
+  position: relative;
+  margin-inline-start: auto;
+}
+
+.user-menu summary {
+  list-style: none;
+}
+
+.user-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.user-menu .account-controls {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  display: grid;
+  width: min(15rem, calc(100vw - 24px));
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--fe-border);
+  border-radius: 10px;
+  background: var(--fe-surface);
+  box-shadow: 0 12px 26px rgb(20 42 59 / 14%);
+}
+
+.user-menu .account-controls span {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.user-menu .account-controls small {
+  margin-bottom: 4px;
+  color: var(--fe-muted);
+  font-size: var(--text-xs, 0.75rem);
+}
+
+.user-menu .account-controls a,
+.user-menu .account-controls button {
+  min-height: 44px;
+  justify-content: flex-start;
+}
+
+.mobile-navigation {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: min(19rem, calc(100vw - 44px));
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 0;
+  color: var(--fe-ink);
+  background: var(--fe-surface);
+}
+
+.mobile-navigation::backdrop {
+  background: rgb(20 42 59 / 42%);
+}
+
+.mobile-navigation-heading {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  min-height: 56px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px 6px 16px;
+  border-bottom: 1px solid var(--fe-border);
+  background: var(--fe-surface);
+}
+
+.mobile-navigation-heading h2 {
+  margin: 0;
+  font-size: var(--text-lg, 1rem);
+}
+
+.mobile-navigation :deep(.app-sidebar) {
+  position: static;
+  z-index: auto;
+  display: block;
+  padding: 12px 12px 24px;
+  border: 0;
+}
+
+.mobile-navigation :deep(.sidebar-nav) {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.mobile-navigation :deep(.sidebar-group) {
+  display: grid;
+}
+
+.mobile-navigation :deep(.audit-sidebar-group:not([open]) > .audit-sidebar-sections) {
+  display: none;
+}
+
+.mobile-navigation :deep(.sidebar-group h2),
+.mobile-navigation :deep(.sidebar-role) {
+  display: block;
+}
+
+.mobile-navigation :deep(.sidebar-role) {
+  display: flex;
+}
+
+.mobile-navigation :deep(.sidebar-link) {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.mobile-navigation :deep(.audit-sidebar-summary) {
+  min-height: 44px;
+}
+
+.mobile-navigation :deep(.audit-sidebar-link) {
+  padding-inline-start: 28px;
+}
+
+:global(body:has(.mobile-navigation[open])) {
+  overflow: hidden;
 }
 
 .app-layout.auth-layout {
@@ -603,18 +911,41 @@ onBeforeUnmount(() => {
   align-content: center;
   justify-items: center;
   box-sizing: border-box;
-  gap: 12px;
-  padding: clamp(24px, 7vh, 72px) 18px;
+  min-height: calc(100svh - 72px);
+  padding: 24px 16px;
+}
+
+.login-layout {
+  display: grid;
+  width: min(100%, 58rem);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 26rem);
+  align-items: center;
+  gap: clamp(24px, 6vw, 80px);
+}
+
+.login-introduction {
+  color: var(--fe-muted);
+  font-size: var(--text-lg, 1rem);
+  line-height: 1.65;
+}
+
+.login-platform-name {
+  margin-bottom: 12px;
+  color: var(--fe-ink);
+  font-size: var(--text-3xl, 1.75rem);
+  font-weight: 600;
+  line-height: 1.3;
 }
 
 .login-panel {
-  width: min(420px, 100%);
+  width: 100%;
   margin: 0;
-  padding: clamp(22px, 5vw, 36px);
+  padding: clamp(20px, 4vw, 32px);
 }
 
 .login-panel h1 {
   margin-bottom: 8px;
+  font-size: 1.25rem;
 }
 
 .login-help {
@@ -623,6 +954,12 @@ onBeforeUnmount(() => {
 
 .login-submit {
   width: 100%;
+}
+
+.login-contact {
+  margin: 16px 0 0;
+  color: var(--fe-muted);
+  font-size: var(--text-sm, 0.8125rem);
 }
 
 .login-provider-options {
@@ -656,5 +993,22 @@ onBeforeUnmount(() => {
 .login-provider-switch:hover:not(:disabled),
 .login-provider-disclosure:hover:not(:disabled) {
   background: var(--fe-brand-soft);
+}
+
+@media (max-width: 760px) {
+  .auth-main {
+    min-height: calc(100svh - 56px);
+    align-content: start;
+    padding: 24px 16px;
+  }
+
+  .login-layout {
+    max-width: 26rem;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .login-introduction {
+    display: none;
+  }
 }
 </style>

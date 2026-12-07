@@ -33,6 +33,7 @@ import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
+  hospitalName?: string
   capacityEnvironment?: RemoteEnvironment
   capacityCurrent?: boolean
   userId: string
@@ -329,6 +330,7 @@ onMounted(async () => {
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
+          <p v-if="hospitalName && hospitalName !== environment.name" class="muted">{{ hospitalName }}</p>
           <WorkspaceAssetCapacity
             v-if="requestState === 'EDITING' && !(busyRejected && busyReadback)"
             :environment="currentEnvironment"

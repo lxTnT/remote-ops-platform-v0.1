@@ -18,6 +18,7 @@ import {
   writeFavoriteHospitals,
 } from '@/favoriteHospitals'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { statusTone } from '@/statusTone'
 
 import HospitalDirectoryActions from './HospitalDirectoryActions.vue'
 import StatePanel from './StatePanel.vue'
@@ -92,6 +93,7 @@ const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const total = ref(0)
 const pageLoading = ref(false)
+const backgroundRefreshing = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
 const freshness = ref<ApiFreshness | null>(null)
@@ -211,7 +213,9 @@ async function load(
   page = applied.value,
   push = false,
   allowConcurrent = false,
-): Promise<boolean> {
+  background = false,
+): Promise<boolean | null> {
+  if (background && directoryRequest && !allowConcurrent) return null
   if (pageLoading.value && !allowConcurrent) return false
   directoryRequest?.abort()
   const request = new AbortController()
@@ -229,15 +233,17 @@ async function load(
     scope.value === view
   lastRequest = { page, push }
   if (!hospitals.value.length) state.value = 'loading'
-  pageLoading.value = true
+  pageLoading.value = !background
+  backgroundRefreshing.value = background
   pageError.value = ''
-  pageNotice.value = ''
+  if (!background) pageNotice.value = ''
   try {
     if (view === 'favorites' && favoriteIds.value.length === 0) {
       clearDirectoryResults()
       applied.value = { ...page, offset: 0 }
       writeUrlState(applied.value, push)
       state.value = 'ready'
+      if (!background) polling.markFresh()
       return true
     }
     const result = await api.listHospitals(
@@ -250,13 +256,13 @@ async function load(
       },
       request.signal,
     )
-    if (!isCurrent()) return false
+    if (!isCurrent()) return background ? null : false
     if (page.offset > 0 && !result.items.length && result.total > 0) {
       // The server invalidated this page. Discard its rows before requesting a successor.
       clearDirectoryResults()
       const lastOffset = Math.floor((result.total - 1) / page.limit) * page.limit
       const offset = lastOffset < page.offset ? lastOffset : 0
-      return await load({ ...page, offset }, push, true)
+      return await load({ ...page, offset }, push, true, background)
     }
     applied.value = result.total === 0 ? { ...page, offset: 0 } : page
     hospitals.value = result.items
@@ -264,11 +270,14 @@ async function load(
     freshness.value = result.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
-    jumpInput.value = ''
+    if (!background) {
+      jumpInput.value = ''
+      polling.markFresh()
+    }
     writeUrlState(applied.value, push)
     return true
   } catch (error) {
-    if (!isCurrent()) return false
+    if (!isCurrent()) return background ? null : false
     if (isPermissionError(error)) {
       clearDirectoryResults()
       state.value = 'forbidden'
@@ -284,6 +293,7 @@ async function load(
     if (isCurrent()) {
       directoryRequest = null
       pageLoading.value = false
+      backgroundRefreshing.value = false
       polling.reschedule()
     }
   }
@@ -300,7 +310,7 @@ const hasDirectoryTransition = computed(() =>
 const polling = createBoundedPolling({
   isActive: () => hasDirectoryTransition.value && !pageLoading.value,
   intervalMs: () => 5_000,
-  refresh: async () => load(),
+  refresh: async (source) => load(applied.value, false, false, source !== 'manual'),
 })
 
 const freshnessIsStale = computed(() => {
@@ -388,7 +398,7 @@ onBeforeUnmount(() => {
   <section class="content-section hospital-directory" aria-labelledby="directory-title">
     <div class="section-heading directory-heading">
       <h1 id="directory-title">医院目录</h1>
-      <div v-if="user.role === 'ADMIN'" class="layout-options" role="group" aria-label="目录显示方式">
+      <div v-if="user.role === 'ADMIN'" class="layout-options segmented-control" role="group" aria-label="目录显示方式">
         <button
           class="secondary-button compact-button"
           type="button"
@@ -408,10 +418,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="directory-scope" role="group" aria-label="医院目录范围">
+    <div class="directory-scope segmented-control" role="group" aria-label="医院目录范围">
       <button
         type="button"
-        :class="scope === 'all' ? 'primary-button' : 'secondary-button'"
+        class="secondary-button"
         :aria-pressed="scope === 'all'"
         data-testid="all-hospitals-tab"
         @click="changeScope('all')"
@@ -420,7 +430,7 @@ onBeforeUnmount(() => {
       </button>
       <button
         type="button"
-        :class="scope === 'favorites' ? 'primary-button' : 'secondary-button'"
+        class="secondary-button"
         :aria-pressed="scope === 'favorites'"
         data-testid="favorite-hospitals-tab"
         @click="changeScope('favorites')"
@@ -435,7 +445,6 @@ onBeforeUnmount(() => {
         <span>搜索医院名称</span>
         <input
           v-model="query"
-          :disabled="pageLoading"
           type="search"
           placeholder="输入关键词"
           maxlength="128"
@@ -463,9 +472,9 @@ onBeforeUnmount(() => {
           {{ pageLoading ? '搜索中…' : '搜索' }}
         </button>
         <button
-          class="secondary-button"
+          class="ghost-button"
           type="button"
-          :disabled="pageLoading"
+          :disabled="pageLoading || backgroundRefreshing"
           data-testid="refresh-directory"
           @click="refreshDirectory"
         >
@@ -473,6 +482,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </form>
+
+    <p v-if="backgroundRefreshing" class="source-state directory-refresh-status" role="status">正在更新医院状态…</p>
 
     <p v-if="state === 'ready' && freshnessIsStale" class="notice" role="status">
       状态可能陈旧，请点击“刷新状态”重试。
@@ -506,6 +517,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-else-if="state === 'error'"
       title="医院目录加载失败"
+      severity="error"
       :message="errorMessage"
       action-label="重试"
       @retry="retryPage"
@@ -532,7 +544,7 @@ onBeforeUnmount(() => {
     />
 
     <div v-else-if="user.role === 'ADMIN' && layout === 'table'" class="table-wrap">
-      <table class="directory-table" aria-label="医院搜索结果">
+      <table class="directory-table responsive-table" aria-label="医院搜索结果" role="table">
         <thead>
           <tr>
             <th scope="col">医院名称及编号</th>
@@ -548,14 +560,14 @@ onBeforeUnmount(() => {
               {{ hospital.name }}
               <span class="directory-id">{{ hospital.external_hospital_id }}</span>
             </th>
-            <td>
-              <span :class="['status-pill', `status-${hospital.remote_status.toLowerCase()}`]">
+            <td data-label="接入状态">
+              <span :class="['status-pill', statusTone(hospital.remote_status)]">
                 {{ statusLabel(hospital.remote_status) }}
               </span>
             </td>
-            <td>{{ hospital.enabled ? '启用' : '停用' }}</td>
-            <td>{{ formatDate(hospital.last_synced_at) }}</td>
-            <td>
+            <td data-label="主数据">{{ hospital.enabled ? '启用' : '停用' }}</td>
+            <td data-label="最近同步" class="table-numeric">{{ formatDate(hospital.last_synced_at) }}</td>
+            <td data-label="操作">
               <HospitalDirectoryActions
                 class="table-actions"
                 :hospital="hospital"
@@ -591,7 +603,7 @@ onBeforeUnmount(() => {
           <span
             :class="[
               'status-pill',
-              `status-${hospital.remote_status.toLowerCase()}`,
+              statusTone(hospital.remote_status),
             ]"
           >
             {{ statusLabel(hospital.remote_status) }}
@@ -673,9 +685,9 @@ onBeforeUnmount(() => {
       v-if="state === 'ready' && freshness"
       class="source-state freshness-status"
     >
-      最近成功刷新：{{
+      最近刷新 {{
         formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+      }}<span v-if="user.role === 'ADMIN'"> · 数据更新 {{ formatDate(freshness?.data_updated_at ?? null) }}</span>
     </p>
   </section>
 </template>
