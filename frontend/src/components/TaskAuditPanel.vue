@@ -406,10 +406,10 @@ onBeforeUnmount(() => {
         role="region"
         aria-label="后台任务记录"
       >
-        <table>
+        <table class="responsive-table" role="table" aria-label="后台任务审计记录">
           <thead>
             <tr>
-              <th scope="col">记录时间</th>
+              <th scope="col" class="table-numeric">记录时间</th>
               <th scope="col">动作</th>
               <th scope="col">结果 / 原因</th>
               <th scope="col">关联对象</th>
@@ -417,14 +417,14 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-for="item in page.items" :key="item.id">
-              <td>
+              <td class="table-numeric" data-label="记录时间">
                 <span>{{ formatApiDateTime(item.occurred_at) }}</span>
                 <small v-if="item.finished_at" class="status-code">
                   结束 {{ formatApiDateTime(item.finished_at) }}
                 </small>
               </td>
-              <td>{{ label(actions, item.action, '其他任务动作') }}</td>
-              <td>
+              <td data-label="动作">{{ label(actions, item.action, '其他任务动作') }}</td>
+              <td data-label="结果 / 原因">
                 <span
                   :class="[
                     'status-pill',
@@ -450,13 +450,13 @@ onBeforeUnmount(() => {
                   暂无可显示原因
                 </small>
               </td>
-              <td>
+              <td data-label="关联对象">
                 <template v-if="item.target_id">
                   <span>{{ item.target_name || item.target_id }}</span>
                   <button
                     v-if="item.kind === 'FEISHU_SYNC' || item.target_name"
                     type="button"
-                    class="secondary-button task-target-button"
+                    class="ghost-button compact-button task-target-button"
                     data-testid="task-audit-target"
                     :data-kind="item.kind"
                     :data-target-id="item.target_id"
@@ -509,9 +509,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.task-audit-table table {
-  table-layout: fixed;
-  min-width: 600px;
+@media (width > 640px) {
+  .task-audit-table table {
+    table-layout: fixed;
+    min-width: 600px;
+  }
 }
 .task-audit-table :is(th, td) {
   white-space: normal;

@@ -34,6 +34,7 @@ const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
   hospitalName?: string
+  environmentTypeLabel?: string
   capacityEnvironment?: RemoteEnvironment
   capacityCurrent?: boolean
   userId: string
@@ -79,6 +80,7 @@ const busyRejected = computed(() =>
   supportReport.value.code === 'WORKSPACE_BUSY',
 )
 const currentEnvironment = computed(() => props.capacityEnvironment ?? props.environment)
+const showHospitalName = computed(() => Boolean(props.hospitalName && props.hospitalName !== props.environment.name))
 const capacityBlocked = computed(() =>
   !lease.value && workspaceAssetCapacity(currentEnvironment.value, true).empty,
 )
@@ -323,14 +325,18 @@ onMounted(async () => {
       class="modal-card workspace-request-modal"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="workspace-request-title"
+      :aria-labelledby="showHospitalName ? 'workspace-request-hospital workspace-request-title' : 'workspace-request-title'"
       @keydown="handleDialogKeydown"
     >
       <div class="panel-heading">
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
-          <p v-if="hospitalName && hospitalName !== environment.name" class="muted">{{ hospitalName }}</p>
+          <p v-if="showHospitalName" id="workspace-request-hospital" class="muted">{{ hospitalName }}</p>
+          <span
+            v-if="environmentTypeLabel"
+            :class="['status-pill', environment.environment_type === 'PRODUCTION' ? 'tone-warning' : 'tone-neutral']"
+          >{{ environmentTypeLabel }}</span>
           <WorkspaceAssetCapacity
             v-if="requestState === 'EDITING' && !(busyRejected && busyReadback)"
             :environment="currentEnvironment"
@@ -454,7 +460,6 @@ onMounted(async () => {
               ? '申请未通过，尚无已确认的租约编号。'
               : '是否取得租约尚未确认，请在“我的会话”核对后再处理。'
           }}
-          <span v-if="supportReport.code">错误码 {{ supportReport.code }}</span>
         </p>
         <LeaseSupportReference
           v-if="supportReport"

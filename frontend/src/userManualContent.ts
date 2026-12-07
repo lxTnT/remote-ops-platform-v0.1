@@ -4,6 +4,7 @@ import sessionHistoryImage from '@/assets/manual/session-history.png'
 import assetsImage from '@/assets/manual/windows-asset.png'
 import dashboardImage from '@/assets/manual/lease-dashboard.png'
 import auditImage from '@/assets/manual/audit.png'
+import { leaseStatusLabels } from '@/leaseStatusLabels'
 
 export interface ManualChapter {
   id: string
@@ -61,8 +62,8 @@ export const manualChapters: readonly ManualChapter[] = [
     summary: '在「我的会话」管理本人租约，结束工作后及时归还工作空间。',
     keywords: ['我的会话', '租约', '断开', '重连', '释放', '续用', '历史记录', '再次申请'],
     steps: [
-      '打开「我的会话 → 当前会话」，查看对应医院、远程环境和预计结束时间。',
-      '暂时离开时点「断开连接」。租约仍保留并占用工作空间，返回时可点「重连」。',
+      `打开「我的会话 → 当前会话」，核对医院、远程环境和预计结束时间。取得租约但尚未连接时显示「${leaseStatusLabels.LEASED}」，接通后显示「${leaseStatusLabels.IN_USE}」。`,
+      `暂时离开时点「断开连接」。租约仍保留并占用工作空间，显示「${leaseStatusLabels.DISCONNECTED}（可重连）」时可点「重连」。`,
       '工作完成后点「释放」并确认，等待系统收口。关闭远程桌面标签页后仍可回到平台查看租约状态。',
       '要继续处理已结束的任务，打开「历史记录」，在可用条目点击「再次申请」，核对当前环境后提交。',
     ],
@@ -179,7 +180,7 @@ export const manualChapters: readonly ManualChapter[] = [
       '页面提供「重试撤销」时，在确认对应租约和原因后使用。待系统完成，再刷新核对租约和占用状态。',
       '资产仍不可用时，回到「Windows 资产」打开该资产详情，检查 PVE 观测时间和复用状态，按页面提示处理。',
     ],
-    tip: '「已断开，仍占用」表示租约尚未释放。涉及强制释放时，先确认影响和现场处置要求。',
+    tip: `「${leaseStatusLabels.DISCONNECTED}，仍占用」表示租约尚未释放。强制释放前请核对最后活动，填写原因，并确认已通知相关人员。`,
     image: {
       src: dashboardImage,
       alt: '工作空间看板，显示按租约定位、当前占用、释放异常和租约详情入口',

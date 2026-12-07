@@ -684,23 +684,23 @@ onBeforeUnmount(() => {
         message="当前筛选条件没有匹配结果。"
       />
       <div v-else class="table-wrap audit-table">
-        <table>
+        <table class="responsive-table" role="table" aria-label="审计日志">
           <thead>
             <tr>
-              <th>时间</th>
-              <th>操作者</th>
-              <th>动作</th>
-              <th>对象类型</th>
-              <th>对象（当前名称）</th>
-              <th>结果</th>
+              <th scope="col" class="table-numeric">时间</th>
+              <th scope="col">操作者</th>
+              <th scope="col">动作</th>
+              <th scope="col">对象类型</th>
+              <th scope="col">对象（当前名称）</th>
+              <th scope="col">结果</th>
             </tr>
           </thead>
           <tbody>
             <template v-for="log in logs" :key="log.id">
               <tr>
-                <td>{{ formatDate(log.occurred_at) }}</td>
-                <td>{{ log.actor_name || '未记录' }}</td>
-                <td>
+                <td class="table-numeric" data-label="时间">{{ formatDate(log.occurred_at) }}</td>
+                <td data-label="操作者">{{ log.actor_name || '未记录' }}</td>
+                <td data-label="动作">
                   {{ actionLabel(log.action) }}
                   <small
                     v-if="
@@ -712,7 +712,7 @@ onBeforeUnmount(() => {
                     {{ log.action }}
                   </small>
                 </td>
-                <td>
+                <td data-label="对象类型">
                   {{ objectTypeLabel(log.object_type) }}
                   <small
                     v-if="!Object.hasOwn(objectTypeLabels, log.object_type)"
@@ -721,8 +721,8 @@ onBeforeUnmount(() => {
                     {{ log.object_type }}
                   </small>
                 </td>
-                <td>{{ log.object_name || log.object_id || '—' }}</td>
-                <td>
+                <td data-label="对象名称">{{ log.object_name || log.object_id || '—' }}</td>
+                <td data-label="结果">
                   <span
                     :class="[
                       'status-pill',
@@ -740,7 +740,7 @@ onBeforeUnmount(() => {
                   </small>
                   <button
                     type="button"
-                    class="secondary-button compact-button audit-detail-button"
+                    class="ghost-button compact-button audit-detail-button"
                     :aria-expanded="expandedLogId === log.id"
                     :aria-controls="`audit-record-${log.id}`"
                     @click="
@@ -754,6 +754,7 @@ onBeforeUnmount(() => {
               <tr
                 v-if="expandedLogId === log.id"
                 :id="`audit-record-${log.id}`"
+                class="audit-detail-row"
               >
                 <td colspan="6" class="audit-record-detail">
                   <dl class="compact-details">
@@ -885,17 +886,30 @@ onBeforeUnmount(() => {
   justify-content: flex-start;
   margin-top: 0;
 }
-.audit-table table {
-  table-layout: fixed;
-  min-width: 560px;
-}
 .audit-table :is(th, td) {
   white-space: normal;
   overflow-wrap: anywhere;
   vertical-align: top;
 }
-.audit-table th:last-child {
-  width: 96px;
+@media (width > 640px) {
+  .audit-table table {
+    table-layout: fixed;
+    min-width: 560px;
+  }
+  .audit-table th:last-child {
+    width: 96px;
+  }
+}
+@media (max-width: 640px) {
+  .audit-table tr:has(+ .audit-detail-row) {
+    border-bottom: 0;
+  }
+  .audit-table .audit-detail-row {
+    padding-block-start: 0;
+  }
+  .audit-table .audit-record-detail {
+    padding: var(--space-3);
+  }
 }
 .audit-detail-button {
   display: block;

@@ -13,6 +13,7 @@ import {
   setSessionExpiredHandler,
   type CurrentUser,
 } from '@/api/platform'
+import companyLogo from '@/assets/company-logo.png'
 import HospitalDetail from '@/components/HospitalDetail.vue'
 import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
@@ -309,7 +310,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="app-header" :class="{ 'app-header--authenticated': authState === 'ready' && user }">
+    <header
+      class="app-header"
+      :class="{
+        'app-header--authenticated': authState === 'ready' && user,
+        'app-header--signed-out': authState === 'signed-out',
+      }"
+    >
       <button
         v-if="compactLayout && sidebarVisible"
         ref="mobileMenuTrigger"
@@ -329,7 +336,9 @@ onBeforeUnmount(() => {
         :aria-label="platformName"
         @click.left.exact.prevent="navigate({ name: 'directory' })"
       >
-        <span class="brand-mark" aria-hidden="true">远</span>
+        <span class="brand-logo" aria-hidden="true">
+          <img :src="companyLogo" alt="" width="958" height="158" />
+        </span>
         <strong>{{ platformName }}</strong>
       </a>
       <span v-if="compactLayout && authState === 'ready' && user" class="mobile-page-title">
@@ -451,6 +460,7 @@ onBeforeUnmount(() => {
           class="login-layout"
         >
           <div class="login-introduction">
+            <img class="login-company-logo" :src="companyLogo" alt="" width="958" height="158" />
             <p class="login-platform-name">{{ platformName }}</p>
             <p>集中管理医院远程环境，在授权范围内申请工作空间。</p>
           </div>
@@ -684,11 +694,23 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .brand {
+  min-width: 0;
   text-decoration: none;
 }
 
-.brand-mark {
-  flex: 0 0 38px;
+.brand-logo {
+  display: block;
+  flex: none;
+}
+
+.brand-logo img {
+  display: block;
+  width: auto;
+  height: 26px;
+}
+
+.app-header--signed-out .brand-logo {
+  display: none;
 }
 
 .user-chip .account-controls {
@@ -719,15 +741,41 @@ onBeforeUnmount(() => {
     padding: 0 12px;
   }
 
-  .app-header--authenticated .brand strong {
+  .brand strong {
     display: none;
   }
 
-  .brand-mark {
-    width: 32px;
-    height: 32px;
-    flex-basis: 32px;
-    border-radius: 8px;
+  .app-header--signed-out .brand-logo {
+    display: block;
+  }
+
+  .brand-logo img {
+    width: 168px;
+    height: auto;
+  }
+
+  .app-header--authenticated .brand {
+    width: 44px;
+    height: 44px;
+    flex: none;
+    justify-content: center;
+  }
+
+  .app-header--authenticated .brand-logo {
+    position: relative;
+    height: 28px;
+    overflow: hidden;
+    /* Only the original right-hand symbol fits beside the mobile navigation. */
+    aspect-ratio: 139 / 158;
+  }
+
+  .app-header--authenticated .brand-logo img {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    width: auto;
+    max-width: none;
+    height: 100%;
   }
 
   .mobile-page-title {
@@ -927,6 +975,13 @@ onBeforeUnmount(() => {
   color: var(--fe-muted);
   font-size: var(--text-lg, 1rem);
   line-height: 1.65;
+}
+
+.login-company-logo {
+  display: block;
+  width: min(100%, 240px);
+  height: auto;
+  margin-bottom: var(--space-5);
 }
 
 .login-platform-name {

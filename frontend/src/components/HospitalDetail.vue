@@ -55,7 +55,10 @@ const contractAvailable = ref(false)
 const poolDetailsCurrent = ref(false)
 const requestEnvironment = ref<RemoteEnvironment | null>(null)
 const busyReadbackStatus = ref<WorkspaceOccupancyReadback['status'] | null>(null)
-const requestNotice = ref('')
+const requestNotice = ref<{ environmentId: string; message: string } | null>(null)
+const hasRequestNoticeCard = computed(() =>
+  environments.value.some(({ id }) => id === requestNotice.value?.environmentId),
+)
 const shortcutNotice = ref('')
 const detailSection = ref<HTMLElement | null>(null)
 let pendingShortcutId: string | undefined
@@ -259,7 +262,7 @@ function openRequest(
 ) {
   if (!canRequest(environment)) return
   requestViewRevision += 1
-  requestNotice.value = ''
+  requestNotice.value = null
   busyReadbackStatus.value = null
   requestTrigger = trigger
   requestEnvironment.value = environment
@@ -372,13 +375,22 @@ async function refreshAfterAcquired() {
 }
 
 function handleOpened() {
-  requestNotice.value =
-    '工作空间已在新标签页打开，可在“我的会话”管理重连或释放。'
+  if (requestEnvironment.value) {
+    requestNotice.value = {
+      environmentId: requestEnvironment.value.id,
+      message: '工作空间已在新标签页打开，可在“我的会话”管理重连或释放。',
+    }
+  }
   closeRequest()
 }
 
 function handleReleased() {
-  requestNotice.value = '工作空间租约已释放。'
+  if (requestEnvironment.value) {
+    requestNotice.value = {
+      environmentId: requestEnvironment.value.id,
+      message: '工作空间租约已释放。',
+    }
+  }
   closeRequest()
 }
 
@@ -466,7 +478,7 @@ function resetRequestShortcut(): void {
   requestViewRevision += 1
   pendingShortcutId = canUseOperatorGuidance.value ? props.initialEnvironmentId : undefined
   shortcutNotice.value = ''
-  requestNotice.value = ''
+  requestNotice.value = null
   requestEnvironment.value = null
   busyReadbackStatus.value = null
   requestTrigger = null
@@ -569,6 +581,7 @@ onBeforeUnmount(() => {
 
     <StatePanel
       v-if="state === 'loading'"
+      loading
       title="正在加载医院详情"
       message="正在读取医院主数据与远程环境信息。"
     />
@@ -582,6 +595,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-else-if="state === 'error'"
       title="医院详情加载失败"
+      severity="error"
       :message="errorMessage"
       action-label="重试"
       @retry="load"
@@ -590,8 +604,20 @@ onBeforeUnmount(() => {
     <template v-else-if="hospital">
       <div class="section-heading detail-heading">
         <div>
-          <p class="eyebrow">医院详情</p>
-          <h1 id="detail-title">{{ hospital.name }}</h1>
+          <div class="hospital-identity">
+            <h1 id="detail-title">{{ hospital.name }}</h1>
+            <span :class="['status-pill', statusTone(hospital.remote_status)]">
+              {{
+                hospital.remote_status === 'ENABLED'
+                  ? '已接入'
+                  : hospital.remote_status === 'CONFIGURING'
+                    ? '配置中'
+                    : hospital.remote_status === 'PAUSED'
+                      ? '已暂停'
+                      : '未接入'
+              }}
+            </span>
+          </div>
           <p class="muted">
             医院主数据只读，名称和唯一标识由飞书同步结果决定。
           </p>
@@ -630,22 +656,6 @@ onBeforeUnmount(() => {
           >
             集中配置远程访问
           </button>
-          <span
-            :class="[
-              'status-pill',
-              statusTone(hospital.remote_status),
-            ]"
-          >
-            {{
-              hospital.remote_status === 'ENABLED'
-                ? '已接入'
-                : hospital.remote_status === 'CONFIGURING'
-                  ? '配置中'
-                  : hospital.remote_status === 'PAUSED'
-                    ? '已暂停'
-                    : '未接入'
-            }}
-          </span>
         </div>
       </div>
 
@@ -665,10 +675,13 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <p v-if="requestNotice" class="notice" role="status">{{ requestNotice }}</p>
+          <p v-if="requestNotice && !hasRequestNoticeCard" class="notice" role="status">
+            {{ requestNotice.message }}
+          </p>
           <StatePanel
             v-if="!contractAvailable"
             title="远程环境暂时无法读取"
+            :heading-level="3"
             message="请刷新后重试。如持续出现，请联系平台管理员。"
             severity="error"
             action-label="刷新状态"
@@ -678,7 +691,8 @@ onBeforeUnmount(() => {
           <StatePanel
             v-else-if="environments.length === 0"
             title="暂无远程环境"
-            message="当前医院暂无可查看的远程环境。"
+            :heading-level="3"
+            :message="user.role === 'ADMIN' ? '可通过页头的集中配置入口添加远程环境。' : '当前没有可查看的远程环境。如需接入，请联系平台管理员。'"
           />
           <div v-else class="environment-list">
             <article
@@ -740,6 +754,9 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <h3 v-else>{{ environment.name }}</h3>
+              <p v-if="requestNotice?.environmentId === environment.id" class="notice" role="status">
+                {{ requestNotice.message }}
+              </p>
               <p
                 v-if="user.role !== 'ADMIN' && environment.availability_message"
                 class="muted availability-message"
@@ -878,6 +895,7 @@ onBeforeUnmount(() => {
         :api="api"
         :environment="requestEnvironment"
         :hospital-name="hospital.name"
+        :environment-type-label="environmentTypeLabels[requestEnvironment.environment_type]"
         :capacity-environment="requestCapacityEnvironment"
         :capacity-current="poolDetailsCurrent && Boolean(requestCapacityEnvironment)"
         :user-id="user.id"
@@ -893,6 +911,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.hospital-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.hospital-identity h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.master-data-panel .panel-heading > button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .environment-panel .environment-list {
   gap: 0;
 }

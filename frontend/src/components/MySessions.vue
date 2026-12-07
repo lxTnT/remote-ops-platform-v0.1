@@ -15,6 +15,7 @@ import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { estimatedServerTime, leaseRemaining } from '@/leaseRemaining'
+import { leaseStatusLabel, leaseStatusLabels } from '@/leaseStatusLabels'
 import { helpPath, navigate } from '@/router'
 import { collaborationStateLabel, useSessionCollaboration } from '@/sessionCollaboration'
 import { statusTone } from '@/statusTone'
@@ -108,7 +109,8 @@ const connectionFailureLeaseId = computed(() => {
 })
 const refreshing = ref(false)
 const requestInFlight = ref(false)
-const working = ref(new Set<string>())
+type LeaseAction = 'connect' | 'renew' | 'disconnect' | 'release'
+const working = ref(new Map<string, LeaseAction>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
 const handoffLeaseIds = ref(new Set<string>(getHandoffLeaseIds()))
 const releasePending = ref<WorkspaceLease | null>(null)
@@ -306,27 +308,12 @@ function closeHistoryDetail(): void {
 }
 
 function statusLabel(lease: WorkspaceLease): string {
-  if (lease.status === 'DISCONNECTED' && lease.hospital_access_revoked) {
-    return '已断开'
+  const label = leaseStatusLabel(lease.status)
+  if (lease.status === 'DISCONNECTED' && !lease.hospital_access_revoked) return `${label}（可重连）`
+  if (lease.status === 'RELEASING') {
+    return `${label}（${lease.disconnect_requested_at ? '等待断开' : '自动清理'}）`
   }
-  if (lease.status === 'RELEASING' && !lease.disconnect_requested_at) {
-    return '释放中（自动清理）'
-  }
-  if (lease.status === 'RELEASING' && lease.disconnect_requested_at) {
-    return '释放中（等待断开）'
-  }
-  return (
-    {
-      LEASED: '已分配，未连接',
-      IN_USE: '使用中',
-      DISCONNECTED: '已断开（可重连）',
-      RELEASING: '释放中',
-      RELEASED: '已释放',
-      EXPIRED: '已过期',
-      FORCE_RELEASED: '已被管理员释放',
-      UNKNOWN: '状态待确认',
-    }[lease.status] ?? '状态待确认'
-  )
+  return label
 }
 
 function transferPolicyLabel(lease: WorkspaceLease): string {
@@ -634,9 +621,9 @@ function clearHistoryFilters(): void {
   applyHistoryFilters()
 }
 
-function setWorking(leaseId: string, value: boolean) {
-  const next = new Set(working.value)
-  if (value) next.add(leaseId)
+function setWorking(leaseId: string, action?: LeaseAction) {
+  const next = new Map(working.value)
+  if (action) next.set(leaseId, action)
   else next.delete(leaseId)
   working.value = next
 }
@@ -649,8 +636,8 @@ async function readBackAfterMutation(): Promise<void> {
   if (await load(offset.value, 'manual', true)) polling.markFresh()
 }
 
-function beginLeaseAction(leaseId: string) {
-  setWorking(leaseId, true)
+function beginLeaseAction(leaseId: string, action: LeaseAction) {
+  setWorking(leaseId, action)
   markMutationStarted()
   clearActionError()
   const revision = mutationRevision
@@ -683,7 +670,7 @@ async function finishLeaseAction(
     actionErrorLeaseId.value = leaseId
     failedAction.value = report ? { leaseId, report } : null
   }
-  setWorking(leaseId, false)
+  setWorking(leaseId)
   polling.reschedule()
 }
 
@@ -693,7 +680,7 @@ async function enter(lease: WorkspaceLease) {
     !canEnter(lease) ||
     working.value.has(lease.id)
   ) return
-  const action = beginLeaseAction(lease.id)
+  const action = beginLeaseAction(lease.id, 'connect')
   actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
@@ -720,7 +707,7 @@ async function renew(lease: WorkspaceLease) {
     !canRenew(lease) ||
     working.value.has(lease.id)
   ) return
-  const action = beginLeaseAction(lease.id)
+  const action = beginLeaseAction(lease.id, 'renew')
   let operationError = ''
   try {
     const current = await props.api.getWorkspaceDurationPolicy()
@@ -835,7 +822,7 @@ async function confirmRelease(): Promise<void> {
     working.value.has(lease.id)
   ) return
   releasePending.value = null
-  const action = beginLeaseAction(lease.id)
+  const action = beginLeaseAction(lease.id, 'release')
   actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
@@ -870,7 +857,7 @@ async function confirmDisconnect(): Promise<void> {
     working.value.has(lease.id)
   ) return
   disconnectPending.value = null
-  const action = beginLeaseAction(lease.id)
+  const action = beginLeaseAction(lease.id, 'disconnect')
   actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
@@ -1158,9 +1145,9 @@ onBeforeUnmount(() => {
         <span>结束状态</span>
         <select v-model="historyStatus" data-testid="history-status-filter">
           <option value="">全部结束状态</option>
-          <option value="RELEASED">已释放</option>
-          <option value="EXPIRED">已过期</option>
-          <option value="FORCE_RELEASED">已被管理员释放</option>
+          <option value="RELEASED">{{ leaseStatusLabels.RELEASED }}</option>
+          <option value="EXPIRED">{{ leaseStatusLabels.EXPIRED }}</option>
+          <option value="FORCE_RELEASED">{{ leaseStatusLabels.FORCE_RELEASED }}</option>
         </select>
       </label>
       <label class="control-field">
@@ -1347,7 +1334,8 @@ onBeforeUnmount(() => {
             :disabled="working.has(lease.id) || !durationPolicy"
             @click="renew(lease)"
           >
-            续用{{ durationPolicy ? ' ' + durationLabel(durationPolicy.default_renew_minutes) : '' }}
+            <template v-if="working.get(lease.id) === 'renew'">续用中…</template>
+            <template v-else>续用{{ durationPolicy ? ' ' + durationLabel(durationPolicy.default_renew_minutes) : '' }}</template>
           </button>
         </div>
         <p v-if="lease.hospital_access_revoked" class="muted">医院访问授权已失效。</p>
@@ -1360,7 +1348,7 @@ onBeforeUnmount(() => {
             @click="enter(lease)"
           >
             {{
-              working.has(lease.id)
+              working.get(lease.id) === 'connect'
                 ? '连接中…'
                 : connectionFailureLeaseId === lease.id
                   ? '重试连接'
@@ -1371,12 +1359,12 @@ onBeforeUnmount(() => {
           </button>
           <button
             v-if="canDisconnect(lease)"
-            class="secondary-button danger-button"
+            class="secondary-button"
             type="button"
             :disabled="working.has(lease.id)"
             @click="disconnect(lease)"
           >
-            {{ working.has(lease.id) ? '断开中…' : '断开连接' }}
+            {{ working.get(lease.id) === 'disconnect' ? '断开中…' : '断开连接' }}
           </button>
           <button
             v-else-if="isDisconnecting(lease)"
@@ -1393,7 +1381,7 @@ onBeforeUnmount(() => {
             :disabled="working.has(lease.id)"
             @click="release(lease)"
           >
-            {{ working.has(lease.id) ? '释放中…' : '释放' }}
+            {{ working.get(lease.id) === 'release' ? '释放中…' : '释放' }}
           </button>
         </div>
         <SessionActionFeedback
@@ -1402,7 +1390,7 @@ onBeforeUnmount(() => {
           :error="actionErrorLeaseId === lease.id ? actionError : undefined"
           :report="user.role === 'OPERATOR' && failedAction?.leaseId === lease.id ? failedAction.report : undefined"
           :can-retry="connectionFailureLeaseId === lease.id && !showEnterButton(lease)"
-          :retrying="working.has(lease.id)"
+          :retrying="working.get(lease.id) === 'connect'"
           @retry="retryFailedConnection"
           @dismiss="clearActionError"
         />
@@ -1699,7 +1687,7 @@ onBeforeUnmount(() => {
             @click="confirmRelease"
           >
             {{
-              releasePending && working.has(releasePending.id)
+              releasePending && working.get(releasePending.id) === 'release'
                 ? '释放中…'
                 : '确认释放'
             }}
@@ -1719,8 +1707,7 @@ onBeforeUnmount(() => {
       >
         <h2 id="disconnect-confirm-title">确认断开远程桌面？</h2>
         <p class="muted">
-          只关闭当前远程桌面
-          连接，租约会保留并进入“已断开（可重连）”；如需释放工作空间，请在断开后单独执行释放。
+          断开远程桌面后，租约会保留，可按需重连。工作完成后可单独释放工作空间。
         </p>
         <div class="form-actions">
           <button
@@ -1731,12 +1718,13 @@ onBeforeUnmount(() => {
             取消
           </button>
           <button
-            class="secondary-button danger-button"
+            class="secondary-button"
             type="button"
             :disabled="working.has(disconnectPending.id)"
+            data-testid="confirm-disconnect"
             @click="confirmDisconnect"
           >
-            {{ working.has(disconnectPending.id) ? '断开中…' : '确认断开' }}
+            {{ working.get(disconnectPending.id) === 'disconnect' ? '断开中…' : '确认断开' }}
           </button>
         </div>
       </section>

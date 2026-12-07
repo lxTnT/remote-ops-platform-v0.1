@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
 import { ApiError } from '@/api/platform'
 import type { HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 
 import AdminDashboard from './AdminDashboard.vue'
 
@@ -128,10 +129,10 @@ describe('AdminDashboard', () => {
     let finishOldRecovery!: (value: typeof readOnlyRecovery) => void
     const listAdminWorkspaceLeases = vi.fn().mockImplementation(({ lease_id: id }) =>
       Promise.resolve({
-        items: id ? [{ ...lease, lease_id: id, status: 'RELEASING' }] : [],
+        items: id ? [{ ...lease, lease_id: id, status: 'RELEASING' }] : [{ ...lease, lease_id: currentLeaseId }],
         offset: 0,
         limit: id ? 1 : 20,
-        total: id ? 1 : 0,
+        total: 1,
       }),
     )
     const getReleaseRecovery = vi.fn()
@@ -168,6 +169,8 @@ describe('AdminDashboard', () => {
     const result = wrapper.get('[data-testid="lease-lookup-result"]')
     expect(result.text()).toContain(currentLeaseId)
     expect(result.text()).not.toContain(oldLeaseId)
+    expect(result.text()).not.toContain('当前占用列表未显示此租约')
+    expect(wrapper.get('[data-testid="located-lease-feedback"]').text()).toBe('已定位此租约')
     expect(result.get('[data-testid="lease-lookup-diagnosis-result"]').text())
       .toContain('等待远程桌面断开')
     expect(result.text()).not.toContain('撤销失败')
@@ -247,6 +250,8 @@ describe('AdminDashboard', () => {
     expect(result.text()).toContain(oldLeaseId)
     expect(result.text()).toContain('已释放')
     expect(result.text()).not.toContain(currentLeaseId)
+    expect(result.text()).toContain('当前占用列表未显示此租约')
+    expect(wrapper.find('[data-testid="located-lease-feedback"]').exists()).toBe(false)
 
     await result.get('[data-testid="lease-lookup-diagnosis"]').trigger('click')
     await flushPromises()
@@ -670,7 +675,7 @@ describe('AdminDashboard', () => {
     expect(wrapper.text()).toContain('开始时间')
     expect(wrapper.text()).toContain('预计结束')
     expect(wrapper.text()).toContain('最后活动')
-    expect(wrapper.text()).toContain('连接中')
+    expect(wrapper.text()).toContain('使用中')
     expect(wrapper.find('.status-code').text()).toBe('IN_USE')
     expect(api.listAdminWorkspaceLeases).toHaveBeenCalledWith({
       current_only: true,
@@ -821,8 +826,12 @@ describe('AdminDashboard', () => {
     ).toBeUndefined()
   })
 
-  it('requires reason and confirmation, then reloads after force release', async () => {
-    const api = apiWith()
+  it.each([true, false])('requires reason and confirmation and locates feedback after force release (row remains: %s)', async (rowRemains) => {
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn()
+        .mockResolvedValueOnce({ items: [lease], offset: 0, limit: 20, total: 1 })
+        .mockResolvedValue({ items: rowRemains ? [lease] : [], offset: 0, limit: 20, total: Number(rowRemains) }),
+    })
     const wrapper = mount(AdminDashboard, {
       attachTo: document.body,
       props: { api, user: admin },
@@ -836,12 +845,17 @@ describe('AdminDashboard', () => {
       '[aria-labelledby="force-release-title"]',
     )
     expect(forceReleaseDialog.text()).toContain('状态：')
-    expect(forceReleaseDialog.text()).toContain('连接中')
-    expect(forceReleaseDialog.get('.status-code').text()).toBe('IN_USE')
+    expect(forceReleaseDialog.text()).toContain('使用中')
+    expect(forceReleaseDialog.text()).toContain(`最后活动 ${formatApiDateTime(lease.last_activity_at)}`)
+    expect(forceReleaseDialog.text()).not.toContain('IN_USE')
+    expect(forceReleaseDialog.get('textarea').attributes('required')).toBeDefined()
+    expect(forceReleaseDialog.get('[type="submit"]').attributes('disabled')).toBeDefined()
     await wrapper.get('.modal-card form').trigger('submit')
     expect(wrapper.text()).toContain('必须填写原因')
     await wrapper.get('textarea').setValue('脱敏测试原因')
+    expect(forceReleaseDialog.get('[type="submit"]').attributes('disabled')).toBeDefined()
     await wrapper.get('input[type="checkbox"]').setValue(true)
+    expect(forceReleaseDialog.get('[type="submit"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('.modal-card form').trigger('submit')
     await flushPromises()
     expect(api.forceReleaseLease).toHaveBeenCalledWith('lease-redacted', {
@@ -849,9 +863,10 @@ describe('AdminDashboard', () => {
       confirmed: true,
     })
     expect(api.getAdminWorkspaceSummary).toHaveBeenCalledTimes(2)
-    expect(document.activeElement).toBe(
-      wrapper.get('#admin-dashboard-title').element,
-    )
+    const notice = wrapper.get('[data-testid="lease-action-feedback"]')
+    expect(notice.text()).toBe('工作空间已进入强制释放流程。')
+    expect(notice.element.closest('tr') !== null).toBe(rowRemains)
+    expect(document.activeElement).toBe(notice.element)
     wrapper.unmount()
   })
 
@@ -917,7 +932,7 @@ describe('AdminDashboard', () => {
 
     await textarea.trigger('keydown', { key: 'Tab', shiftKey: true })
     expect((document.activeElement as HTMLElement).textContent).toContain(
-      '确认强制释放',
+      '取消',
     )
     await wrapper.get('.modal-card').trigger('keydown', { key: 'Escape' })
     await flushPromises()

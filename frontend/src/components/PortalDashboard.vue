@@ -12,7 +12,7 @@ import {
   type PlatformApi,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
-import { navigate, type Route } from '@/router'
+import { navigate, routePath, type Route } from '@/router'
 
 import OperatorWorkSummary from './OperatorWorkSummary.vue'
 import WorkspaceOccupancyTrend from './WorkspaceOccupancyTrend.vue'
@@ -216,17 +216,17 @@ onBeforeUnmount(() => currentRequest?.abort())
     <template v-if="isAdmin">
       <p v-if="loading" role="status" class="muted">正在读取平台概览…</p>
       <div v-if="metrics.length" class="dashboard-grid" aria-label="运行概览">
-        <button
+        <a
           v-for="card in metrics"
           :key="card.title"
-          type="button"
+          :href="routePath(card.route)"
           class="metric-card"
-          @click="navigate(card.route)"
+          @click.left.exact.prevent="navigate(card.route)"
         >
           <span>{{ card.title }}</span>
           <strong>{{ card.value }}</strong>
           <span class="card-action">{{ card.action }} <span aria-hidden="true">→</span></span>
-        </button>
+        </a>
       </div>
 
       <WorkspaceOccupancyTrend
@@ -254,13 +254,13 @@ onBeforeUnmount(() => currentRequest?.abort())
               <span class="status-pill" :class="system.tone">{{ system.value }}</span>
             </dd>
             <dd>
-              <button
-                type="button"
-                class="secondary-button compact-button"
-                @click="navigate(system.route)"
+              <a
+                :href="routePath(system.route)"
+                class="ghost-button compact-button"
+                @click.left.exact.prevent="navigate(system.route)"
               >
                 {{ system.action }}
-              </button>
+              </a>
             </dd>
           </div>
         </dl>
@@ -278,13 +278,13 @@ onBeforeUnmount(() => currentRequest?.abort())
             正在核对可访问医院…
           </p>
         </div>
-        <button
-          type="button"
+        <a
+          :href="routePath({ name: 'directory' })"
           class="primary-button"
-          @click="navigate({ name: 'directory' })"
+          @click.left.exact.prevent="navigate({ name: 'directory' })"
         >
           查找医院
-        </button>
+        </a>
       </div>
       <OperatorWorkSummary
         :key="JSON.stringify([user.id, refreshId])"
@@ -316,6 +316,7 @@ onBeforeUnmount(() => currentRequest?.abort())
   gap: 14px;
 }
 .metric-card {
+  text-decoration: none;
   display: grid;
   align-content: start;
   gap: 8px;

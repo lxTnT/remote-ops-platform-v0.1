@@ -598,35 +598,35 @@ onBeforeUnmount(() => {
         message="当前筛选条件没有匹配结果。"
       />
       <div v-else class="table-wrap lease-audit-table" :aria-busy="loading">
-        <table>
+        <table class="responsive-table" role="table" aria-label="会话记录">
           <thead>
             <tr>
-              <th>使用人</th>
-              <th>医院 / 环境</th>
-              <th>工作空间资产</th>
-              <th>开始时间</th>
-              <th>租约状态</th>
-              <th>操作</th>
+              <th scope="col">使用人</th>
+              <th scope="col">医院 / 环境</th>
+              <th scope="col">工作空间资产</th>
+              <th scope="col" class="table-numeric">开始时间</th>
+              <th scope="col">租约状态</th>
+              <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="lease in leasePage.items" :key="lease.lease_id">
-              <td>{{ lease.user_name }}</td>
-              <td>
+              <td data-label="使用人">{{ lease.user_name }}</td>
+              <td data-label="医院 / 环境">
                 {{ lease.hospital_name }} / {{ lease.remote_environment_name }}
               </td>
-              <td>{{ assetLabel(lease) }}</td>
-              <td>{{ formatDate(lease.started_at) }}</td>
-              <td>
+              <td data-label="工作空间资产">{{ assetLabel(lease) }}</td>
+              <td class="table-numeric" data-label="开始时间">{{ formatDate(lease.started_at) }}</td>
+              <td data-label="租约状态">
                 {{ statusLabels[lease.status] ?? '状态待确认'
                 }}<small
                   v-if="lease.consistency === 'ORPHAN_ACTIVE_SESSION'"
                   class="note"
                 >仍有连接待处置</small>
               </td>
-              <td>
+              <td data-label="操作">
                 <button
-                  class="secondary-button"
+                  class="ghost-button compact-button"
                   type="button"
                   data-testid="open-lease-audit-timeline"
                   @click="emit('open', lease.lease_id)"
@@ -670,16 +670,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.lease-audit-table table {
-  table-layout: fixed;
-  min-width: 580px;
+@media (width > 640px) {
+  .lease-audit-table table {
+    table-layout: fixed;
+    min-width: 580px;
+  }
+  .lease-audit-table th:last-child {
+    width: 136px;
+  }
 }
 .lease-audit-table :is(th, td) {
   white-space: normal;
   overflow-wrap: anywhere;
-}
-.lease-audit-table th:last-child {
-  width: 136px;
 }
 .lease-summary dd,
 .lease-audit-events code {

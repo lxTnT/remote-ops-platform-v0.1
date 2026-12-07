@@ -8,7 +8,8 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
-import { navigate } from '@/router'
+import { leaseStatusLabel } from '@/leaseStatusLabels'
+import { navigate, routePath, type Route } from '@/router'
 
 const props = defineProps<{
   api: Pick<PlatformApi, 'listMyLeases'>
@@ -41,13 +42,7 @@ const shortcuts = reactive({
   recent: emptyShortcut(),
 })
 const shortcutRequests = { current: 0, recent: 0 }
-const currentLeaseLabels = {
-  LEASED: '已占用',
-  IN_USE: '连接中',
-  DISCONNECTED: '已断开',
-  RELEASING: '释放中',
-  UNKNOWN: '状态待确认',
-}
+const currentLeaseStatuses = new Set(['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING', 'UNKNOWN'])
 const terminalLeaseStatuses = new Set(['RELEASED', 'EXPIRED', 'FORCE_RELEASED'])
 
 function canContinue(lease: WorkspaceLease): boolean {
@@ -61,13 +56,13 @@ function canContinue(lease: WorkspaceLease): boolean {
 function currentLeaseLabel(lease: WorkspaceLease): string {
   return lease.disconnect_requested_at
     ? '正在断开'
-    : currentLeaseLabels[lease.status as keyof typeof currentLeaseLabels]
+    : leaseStatusLabel(lease.status)
 }
 
 const recentApplications = computed(() => {
   const seen = new Set(
     [...shortcuts.current.items, ...shortcuts.recent.items]
-      .filter((lease) => Object.hasOwn(currentLeaseLabels, lease.status))
+      .filter((lease) => currentLeaseStatuses.has(lease.status))
       .map((lease) => lease.remote_environment_id),
   )
   const result: WorkspaceLease[] = []
@@ -111,7 +106,7 @@ async function loadShortcut(kind: ShortcutKind): Promise<void> {
         lease.user_id === owner &&
         typeof lease.id === 'string' &&
         Boolean(lease.id.trim()) &&
-        (!current || Object.hasOwn(currentLeaseLabels, lease.status)),
+        (!current || currentLeaseStatuses.has(lease.status)),
     )
     shortcuts[kind] = { phase: 'ready', items, error: '' }
   } catch (error) {
@@ -143,17 +138,33 @@ function hasRequestTarget(
   )
 }
 
-function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
-  if (!canUsePersonalShortcuts.value || lease.user_id !== props.user.id) return
+function shortcutRoute(kind: ShortcutKind, lease: WorkspaceLease): Route | undefined {
+  if (!canUsePersonalShortcuts.value || lease.user_id !== props.user.id) return undefined
   if (kind === 'current') {
-    navigate({ name: 'sessions', initialLeaseId: lease.id })
-  } else if (hasRequestTarget(lease)) {
-    navigate({
+    return { name: 'sessions', initialLeaseId: lease.id }
+  }
+  if (hasRequestTarget(lease)) {
+    return {
       name: 'hospital',
       id: lease.hospital_id,
       initialEnvironmentId: lease.remote_environment_id,
-    })
+    }
   }
+  return undefined
+}
+
+function shortcutHref(kind: ShortcutKind, lease: WorkspaceLease): string | undefined {
+  const route = shortcutRoute(kind, lease)
+  return route && routePath(route)
+}
+
+function openShortcut(kind: ShortcutKind, lease: WorkspaceLease): void {
+  const route = shortcutRoute(kind, lease)
+  if (route) navigate(route)
+}
+
+function sectionRoute(kind: ShortcutKind): Route {
+  return kind === 'recent' ? { name: 'sessions', showHistory: true } : { name: 'sessions' }
 }
 
 function resetShortcuts(): void {
@@ -184,14 +195,14 @@ onBeforeUnmount(() => {
     >
       <header class="shortcut-heading">
         <h2 :id="'shortcut-' + section.key">{{ section.title }}</h2>
-        <button
-          type="button"
+        <a
+          :href="routePath(sectionRoute(section.key))"
           class="text-button"
           data-testid="shortcut-section-link"
-          @click="navigate(section.key === 'recent' ? { name: 'sessions', showHistory: true } : { name: 'sessions' })"
+          @click.left.exact.prevent="navigate(sectionRoute(section.key))"
         >
           {{ section.key === 'current' ? '我的会话' : '申请历史' }}
-        </button>
+        </a>
       </header>
       <p v-if="shortcuts[section.key].phase === 'loading'" class="muted" role="status">
         正在读取{{ section.title }}。
@@ -219,13 +230,13 @@ onBeforeUnmount(() => {
                 {{ section.key === 'current' ? currentLeaseLabel(lease) : formatApiDateTime(lease.started_at) }}
               </p>
             </div>
-            <button
+            <a
               class="secondary-button compact-button"
-              type="button"
-              @click="openShortcut(section.key, lease)"
+              :href="shortcutHref(section.key, lease)"
+              @click.left.exact.prevent="openShortcut(section.key, lease)"
             >
               {{ section.key === 'recent' ? '再次申请' : canContinue(lease) ? '继续工作' : '查看会话' }}
-            </button>
+            </a>
           </li>
         </ul>
         <p
@@ -240,14 +251,14 @@ onBeforeUnmount(() => {
           data-testid="recent-application-recovery"
         >
           <p class="muted">部分历史申请无法定位，可在医院目录重新查找。</p>
-          <button
-            type="button"
+          <a
+            :href="routePath({ name: 'directory' })"
             class="text-button"
             data-testid="recent-application-directory"
-            @click="navigate({ name: 'directory' })"
+            @click.left.exact.prevent="navigate({ name: 'directory' })"
           >
             打开医院目录
-          </button>
+          </a>
         </div>
       </template>
     </section>

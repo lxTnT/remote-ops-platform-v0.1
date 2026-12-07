@@ -1377,7 +1377,7 @@ describe('HospitalDetail', () => {
 
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
-    expect(wrapper.find('[role="status"]').text()).toContain(
+    expect(wrapper.get('.environment-card [role="status"]').text()).toContain(
       '工作空间已在新标签页打开',
     )
   })

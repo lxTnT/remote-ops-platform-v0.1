@@ -118,8 +118,8 @@ describe('PortalDashboard', () => {
     await flushPromises()
     expect(mock.getAdminWorkspaceOccupancyTrend).toHaveBeenCalledTimes(2)
     const sync = wrapper
-      .findAll('button')
-      .find((button) => button.text() === '同步详情')
+      .findAll('a')
+      .find((link) => link.text() === '同步详情')
     expect(sync).toBeDefined()
     await sync?.trigger('click')
     expect(window.location.pathname + window.location.search).toBe(

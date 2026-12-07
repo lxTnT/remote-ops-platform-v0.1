@@ -104,6 +104,24 @@ describe('WorkspaceRequestModal', () => {
     wrapper.unmount()
   })
 
+  it('identifies the hospital, workspace, and production environment before a request', () => {
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: {
+        api: apiWith(),
+        environment: { ...environment, name: '示例生产环境', environment_type: 'PRODUCTION' },
+        hospitalName: '示例医院',
+        environmentTypeLabel: '生产',
+        userId,
+      },
+    })
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.attributes('aria-labelledby')).toBe('workspace-request-hospital workspace-request-title')
+    expect(dialog.get('#workspace-request-hospital').text()).toBe('示例医院')
+    expect(dialog.get('#workspace-request-title').text()).toBe('示例生产环境')
+    expect(dialog.get('.status-pill.tone-warning').text()).toBe('生产')
+    wrapper.unmount()
+  })
+
   it('reuses its idempotency keys and completes the product handoff', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
@@ -193,7 +211,8 @@ describe('WorkspaceRequestModal', () => {
 
     expect(wrapper.text()).toContain('远程环境当前已被占用')
     expect(wrapper.text()).toContain('申请未通过，尚无已确认的租约编号')
-    expect(wrapper.text()).toContain('错误码 WORKSPACE_BUSY')
+    expect(wrapper.get('.support-diagnostics').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.support-diagnostics').text()).toContain('WORKSPACE_BUSY')
     expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
     await wrapper.get('[data-testid="copy-workspace-report"]').trigger('click')
     const [report] = writeText.mock.calls[0] as [string]
@@ -406,7 +425,8 @@ describe('WorkspaceRequestModal', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('是否取得租约尚未确认')
-    expect(wrapper.text()).toContain('错误码 LEASE_ACQUISITION_IN_PROGRESS')
+    expect(wrapper.get('.support-diagnostics').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.support-diagnostics').text()).toContain('LEASE_ACQUISITION_IN_PROGRESS')
     expect(wrapper.find('[data-testid="lease-support-reference"]').exists()).toBe(false)
   })
 

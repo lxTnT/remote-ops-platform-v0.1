@@ -65,7 +65,6 @@ async function copy(kind: 'reference' | 'report'): Promise<void> {
           ? '请求已拒绝。'
           : '操作结果待确认，请先核对当前会话状态。'
       }}
-      <span v-if="report.code">错误码 {{ report.code }}</span>
     </p>
     <div v-if="reference" class="lease-support-reference" data-testid="lease-support-reference">
       <label>
@@ -86,6 +85,10 @@ async function copy(kind: 'reference' | 'report'): Promise<void> {
       复制报障信息
     </button>
     <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
+    <details v-if="report.code" class="support-diagnostics">
+      <summary>诊断信息</summary>
+      <p class="muted">错误码 {{ report.code }}</p>
+    </details>
     <label v-if="showManualReport" class="manual-report">
       报障信息
       <textarea
@@ -117,6 +120,13 @@ async function copy(kind: 'reference' | 'report'): Promise<void> {
 .manual-report {
   display: grid;
   flex-basis: 100%;
+}
+.support-diagnostics {
+  flex-basis: 100%;
+}
+.support-diagnostics p {
+  margin: 0.25rem 0 0;
+  overflow-wrap: anywhere;
 }
 .lease-support-reference label {
   display: grid;

@@ -462,30 +462,30 @@ onBeforeUnmount(() => {
         role="region"
         aria-label="文件传输记录"
       >
-        <table>
+        <table class="responsive-table" role="table" aria-label="文件传输审计记录">
           <thead>
             <tr>
-              <th scope="col">时间</th>
+              <th scope="col" class="table-numeric">时间</th>
               <th scope="col">医院 / 环境（当前名称）</th>
               <th scope="col">发起人</th>
-              <th scope="col">方向 / 字节数</th>
+              <th scope="col" class="table-numeric">方向 / 字节数</th>
               <th scope="col">状态 / 原因</th>
               <th scope="col">租约</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in page.items" :key="item.id">
-              <td>
+              <td class="table-numeric" data-label="时间">
                 <span>{{ formatApiDateTime(item.started_at) }}</span>
                 <small v-if="item.finished_at" class="status-code">结束 {{ formatApiDateTime(item.finished_at) }}</small>
               </td>
-              <td>{{ item.hospital_name }} / {{ item.environment_name }}</td>
-              <td>{{ item.operator_name || '未记录' }}</td>
-              <td>
+              <td data-label="医院 / 环境">{{ item.hospital_name }} / {{ item.environment_name }}</td>
+              <td data-label="发起人">{{ item.operator_name || '未记录' }}</td>
+              <td class="table-numeric" data-label="方向 / 字节数">
                 <span>{{ directions[item.direction] }}</span>
                 <small class="status-code">{{ byteFormat.format(item.byte_count) }} 字节</small>
               </td>
-              <td>
+              <td data-label="状态 / 原因">
                 <span
                   :class="[
                     'status-pill',
@@ -506,10 +506,10 @@ onBeforeUnmount(() => {
                   class="status-code"
                 >原因未记录</small>
               </td>
-              <td>
+              <td data-label="租约">
                 <button
                   type="button"
-                  class="secondary-button"
+                  class="ghost-button compact-button"
                   data-testid="file-transfer-audit-lease"
                   :data-lease-id="item.lease_id"
                   @click="emit('open', item.lease_id)"
@@ -560,19 +560,21 @@ onBeforeUnmount(() => {
   margin-bottom: 12px;
 }
 
-.transfer-audit-table table {
-  table-layout: fixed;
-  min-width: 680px;
+@media (width > 640px) {
+  .transfer-audit-table table {
+    table-layout: fixed;
+    min-width: 680px;
+  }
+  .transfer-audit-table th:first-child {
+    width: 150px;
+  }
+  .transfer-audit-table th:last-child {
+    width: 110px;
+  }
 }
 .transfer-audit-table :is(th, td) {
   white-space: normal;
   overflow-wrap: anywhere;
   vertical-align: top;
-}
-.transfer-audit-table th:first-child {
-  width: 150px;
-}
-.transfer-audit-table th:last-child {
-  width: 110px;
 }
 </style>

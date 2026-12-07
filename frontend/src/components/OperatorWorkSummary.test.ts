@@ -90,14 +90,16 @@ describe('OperatorWorkSummary', () => {
     expect(window.location.pathname).toBe('/sessions')
     expect(window.location.search).toBe('?section=history')
 
-    await history.get('li button').trigger('click')
+    expect(history.get('li a').attributes('href')).toContain('environment_id=')
+    await history.get('li a').trigger('click')
     expect(decodeURIComponent(window.location.pathname)).toBe(
       '/hospitals/' + recent.hospital_id,
     )
     expect(
       new URLSearchParams(window.location.search).get('environment_id'),
     ).toBe(recent.remote_environment_id)
-    await current.get('li button').trigger('click')
+    expect(current.get('li a').attributes('href')).toContain('lease_id=')
+    await current.get('li a').trigger('click')
     expect(window.location.pathname).toBe('/sessions')
     expect(new URLSearchParams(window.location.search).get('lease_id')).toBe(
       active.id,

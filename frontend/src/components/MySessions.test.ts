@@ -448,8 +448,10 @@ describe('MySessions', () => {
         .findAll('button')
         .find((button) => button.text() === buttonName)!
         .trigger('click')
-      if (action === 'disconnect' || action === 'release') {
-        await wrapper.get(`[data-testid="${action}-dialog"] .danger-button`).trigger('click')
+      if (action === 'disconnect') {
+        await wrapper.get('[data-testid="confirm-disconnect"]').trigger('click')
+      } else if (action === 'release') {
+        await wrapper.get('[data-testid="release-dialog"] .danger-button').trigger('click')
       }
       await flushPromises()
 
@@ -459,6 +461,12 @@ describe('MySessions', () => {
       expect(reference.get('input').element.value).toBe(target.id)
       expect(reference.text()).not.toContain(first.id)
       expect(wrapper.text()).not.toContain('untrusted detail')
+      const diagnostic = card.find('details.support-diagnostics')
+      expect(diagnostic.exists()).toBe(knownRejection)
+      if (knownRejection) {
+        expect(diagnostic.attributes('open')).toBeUndefined()
+        expect(diagnostic.text()).toContain('LEASE_FORBIDDEN')
+      }
       await reference.get('button').trigger('click')
       expect(writeText.mock.calls).toEqual([[target.id]])
 
@@ -695,9 +703,10 @@ describe('MySessions', () => {
       .findAll('button')
       .find((button) => button.text() === '断开连接')
     expect(disconnect).toBeDefined()
+    expect(disconnect?.classes()).not.toContain('danger-button')
     await disconnect!.trigger('click')
     await wrapper
-      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .get('[data-testid="confirm-disconnect"]')
       .trigger('click')
     await flushPromises()
     expect(disconnectLease).toHaveBeenCalledWith(
@@ -757,14 +766,14 @@ describe('MySessions', () => {
       wrapper.findAll('button').find((button) => button.text() === '断开连接')!
     await disconnect().trigger('click')
     await wrapper
-      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .get('[data-testid="confirm-disconnect"]')
       .trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('远程工作空间操作失败')
 
     await disconnect().trigger('click')
     await wrapper
-      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .get('[data-testid="confirm-disconnect"]')
       .trigger('click')
     await flushPromises()
     expect(disconnectLease).toHaveBeenCalledTimes(2)
@@ -1494,10 +1503,11 @@ describe('MySessions', () => {
       .find((button) => button.text() === '断开连接')!
       .trigger('click')
     await wrapper
-      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .get('[data-testid="confirm-disconnect"]')
       .trigger('click')
     await flushPromises()
     expect(listMyLeases).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('连接中…')
 
     resolveReadback?.({
       items: [disconnected],

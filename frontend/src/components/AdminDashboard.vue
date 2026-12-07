@@ -21,6 +21,7 @@ import type {
 import type { ApiFreshness } from '@/api/platform'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { leaseRemaining } from '@/leaseRemaining'
+import { leaseStatusLabel } from '@/leaseStatusLabels'
 import { navigate } from '@/router'
 import { statusTone } from '@/statusTone'
 import { createIdempotencyKey } from '@/workspaceFlow'
@@ -67,6 +68,14 @@ const releaseError = ref('')
 const releaseSubmitting = ref(false)
 const forceReleaseInFlight = ref(false)
 const actionNotice = ref('')
+const leaseActionNotice = ref<{ leaseId: string; message: string } | null>(null)
+const leaseActionOnPage = computed(() =>
+  leases.value.some((lease) => lease.lease_id === leaseActionNotice.value?.leaseId),
+)
+const locatedLeaseOnPage = computed(() => {
+  const result = leaseLookup.value
+  return result.kind === 'ready' && leases.value.some((lease) => lease.lease_id === result.lease.lease_id)
+})
 const refreshing = ref(false)
 const requestInFlight = ref(false)
 const filterError = ref('')
@@ -92,6 +101,7 @@ const dialog = ref<HTMLElement | null>(null)
 const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
 const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
+const activeLeasePanel = ref<HTMLElement | null>(null)
 const leaseLookupHeading = ref<HTMLElement | null>(null)
 const transferSettingsHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
@@ -192,18 +202,6 @@ function snapshotLabel(
   }[stateValue]
 }
 
-function leaseStatusLabel(status: AdminWorkspaceLease['status']): string {
-  return {
-    LEASED: '已占用',
-    IN_USE: '连接中',
-    DISCONNECTED: '已断开（可重连）',
-    RELEASING: '释放中',
-    RELEASED: '已释放',
-    EXPIRED: '已过期',
-    FORCE_RELEASED: '管理员已释放',
-  }[status]
-}
-
 function recoveryStatusLabel(
   status: AdminReleaseRecovery['release_delivery_status'],
 ): string {
@@ -221,7 +219,7 @@ function recoveryBlockerLabel(
 ): string {
   const labels: Record<string, string> = {
     REVOKE_DEAD_LETTER: '需要管理员重试撤销',
-    REVOKE_PENDING: '等待撤销 worker 处理',
+    REVOKE_PENDING: '等待系统处理撤销任务',
     REVOKE_NOT_QUEUED: '等待服务端建立撤销任务',
     ACTIVE_SESSION: '仍有活动远程会话',
     EXTERNAL_SESSION_FACT: '仍有外部会话事实',
@@ -662,8 +660,10 @@ async function pollReleasingLease(leaseId: string): Promise<void> {
     if (!current || current.status !== 'RELEASING') return
     await new Promise((resolve) => window.setTimeout(resolve, 200))
   }
-  actionNotice.value =
-    '强制释放仍在等待远程桌面断开，请稍后刷新；在完成前不要重复提交。'
+  leaseActionNotice.value = {
+    leaseId,
+    message: '强制释放仍在等待远程桌面断开，请稍后刷新。在完成前请勿重复提交。',
+  }
 }
 
 function applyFilters(): void {
@@ -752,7 +752,10 @@ async function retryReleaseRecovery(): Promise<void> {
       idempotency_key: createIdempotencyKey('release-recovery'),
     })
     if (await load(offset.value, true)) polling.markFresh()
-    actionNotice.value = '释放撤销重试已提交，系统正在等待 worker 完成。'
+    leaseActionNotice.value = {
+      leaseId: lease.lease_id,
+      message: '释放撤销重试已提交，请等待系统处理。',
+    }
   } catch (error) {
     recoveryError.value = safeErrorMessage(error, '释放撤销重试失败')
   } finally {
@@ -822,6 +825,7 @@ async function submitForceRelease() {
   markMutationStarted()
   releaseError.value = ''
   actionNotice.value = ''
+  leaseActionNotice.value = null
   try {
     const released = await props.api.forceReleaseLease(lease.lease_id, {
       reason,
@@ -833,10 +837,12 @@ async function submitForceRelease() {
       typeof released === 'object' && released !== null && 'status' in released
         ? released.status
         : undefined
-    actionNotice.value =
-      releaseStatus === 'RELEASING'
+    leaseActionNotice.value = {
+      leaseId: lease.lease_id,
+      message: releaseStatus === 'RELEASING'
         ? '强制释放已提交，系统正在等待远程桌面断开；请稍后刷新状态。'
-        : '工作空间已进入强制释放流程。'
+        : '工作空间已进入强制释放流程。',
+    }
     const current = leases.value.find(
       (item) => item.lease_id === lease.lease_id,
     )
@@ -844,7 +850,9 @@ async function submitForceRelease() {
       await pollReleasingLease(lease.lease_id)
     }
     await nextTick()
-    dashboardHeading.value?.focus()
+    const feedback = activeLeasePanel.value?.querySelector<HTMLElement>('[data-testid="lease-action-feedback"]')
+    if (feedback) feedback.focus()
+    else dashboardHeading.value?.focus()
     returnFocus = null
   } catch (error) {
     releaseError.value = safeErrorMessage(error, '强制释放失败')
@@ -875,6 +883,7 @@ watch(
     transferReadGeneration += 1
     transferSettings.value = null
     transferSettingsLoading.value = false
+    leaseActionNotice.value = null
     if (mounted) {
       if (props.initialLeaseId !== undefined) applyLeaseTarget()
       void loadTransferSettings()
@@ -1000,7 +1009,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
-    <section class="panel active-lease-panel" aria-labelledby="active-lease-title">
+    <section ref="activeLeasePanel" class="panel active-lease-panel" aria-labelledby="active-lease-title">
       <div class="panel-heading active-lease-heading">
         <div>
           <h2 id="active-lease-title">当前占用</h2>
@@ -1019,6 +1028,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
+      <p
+        v-if="leaseActionNotice && !leaseActionOnPage"
+        class="notice"
+        role="status"
+        tabindex="-1"
+        data-testid="lease-action-feedback"
+      >
+        {{ leaseActionNotice.message }}
+      </p>
       <form
         class="toolbar dashboard-filters"
         data-testid="dashboard-filter-form"
@@ -1134,7 +1152,7 @@ onBeforeUnmount(() => {
                   :class="['status-pill', statusTone(lease.status)]"
                 >
                   {{ lease.status === 'DISCONNECTED' && lease.current_occupancy
-                    ? '已断开，仍占用'
+                    ? `${leaseStatusLabel(lease.status)}，仍占用`
                     : leaseStatusLabel(lease.status) }}
                 </span>
                 <small>{{ formatDuration(lease.occupied_seconds) }}</small>
@@ -1207,6 +1225,23 @@ onBeforeUnmount(() => {
                   查看释放状态
                 </button>
                 </div>
+                <p
+                  v-if="leaseLookup.kind === 'ready' && leaseLookup.lease.lease_id === lease.lease_id"
+                  class="source-state"
+                  role="status"
+                  data-testid="located-lease-feedback"
+                >
+                  已定位此租约
+                </p>
+                <p
+                  v-if="leaseActionNotice?.leaseId === lease.lease_id"
+                  class="notice lease-row-notice"
+                  role="status"
+                  tabindex="-1"
+                  data-testid="lease-action-feedback"
+                >
+                  {{ leaseActionNotice.message }}
+                </p>
                 <small v-if="lease.status === 'RELEASING'">
                   {{
                     api.getReleaseRecovery
@@ -1279,6 +1314,9 @@ onBeforeUnmount(() => {
       </p>
       <p v-else-if="leaseLookup.kind === 'empty'" role="status">未找到该租约。</p>
       <div v-else-if="leaseLookup.kind === 'ready'" data-testid="lease-lookup-result">
+        <p v-if="!locatedLeaseOnPage" class="source-state" role="status">
+          已定位此租约。当前占用列表未显示此租约。
+        </p>
         <dl class="compact-details">
           <div>
             <dt>租约编号</dt>
@@ -1295,7 +1333,7 @@ onBeforeUnmount(() => {
           <div><dt>使用人</dt><dd>{{ leaseLookup.lease.user_name }}</dd></div>
           <div>
             <dt>状态</dt>
-            <dd>{{ leaseStatusLabel(leaseLookup.lease.status) ?? '状态待确认' }}</dd>
+            <dd>{{ leaseStatusLabel(leaseLookup.lease.status) }}</dd>
           </div>
           <div><dt>开始时间</dt><dd>{{ formatDate(leaseLookup.lease.started_at) }}</dd></div>
           <div><dt>释放时间</dt><dd>{{ formatDate(leaseLookup.lease.released_at) }}</dd></div>
@@ -1337,7 +1375,7 @@ onBeforeUnmount(() => {
         >
           <h3 id="lease-lookup-diagnosis-title">释放状态诊断</h3>
           <dl class="compact-details">
-            <div><dt>租约状态</dt><dd>{{ leaseStatusLabel(lookupRecovery.lease_status) ?? '状态待确认' }}</dd></div>
+            <div><dt>租约状态</dt><dd>{{ leaseStatusLabel(lookupRecovery.lease_status) }}</dd></div>
             <div><dt>释放状态</dt><dd>{{ lookupRecovery.release_delivery_status ? recoveryStatusLabel(lookupRecovery.release_delivery_status) : '—' }}</dd></div>
             <div><dt>阻断原因</dt><dd>{{ recoveryBlockerLabel(lookupRecovery.blocker_reason) }}</dd></div>
             <div>
@@ -1445,18 +1483,19 @@ onBeforeUnmount(() => {
         <p>
           当前用户：{{ selectedLease.user_name }}；状态：
           <strong>{{ leaseStatusLabel(selectedLease.status) }}</strong>
-          <small class="status-code">{{ selectedLease.status }}</small>
         </p>
+        <p>最后活动 {{ formatDate(selectedLease.last_activity_at) }}</p>
         <p class="warning-text">
           这会中断当前租约。释放后需重新读取服务端事实，不能恢复当前会话。
         </p>
         <form @submit.prevent="submitForceRelease">
           <label
-            >原因<textarea
+            >原因（必填）<textarea
               ref="releaseReasonInput"
               v-model="releaseReason"
               maxlength="500"
               rows="3"
+              required
               autofocus
             />
           </label>
@@ -1479,7 +1518,7 @@ onBeforeUnmount(() => {
             <button
               class="secondary-button danger-button"
               type="submit"
-              :disabled="releaseSubmitting"
+              :disabled="releaseSubmitting || !releaseReason.trim() || !releaseConfirmed"
             >
               {{ releaseSubmitting ? '释放中…' : '确认强制释放' }}
             </button>
@@ -1671,6 +1710,10 @@ onBeforeUnmount(() => {
   width: fit-content;
   color: var(--fe-brand-strong);
   cursor: pointer;
+}
+
+.lease-row-notice {
+  margin: var(--space-2) 0 0;
 }
 
 .lease-mobile-label {
