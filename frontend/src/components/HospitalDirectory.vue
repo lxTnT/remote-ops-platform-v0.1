@@ -545,7 +545,7 @@ onBeforeUnmount(() => {
       @retry="query || selectedStatus ? clearSearch() : load()"
     />
 
-    <div v-else-if="user.role === 'ADMIN' && layout === 'table'" class="table-wrap">
+    <div v-else-if="user.role === 'ADMIN' && layout === 'table'" class="table-wrap directory-table-wrap">
       <table class="directory-table responsive-table" aria-label="医院搜索结果" role="table">
         <thead>
           <tr>
@@ -582,42 +582,29 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
     </div>
-    <div v-else class="hospital-grid" :class="{ 'short-directory': total <= 6 }" aria-label="医院搜索结果">
+    <div v-else class="hospital-grid" aria-label="医院搜索结果">
       <article
         v-for="hospital in hospitals"
         :key="hospital.id"
         class="hospital-card"
-        :class="{ 'operator-card': user.role !== 'ADMIN' }"
       >
-        <div class="directory-identity">
-          <span class="directory-icon" aria-hidden="true">{{ [...hospital.name.trim()][0] || '院' }}</span>
-          <div class="directory-identity-text">
-            <h2>
-              <a
-                class="hospital-card-link"
-                :href="routePath({ name: 'hospital', id: hospital.id })"
-                @click.left.exact.prevent="navigate({ name: 'hospital', id: hospital.id })"
-              >{{ hospital.name }}</a>
-            </h2>
+        <span class="directory-icon" aria-hidden="true">{{ [...hospital.name.trim()][0] || '院' }}</span>
+        <div class="hospital-card-body">
+          <h2>
+            <a
+              class="hospital-card-link"
+              :href="routePath({ name: 'hospital', id: hospital.id })"
+              @click.left.exact.prevent="navigate({ name: 'hospital', id: hospital.id })"
+            ><span class="hospital-card-name">{{ hospital.name }}</span></a>
+          </h2>
+          <div class="hospital-card-meta">
+            <span :class="['status-pill', statusTone(hospital.remote_status)]">
+              {{ statusLabel(hospital.remote_status) }}
+            </span>
             <span v-if="user.role === 'ADMIN' || duplicateNames.has(hospital.name)" class="directory-id">
               医院 ID · {{ hospital.external_hospital_id }}
             </span>
           </div>
-        </div>
-        <div class="directory-status">
-          <span
-            :class="[
-              'status-pill',
-              statusTone(hospital.remote_status),
-            ]"
-          >
-            {{ statusLabel(hospital.remote_status) }}
-          </span>
-        </div>
-        <div v-if="user.role === 'ADMIN'" class="directory-sync">
-          <span>最近同步</span>
-          <strong>{{ formatDate(hospital.last_synced_at) }}</strong>
-          <small>{{ hospital.enabled ? '主数据启用' : '主数据停用' }}</small>
         </div>
         <HospitalDirectoryActions
           class="directory-actions"
@@ -703,87 +690,58 @@ onBeforeUnmount(() => {
   container-type: inline-size;
 }
 .hospital-grid {
+  display: grid;
+  /* A modest width margin keeps three columns at 1280px with classic scrollbars. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19.5rem), 1fr));
+  align-items: start;
   gap: var(--space-3);
 }
-@container (min-width: 36rem) {
-  .hospital-grid:not(.short-directory) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@container (min-width: 58rem) {
-  .hospital-grid:not(.short-directory) {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
 .hospital-card {
+  display: grid;
   position: relative;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas:
-    'identity actions'
-    'status status'
-    'sync sync';
-  grid-template-rows: auto;
-  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
   min-width: 0;
-  padding: var(--space-3) var(--space-4);
-  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  gap: var(--space-3);
   transition: border-color var(--fe-transition), box-shadow var(--fe-transition);
 }
-.operator-card {
-  grid-template-areas:
-    'identity actions'
-    'status status';
+.hospital-card:has(> .directory-actions-open) {
+  z-index: 2;
 }
 .hospital-card:hover {
   border-color: var(--fe-border-strong);
   box-shadow: var(--fe-shadow-hover);
-}
-@container (min-width: 36rem) {
-  .short-directory .hospital-card {
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    grid-template-areas:
-      'identity status actions'
-      'sync sync sync';
-  }
-  .short-directory .operator-card {
-    grid-template-areas: 'identity status actions';
-  }
-}
-.directory-identity {
-  grid-area: identity;
-  min-width: 0;
-  align-items: center;
-  gap: var(--space-3);
 }
 .directory-icon {
   display: grid;
   place-items: center;
   width: 2.25rem;
   height: 2.25rem;
-  flex: 0 0 2.25rem;
   border-radius: var(--fe-control-radius);
   background: var(--fe-brand-soft);
   color: var(--fe-brand-strong);
   font-size: var(--text-lg);
   font-weight: 600;
 }
-.directory-identity-text {
+.hospital-card-body {
   min-width: 0;
-}
-.directory-identity h2 {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
-  line-height: 1.4;
-  font-size: var(--text-lg);
 }
 .hospital-card h2 {
   margin: 0;
+  font-size: var(--text-lg);
+  line-height: 1.35;
 }
 .hospital-card-link {
   color: inherit;
   text-decoration: none;
+}
+.hospital-card-name {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .hospital-card-link::after {
   position: absolute;
@@ -801,25 +759,19 @@ onBeforeUnmount(() => {
   outline: 2px solid var(--fe-brand);
   outline-offset: 2px;
 }
+.hospital-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-top: var(--space-1);
+}
 .directory-id {
   overflow-wrap: anywhere;
 }
-.directory-status {
-  grid-area: status;
-  justify-items: start;
-}
-.directory-sync {
-  grid-area: sync;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-2);
-}
 .directory-actions {
-  grid-area: actions;
   position: relative;
   z-index: 1;
-  justify-self: end;
-  justify-content: end;
 }
 
 .layout-options {
@@ -830,6 +782,9 @@ onBeforeUnmount(() => {
   border-color: var(--fe-brand);
   color: var(--fe-brand-strong);
   background-color: var(--fe-surface-soft);
+}
+.directory-table-wrap {
+  max-width: 72rem;
 }
 .directory-table :is(td, th) {
   padding-block: 0.45rem;
@@ -867,22 +822,6 @@ onBeforeUnmount(() => {
   .directory-toolbar .filter-actions {
     grid-column: 2;
     grid-row: 2;
-  }
-}
-
-@container (min-width: 18rem) {
-  .short-directory .operator-card {
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    grid-template-areas: 'identity status actions';
-  }
-}
-
-@container (max-width: 22rem) {
-  .hospital-card:not(.operator-card) {
-    grid-template-areas:
-      'identity identity'
-      'status actions'
-      'sync sync';
   }
 }
 

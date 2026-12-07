@@ -421,8 +421,8 @@ describe('HospitalDirectory', () => {
       expect.any(AbortSignal),
     )
     expect(wrapper.findAll('[data-testid="hospital-favorite-toggle"]').map((button) =>
-      button.attributes('aria-pressed'),
-    )).toEqual(['true', 'true'])
+      button.attributes('aria-label'),
+    )).toEqual([`取消收藏 ${first.name}`, `取消收藏 ${second.name}`])
     expect(window.location.search).toBe('?view=favorites')
     expect(window.localStorage.getItem(`remote-ops:favorite-hospitals:${user.id}`)).toBe(
       JSON.stringify([first.id, second.id]),

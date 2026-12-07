@@ -73,8 +73,8 @@ describe('hospital directory administrator layout', () => {
       wrapper
         .findAll('.hospital-card')[1]!
         .get(favorite)
-        .attributes('aria-pressed'),
-    ).toBe('true')
+        .attributes('aria-label'),
+    ).toBe(`取消收藏 ${items[1]!.name}`)
     expect(wrapper.get('nav[aria-label="医院目录分页"]').text()).toBe(page)
     await menu.findAll('button')[0]!.trigger('click')
     expect(
@@ -85,6 +85,37 @@ describe('hospital directory administrator layout', () => {
     ).toBe('true')
     expect(window.location.href).toBe(location)
     expect(api.listHospitals).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the card actions independent and restores focus when the administrator dismisses its menu', async () => {
+    window.history.replaceState({}, '', '/?offset=80')
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: directoryApi(), user: admin },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await wrapper.findAll('[aria-label="目录显示方式"] button')[1]!.trigger('click')
+    const card = wrapper.findAll('.hospital-card')[1]!
+    const menu = card.get<HTMLDetailsElement>('details')
+    const trigger = menu.get<HTMLElement>('summary')
+    const configuration = menu.get<HTMLElement>('[data-testid="configure-directory-hospital"]')
+    expect(trigger.attributes('aria-label')).toBe(`${items[1]!.name} 的更多操作`)
+    expect(configuration.attributes('href')).toContain(`hospital_id=${items[1]!.id}`)
+    await card.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
+    expect(window.location.pathname).toBe('/')
+
+    menu.element.open = true
+    await menu.trigger('toggle')
+    configuration.element.focus()
+    await configuration.trigger('keydown', { key: 'Escape' })
+    expect(menu.element.open).toBe(false)
+    expect(document.activeElement).toBe(trigger.element)
+
+    menu.element.open = true
+    await menu.trigger('toggle')
+    await configuration.trigger('click')
+    expect(menu.element.open).toBe(false)
+    expect(parseRoute()).toEqual({ name: 'admin-resources', initialHospitalId: items[1]!.id })
   })
 
   it('opens the selected hospital configuration and restores the original directory URL on browser Back', async () => {
