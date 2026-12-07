@@ -455,6 +455,50 @@ describe('AdminDashboard', () => {
     wrapper.unmount()
   })
 
+  it('requires a fresh transfer-settings confirmation if the view starts rereading it', async () => {
+    const state: FileTransferSettings = {
+      kill_switch_enabled: false,
+      state_version: 1,
+      state_available: true,
+      updated_by: admin.id,
+      updated_by_name: admin.name,
+      updated_at: null,
+      active_transfer_count: 0,
+      freshness: {
+        server_time: '2026-09-01T00:00:00Z',
+        data_updated_at: null,
+        last_successful_refresh_at: '2026-09-01T00:00:00Z',
+      },
+    }
+    let finishRead!: (settings: FileTransferSettings) => void
+    const getFileTransferSettings = vi.fn().mockResolvedValueOnce(state).mockImplementationOnce(
+      () => new Promise<FileTransferSettings>((resolve) => { finishRead = resolve }),
+    )
+    const updateFileTransferSettings = vi.fn().mockResolvedValue({ ...state, kill_switch_enabled: true })
+    let finishConfirm!: (accepted: boolean) => void
+    const confirm = vi.fn(() => new Promise<boolean>((resolve) => { finishConfirm = resolve }))
+    const api = apiWith({ getFileTransferSettings, updateFileTransferSettings })
+    const wrapper = mount(AdminDashboard, {
+      props: { api, user: admin },
+      global: { stubs: { DangerConfirmDialog: { template: '<span />', methods: { confirm, cancel: vi.fn() } } } },
+    })
+    await flushPromises()
+    await wrapper.get('[aria-controls="dashboard-transfer-settings"]').trigger('click')
+    const panel = wrapper.get('[data-testid="file-transfer-settings"]')
+    await panel.findAll('button').find((button) => button.text() === '开启紧急开关')!.trigger('click')
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ showTransferSettings: true })
+    expect(getFileTransferSettings).toHaveBeenCalledTimes(2)
+    finishConfirm(true)
+    await flushPromises()
+    expect(updateFileTransferSettings).not.toHaveBeenCalled()
+    expect(panel.text()).toContain('请核对后重新确认')
+    finishRead(state)
+    await flushPromises()
+    wrapper.unmount()
+  })
+
   it('sends readable filter selections as controlled query parameters and resets pagination', async () => {
     const listAdminWorkspaceLeases = vi
       .fn()

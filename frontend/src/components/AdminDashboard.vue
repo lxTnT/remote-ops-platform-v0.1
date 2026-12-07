@@ -131,7 +131,7 @@ let activeLoadCount = 0
 let transferReadGeneration = 0
 
 async function loadTransferSettings(): Promise<void> {
-  if (props.user.role !== 'ADMIN' || !props.api.getFileTransferSettings) return
+  if (props.user.role !== 'ADMIN' || !props.api.getFileTransferSettings || transferSettingsSaving.value) return
   const generation = ++transferReadGeneration
   transferSettingsLoading.value = true
   transferSettingsError.value = ''
@@ -154,7 +154,8 @@ async function toggleTransferKillSwitch(): Promise<void> {
   const api = props.api
   const { id, role, status } = props.user
   const baseline = transferSettings.value
-  if (!api.updateFileTransferSettings || !baseline?.state_available || transferSettingsSaving.value) return
+  if (!api.updateFileTransferSettings || !baseline?.state_available || transferSettingsSaving.value ||
+      transferSettingsLoading.value) return
   const next = !baseline.kill_switch_enabled
   if (next) {
     const confirmed = await transferConfirm.value?.confirm({
@@ -162,8 +163,12 @@ async function toggleTransferKillSwitch(): Promise<void> {
       message: '开启紧急开关后，平台会取消活动传输并阻断新传输。远程桌面仍可使用。',
       confirmLabel: '确认开启紧急开关',
     })
-    if (!confirmed || api !== props.api || id !== props.user.id || role !== props.user.role || status !== props.user.status ||
-        baseline !== transferSettings.value || transferSettingsSaving.value) return
+    if (!confirmed || api !== props.api || id !== props.user.id || role !== props.user.role ||
+        status !== props.user.status || transferSettingsSaving.value) return
+    if (transferSettingsLoading.value || baseline !== transferSettings.value) {
+      transferSettingsError.value = '文件中转状态正在刷新或已变化，请核对后重新确认。'
+      return
+    }
   }
   const generation = ++transferWriteGeneration
   const isCurrent = () => generation === transferWriteGeneration && api === props.api &&
