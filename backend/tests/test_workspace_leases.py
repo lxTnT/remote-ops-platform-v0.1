@@ -1104,6 +1104,57 @@ def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None
     assert mysql_date_min.json()["error"]["code"] == "INVALID_LEASE_FILTER"
 
 
+def test_my_leases_history_supports_timezone_qualified_half_open_timestamps(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    lower = datetime(2026, 7, 31, 16)
+    upper = lower + timedelta(days=1)
+    with workspace_db() as session:
+        for reason, owner, ended_at in (
+            ("before", operator, lower - timedelta(microseconds=1)),
+            ("included-lower", operator, lower),
+            ("included-last", operator, upper - timedelta(microseconds=1)),
+            ("excluded-upper", operator, upper),
+            ("other-owner", admin, lower + timedelta(hours=1)),
+            ("unknown-end", operator, None),
+        ):
+            session.add(WorkspaceLease(
+                workspace_instance_id=instance.id,
+                remote_environment_id=environment.id,
+                user_id=owner.id,
+                status=WorkspaceLeaseStatus.RELEASED,
+                reason=reason,
+                started_at=lower - timedelta(days=2),
+                expected_end_at=upper,
+                released_at=ended_at,
+            ))
+        session.commit()
+
+    endpoint = "/api/v1/leases/mine"
+    params = {
+        "scope": "history",
+        "ended_at_from": "2026-08-01T00:00:00+08:00",
+        "ended_at_before": "2026-08-02T00:00:00+08:00",
+        "limit": 1,
+    }
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        for offset, reason in enumerate(("included-last", "included-lower")):
+            response = client.get(endpoint, params={**params, "offset": offset})
+            assert response.status_code == 200
+            assert response.json()["total"] == 2
+            assert [item["reason"] for item in response.json()["items"]] == [reason]
+
+        for changed in (
+            {"ended_from": "2026-08-01"},
+            {"scope": "current"},
+            {"ended_at_before": "2026-07-31T16:00:00Z"},
+            {"ended_at_from": "2026-08-01T00:00:00"},
+            {"ended_at_from": "2026-08-01T00:00:00+00:60"},
+            {"ended_at_from": "1000-01-01T00:00:00+08:00"},
+            {"ended_at_before": "9999-12-31T23:59:59-08:00"},
+        ):
+            assert client.get(endpoint, params={**params, **changed}).status_code == 422
+
+
 def test_my_leases_supports_all_scope_date_max_and_missing_end_date(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     now = utcnow()

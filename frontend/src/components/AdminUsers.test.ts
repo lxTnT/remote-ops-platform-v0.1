@@ -325,7 +325,9 @@ describe('AdminUsers', () => {
     }, expect.any(AbortSignal))
     const originalState = window.history.state
     expect(window.location.search).toBe('')
-    await wrapper.get('button[aria-label="查看 domain-one 的医院权限"]').trigger('click')
+    const accessLink = wrapper.get('a[aria-label="查看 domain-one 的医院权限"]')
+    expect(accessLink.attributes('href')).toContain(`user_id=${domain.id}`)
+    await accessLink.trigger('click')
     expect(window.location.pathname).toBe('/admin/access')
     expect(new URLSearchParams(window.location.search).get('user_id')).toBe(domain.id)
     wrapper.unmount()

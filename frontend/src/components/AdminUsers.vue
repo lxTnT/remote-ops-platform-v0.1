@@ -16,7 +16,8 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
-import { navigate } from '@/router'
+import { navigate, routePath } from '@/router'
+import { statusTone } from '@/statusTone'
 
 import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
@@ -544,9 +545,11 @@ watch(
       <StatePanel
         v-else-if="users.length === 0"
         :title="applied.q || applied.pendingOnly ? '没有匹配的账号' : '暂无用户'"
+        :heading-level="3"
+        :message="applied.q || applied.pendingOnly ? '请调整搜索词或授权状态筛选。' : '可使用上方入口新增本地账号或预先开通域账号。'"
       />
       <div v-else class="table-wrap">
-        <table>
+        <table class="responsive-table" role="table">
           <thead>
             <tr>
               <th>用户名</th>
@@ -563,39 +566,39 @@ watch(
           </thead>
           <tbody>
             <tr v-for="item in users" :key="item.id">
-              <td>{{ item.username }}</td>
-              <td>
+              <th scope="row">{{ item.username }}</th>
+              <td data-label="来源">
                 {{ item.auth_provider === 'LDAP' ? '域账号' : '本地账号' }}
               </td>
-              <td>{{ item.name }}</td>
-              <td>{{ roleLabels[item.role] }}</td>
-              <td>
+              <td data-label="显示名">{{ item.name }}</td>
+              <td data-label="角色">{{ roleLabels[item.role] }}</td>
+              <td data-label="账号状态">
                 <span
                   :class="[
                     'status-pill',
-                    item.status === 'DISABLED' ? 'status-disabled' : '',
+                    statusTone(item.status),
                   ]"
                   >{{ statusLabels[item.status] }}</span
                 >
               </td>
-              <td>
+              <td data-label="医院权限">
                 <template v-if="item.role === 'OPERATOR' && item.status === 'ACTIVE'">
                   <span v-if="item.access_pending" class="pending-label">等待授权</span>
-                  <button
-                    class="secondary-button compact-button"
-                    type="button"
+                  <a
+                    class="ghost-button compact-button"
+                    :href="routePath({ name: 'admin-access', userId: item.id })"
                     :aria-label="`查看 ${item.username} 的医院权限`"
-                    @click="navigate({ name: 'admin-access', userId: item.id })"
-                  >医院权限</button>
+                    @click.left.exact.prevent="navigate({ name: 'admin-access', userId: item.id })"
+                  >医院权限</a>
                 </template>
                 <span v-else>{{ item.status === 'DISABLED' ? '账号已停用' : '全局管理员' }}</span>
               </td>
-              <td>{{ item.password_change_required ? '是' : '否' }}</td>
-              <td>{{ item.failed_attempts }}</td>
-              <td>
+              <td data-label="首次改密">{{ item.password_change_required ? '是' : '否' }}</td>
+              <td data-label="失败次数" class="table-numeric">{{ item.failed_attempts }}</td>
+              <td data-label="锁定截止" class="table-numeric">
                 {{ isLocked(item) ? formatDate(item.locked_until) : '未锁定' }}
               </td>
-              <td>
+              <td data-label="操作">
                 <div class="table-actions">
                   <button
                     class="secondary-button compact-button"

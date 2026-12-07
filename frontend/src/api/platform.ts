@@ -15,7 +15,7 @@ import type {
   OpsHealthSummary,
 } from './admin'
 import { createUuid } from '@/uuid'
-import { openDesktopTab } from '@/desktopTab'
+import type { DesktopHandoff } from '@/desktopTab'
 
 export type UserRole = 'ADMIN' | 'OPERATOR'
 export type UserStatus = 'ACTIVE' | 'DISABLED'
@@ -130,6 +130,8 @@ export interface LeaseListFilters {
   status?: WorkspaceLeaseStatus
   ended_from?: string
   ended_to?: string
+  ended_at_from?: string
+  ended_at_before?: string
 }
 export type GuacamoleLaunchStatus =
   'PENDING' | 'CONNECTED' | 'FAILED' | 'EXPIRED'
@@ -1446,7 +1448,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     redeemAttemptId?: string,
   ): Promise<void>
   reconnectBrowserSession(attemptId?: string): Promise<void>
-  openBrowserHandoff(leaseId: string): Window | null
+  openBrowserHandoff(leaseId: string, target: DesktopHandoff): Window | null
 }
 
 const adminAccessGroupsPath = '/api/v1/admin/access-groups'
@@ -2081,6 +2083,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         occupied_on: query.occupied_on,
         current_only: query.current_only,
         scope: query.scope,
+        sort: query.sort,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),
@@ -2179,7 +2182,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
-  openBrowserHandoff: (leaseId) => openDesktopTab('/v1/browser/handoff', { leaseId }),
+  openBrowserHandoff: (leaseId, target) => target.open('/v1/browser/handoff', { leaseId }),
 }
 
 export function isAuthenticationError(error: unknown): boolean {

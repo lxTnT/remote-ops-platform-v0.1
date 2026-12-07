@@ -22,6 +22,7 @@ import { statusTone } from '@/statusTone'
 
 import HospitalDirectoryActions from './HospitalDirectoryActions.vue'
 import StatePanel from './StatePanel.vue'
+import FreshnessBadge from './FreshnessBadge.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -681,14 +682,12 @@ onBeforeUnmount(() => {
       </form>
     </nav>
 
-    <p
+    <FreshnessBadge
       v-if="state === 'ready' && freshness"
-      class="source-state freshness-status"
-    >
-      最近刷新 {{
-        formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}<span v-if="user.role === 'ADMIN'"> · 数据更新 {{ formatDate(freshness?.data_updated_at ?? null) }}</span>
-    </p>
+      :freshness="freshness"
+      :received-at="freshnessReceivedAt"
+      :show-data-time="user.role === 'ADMIN'"
+    />
   </section>
 </template>
 

@@ -16,6 +16,40 @@ export function parseApiDateTime(value: string): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed
 }
 
+export function validCalendarDay(value: unknown): string {
+  if (typeof value !== 'string' || value < '1000-01-01') return ''
+  const day = parseApiDateTime(`${value}T00:00:00Z`)
+  return day?.toISOString().slice(0, 10) === value ? value : ''
+}
+
+function localMidnight(day: string, nextDay: boolean): Date | undefined {
+  if (!validCalendarDay(day)) return undefined
+  // Advance the calendar date before resolving local midnight. A local day
+  // need not be 24 hours, and midnight itself can fall in a DST gap.
+  const calendar = new Date(`${day}T00:00:00Z`)
+  if (nextDay) calendar.setUTCDate(calendar.getUTCDate() + 1)
+  return new Date(calendar.toISOString().slice(0, -1))
+}
+
+export function localCalendarRange(from: string, to: string) {
+  const start = from ? localMidnight(from, false) : undefined
+  const end = to ? localMidnight(to, true) : undefined
+  if ((from && (!start || Number.isNaN(start.getTime()))) ||
+      (to && (!end || Number.isNaN(end.getTime()))) ||
+      (start && end && start >= end)) {
+    return undefined
+  }
+  const minimum = '1000-01-01T00:00:00.000Z'
+  const afterDatabaseRange = end && end.getUTCFullYear() > 9999
+  // A range ending past year 9999 needs no upper predicate. Keep a
+  // lower bound so a date-filtered read still excludes NULL end times.
+  const endedAtFrom = start
+    ? start.getUTCFullYear() < 1000 ? minimum : start.toISOString()
+    : afterDatabaseRange ? minimum : undefined
+  const endedAtBefore = end && !afterDatabaseRange ? end.toISOString() : undefined
+  return { endedAtFrom, endedAtBefore }
+}
+
 /**
  * Estimate freshness age without comparing an API timestamp to an
  * uncalibrated client wall clock.  The API gives us the server time at the

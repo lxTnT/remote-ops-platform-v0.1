@@ -234,7 +234,9 @@ describe('SyncAdmin', () => {
     expect(wrapper.get('[data-testid="sync-freshness"]').text()).toContain(
       '最近成功刷新',
     )
-    expect(wrapper.text()).toContain('服务端数据时间：暂无记录')
+    const dataTime = wrapper.get('[data-testid="sync-freshness"] dl div:last-child')
+    expect(dataTime.get('dt').text()).toBe('服务端数据时间')
+    expect(dataTime.get('dd').text()).toBe('暂无记录')
   })
 
   it('does not render admin operations for an operator on a direct admin route', async () => {

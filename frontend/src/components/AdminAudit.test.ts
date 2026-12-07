@@ -98,6 +98,29 @@ describe('AdminAudit', () => {
     expect(wrapper.findAll('#audit-action-options option')).toHaveLength(7)
   })
 
+  it('keeps audit page changes within the API offset limit and retains the applied filter', async () => {
+    window.history.replaceState({}, '', '/admin/audit?action=LEASE_ACQUIRED&offset=100001')
+    const listAdminAuditLogs = vi.fn<AdminPlatformApi['listAdminAuditLogs']>(async ({ offset = 0 } = {}) => ({
+      items: [], offset, limit: 20, total: 100_040,
+    }))
+    const wrapper = mount(AdminAudit, { props: { api: apiWith(listAdminAuditLogs), user: admin } })
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }))
+
+    window.history.replaceState({}, '', '/admin/audit?action=LEASE_ACQUIRED&offset=100000')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+    const buttons = wrapper.get('nav[aria-label="审计记录分页"]').findAll('button')
+    expect(buttons[1]!.element.disabled).toBe(true)
+    await buttons[0]!.trigger('click')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 99_980, action: 'LEASE_ACQUIRED', limit: 20 }),
+    )
+    expect(new URLSearchParams(window.location.search).get('offset')).toBe('99980')
+    wrapper.unmount()
+  })
+
   it('keeps unknown object types readable with a diagnostic code', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [

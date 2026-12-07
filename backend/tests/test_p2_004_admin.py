@@ -254,6 +254,49 @@ def test_admin_can_locate_exact_historical_lease_among_reused_instances(admin_co
         assert client.get(endpoint, params={"lease_id": str(old_id)}).status_code == 401
 
 
+def test_admin_lease_due_sort_is_stable_before_pagination(admin_context) -> None:
+    factory, admin, operator = admin_context
+    due = datetime(2026, 8, 11, 4)
+    tie_earlier_id, tie_later_id, latest_id = (uuid.UUID(int=number) for number in (1, 2, 3))
+    with factory() as session:
+        active = session.scalars(select(WorkspaceLease)).one()
+        for identifier, relative_start, relative_due in (
+            (tie_earlier_id, -1, 0),
+            (tie_later_id, -2, 0),
+            (latest_id, -3, 10),
+        ):
+            session.add(WorkspaceLease(
+                id=identifier,
+                workspace_instance_id=active.workspace_instance_id,
+                remote_environment_id=active.remote_environment_id,
+                user_id=operator.id,
+                status=WorkspaceLeaseStatus.RELEASED,
+                started_at=due + timedelta(hours=relative_start),
+                expected_end_at=due + timedelta(hours=relative_due),
+                released_at=due,
+            ))
+        session.commit()
+
+    endpoint = "/api/v1/admin/workspace-leases"
+    with _client(factory, admin=admin) as client:
+        for sort, expected in (
+            ("due_asc", [tie_later_id, tie_earlier_id, latest_id]),
+            ("due_desc", [latest_id, tie_later_id, tie_earlier_id]),
+            (None, [tie_earlier_id, tie_later_id, latest_id]),
+        ):
+            paged_ids = []
+            for offset in range(0, 3, 2):
+                params = {"scope": "history", "limit": 2, "offset": offset}
+                if sort is not None:
+                    params["sort"] = sort
+                response = client.get(endpoint, params=params)
+                assert response.status_code == 200
+                assert response.json()["total"] == 3
+                paged_ids.extend(item["lease_id"] for item in response.json()["items"])
+            assert paged_ids == [str(identifier) for identifier in expected]
+        assert client.get(endpoint, params={"sort": "unknown"}).status_code == 422
+
+
 def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
     factory, admin, _operator = admin_context
     with factory() as session:

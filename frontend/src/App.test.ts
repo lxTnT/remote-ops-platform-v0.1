@@ -83,7 +83,7 @@ describe('App', () => {
       expect(drawer.element.open).toBe(false)
       expect(menu.attributes('aria-expanded')).toBe('false')
       expect(document.activeElement).toBe(menu.element)
-      expect(wrapper.get('.mobile-page-title').text()).toBe('仪表盘')
+      expect(wrapper.get('.mobile-page-title').text()).toBe('平台概览')
     } finally {
       wrapper.unmount()
       window.history.replaceState({}, '', '/')
@@ -220,8 +220,8 @@ describe('App', () => {
       await wrapper.get('[data-route="dashboard"]').trigger('click')
       await flushPromises()
       expect(window.location.pathname).toBe('/dashboard')
-      expect(wrapper.get('main h1').text()).toBe('仪表盘')
-      expect(document.title).toBe('仪表盘 · 联影智能远程管理平台')
+      expect(wrapper.get('main h1').text()).toBe('平台概览')
+      expect(document.title).toBe('平台概览 · 联影智能远程管理平台')
       expect(wrapper.get('[aria-current="page"]').attributes('data-route')).toBe('dashboard')
       await wrapper.get('[data-route="directory"]').trigger('click')
       await flushPromises()
@@ -364,7 +364,7 @@ describe('App', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('同步状态')
-    expect(wrapper.text()).toContain('工作空间看板')
+    expect(wrapper.text()).toContain('会话与占用')
     expect(wrapper.get('[data-testid="sidebar-audit"] summary').text()).toBe('审计中心')
     expect(
       wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-group'),
@@ -681,6 +681,40 @@ describe('App', () => {
       'without-sidebar',
     )
     expect(document.title).toBe('修改密码 · 联影智能远程管理平台')
+  })
+
+  it('keeps mismatched first passwords local and sends only the confirmed new password', async () => {
+    const changeRequests: RequestInit[] = []
+    const fetchMock = vi.fn(async (url: string, request?: RequestInit) => {
+      if (String(url).includes('/api/v1/hospitals')) return response({ items: [], total: 0, limit: 20, offset: 0 })
+      if (String(url).includes('pending-count')) return response({ count: 0 })
+      if (String(url).endsWith('/change-password')) {
+        changeRequests.push(request ?? {})
+        return response({ changed: true })
+      }
+      return response({ ...testUser, password_change_required: changeRequests.length === 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+    const fields = wrapper.findAll('input[type="password"]')
+    expect(fields).toHaveLength(3)
+    await fields[0]!.setValue('FixtureOld1!')
+    await fields[1]!.setValue('FixtureNew1!')
+    await fields[2]!.setValue('FixtureDifferent1!')
+    await wrapper.get('form.environment-form').trigger('submit')
+    expect(changeRequests).toHaveLength(0)
+    expect(wrapper.get('[role="alert"]').text()).toContain('两次输入的新密码一致')
+    await wrapper.get('button[aria-pressed="false"]').trigger('click')
+    expect(wrapper.findAll('input[type="text"]')).toHaveLength(3)
+    await fields[2]!.setValue('FixtureNew1!')
+    await wrapper.get('form.environment-form').trigger('submit')
+    await flushPromises()
+    expect(changeRequests).toHaveLength(1)
+    expect(JSON.parse(String(changeRequests[0]!.body))).toEqual({
+      current_password: 'FixtureOld1!', new_password: 'FixtureNew1!',
+    })
+    wrapper.unmount()
   })
 
   it('calls logout and returns to the local login page', async () => {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import type {
   AdminLeaseAuditEvent,
@@ -16,6 +16,7 @@ import type {
   WorkspaceLeaseStatus,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -35,6 +36,7 @@ const emit = defineEmits<{
 }>()
 
 const pageSize = 20
+const maxOffset = 100_000
 const leasePage = ref<AdminWorkspaceLeasePage | null>(null)
 const timelinePage = ref<AdminLeaseAuditPage | null>(null)
 const loading = ref(false)
@@ -136,6 +138,10 @@ const filters = ref({
   started_from: '',
   started_to: '',
 })
+const hasAppliedFilters = computed(() => {
+  const params = new URLSearchParams(props.queryString)
+  return Object.keys(filters.value).some((key) => Boolean(params.get(key)))
+})
 
 function readFilters(params: URLSearchParams): void {
   for (const key of Object.keys(
@@ -173,14 +179,13 @@ function submitFilters(): void {
 
 function pageOffset(params: URLSearchParams): number {
   const value = Number(params.get('offset') ?? 0)
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+  return Number.isSafeInteger(value) && value >= 0 && value <= maxOffset ? value : 0
 }
 
-function changeLeasePage(step: number): void {
+function changeLeasePage(offset: number): void {
   const page = leasePage.value
   if (!page || loading.value) return
-  const offset = page.offset + step * pageSize
-  if (offset < 0 || offset >= page.total) return
+  if (offset === page.offset || offset < 0 || offset > maxOffset || (offset > 0 && offset >= page.total)) return
   const params = new URLSearchParams(props.queryString)
   if (offset) params.set('offset', String(offset))
   else params.delete('offset')
@@ -277,11 +282,11 @@ async function loadLeasePage(): Promise<void> {
   }
 }
 
-function changeTimelinePage(step: number): void {
+function changeTimelinePage(offset: number): void {
   const page = timelinePage.value
   if (!page || loading.value) return
-  const offset = page.offset + step * pageSize
-  if (offset >= 0 && offset < page.total) void loadTimeline(offset)
+  if (offset === page.offset || offset < 0 || offset > maxOffset || (offset > 0 && offset >= page.total)) return
+  void loadTimeline(offset)
 }
 
 async function copyCode(code: string): Promise<void> {
@@ -346,11 +351,13 @@ onBeforeUnmount(() => {
     <StatePanel
       v-if="error"
       title="租约详情读取失败"
+      severity="error"
+      :heading-level="3"
       :message="error"
       action-label="重试"
       @retry="loadTimeline(timelinePage?.offset)"
     />
-    <StatePanel v-else-if="loading && !timelinePage" title="正在读取租约详情" />
+    <StatePanel v-else-if="loading && !timelinePage" loading :heading-level="3" title="正在读取租约详情" />
     <template v-else-if="timelinePage">
       <dl class="compact-details lease-summary">
         <div>
@@ -399,7 +406,8 @@ onBeforeUnmount(() => {
       <StatePanel
         v-if="!timelinePage.items.length"
         title="暂无事件记录"
-        message="当前租约没有可关联的事件记录。"
+        :heading-level="4"
+        :message="timelinePage.offset > 0 ? '当前页没有事件，请返回上一页。' : '当前租约没有可关联的事件记录。'"
       />
       <ol
         v-else
@@ -471,33 +479,16 @@ onBeforeUnmount(() => {
       <p v-if="clipboardStatus" role="status" class="muted">
         {{ clipboardStatus }}
       </p>
-      <nav
-        v-if="timelinePage.total > pageSize"
-        class="pagination"
-        aria-label="租约事件分页"
-      >
-        <span>共 {{ timelinePage.total }} 条</span>
-        <div>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="loading || timelinePage.offset === 0"
-            @click="changeTimelinePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="
-              loading || timelinePage.offset + pageSize >= timelinePage.total
-            "
-            @click="changeTimelinePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        show-page-number
+        recover-stale-page
+        label="租约事件分页"
+        :offset="timelinePage.offset"
+        :limit="pageSize"
+        :total="timelinePage.total"
+        :disabled="loading"
+        @update:offset="changeTimelinePage"
+      />
     </template>
   </section>
   <section
@@ -519,7 +510,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <form
-      class="toolbar control-grid"
+      class="toolbar dashboard-filters"
       data-testid="lease-audit-filters"
       @submit.prevent="submitFilters"
     >
@@ -586,16 +577,22 @@ onBeforeUnmount(() => {
     <StatePanel
       v-if="error"
       title="会话记录读取失败"
+      severity="error"
+      :heading-level="3"
       :message="error"
       action-label="重试"
       @retry="loadLeasePage()"
     />
-    <StatePanel v-else-if="loading && !leasePage" title="正在查询会话记录" />
+    <StatePanel v-else-if="loading && !leasePage" loading :heading-level="3" title="正在查询会话记录" />
     <template v-else-if="leasePage">
       <StatePanel
         v-if="!leasePage.items.length"
         title="暂无会话记录"
         message="当前筛选条件没有匹配结果。"
+        :heading-level="3"
+        :action-label="hasAppliedFilters ? '清空筛选' : undefined"
+        :action-disabled="loading"
+        @retry="resetFilters"
       />
       <div v-else class="table-wrap lease-audit-table" :aria-busy="loading">
         <table class="responsive-table" role="table" aria-label="会话记录">
@@ -638,33 +635,17 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <nav class="pagination" aria-label="会话记录分页">
-        <span>共 {{ leasePage.total }} 条{{
-          leasePage.total
-            ? `，第 ${Math.floor(leasePage.offset / pageSize) + 1} 页`
-            : ''
-        }}</span>
-        <div>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="loading || leasePage.offset === 0"
-            @click="changeLeasePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="
-              loading || leasePage.offset + pageSize >= leasePage.total
-            "
-            @click="changeLeasePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        always
+        show-page-number
+        recover-stale-page
+        label="会话记录分页"
+        :offset="leasePage.offset"
+        :limit="pageSize"
+        :total="leasePage.total"
+        :disabled="loading"
+        @update:offset="changeLeasePage"
+      />
     </template>
   </section>
 </template>

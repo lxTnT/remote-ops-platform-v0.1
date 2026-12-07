@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
+import { DesktopHandoffUnavailable, type DesktopHandoff } from '@/desktopTab'
 import {
   clearEnterOperationKey,
   clearWorkspaceState,
@@ -74,11 +75,58 @@ describe('workspaceErrorMessage', () => {
       status: 'DISCONNECTED',
     } as WorkspaceLease
 
-    await enterWorkspace(api, lease, operationKey)
+    const target: DesktopHandoff = { isAvailable: () => true, open: () => null, cancel: () => undefined }
+    await enterWorkspace(api, lease, operationKey, target)
 
     expect(getOrCreateEnterOperationKey(leaseId)).not.toBe(operationKey)
     clearEnterOperationKey(leaseId)
   })
+
+  it('keeps the launch operation and skips redemption after the reserved tab is gone', async () => {
+    const leaseId = 'lease-exit-before-redeem'
+    const operationKey = getOrCreateEnterOperationKey(leaseId)
+    let available = true
+    const api = {
+      launchLease: vi.fn(async () => {
+        available = false
+        return { status: 'PENDING', launch_reference: 'opaque-reference' }
+      }),
+      redeemBrowserLaunch: vi.fn(),
+      openBrowserHandoff: vi.fn(),
+    } as unknown as PlatformApi
+    const lease = { id: leaseId, status: 'LEASED' } as WorkspaceLease
+    const target: DesktopHandoff = { isAvailable: () => available, open: () => null, cancel: () => undefined }
+
+    await expect(enterWorkspace(api, lease, operationKey, target)).rejects.toBeInstanceOf(DesktopHandoffUnavailable)
+    expect(api.launchLease).toHaveBeenCalledWith(leaseId, operationKey)
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+    expect(api.openBrowserHandoff).not.toHaveBeenCalled()
+    expect(getOrCreateEnterOperationKey(leaseId)).toBe(operationKey)
+    clearWorkspaceState()
+  })
+
+  it.each(['redeemBrowserLaunch', 'reconnectBrowserSession', 'launchLease'] as const)(
+    'keeps the original operation when the failure comes from %s without a terminal launch confirmation',
+    async (origin) => {
+      const leaseId = 'lease-uncertain-operation'
+      const operationKey = getOrCreateEnterOperationKey(leaseId)
+      const error = origin === 'launchLease'
+        ? new TypeError('Network request failed')
+        : new ApiError(409, 'GUACAMOLE_LAUNCH_EXPIRED', 'Expired Gateway credential')
+      const api = {
+        launchLease: vi.fn().mockResolvedValue({ status: 'PENDING', launch_reference: 'opaque-reference' }),
+        redeemBrowserLaunch: vi.fn().mockResolvedValue(undefined),
+        reconnectBrowserSession: vi.fn().mockResolvedValue(undefined),
+        openBrowserHandoff: vi.fn(),
+        [origin]: vi.fn().mockRejectedValue(error),
+      } as unknown as PlatformApi
+      const lease = { id: leaseId, status: origin === 'reconnectBrowserSession' ? 'IN_USE' : 'LEASED' } as WorkspaceLease
+      const target: DesktopHandoff = { isAvailable: () => true, open: () => null, cancel: () => undefined }
+      await expect(enterWorkspace(api, lease, operationKey, target)).rejects.toBe(error)
+      expect(getOrCreateEnterOperationKey(leaseId)).toBe(operationKey)
+      clearWorkspaceState()
+    },
+  )
 
   it('clears all workspace state at an authenticated user boundary', () => {
     rememberActiveLease('lease-user-a')

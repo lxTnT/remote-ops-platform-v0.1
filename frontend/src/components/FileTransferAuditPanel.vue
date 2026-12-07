@@ -12,6 +12,7 @@ import type {
 import { ApiError, safeErrorMessage, type CurrentUser } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 
+import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -57,6 +58,7 @@ const loading = ref(false)
 const error = ref('')
 const filterError = ref('')
 const appliedFilters = ref<AdminFileTransferAuditFilters | null>(null)
+const hasAppliedFilters = computed(() => Object.values(appliedFilters.value ?? {}).some(Boolean))
 const exporting = ref(false)
 const exportError = ref('')
 const canView = computed(
@@ -294,14 +296,12 @@ function clearFilters(): void {
   submitSearch(new URLSearchParams({ view: 'files' }))
 }
 
-function changePage(step: number): void {
+function changePage(offset: number): void {
   if (!page.value || loading.value) return
-  const lastOffset = Math.floor(Math.max(0, page.value.total - 1) / page.value.limit) * page.value.limit
-  const nextOffset = Math.max(0, page.value.offset + step * page.value.limit)
-  const offset = step < 0 ? Math.min(nextOffset, lastOffset) : nextOffset
   if (
     offset === page.value.offset ||
-    (step > 0 && offset >= page.value.total) ||
+    (offset > 0 && offset >= page.value.total) ||
+    offset < 0 ||
     offset > maxOffset
   )
     return
@@ -356,7 +356,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <form class="toolbar control-grid" @submit.prevent="submitFilters">
+    <form class="toolbar dashboard-filters" @submit.prevent="submitFilters">
       <label class="control-field">医院<input
         v-model="filters.hospital_name"
         maxlength="120"
@@ -441,10 +441,12 @@ onBeforeUnmount(() => {
       {{ exportHint }}
     </p>
     <p v-if="exportError" class="form-error" role="alert">{{ exportError }}</p>
-    <StatePanel v-if="loading" title="正在查询文件传输记录" />
+    <StatePanel v-if="loading" loading :heading-level="3" title="正在查询文件传输记录" />
     <StatePanel
       v-else-if="error"
       title="文件传输查询失败"
+      severity="error"
+      :heading-level="3"
       :message="error"
       action-label="重试"
       @retry="load"
@@ -454,6 +456,9 @@ onBeforeUnmount(() => {
         v-if="!page.items.length"
         :title="page.total ? '当前页没有文件传输记录' : '暂无文件传输记录'"
         :message="page.total ? '记录范围已变化，请返回上一页。' : '当前筛选条件没有匹配结果。'"
+        :heading-level="3"
+        :action-label="!page.total && hasAppliedFilters ? '清空筛选' : undefined"
+        @retry="clearFilters"
       />
       <div
         v-else
@@ -521,36 +526,19 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <nav class="pagination" aria-label="文件传输记录分页">
-        <span>共 {{ page.total }} 条{{
-          page.items.length
-            ? `，第 ${Math.floor(page.offset / page.limit) + 1} 页`
-            : ''
-        }}</span>
-        <div>
-          <button
-            type="button"
-            class="secondary-button"
-            data-testid="file-transfer-audit-prev"
-            :disabled="page.offset === 0"
-            @click="changePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            type="button"
-            class="secondary-button"
-            data-testid="file-transfer-audit-next"
-            :disabled="
-              page.offset + page.limit >= page.total ||
-                page.offset + page.limit > maxOffset
-            "
-            @click="changePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        always
+        recover-stale-page
+        label="文件传输记录分页"
+        previous-test-id="file-transfer-audit-prev"
+        next-test-id="file-transfer-audit-next"
+        :show-page-number="page.items.length > 0"
+        :offset="page.offset"
+        :limit="page.limit"
+        :total="page.total"
+        :disabled="loading"
+        @update:offset="changePage"
+      />
     </template>
   </section>
 </template>

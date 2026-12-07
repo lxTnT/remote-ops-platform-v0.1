@@ -68,8 +68,15 @@ const logoutSubmitting = ref(false)
 const logoutError = ref('')
 const currentPassword = ref('')
 const newPassword = ref('')
+const confirmPassword = ref('')
+const passwordsVisible = ref(false)
 const passwordSubmitting = ref(false)
 const passwordError = ref('')
+const passwordHints = computed(() => [
+  { label: '至少 12 个字符', met: [...newPassword.value].length >= 12 },
+  { label: '大写和小写字母', met: /\p{Uppercase}/u.test(newPassword.value) && /\p{Lowercase}/u.test(newPassword.value) },
+  { label: '数字和特殊符号', met: /\p{Nd}/u.test(newPassword.value) && /[^A-Za-z0-9]/.test(newPassword.value) },
+])
 const route = useRouter()
 const sessionNavigationId = ref(0)
 const compactLayout = ref(false)
@@ -229,13 +236,27 @@ async function submitLogin() {
   }
 }
 
+function clearPasswordChangeDraft() {
+  currentPassword.value = ''
+  newPassword.value = ''
+  confirmPassword.value = ''
+  passwordsVisible.value = false
+  passwordError.value = ''
+}
+
+watch([() => user.value?.id, () => user.value?.password_change_required], clearPasswordChangeDraft)
+
 async function submitPasswordChange() {
+  if (passwordSubmitting.value) return
+  if (!newPassword.value || newPassword.value !== confirmPassword.value) {
+    passwordError.value = '请确认两次输入的新密码一致。'
+    return
+  }
   passwordSubmitting.value = true
   passwordError.value = ''
   try {
     await platformApi.changePassword(currentPassword.value, newPassword.value)
-    currentPassword.value = ''
-    newPassword.value = ''
+    clearPasswordChangeDraft()
     await loadSession()
   } catch (error) {
     passwordError.value = safeErrorMessage(error, '修改密码失败')
@@ -554,7 +575,7 @@ onBeforeUnmount(() => {
               当前密码
               <input
                 v-model="currentPassword"
-                type="password"
+                :type="passwordsVisible ? 'text' : 'password'"
                 autocomplete="current-password"
                 required
               />
@@ -563,17 +584,35 @@ onBeforeUnmount(() => {
               新密码
               <input
                 v-model="newPassword"
-                type="password"
+                :type="passwordsVisible ? 'text' : 'password'"
                 autocomplete="new-password"
                 aria-describedby="new-password-policy"
                 required
               />
             </label>
-            <p id="new-password-policy" class="muted full-width">
-              至少 12 位，包含大写字母、小写字母、数字和特殊符号。
-            </p>
+            <label class="full-width">
+              确认新密码
+              <input
+                v-model="confirmPassword"
+                :type="passwordsVisible ? 'text' : 'password'"
+                autocomplete="new-password"
+                required
+              />
+            </label>
+            <div id="new-password-policy" class="full-width muted">
+              <p>密码格式参考</p>
+              <ul>
+                <li v-for="hint in passwordHints" :key="hint.label">
+                  {{ hint.label }}<span v-if="newPassword"> · {{ hint.met ? '已满足' : '待满足' }}</span>
+                </li>
+              </ul>
+              <p v-if="confirmPassword">{{ newPassword === confirmPassword ? '两次密码一致' : '两次密码不一致' }}</p>
+            </div>
             <p v-if="passwordError" class="form-error" role="alert">{{ passwordError }}</p>
             <div class="form-actions">
+              <button class="ghost-button" type="button" :aria-pressed="passwordsVisible" @click="passwordsVisible = !passwordsVisible">
+                {{ passwordsVisible ? '隐藏密码' : '显示密码' }}
+              </button>
               <button
                 class="primary-button"
                 type="submit"

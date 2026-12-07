@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
+/* eslint-disable vue/html-indent, vue/html-self-closing */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { safeErrorMessage } from '@/api/platform'
@@ -12,6 +12,7 @@ import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import { navigateToDashboardPreservingSearch, type AuditView } from '@/router'
 import { auditViewGroups } from '@/routeMetadata'
+import AccessPagination from './AccessPagination.vue'
 import AuditLeasePanel from './AuditLeasePanel.vue'
 import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 import StatePanel from './StatePanel.vue'
@@ -24,6 +25,7 @@ const props = defineProps<{
   user: CurrentUser
 }>()
 const pageSize = 20
+const maxOffset = 100_000
 const offset = ref(0)
 const logs = ref<AdminAuditLog[]>([])
 const total = ref(0)
@@ -43,6 +45,11 @@ const requestInFlight = ref(false)
 const auditView = ref<AuditView>('all')
 const timelineLeaseId = ref('')
 const auditSearch = ref('')
+const hasAppliedFilters = computed(() => {
+  const params = new URLSearchParams(auditSearch.value)
+  return ['action', 'result', 'object_type', 'actor_user_id', 'object_id', 'occurred_from', 'occurred_to']
+    .some((key) => Boolean(params.get(key)))
+})
 const sessionScope = computed(() => {
   const view = auditView.value
   return view === 'current' || view === 'history' ? view : undefined
@@ -281,7 +288,8 @@ function readUrlState(): void {
   occurredTo.value = params.get('occurred_to') ?? ''
   const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
   offset.value =
-    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+    Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 && parsedOffset <= maxOffset
+      ? parsedOffset : 0
 }
 
 function writeUrlState(nextOffset: number): void {
@@ -407,10 +415,9 @@ function search() {
   void load(0)
 }
 
-function changePage(delta: number) {
-  if (requestInFlight.value) return
-  const next = Math.max(0, offset.value + delta * pageSize)
-  if (next >= total.value && total.value > 0) return
+function changePage(next: number) {
+  if (requestInFlight.value || next === offset.value || next < 0 || next > maxOffset) return
+  if (next > 0 && next >= total.value) return
   writeUrlState(next)
   void load(next)
 }
@@ -568,6 +575,7 @@ onBeforeUnmount(() => {
     />
     <StatePanel
       v-else-if="state === 'loading'"
+      loading
       title="正在查询审计记录"
       message="正在读取服务端分页结果。"
     />
@@ -682,6 +690,9 @@ onBeforeUnmount(() => {
         v-if="logs.length === 0"
         title="暂无审计记录"
         message="当前筛选条件没有匹配结果。"
+        :action-label="hasAppliedFilters ? '清空筛选' : undefined"
+        :action-disabled="requestInFlight"
+        @retry="clearFilters"
       />
       <div v-else class="table-wrap audit-table">
         <table class="responsive-table" role="table" aria-label="审计日志">
@@ -828,30 +839,17 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <nav class="pagination" aria-label="审计记录分页">
-        <span
-          >共 {{ total }} 条{{
-            total ? `，第 ${Math.floor(offset / pageSize) + 1} 页` : ''
-          }}</span
-        >
-        <div>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="offset === 0 || requestInFlight"
-            @click="changePage(-1)"
-          >
-            上一页</button
-          ><button
-            class="secondary-button"
-            type="button"
-            :disabled="offset + pageSize >= total || requestInFlight"
-            @click="changePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        always
+        show-page-number
+        recover-stale-page
+        label="审计记录分页"
+        :offset="offset"
+        :limit="pageSize"
+        :total="total"
+        :disabled="requestInFlight"
+        @update:offset="changePage"
+      />
     </template>
   </section>
 </template>
@@ -883,6 +881,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .dashboard-filters > .audit-shortcuts {
+  grid-column: 1 / -1;
   justify-content: flex-start;
   margin-top: 0;
 }

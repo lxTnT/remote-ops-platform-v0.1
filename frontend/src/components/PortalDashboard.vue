@@ -200,7 +200,7 @@ onBeforeUnmount(() => currentRequest?.abort())
     aria-labelledby="dashboard-title"
   >
     <header class="section-heading dashboard-heading">
-      <h1 id="dashboard-title">仪表盘</h1>
+      <h1 id="dashboard-title">平台概览</h1>
       <button
         type="button"
         class="secondary-button compact-button"

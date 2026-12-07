@@ -1,9 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { durationFixture } from './settingsTestFixture'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  platformApi,
   type CollaborationApi,
   type CollaborationOperation,
   type CollaborationSession,
@@ -14,6 +15,7 @@ import {
 
 import MySessions from './MySessions.vue'
 import { clearWorkspaceState } from '@/workspaceFlow'
+import { desktopTabFixture, mockDesktopTab } from '@/desktopTabTestFixture'
 
 const operator = {
   id: 'operator-redacted',
@@ -94,6 +96,7 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   }
 }
 
+beforeEach(mockDesktopTab)
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -392,7 +395,9 @@ describe('MySessions', () => {
         connect,
       }),
     })
-    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const pendingTab = desktopTabFixture()
+    const open = vi.fn().mockReturnValue(pendingTab)
+    vi.stubGlobal('open', open)
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
     expect(wrapper.text()).toContain('可共同操作')
@@ -403,7 +408,123 @@ describe('MySessions', () => {
     await wrapper.setProps({ user: { ...operator, id: 'different-user' } })
     deliver({ operation_id: 'connect-op', collaboration: ownerSession, handoff_path: '/guacamole/' })
     await flushPromises()
-    expect(open).not.toHaveBeenCalled()
+    expect(open).toHaveBeenCalledOnce()
+    expect(pendingTab.opener).toBeNull()
+    expect(pendingTab.close).toHaveBeenCalledOnce()
+    expect(pendingTab.location.replace).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps the owner on the portal until they select opening the existing lease in this page', async () => {
+    const assign = vi.fn()
+    const open = vi.fn().mockReturnValue(null)
+    vi.stubGlobal('open', open)
+    vi.stubGlobal('location', { ...window.location, assign })
+    const api = apiWith({ openBrowserHandoff: vi.fn(platformApi.openBrowserHandoff) })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
+    await button('重连').trigger('click')
+    expect(assign).not.toHaveBeenCalled()
+    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+
+    await button('在本页打开').trigger('click')
+    await flushPromises()
+    expect(open).toHaveBeenCalledOnce()
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(api.launchLease).toHaveBeenCalledOnce()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    expect(assign).toHaveBeenCalledExactlyOnceWith('/v1/browser/handoff')
+    wrapper.unmount()
+  })
+
+  it('retried closed-tab launch reuses the original key until the app confirms expiry', async () => {
+    const result = {
+      lease_id: activeLease.id, workspace_instance_id: activeLease.workspace_instance_id,
+      launch_reference: 'synthetic-launch-reference', status: 'PENDING', expires_at: '2026-08-11T05:00:00Z',
+    }
+    let completeLaunch!: (value: typeof result) => void
+    const launch = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { completeLaunch = resolve }))
+      .mockRejectedValueOnce(new ApiError(409, 'GUACAMOLE_LAUNCH_EXPIRED', 'Expired launch'))
+      .mockResolvedValueOnce(result)
+    const tab = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn(() => desktopTabFixture()).mockReturnValueOnce(tab))
+    const api = apiWith({ launchLease: launch })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
+    await button('重连').trigger('click')
+    expect(launch).toHaveBeenCalledOnce()
+    tab.closed = true
+    completeLaunch(result)
+    await flushPromises()
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+
+    await button('重试连接').trigger('click')
+    await flushPromises()
+    expect(launch).toHaveBeenCalledTimes(2)
+    expect(launch.mock.calls[1]?.[1]).toBe(launch.mock.calls[0]?.[1])
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+
+    await button('重试连接').trigger('click')
+    await flushPromises()
+    expect(launch).toHaveBeenCalledTimes(3)
+    expect(launch.mock.calls[2]?.[1]).not.toBe(launch.mock.calls[1]?.[1])
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('removes ordinary popup fallback when the same lease becomes an active collaboration', async () => {
+    vi.stubGlobal('open', vi.fn().mockReturnValue(null))
+    const status = vi.fn()
+      .mockResolvedValueOnce({ enabled: true, invitations: [], collaborations: [] })
+      .mockResolvedValue({ enabled: true, invitations: [], collaborations: [ownerSession] })
+    const api = apiWith({ collaboration: collaborationApi({ status }) })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)
+    await button('重连')!.trigger('click')
+    expect(button('在本页打开')).toBeDefined()
+
+    await button('刷新协作状态')!.trigger('click')
+    await flushPromises()
+    expect(button('在本页打开')).toBeUndefined()
+    expect(button('重试打开新标签页')).toBeUndefined()
+    expect(button('打开协作桌面')).toBeDefined()
+    expect(api.launchLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('defers collaboration connect on blocked popup and hands off only on the explicit retry', async () => {
+    const tab = desktopTabFixture()
+    const open = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(tab)
+    vi.stubGlobal('open', open)
+    const connect = vi.fn().mockResolvedValue({
+      operation_id: 'connect-op', collaboration: ownerSession, handoff_path: '/guacamole/',
+    })
+    const api = apiWith({
+      collaboration: collaborationApi({
+        status: vi.fn().mockResolvedValue({ enabled: true, invitations: [], collaborations: [ownerSession] }),
+        connect,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    const button = (name: string) => wrapper.findAll('button').find((item) => item.text() === name)!
+    await button('打开协作桌面').trigger('click')
+    expect(connect).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('在本页打开')
+
+    await button('重试打开新标签页').trigger('click')
+    await flushPromises()
+    expect(connect).toHaveBeenCalledExactlyOnceWith(ownerSession.id, ownerSession.epoch, expect.any(String))
+    expect(open.mock.invocationCallOrder[1]).toBeLessThan(connect.mock.invocationCallOrder[0]!)
+    expect(tab.opener).toBeNull()
+    expect(tab.location.replace).toHaveBeenCalledExactlyOnceWith('/guacamole/')
+    expect(tab.close).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -1153,7 +1274,10 @@ describe('MySessions', () => {
     await wrapper.get('[data-testid="history-status-filter"]').setValue('EXPIRED')
     await wrapper.get('button[aria-label="下一页"]').trigger('click')
     await flushPromises()
-    const applied = { status: 'RELEASED', ended_from: '2026-08-11' }
+    const applied = {
+      status: 'RELEASED',
+      ended_at_from: new Date('2026-08-11T00:00:00').toISOString(),
+    }
     expect(listMyLeases).toHaveBeenLastCalledWith(20, 20, 'history', applied)
 
     const saveHistory = vi.spyOn(window.history, 'replaceState')
@@ -1162,7 +1286,12 @@ describe('MySessions', () => {
     expect(window.location.pathname).toBe('/hospitals/redacted-hospital')
     expect(window.location.search).toBe('?environment_id=environment-redacted-1')
     const [savedState, , savedUrl] = saveHistory.mock.calls[0]!
-    expect(savedState.personalHistory).toEqual({ owner: operator.id, offset: 20, filters: applied })
+    expect(savedState.personalHistory).toEqual({
+      owner: operator.id,
+      offset: 20,
+      filters: applied,
+      localDates: { from: '2026-08-11', to: '' },
+    })
     wrapper.unmount()
 
     window.history.replaceState(savedState, '', savedUrl)
@@ -1175,7 +1304,7 @@ describe('MySessions', () => {
     restored.unmount()
   })
 
-  it('sends history status and UTC end-date filters, then clears them from page one', async () => {
+  it('sends a local-day history range as UTC instants, then clears it from page one', async () => {
     const historicalLease = {
       ...activeLease,
       id: 'lease-redacted-filtered-history',
@@ -1221,7 +1350,7 @@ describe('MySessions', () => {
     expect(
       wrapper.get('[data-testid="history-to-filter"]').attributes(),
     ).toMatchObject({ min: '1000-01-01', max: '9999-12-31' })
-    expect(wrapper.text()).toContain('结束日期按 UTC 筛选，列表按本地时间显示。')
+    expect(wrapper.text()).toContain('按本地结束日期查询')
     await wrapper
       .get('[data-testid="history-status-filter"]')
       .setValue('RELEASED')
@@ -1236,8 +1365,8 @@ describe('MySessions', () => {
 
     expect(listMyLeases).toHaveBeenNthCalledWith(3, 0, 20, 'history', {
       status: 'RELEASED',
-      ended_from: '2026-08-01',
-      ended_to: '2026-08-31',
+      ended_at_from: new Date('2026-08-01T00:00:00').toISOString(),
+      ended_at_before: new Date('2026-09-01T00:00:00').toISOString(),
     })
     expect(wrapper.text()).toContain('共 1 条')
 
@@ -1253,6 +1382,29 @@ describe('MySessions', () => {
     expect(
       wrapper.get('[data-testid="history-to-filter"]').element,
     ).toHaveProperty('value', '')
+  })
+
+  it('restores UTC calendar filters saved by an older client', async () => {
+    window.history.replaceState({
+      personalHistory: { owner: operator.id, offset: 20, filters: { ended_to: '2026-08-31' } },
+    }, '', '/sessions?section=history')
+    try {
+      const listMyLeases = vi.fn().mockResolvedValue({ items: [], offset: 20, limit: 20, total: 0 })
+      const wrapper = mount(MySessions, {
+        props: { api: apiWith({ listMyLeases }), user: operator, initialSection: 'history' },
+      })
+      await flushPromises()
+      expect(listMyLeases).toHaveBeenLastCalledWith(20, 20, 'history', { ended_to: '2026-08-31' })
+      expect(wrapper.text()).toContain('已恢复旧的 UTC 日期筛选')
+      await wrapper.get('[data-testid="history-filters"]').trigger('submit')
+      await flushPromises()
+      expect(listMyLeases).toHaveBeenLastCalledWith(0, 20, 'history', {
+        ended_at_before: new Date('2026-09-01T00:00:00').toISOString(),
+      })
+      wrapper.unmount()
+    } finally {
+      window.history.replaceState({}, '', '/sessions')
+    }
   })
 
   it('rejects an inverted history date range before requesting and shows empty results', async () => {

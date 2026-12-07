@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
 import { ApiError } from '@/api/platform'
-import type { HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
+import type { FileTransferSettings, HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 
 import AdminDashboard from './AdminDashboard.vue'
@@ -416,6 +416,45 @@ describe('AdminDashboard', () => {
     expect(panel.text()).toContain('2026年9月1日')
   })
 
+  it('discards an old administrator transfer-settings write after the view owner changes', async () => {
+    const state: FileTransferSettings = {
+      kill_switch_enabled: true,
+      state_version: 7,
+      state_available: true,
+      updated_by: admin.id,
+      updated_by_name: '原视图管理员',
+      updated_at: '2026-09-01T00:00:00Z',
+      active_transfer_count: 0,
+      freshness: {
+        server_time: '2026-09-01T00:00:00Z',
+        data_updated_at: '2026-09-01T00:00:00Z',
+        last_successful_refresh_at: '2026-09-01T00:00:00Z',
+      },
+    }
+    let finishOldWrite!: (settings: FileTransferSettings) => void
+    const oldWrite = vi.fn(() => new Promise<FileTransferSettings>((resolve) => { finishOldWrite = resolve }))
+    const api = apiWith({ getFileTransferSettings: vi.fn().mockResolvedValue(state), updateFileTransferSettings: oldWrite })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin, showTransferSettings: true } })
+    await flushPromises()
+    const panel = wrapper.get('[data-testid="file-transfer-settings"]')
+    const suspendButton = panel.findAll('button').find((button) => button.text() === '关闭紧急开关')!
+    await suspendButton.trigger('click')
+    expect(oldWrite).toHaveBeenCalledWith({ kill_switch_enabled: false })
+
+    const current = { ...state, state_version: 9, updated_by: 'admin-next', updated_by_name: '当前视图管理员' }
+    await wrapper.setProps({
+      api: apiWith({ getFileTransferSettings: vi.fn().mockResolvedValue(current) }),
+      user: { ...admin, id: 'admin-next' },
+    })
+    await flushPromises()
+    finishOldWrite({ ...state, state_version: 8, kill_switch_enabled: false })
+    await flushPromises()
+    expect(panel.text()).toContain('当前视图管理员')
+    expect(panel.text()).not.toContain('原视图管理员')
+    expect(panel.text()).toContain('已停止传输')
+    wrapper.unmount()
+  })
+
   it('sends readable filter selections as controlled query parameters and resets pagination', async () => {
     const listAdminWorkspaceLeases = vi
       .fn()
@@ -474,11 +513,11 @@ describe('AdminDashboard', () => {
     expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(initialCalls)
   })
 
-  it('restores filter selections from URL and writes the next page without dropping them', async () => {
+  it('restores filters and due-time sort from URL and carries them to the next page', async () => {
     window.history.replaceState(
       {},
       '',
-      '/admin/workspaces?hospital_id=hospital-redacted&user_id=operator-redacted&offset=0',
+      '/admin/workspaces?hospital_id=hospital-redacted&user_id=operator-redacted&sort=due_asc&offset=0',
     )
     const listAdminWorkspaceLeases = vi
       .fn()
@@ -510,6 +549,8 @@ describe('AdminDashboard', () => {
           .element as HTMLSelectElement
       ).value,
     ).toBe('operator-redacted')
+    expect(wrapper.get('[data-testid="dashboard-sort"]').element).toHaveProperty('value', 'due_asc')
+    await wrapper.get('[data-testid="dashboard-sort"]').setValue('due_desc')
     await wrapper
       .findAll('button')
       .find((button) => button.text() === '下一页')!
@@ -519,10 +560,12 @@ describe('AdminDashboard', () => {
     expect(window.location.search).toContain('hospital_id=hospital-redacted')
     expect(window.location.search).toContain('user_id=operator-redacted')
     expect(window.location.search).toContain('offset=20')
+    expect(window.location.search).toContain('sort=due_asc')
     expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
       current_only: true,
       hospital_id: 'hospital-redacted',
       user_id: 'operator-redacted',
+      sort: 'due_asc',
       offset: 20,
       limit: 20,
     })
@@ -669,7 +712,7 @@ describe('AdminDashboard', () => {
     const api = apiWith()
     const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
     await flushPromises()
-    expect(wrapper.text()).toContain('工作空间看板')
+    expect(wrapper.text()).toContain('会话与占用')
     expect(wrapper.text()).toContain('脱敏医院')
     expect(wrapper.text()).toContain('时间格式异常')
     expect(wrapper.text()).toContain('开始时间')

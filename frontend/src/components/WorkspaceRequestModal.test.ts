@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { durationFixture } from './settingsTestFixture'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
 import {
@@ -11,6 +11,9 @@ import {
 } from '@/api/platform'
 
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
+import MySessions from './MySessions.vue'
+import { desktopTabFixture, mockDesktopTab } from '@/desktopTabTestFixture'
+import { clearWorkspaceState } from '@/workspaceFlow'
 
 const userId = 'operator-redacted'
 const leaseId = '1045cdaf-adc2-4b16-8943-de75330e08a1'
@@ -24,6 +27,14 @@ const environment: RemoteEnvironment = {
   workspace_policy: 'DEDICATED',
   status: 'ENABLED',
   instructions: null,
+}
+
+const pendingLaunch = {
+  lease_id: leaseId,
+  workspace_instance_id: 'workspace-redacted-1',
+  launch_reference: 'synthetic-launch-reference',
+  status: 'PENDING',
+  expires_at: '2026-08-11T01:05:00Z',
 }
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
@@ -81,9 +92,113 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('WorkspaceRequestModal', () => {
+  beforeEach(mockDesktopTab)
   afterEach(() => {
+    clearWorkspaceState()
     window.history.replaceState({}, '', '/')
     vi.unstubAllGlobals()
+  })
+
+  it('reuses a confirmed lease after its first tab closes and rotates only a confirmed expired launch key', async () => {
+    let completeLaunch!: (value: typeof pendingLaunch) => void
+    const launch = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { completeLaunch = resolve }))
+      .mockRejectedValueOnce(new ApiError(409, 'GUACAMOLE_LAUNCH_EXPIRED', 'Expired launch'))
+      .mockResolvedValueOnce(pendingLaunch)
+    const tab = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn(() => desktopTabFixture()).mockReturnValueOnce(tab))
+    const api = apiWith({ launchLease: launch })
+    const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('验证租约在标签页提前关闭后保留')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(launch).toHaveBeenCalledOnce()
+    tab.closed = true
+    completeLaunch(pendingLaunch)
+    await flushPromises()
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(launch).toHaveBeenCalledTimes(2)
+    expect(launch.mock.calls[1]?.[1]).toBe(launch.mock.calls[0]?.[1])
+    expect(api.redeemBrowserLaunch).not.toHaveBeenCalled()
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(launch).toHaveBeenCalledTimes(3)
+    expect(launch.mock.calls[2]?.[1]).not.toBe(launch.mock.calls[1]?.[1])
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('waits for a detached request to settle before a new view can issue another browser handoff', async () => {
+    let finishRedeem!: () => void
+    const redeem = vi.fn(() => new Promise<void>((resolve) => { finishRedeem = resolve }))
+    const oldTab = desktopTabFixture()
+    const open = vi.fn(() => desktopTabFixture()).mockReturnValueOnce(oldTab)
+    vi.stubGlobal('open', open)
+    const firstApi = apiWith({ redeemBrowserLaunch: redeem })
+    const request = mount(WorkspaceRequestModal, { props: { api: firstApi, environment, userId } })
+    await flushPromises()
+    await request.get('textarea').setValue('验证跨视图连接衔接')
+    await request.get('form').trigger('submit')
+    await flushPromises()
+    expect(redeem).toHaveBeenCalledOnce()
+    request.unmount()
+    expect(oldTab.close).toHaveBeenCalledOnce()
+
+    const acquired = await vi.mocked(firstApi.acquireLease).mock.results[0]?.value
+    const nextApi = apiWith({ listMyLeases: vi.fn().mockResolvedValue({
+      items: [{ ...acquired, status: 'DISCONNECTED' }], offset: 0, limit: 20, total: 1,
+    }) })
+    const sessions = mount(MySessions, { props: { api: nextApi, user: { id: userId, role: 'OPERATOR', status: 'ACTIVE', name: '示例运维' } } })
+    await flushPromises()
+    const reconnect = () => sessions.findAll('button').find((item) => item.text() === '重连')!
+    await reconnect().trigger('click')
+    expect(open).toHaveBeenCalledOnce()
+    expect(nextApi.launchLease).not.toHaveBeenCalled()
+    expect(sessions.text()).toContain('上一次远程桌面连接仍在处理')
+    expect(sessions.text()).not.toContain('在本页打开')
+
+    finishRedeem()
+    await flushPromises()
+    expect(firstApi.openBrowserHandoff).not.toHaveBeenCalled()
+    await reconnect().trigger('click')
+    await flushPromises()
+    expect(nextApi.launchLease).toHaveBeenCalledOnce()
+    expect(nextApi.openBrowserHandoff).toHaveBeenCalledOnce()
+    sessions.unmount()
+  })
+
+  it('waits for an explicit new-tab retry after blocking the original popup', async () => {
+    const api = apiWith()
+    const tab = desktopTabFixture()
+    const open = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(tab)
+    vi.stubGlobal('open', open)
+    const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    expect(open).not.toHaveBeenCalled()
+
+    await wrapper.get('textarea').setValue('验证被拦截后的接续')
+    await wrapper.get('form').trigger('submit')
+    expect(open).toHaveBeenCalledOnce()
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(api.openBrowserHandoff).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('在本页打开')
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(open.mock.invocationCallOrder[1]).toBeLessThan(vi.mocked(api.acquireLease).mock.invocationCallOrder[0]!)
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
   it('uses the server choices and request default, and blocks until the policy is known', async () => {
     const api = apiWith({getWorkspaceDurationPolicy:vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue({

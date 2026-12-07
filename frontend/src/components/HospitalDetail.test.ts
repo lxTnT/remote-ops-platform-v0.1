@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { durationFixture } from './settingsTestFixture'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
@@ -9,6 +9,8 @@ import {
   type RemoteEnvironment,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { cancelPendingDesktopHandoffs } from '@/desktopTab'
+import { mockDesktopTab } from '@/desktopTabTestFixture'
 
 import HospitalDetail from './HospitalDetail.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -179,7 +181,10 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
+  beforeEach(mockDesktopTab)
   afterEach(() => {
+    cancelPendingDesktopHandoffs()
+    vi.unstubAllGlobals()
     vi.useRealTimers()
     Object.defineProperty(document, 'hidden', {
       configurable: true,

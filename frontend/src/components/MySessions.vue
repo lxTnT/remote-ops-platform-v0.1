@@ -1,6 +1,10 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  desktopOperationBusyGuidance, desktopPopupGuidance, isDesktopOperationBusy,
+  prepareDesktopHandoff, runDesktopOperation, type DesktopHandoff, type DesktopOpenMode,
+} from '@/desktopTab'
 
 import type {
   ApiFreshness,
@@ -12,7 +16,15 @@ import type {
   WorkspaceWakeRequest,
 } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
-import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
+import FreshnessBadge from '@/components/FreshnessBadge.vue'
+import AccessPagination from '@/components/AccessPagination.vue'
+import {
+  formatApiDateTime,
+  freshnessAgeMs,
+  localCalendarRange,
+  parseApiDateTime,
+  validCalendarDay,
+} from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { estimatedServerTime, leaseRemaining } from '@/leaseRemaining'
 import { leaseStatusLabel, leaseStatusLabels } from '@/leaseStatusLabels'
@@ -63,7 +75,12 @@ const historyStatus = ref<HistoryLeaseStatus | ''>('')
 const historyFrom = ref('')
 const historyTo = ref('')
 const historyFilterError = ref('')
-const appliedHistoryFilters = ref<LeaseListFilters>()
+type HistorySearch = {
+  filters: LeaseListFilters
+  localDates?: { from: string; to: string }
+}
+const appliedHistorySearch = ref<HistorySearch>()
+const appliedHistoryFilters = computed(() => appliedHistorySearch.value?.filters)
 const historyLeaseId = ref<string | null>(null)
 const historyDialog = ref<HTMLDialogElement | null>(null)
 let historyReturnFocus: HTMLElement | null = null
@@ -111,6 +128,9 @@ const refreshing = ref(false)
 const requestInFlight = ref(false)
 type LeaseAction = 'connect' | 'renew' | 'disconnect' | 'release'
 const working = ref(new Map<string, LeaseAction>())
+const openingLeaseDesktop = computed(() => [...working.value.values()].includes('connect'))
+const popupBlockedLeaseId = ref<string | null>(null)
+let pendingLeaseDesktop: DesktopHandoff | null = null
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
 const handoffLeaseIds = ref(new Set<string>(getHandoffLeaseIds()))
 const releasePending = ref<WorkspaceLease | null>(null)
@@ -151,12 +171,14 @@ const {
   invite,
   accept,
   connect: connectCollaboration,
+  cancelDesktopConnect: cancelCollaborationDesktop,
+  isDesktopPopupBlocked: isCollaborationPopupBlocked,
   leave,
   end: endCollaboration,
 } = useSessionCollaboration(
   () => isActiveOperator.value ? props.api.collaboration : undefined,
   () => void load(offset.value, 'auto', true),
-  () => scope.value === 'current',
+  () => scope.value === 'current' && !openingLeaseDesktop.value,
   () => emit('invitationsChanged'),
 )
 
@@ -183,12 +205,18 @@ const historyDateRangeInvalid = computed(
     historyFrom.value > historyTo.value,
 )
 
-function draftHistoryFilters(): LeaseListFilters | undefined {
+function draftHistorySearch(): HistorySearch | undefined {
+  const localDates = { from: historyFrom.value, to: historyTo.value }
+  const range = localCalendarRange(localDates.from, localDates.to)
+  if (!range) return undefined
   const filters: LeaseListFilters = {}
   if (historyStatus.value) filters.status = historyStatus.value
-  if (historyFrom.value) filters.ended_from = historyFrom.value
-  if (historyTo.value) filters.ended_to = historyTo.value
-  return Object.keys(filters).length > 0 ? filters : undefined
+  if (range.endedAtFrom) filters.ended_at_from = range.endedAtFrom
+  if (range.endedAtBefore) filters.ended_at_before = range.endedAtBefore
+  return {
+    filters,
+    localDates: localDates.from || localDates.to ? localDates : undefined,
+  }
 }
 
 function isHistoryStatus(status: WorkspaceLease['status'] | undefined): status is HistoryLeaseStatus {
@@ -281,6 +309,8 @@ function reapply(lease: WorkspaceLease): void {
         owner: props.user.id,
         offset: offset.value,
         filters: appliedHistoryFilters.value ? { ...appliedHistoryFilters.value } : undefined,
+        ...(appliedHistorySearch.value?.localDates
+          ? { localDates: { ...appliedHistorySearch.value.localDates } } : {}),
       },
     }, '', '/sessions?section=history')
   }
@@ -455,15 +485,15 @@ async function load(
   source: 'manual' | 'auto' = 'manual',
   allowConcurrent = false,
   requestedScope: LeaseScope = scope.value,
-  requestedFilters: LeaseListFilters | undefined = requestedScope === 'history'
-    ? appliedHistoryFilters.value : undefined,
+  requestedSearch: HistorySearch | undefined = requestedScope === 'history'
+    ? appliedHistorySearch.value : undefined,
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
   const requestId = ++latestLoadSequence
   const requestRevision = mutationRevision
-  const filters = requestedFilters && Object.keys(requestedFilters).length > 0
-    ? requestedFilters : undefined
+  const filters = requestedSearch && Object.keys(requestedSearch.filters).length > 0
+    ? requestedSearch.filters : undefined
   const owner = props.user.id
   const role = props.user.role
   const initialLeaseId = props.initialLeaseId
@@ -497,7 +527,7 @@ async function load(
     ) {
       const lastOffset = Math.floor((page.total - 1) / pageSize) * pageSize
       if (lastOffset !== requestedOffset) {
-        return load(lastOffset, source, true, requestedScope, requestedFilters)
+        return load(lastOffset, source, true, requestedScope, requestedSearch)
       }
     }
     const ownLeases = page.items.filter((lease) => lease.user_id === owner)
@@ -507,7 +537,7 @@ async function load(
     wakeRequests.value = requestedScope === 'current' ? page.wake_requests ?? [] : []
     offset.value = page.total === 0 ? 0 : page.offset
     total.value = page.total
-    if (requestedScope === 'history') appliedHistoryFilters.value = filters
+    if (requestedScope === 'history') appliedHistorySearch.value = filters ? requestedSearch : undefined
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     clockNow.value = Date.now()
@@ -554,6 +584,7 @@ function clearActionError(): void {
 
 function invalidateActionView(): void {
   actionViewRevision += 1
+  cancelPendingDesktopView()
   clearActionError()
   releasePending.value = null
   disconnectPending.value = null
@@ -564,6 +595,7 @@ function changePage(nextOffset: number) {
   if (
     requestInFlight.value ||
     nextOffset < 0 ||
+    nextOffset > 100_000 ||
     nextOffset >= total.value ||
     nextOffset === offset.value
   )
@@ -585,7 +617,7 @@ function changeScope(nextScope: LeaseScope): void {
     'manual',
     true,
     nextScope,
-    nextScope === 'history' ? appliedHistoryFilters.value : undefined,
+    nextScope === 'history' ? appliedHistorySearch.value : undefined,
   )
 }
 
@@ -606,12 +638,17 @@ function applyHistoryFilters(): void {
     historyFilterError.value = '结束日期范围无效：起始日期不能晚于结束日期。'
     return
   }
+  const search = draftHistorySearch()
+  if (!search) {
+    historyFilterError.value = '结束日期超出可查询范围，请调整为有效的本地日期。'
+    return
+  }
   invalidateActionView()
   actionNotice.value = null
   historyFilterError.value = ''
   // Passing no filters here means clearing them, even when a previous page
   // was loaded with filters. Keep the successful selection until the readback.
-  void load(0, 'manual', true, 'history', draftHistoryFilters() ?? {})
+  void load(0, 'manual', true, 'history', search)
 }
 
 function clearHistoryFilters(): void {
@@ -674,27 +711,60 @@ async function finishLeaseAction(
   polling.reschedule()
 }
 
-async function enter(lease: WorkspaceLease) {
+function cancelPendingDesktopView(): void {
+  popupBlockedLeaseId.value = null
+  pendingLeaseDesktop?.cancel()
+  pendingLeaseDesktop = null
+  cancelCollaborationDesktop()
+}
+
+async function enter(lease: WorkspaceLease, mode: DesktopOpenMode = 'new-tab', retryFailed = false) {
+  const normalEntry = showEnterButton(lease)
   if (
+    !isActiveOperator.value || scope.value !== 'current' ||
     lease.user_id !== props.user.id ||
     !canEnter(lease) ||
-    working.value.has(lease.id)
+    working.value.has(lease.id) || openingLeaseDesktop.value || collaborationWorking.value ||
+    (!normalEntry && (!retryFailed || mode !== 'new-tab' || connectionFailureLeaseId.value !== lease.id)) ||
+    (mode === 'current-page' && popupBlockedLeaseId.value !== lease.id)
   ) return
+  if (isDesktopOperationBusy()) {
+    popupBlockedLeaseId.value = null
+    actionError.value = desktopOperationBusyGuidance
+    actionErrorLeaseId.value = lease.id
+    return
+  }
+  const handoff = prepareDesktopHandoff(mode)
+  if (!handoff) {
+    if (normalEntry) {
+      clearActionError()
+      popupBlockedLeaseId.value = lease.id
+    } else {
+      actionError.value = '浏览器未能打开新标签页。请允许本站打开弹出式窗口后重试。'
+      actionErrorLeaseId.value = lease.id
+    }
+    return
+  }
+  popupBlockedLeaseId.value = null
+  pendingLeaseDesktop = handoff
   const action = beginLeaseAction(lease.id, 'connect')
   actionNotice.value = null
   let operationError = ''
   let report: WorkspaceSupportReport | undefined
   try {
-    await enterWorkspace(
+    await runDesktopOperation(() => enterWorkspace(
       props.api,
       lease,
       getOrCreateEnterOperationKey(lease.id),
-    )
+      handoff,
+    ))
     if (action.viewStillCurrent()) syncHandoffLeaseIds()
   } catch (error) {
     report = createWorkspaceSupportReport(workspaceEntryAction(lease.status), error, lease.id)
     operationError = workspaceErrorMessage(error)
   } finally {
+    handoff.cancel()
+    if (pendingLeaseDesktop === handoff) pendingLeaseDesktop = null
     await finishLeaseAction(action, lease.id, operationError, report)
   }
 }
@@ -895,8 +965,14 @@ function retryFailedConnection(): void {
   const leaseId = connectionFailureLeaseId.value
   if (!leaseId) return
   const lease = leases.value.find((item) => item.id === leaseId)
-  if (lease) void enter(lease)
+  if (lease) void enter(lease, 'new-tab', true)
 }
+
+watch([leases, ownedCollaborations], () => {
+  if (popupBlockedLeaseId.value && !leases.value.some((lease) =>
+    lease.id === popupBlockedLeaseId.value && showEnterButton(lease),
+  )) popupBlockedLeaseId.value = null
+})
 
 let mounted = false
 
@@ -908,27 +984,37 @@ function resetSessionShortcut(): void {
 function restoreHistorySearch(): void {
   if (window.location.pathname !== '/sessions') return
   const saved = window.history.state?.personalHistory as
-    | { owner: string; offset: number; filters?: LeaseListFilters }
+    | ({ owner: string; offset: number } & Partial<HistorySearch>)
     | undefined
   if (saved?.owner !== props.user.id) return
   if (Number.isSafeInteger(saved.offset) && saved.offset >= 0 && saved.offset <= 100_000 &&
       saved.offset % pageSize === 0) {
     offset.value = saved.offset
   }
-  const validDate = (value: unknown): string => {
-    if (typeof value !== 'string' || value < '1000-01-01') return ''
-    const day = parseApiDateTime(`${value}T00:00:00Z`)
-    return day?.toISOString().slice(0, 10) === value ? value : ''
-  }
   const status = saved.filters?.status
   historyStatus.value = isHistoryStatus(status) ? status : ''
-  historyFrom.value = validDate(saved.filters?.ended_from)
-  historyTo.value = validDate(saved.filters?.ended_to)
+  historyFrom.value = validCalendarDay(saved.localDates ? saved.localDates.from : saved.filters?.ended_from)
+  historyTo.value = validCalendarDay(saved.localDates ? saved.localDates.to : saved.filters?.ended_to)
   if (historyDateRangeInvalid.value) {
     historyFrom.value = ''
     historyTo.value = ''
   }
-  appliedHistoryFilters.value = draftHistoryFilters()
+  const localSearch = saved.localDates ? draftHistorySearch() : undefined
+  if (localSearch && Object.keys(localSearch.filters).length > 0) {
+    appliedHistorySearch.value = localSearch
+  } else {
+    // A browser history entry saved by an older client still means UTC days.
+    const filters: LeaseListFilters = {}
+    if (historyStatus.value) filters.status = historyStatus.value
+    if (saved.localDates) {
+      historyFrom.value = ''
+      historyTo.value = ''
+    } else {
+      if (historyFrom.value) filters.ended_from = historyFrom.value
+      if (historyTo.value) filters.ended_to = historyTo.value
+    }
+    appliedHistorySearch.value = Object.keys(filters).length > 0 ? { filters } : undefined
+  }
 }
 
 function setLinkedSection(): void {
@@ -959,7 +1045,7 @@ watch(
       freshness.value = null
       freshnessReceivedAt.value = null
       actionNotice.value = null
-      appliedHistoryFilters.value = undefined
+      appliedHistorySearch.value = undefined
       historyStatus.value = ''
       historyFrom.value = ''
       historyTo.value = ''
@@ -982,6 +1068,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  cancelPendingDesktopView()
   historyDialog.value?.close?.()
   historyReturnFocus = null
   releasePending.value = null
@@ -1092,10 +1179,19 @@ onBeforeUnmount(() => {
             v-if="session.capabilities.connect"
             class="primary-button"
             type="button"
-            :disabled="collaborationWorking || collaborationStale"
+            :disabled="collaborationWorking || collaborationStale || openingLeaseDesktop"
             @click="connectCollaboration(session)"
           >
-            打开协作桌面
+            {{ isCollaborationPopupBlocked(session) ? '重试打开新标签页' : '打开协作桌面' }}
+          </button>
+          <button
+            v-if="session.capabilities.connect && isCollaborationPopupBlocked(session)"
+            class="secondary-button"
+            type="button"
+            :disabled="collaborationWorking || collaborationStale || openingLeaseDesktop"
+            @click="connectCollaboration(session, 'current-page')"
+          >
+            在本页打开
           </button>
           <button
             v-if="session.capabilities.leave"
@@ -1107,21 +1203,19 @@ onBeforeUnmount(() => {
             退出协作
           </button>
         </div>
+        <p v-if="session.capabilities.connect && isCollaborationPopupBlocked(session)" class="notice warning-notice" role="status">
+          {{ desktopPopupGuidance }}
+        </p>
       </div>
     </section>
 
-    <p
+    <FreshnessBadge
       v-if="freshness || freshnessIsStale"
-      class="source-state freshness-status"
       data-testid="session-freshness"
-    >
-      更新于 {{
-        formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}
-      <span v-if="freshnessIsStale" class="form-error">
-        状态可能陈旧，请点击“刷新状态”重试。
-      </span>
-    </p>
+      :freshness="freshness"
+      :received-at="freshnessReceivedAt"
+      :stale="freshnessIsStale"
+    />
 
     <p v-if="durationError && leases.some(canRenew)" class="notice" role="status">
       {{ durationError }} <button class="secondary-button" type="button" @click="reloadDuration">重新读取续用时长</button>
@@ -1189,7 +1283,10 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="source-state session-history-filter-help">
-        结束日期按 UTC 筛选，列表按本地时间显示。清空日期可查看未记录结束时间的会话。
+        <template v-if="appliedHistoryFilters?.ended_from || appliedHistoryFilters?.ended_to">
+          已恢复旧的 UTC 日期筛选。重新筛选后按本地日期查询。
+        </template>
+        <template v-else>按本地结束日期查询。清空日期可查看未记录结束时间的会话。</template>
       </p>
       <p
         v-if="historyFilterError"
@@ -1344,18 +1441,29 @@ onBeforeUnmount(() => {
             v-if="showEnterButton(lease)"
             class="primary-button"
             type="button"
-            :disabled="working.has(lease.id)"
+            :disabled="working.has(lease.id) || openingLeaseDesktop || collaborationWorking"
             @click="enter(lease)"
           >
             {{
               working.get(lease.id) === 'connect'
                 ? '连接中…'
-                : connectionFailureLeaseId === lease.id
-                  ? '重试连接'
-                  : lease.status === 'DISCONNECTED'
-                    ? '重连'
-                    : '进入工作空间'
+                : popupBlockedLeaseId === lease.id
+                  ? '重试打开新标签页'
+                  : connectionFailureLeaseId === lease.id
+                    ? '重试连接'
+                    : lease.status === 'DISCONNECTED'
+                      ? '重连'
+                      : '进入工作空间'
             }}
+          </button>
+          <button
+            v-if="showEnterButton(lease) && popupBlockedLeaseId === lease.id"
+            class="secondary-button"
+            type="button"
+            :disabled="working.has(lease.id) || openingLeaseDesktop || collaborationWorking"
+            @click="enter(lease, 'current-page')"
+          >
+            在本页打开
           </button>
           <button
             v-if="canDisconnect(lease)"
@@ -1384,6 +1492,9 @@ onBeforeUnmount(() => {
             {{ working.get(lease.id) === 'release' ? '释放中…' : '释放' }}
           </button>
         </div>
+        <p v-if="scope === 'current' && showEnterButton(lease) && popupBlockedLeaseId === lease.id" class="notice warning-notice" role="status">
+          {{ desktopPopupGuidance }}
+        </p>
         <SessionActionFeedback
           v-if="actionNotice?.leaseId === lease.id || actionErrorLeaseId === lease.id"
           :notice="actionNotice?.leaseId === lease.id ? actionNotice.message : undefined"
@@ -1436,10 +1547,19 @@ onBeforeUnmount(() => {
                   v-if="session.capabilities.connect && !lease.hospital_access_revoked"
                   class="secondary-button"
                   type="button"
-                  :disabled="collaborationWorking || collaborationStale"
+                  :disabled="collaborationWorking || collaborationStale || openingLeaseDesktop"
                   @click="connectCollaboration(session)"
                 >
-                  打开协作桌面
+                  {{ isCollaborationPopupBlocked(session) ? '重试打开新标签页' : '打开协作桌面' }}
+                </button>
+                <button
+                  v-if="session.capabilities.connect && !lease.hospital_access_revoked && isCollaborationPopupBlocked(session)"
+                  class="secondary-button"
+                  type="button"
+                  :disabled="collaborationWorking || collaborationStale || openingLeaseDesktop"
+                  @click="connectCollaboration(session, 'current-page')"
+                >
+                  在本页打开
                 </button>
                 <button
                   v-if="session.capabilities.end && endSession !== session.id"
@@ -1451,6 +1571,9 @@ onBeforeUnmount(() => {
                   结束协作
                 </button>
               </div>
+              <p v-if="session.capabilities.connect && !lease.hospital_access_revoked && isCollaborationPopupBlocked(session)" class="notice warning-notice" role="status">
+                {{ desktopPopupGuidance }}
+              </p>
               <div v-if="endSession === session.id && session.capabilities.end" class="collaboration-panel">
                 <p>结束后，两人的远程桌面都会断开。</p>
                 <div class="session-actions">
@@ -1729,29 +1852,18 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
-    <nav v-if="showPagination" class="pagination" aria-label="分页">
-      <span class="muted">{{ pageSummary }}</span>
-      <div class="pagination-actions">
-        <button
-          class="secondary-button"
-          type="button"
-          aria-label="上一页"
-          :disabled="offset === 0 || requestInFlight"
-          @click="changePage(offset - pageSize)"
-        >
-          上一页
-        </button>
-        <button
-          class="secondary-button"
-          type="button"
-          aria-label="下一页"
-          :disabled="offset + pageSize >= total || requestInFlight"
-          @click="changePage(offset + pageSize)"
-        >
-          下一页
-        </button>
-      </div>
-    </nav>
+    <AccessPagination
+      v-if="showPagination"
+      always
+      label="分页"
+      :offset="offset"
+      :limit="pageSize"
+      :total="total"
+      :disabled="requestInFlight"
+      @update:offset="changePage"
+    >
+      <template #summary><span class="muted">{{ pageSummary }}</span></template>
+    </AccessPagination>
   </section>
 </template>
 

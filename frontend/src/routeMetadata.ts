@@ -15,7 +15,7 @@ type RouteMeta = {
 export const routeMetadata = {
   dashboard: {
     name: 'dashboard',
-    label: '仪表盘',
+    label: '平台概览',
     activeName: 'dashboard',
     icon: 'dashboard',
   },
@@ -51,7 +51,7 @@ export const routeMetadata = {
   },
   'admin-dashboard': {
     name: 'admin-dashboard',
-    label: '工作空间看板',
+    label: '会话与占用',
     activeName: 'admin-dashboard',
     icon: 'sessions',
   },
@@ -63,7 +63,7 @@ export const routeMetadata = {
   },
   'admin-ops-health': {
     name: 'admin-ops-health',
-    label: '系统健康总览',
+    label: '系统健康',
     activeName: 'admin-ops-health',
     icon: 'health',
   },

@@ -142,24 +142,7 @@ button:disabled {
 .brand small {
   margin-top: 3px;
   color: var(--fe-muted);
-  font-size: 0.72rem;
-}
-.main-nav {
-  display: flex;
-  gap: 8px;
-  flex: 1;
-}
-.nav-link {
-  padding: 9px 12px;
-  border: 0;
-  border-radius: 9px;
-  color: #56706d;
-  background: transparent;
-}
-.nav-link:hover,
-.nav-link.active {
-  color: #0d5f59;
-  background: #e5f1ef;
+  font-size: var(--text-xs);
 }
 .user-chip {
   display: flex;
@@ -184,7 +167,7 @@ button:disabled {
 .user-chip small {
   margin: 0;
   color: var(--fe-muted);
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
 }
 .user-chip .secondary-button {
   min-height: 32px;
@@ -616,7 +599,7 @@ h3 {
 }
 .resource-summary-grid dt {
   color: var(--fe-subtle);
-  font-size: 0.74rem;
+  font-size: var(--text-xs);
 }
 .resource-summary-grid dd {
   margin: 4px 0 0;
@@ -1053,7 +1036,7 @@ dialog.modal-card::backdrop {
 .onboarding-capability-note {
   flex-basis: 100%;
   color: var(--fe-muted);
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
 }
 
 .onboarding-capability-note code {
@@ -1336,7 +1319,7 @@ html {
 .sidebar-group h2 {
   margin: 0 10px 6px;
   color: var(--fe-subtle);
-  font-size: 0.68rem;
+  font-size: var(--text-xs);
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -1344,15 +1327,15 @@ html {
 .sidebar-link {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
   width: 100%;
-  min-height: 38px;
-  padding: 9px 11px;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
   border: 1px solid transparent;
   border-radius: 9px;
-  color: #465c69;
+  color: var(--fe-text);
   background: transparent;
-  font-size: 0.82rem;
+  font-size: var(--text-sm);
   text-align: left;
   transition:
     color 0.15s ease,
@@ -1361,7 +1344,6 @@ html {
 }
 
 .sidebar-link:hover {
-  border-color: var(--fe-border);
   color: var(--fe-brand-strong);
   background: var(--fe-surface-soft);
 }
@@ -1613,10 +1595,6 @@ tbody tr:hover {
     padding-inline: 16px;
   }
 
-  .main-nav {
-    order: 3;
-    flex-basis: 100%;
-  }
 
   .user-chip {
     gap: 6px;

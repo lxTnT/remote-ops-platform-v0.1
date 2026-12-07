@@ -24,12 +24,12 @@ describe('AppSidebar', () => {
       props: { user: operator, route: { name: 'sessions' }, navigate },
     })
 
-    expect(wrapper.text()).toContain('仪表盘')
+    expect(wrapper.text()).toContain('平台概览')
     expect(wrapper.text()).toContain('医院目录')
     expect(wrapper.text()).toContain('我的会话')
     expect(wrapper.text()).not.toContain('同步状态')
     expect(wrapper.text()).not.toContain('用户管理')
-    expect(wrapper.text()).not.toContain('系统健康总览')
+    expect(wrapper.text()).not.toContain('系统健康')
     expect(wrapper.find('[data-testid="sidebar-audit"]').exists()).toBe(false)
     expect(wrapper.get('[aria-current="page"]').text()).toContain('我的会话')
     expect(wrapper.findAll('.sidebar-group')).toHaveLength(1)
@@ -38,7 +38,7 @@ describe('AppSidebar', () => {
     await dashboardLink.trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'dashboard' })
     await wrapper.setProps({ route: { name: 'dashboard' } })
-    expect(wrapper.get('[aria-current="page"]').text()).toBe('仪表盘')
+    expect(wrapper.get('[aria-current="page"]').text()).toBe('平台概览')
   })
 
   it('groups every existing administrator route and navigates without changing route contracts', async () => {
@@ -55,9 +55,9 @@ describe('AppSidebar', () => {
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-groups' })
     expect(wrapper.text()).toContain('运维管理')
     expect(wrapper.text()).toContain('系统管理')
-    expect(wrapper.text()).toContain('工作空间看板')
+    expect(wrapper.text()).toContain('会话与占用')
     expect(wrapper.get('[aria-current="page"]').text()).toContain(
-      '工作空间看板',
+      '会话与占用',
     )
 
     const audit = wrapper.get('[data-testid="sidebar-audit"]')

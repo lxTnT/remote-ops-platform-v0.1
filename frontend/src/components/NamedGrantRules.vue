@@ -101,7 +101,7 @@ function saved(id: string) {
         <p v-if="!list.data.value.items.length" class="muted">
           {{ applied ? '没有匹配的授权规则。' : '暂无授权规则。' }}
         </p>
-        <table v-else class="rules-table">
+        <table v-else class="rules-table responsive-table" role="table">
           <thead>
             <tr>
               <th>规则名称</th>
@@ -118,12 +118,12 @@ function saved(id: string) {
               data-testid="named-rule-row"
             >
               <th scope="row">{{ rule.name }}</th>
-              <td>
+              <td data-label="授权对象">
                 {{ rule.group_id ? '用户组' : '个人' }} ·
                 {{ rule.subject_name }}
               </td>
-              <td>{{ rule.hospital_count }} 家医院</td>
-              <td>
+              <td data-label="医院范围" class="table-numeric">{{ rule.hospital_count }} 家医院</td>
+              <td data-label="有效期">
                 {{
                   rule.starts_at
                     ? formatApiDateTime(rule.starts_at) + ' 生效'
@@ -135,7 +135,7 @@ function saved(id: string) {
                     : '长期有效'
                 }}</small>
               </td>
-              <td>
+              <td data-label="操作">
                 <div class="rule-actions">
                   <button
                     type="button"

@@ -3,6 +3,9 @@
 
     const contextKey = 'remote-ops-desktop-context';
     const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    const utcTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+    const minute = 60_000;
+    const expiryRefresh = 30_000;
 
     function readContext() {
         try {
@@ -71,6 +74,7 @@
     angular.module('index').run(['$rootScope', 'guacClientManager', function ($rootScope, manager) {
         const endpoint = `/api/v1/leases/${context.leaseId}/desktop-exit`
             + (context.collaborationId ? `?collaboration_id=${context.collaborationId}` : '');
+        const expiryEndpoint = endpoint + (context.collaborationId ? '&' : '?') + 'include_expiry=true';
         const sessionsPath = context.collaborationId ? '/sessions' : `/sessions?lease_id=${context.leaseId}`;
         const dialog = document.createElement('dialog');
         const title = document.createElement('h1');
@@ -81,6 +85,13 @@
         let retryTimer;
         let probe;
         let attempts = 0;
+        let connected = false;
+        let expirySupported = true;
+        let expiryTimer;
+        let expiryProbe;
+        let expiryNotice;
+        let announcedExpiry;
+        let announcedThreshold = 0;
 
         dialog.className = 'remote-ops-desktop-exit';
         dialog.setAttribute('aria-labelledby', 'remote-ops-exit-title');
@@ -103,6 +114,130 @@
             window.sessionStorage.removeItem(contextKey);
             window.location.replace(sessionsPath);
         });
+
+        function removeExpiryNotice() {
+            if (expiryNotice) expiryNotice.remove();
+            expiryNotice = null;
+        }
+
+        function showExpiryNotice(minutes, canRenew) {
+            removeExpiryNotice();
+            const notice = document.createElement('aside');
+            const message = document.createElement('p');
+            const dismiss = document.createElement('button');
+            notice.className = 'remote-ops-desktop-expiry';
+            notice.setAttribute('aria-label', '租约到期提醒');
+            message.setAttribute('role', 'status');
+            dismiss.type = 'button';
+            dismiss.textContent = '关闭提醒';
+            dismiss.addEventListener('click', removeExpiryNotice);
+            notice.append(message);
+            if (canRenew && !context.collaborationId) {
+                const renew = document.createElement('a');
+                renew.href = sessionsPath;
+                renew.target = '_blank';
+                renew.rel = 'noopener';
+                renew.textContent = '前往平台续用';
+                notice.append(renew);
+            }
+            notice.append(dismiss);
+            for (const type of ['keydown', 'keypress', 'keyup']) {
+                notice.addEventListener(type, (event) => event.stopPropagation());
+            }
+            document.body.append(notice);
+            message.textContent = `租约将在 ${minutes} 分钟内到期。`;
+            expiryNotice = notice;
+        }
+
+        function pauseExpiry() {
+            window.clearTimeout(expiryTimer);
+            if (expiryProbe) expiryProbe.abort();
+            expiryProbe = null;
+            removeExpiryNotice();
+        }
+
+        async function fetchStatus(path, controller) {
+            const timeout = window.setTimeout(() => controller.abort(), 5000);
+            try {
+                const response = await window.fetch(path, {
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    signal: controller.signal
+                });
+                if (response.status === 401) return { state: 'signed_out' };
+                if (response.status === 403 || response.status === 404) return { state: 'inaccessible' };
+                if (response.ok) {
+                    const body = await response.json();
+                    if (body && (terminalStates.has(body.state) || body.state === 'active'
+                            || body.state === 'ending' || body.state === 'reconnectable')) {
+                        return body;
+                    }
+                }
+            } catch (error) {
+                // A timeout, network failure or unknown response is recoverable.
+            } finally {
+                window.clearTimeout(timeout);
+            }
+            return { state: 'unknown' };
+        }
+
+        async function readExpiry() {
+            if (!connected || failed || stopped || document.hidden || !expirySupported || expiryProbe
+                    || window.navigator?.onLine === false) return;
+            window.clearTimeout(expiryTimer);
+            const controller = new AbortController();
+            expiryProbe = controller;
+            const startedAt = window.performance.now();
+            const body = await fetchStatus(expiryEndpoint, controller);
+            if (expiryProbe !== controller) return;
+            expiryProbe = null;
+            if (document.hidden) return;
+
+            if (body.state !== 'active' || controller.signal.aborted) {
+                removeExpiryNotice();
+                if (body.state === 'unknown' || body.state === 'ending' || controller.signal.aborted) {
+                    expiryTimer = window.setTimeout(readExpiry, expiryRefresh);
+                } else {
+                    expirySupported = false;
+                }
+                return;
+            }
+
+            const expiry = body.lease_expiry;
+            const observed = expiry && utcTimestamp.test(expiry.server_time) ? Date.parse(expiry.server_time) : NaN;
+            const deadline = expiry && utcTimestamp.test(expiry.expected_end_at) ? Date.parse(expiry.expected_end_at) : NaN;
+            // Bound the sample's age by the round trip so a response arriving
+            // after the deadline cannot announce an overdue lease as upcoming.
+            const remaining = deadline - observed - (window.performance.now() - startedAt);
+            if (!expiry || !(remaining > 0) || typeof expiry.can_renew !== 'boolean') {
+                removeExpiryNotice();
+                // Older servers and desktops without an eligible deadline
+                // still support the original exit check, with no expiry polling.
+                expirySupported = false;
+                return;
+            }
+
+            if (deadline !== announcedExpiry) {
+                removeExpiryNotice();
+                announcedExpiry = deadline;
+                announcedThreshold = 0;
+            }
+            const threshold = remaining <= 2 * minute ? 2 : remaining <= 10 * minute ? 1 : 0;
+            if (threshold > announcedThreshold) {
+                announcedThreshold = threshold;
+                showExpiryNotice(threshold === 2 ? 2 : 10, expiry.can_renew);
+            }
+
+            // Read again at a threshold or at the normal refresh interval.
+            // The server's clock, rather than the browser's wall clock, controls
+            // the displayed warning. Re-read when the tab becomes visible.
+            const nextThreshold = threshold === 0 ? 10 * minute : threshold === 1 ? 2 * minute : 0;
+            const delay = Math.min(expiryRefresh, remaining - nextThreshold);
+            expiryTimer = window.setTimeout(() => {
+                if (delay === remaining) removeExpiryNotice();
+                void readExpiry();
+            }, Math.max(1, delay));
+        }
 
         function show(state) {
             const [heading, description] = statusCopy.get(state);
@@ -130,28 +265,7 @@
             if (!failed || stopped || probe) return;
             const controller = new AbortController();
             probe = controller;
-            const timeout = window.setTimeout(() => controller.abort(), 5000);
-            let state = 'unknown';
-            try {
-                const response = await window.fetch(endpoint, {
-                    credentials: 'same-origin',
-                    cache: 'no-store',
-                    signal: controller.signal
-                });
-                if (response.status === 401) state = 'signed_out';
-                else if (response.status === 403 || response.status === 404) state = 'inaccessible';
-                else if (response.ok) {
-                    const body = await response.json();
-                    if (body && (terminalStates.has(body.state) || body.state === 'active'
-                            || body.state === 'ending' || body.state === 'reconnectable')) {
-                        state = body.state;
-                    }
-                }
-            } catch (error) {
-                // A timeout, network failure or unknown response is recoverable.
-            } finally {
-                window.clearTimeout(timeout);
-            }
+            const { state } = await fetchStatus(endpoint, controller);
 
             if (probe !== controller) return;
             probe = null;
@@ -167,6 +281,8 @@
         }
 
         function onFailure() {
+            connected = false;
+            pauseExpiry();
             if (failed || stopped) return;
             failed = true;
             attempts = 0;
@@ -181,7 +297,17 @@
             return 'pending';
         }, (state) => {
             if (state === 'failed') onFailure();
-            else if (state === 'connected') restore();
+            else if (state === 'connected') {
+                restore();
+                if (!connected && !stopped) {
+                    connected = true;
+                    expirySupported = true;
+                    void readExpiry();
+                }
+            } else if (connected) {
+                connected = false;
+                pauseExpiry();
+            }
         });
 
         for (const event of [
@@ -193,6 +319,14 @@
         window.addEventListener('online', () => {
             window.clearTimeout(retryTimer);
             void readState();
+            void readExpiry();
+        });
+        window.addEventListener('offline', pauseExpiry);
+        window.addEventListener('pagehide', pauseExpiry);
+        window.addEventListener('pageshow', () => { void readExpiry(); });
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) pauseExpiry();
+            else void readExpiry();
         });
     }]);
 })();

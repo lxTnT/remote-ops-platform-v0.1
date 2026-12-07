@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -410,11 +410,14 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                 headers["Idempotency-Key"] = key
             return client.post("/api/v1/" + path, json=payload, headers=headers)
 
-        def desktop(label, *, invite=None, target=lease_id):
+        def desktop(label, *, invite=None, target=lease_id, include_expiry=False):
             headers = {"Cookie": f"platform_session={label}-test-token"} if label else {}
+            params = {"collaboration_id": invite} if invite else {}
+            if include_expiry:
+                params["include_expiry"] = "true"
             return client.get(
                 f"/api/v1/leases/{target}/desktop-exit",
-                params={"collaboration_id": invite} if invite else {},
+                params=params,
                 headers=headers,
             )
 
@@ -466,9 +469,26 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         for view in (desktop("owner"), desktop("guest", invite=collaboration_id)):
             assert view.json() == {"state": "active"}
             assert view.headers["Cache-Control"] == "no-store"
-        assert desktop(None).status_code == 401
+        owner_timing = desktop("owner", include_expiry=True)
+        guest_timing = desktop("guest", invite=collaboration_id, include_expiry=True)
+        for view, can_renew in ((owner_timing, True), (guest_timing, False)):
+            assert view.status_code == 200
+            assert view.headers["Cache-Control"] == "no-store"
+            assert view.json()["state"] == "active"
+            timing = view.json()["lease_expiry"]
+            assert timing["can_renew"] is can_renew
+            assert timing["server_time"].endswith("Z") and timing["expected_end_at"].endswith("Z")
+            assert datetime.fromisoformat(timing["server_time"]) < datetime.fromisoformat(
+                timing["expected_end_at"]
+            )
+        assert owner_timing.json()["lease_expiry"]["expected_end_at"] == guest_timing.json()[
+            "lease_expiry"
+        ]["expected_end_at"]
+        anonymous = desktop(None, include_expiry=True)
+        assert anonymous.status_code == 401 and "lease_expiry" not in anonymous.json()
         for label in ("owner", "guest-other", "stranger"):
-            assert desktop(label, invite=collaboration_id).status_code == 404
+            unrelated = desktop(label, invite=collaboration_id, include_expiry=True)
+            assert unrelated.status_code == 404 and "lease_expiry" not in unrelated.json()
         assert desktop("guest").status_code == 404
         assert desktop("guest", invite=collaboration_id, target=uuid4()).status_code == 404
         replay = write(
@@ -533,9 +553,25 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             session.commit()
 
         if stop_reason == "guest-leave":
+            renewed = write(
+                f"leases/{lease_id}/renew",
+                "owner",
+                payload={"duration_minutes": 30, "idempotency_key": "expiry-readback-renew"},
+            )
+            assert renewed.status_code == 200
+            new_deadline = renewed.json()["expected_end_at"]
+            assert datetime.fromisoformat(new_deadline) > datetime.fromisoformat(
+                owner_timing.json()["lease_expiry"]["expected_end_at"]
+            )
+            assert desktop("owner", include_expiry=True).json()["lease_expiry"][
+                "expected_end_at"
+            ] == new_deadline
+            assert desktop("guest", invite=collaboration_id, include_expiry=True).json()[
+                "lease_expiry"
+            ]["expected_end_at"] == new_deadline
             left = write(f"{collaboration}/leave", "guest", key="guest-leave")
             assert left.status_code == 200
-            assert desktop("guest", invite=collaboration_id).json() == {
+            assert desktop("guest", invite=collaboration_id, include_expiry=True).json() == {
                 "state": "collaboration_ended"
             }
             assert desktop("owner").json() == {"state": "active"}
@@ -601,11 +637,14 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     due_lease.expected_end_at = utcnow() - timedelta(seconds=1)
                     session.commit()
                     # A scheduled deadline is not the durable release result.
-                    assert desktop("owner").json() == {"state": "active"}
-                    assert desktop("guest", invite=collaboration_id).json() == {"state": "active"}
+                    assert desktop("owner", include_expiry=True).json() == {"state": "active"}
+                    due_guest = desktop("guest", invite=collaboration_id, include_expiry=True)
+                    assert due_guest.json() == {"state": "active"}
                     expire_due_leases(session, now=utcnow())
                     terminal = WorkspaceLeaseStatus.EXPIRED
-        assert desktop("guest", invite=collaboration_id).json() == {"state": "ending"}
+        assert desktop("guest", invite=collaboration_id, include_expiry=True).json() == {
+            "state": "ending"
+        }
         if stop_reason != "owner-logout":
             assert desktop("owner").json() == {"state": "ending"}
         with workspace_db() as session:
@@ -676,5 +715,5 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                 assert desktop("owner").json() == {"state": "collaboration_ended_reconnectable"}
         else:
             expected = {"state": terminal.value.lower()}
-            assert desktop("guest", invite=collaboration_id).json() == expected
-            assert desktop("owner").json() == expected
+            assert desktop("guest", invite=collaboration_id, include_expiry=True).json() == expected
+            assert desktop("owner", include_expiry=True).json() == expected

@@ -14,6 +14,7 @@ import { safeErrorMessage, type CurrentUser } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import { navigate } from '@/router'
 
+import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -105,6 +106,10 @@ const filters = reactive({
   task_to: '',
 })
 const page = ref<AdminTaskAuditPage | null>(null)
+const hasAppliedFilters = computed(() => {
+  const params = new URLSearchParams(props.queryString)
+  return ['task_result', 'task_target_id', 'task_from', 'task_to'].some((key) => Boolean(params.get(key)))
+})
 const loading = ref(false)
 const error = ref('')
 const filterError = ref('')
@@ -258,15 +263,10 @@ function changeKind(): void {
   submitFilters()
 }
 
-function changePage(step: number): void {
-  if (!page.value) return
-  const { offset, limit, total } = page.value
-  const lastOffset = Math.floor(Math.max(0, total - 1) / limit) * limit
-  const next =
-    step < 0
-      ? Math.max(0, Math.min(offset - limit, lastOffset))
-      : offset + limit
-  if (next === offset || (step > 0 && next >= total) || next > maxOffset) return
+function changePage(next: number): void {
+  if (!page.value || loading.value) return
+  const { offset, total } = page.value
+  if (next === offset || next < 0 || next > maxOffset || (next > 0 && next >= total)) return
   const params = new URLSearchParams(props.queryString)
   if (next) params.set('task_offset', String(next))
   else params.delete('task_offset')
@@ -314,7 +314,7 @@ onBeforeUnmount(() => {
         {{ loading ? '读取中…' : '刷新' }}
       </button>
     </div>
-    <form class="toolbar control-grid" @submit.prevent="submitFilters">
+    <form class="toolbar dashboard-filters" @submit.prevent="submitFilters">
       <label class="control-field">
         任务类型
         <select
@@ -381,10 +381,12 @@ onBeforeUnmount(() => {
       </div>
     </form>
     <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
-    <StatePanel v-if="loading" title="正在查询后台任务记录" />
+    <StatePanel v-if="loading" loading :heading-level="3" title="正在查询后台任务记录" />
     <StatePanel
       v-else-if="error"
       title="后台任务查询失败"
+      severity="error"
+      :heading-level="3"
       :message="error"
       action-label="重试"
       @retry="load"
@@ -398,6 +400,9 @@ onBeforeUnmount(() => {
             ? '记录范围已变化，请返回上一页。'
             : '当前条件没有匹配的已记录事件。'
         "
+        :heading-level="3"
+        :action-label="!page.total && hasAppliedFilters ? '清空筛选' : undefined"
+        @retry="clearFilters"
       />
       <div
         v-else
@@ -472,38 +477,19 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <nav class="pagination" aria-label="后台任务记录分页">
-        <span
-          >共 {{ page.total }} 条{{
-            page.items.length
-              ? `，第 ${Math.floor(page.offset / page.limit) + 1} 页`
-              : ''
-          }}</span
-        >
-        <div>
-          <button
-            type="button"
-            class="secondary-button"
-            data-testid="task-audit-prev"
-            :disabled="page.offset === 0"
-            @click="changePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            type="button"
-            class="secondary-button"
-            data-testid="task-audit-next"
-            :disabled="
-              page.offset + page.limit >= page.total ||
-              page.offset + page.limit > maxOffset
-            "
-            @click="changePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        always
+        recover-stale-page
+        label="后台任务记录分页"
+        previous-test-id="task-audit-prev"
+        next-test-id="task-audit-next"
+        :show-page-number="page.items.length > 0"
+        :offset="page.offset"
+        :limit="page.limit"
+        :total="page.total"
+        :disabled="loading"
+        @update:offset="changePage"
+      />
     </template>
   </section>
 </template>

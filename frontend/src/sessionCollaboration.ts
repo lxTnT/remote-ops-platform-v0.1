@@ -9,7 +9,10 @@ import {
   type CollaborationSession,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
-import { openDesktopTab } from '@/desktopTab'
+import {
+  desktopOperationBusyGuidance, DesktopHandoffUnavailable, DesktopOperationBusy, isDesktopOperationBusy,
+  prepareDesktopHandoff, runDesktopOperation, type DesktopHandoff, type DesktopOpenMode,
+} from '@/desktopTab'
 
 type CollaborationStatus = Awaited<ReturnType<CollaborationApi['status']>>
 type Recipient = Awaited<ReturnType<CollaborationApi['confirmRecipient']>>
@@ -24,6 +27,9 @@ export function collaborationStateLabel(session: CollaborationSession): string {
 }
 
 function collaborationError(error: unknown): string {
+  if (error instanceof DesktopHandoffUnavailable) {
+    return '协作桌面的新标签页已关闭或已离开连接页面，请重新打开。'
+  }
   if (
     error instanceof ApiError &&
     ['COLLABORATION_BROWSER_CONFLICT', 'GUACAMOLE_SESSION_CONFLICT'].includes(
@@ -67,6 +73,8 @@ export function useSessionCollaboration(
   let active = false
   let refreshing = false
   let reportedInvitationIds: string[] = []
+  let pendingDesktop: DesktopHandoff | null = null
+  const blockedDesktop = ref<string | null>(null)
 
   function reportInvitationIds(ids: string[]) {
     const changed = ids.length !== reportedInvitationIds.length ||
@@ -131,6 +139,7 @@ export function useSessionCollaboration(
     error.value = ''
     stale.value = false
     endSession.value = null
+    cancelDesktopConnect()
     setInviteLease(null)
   }
 
@@ -286,27 +295,69 @@ export function useSessionCollaboration(
     )
   }
 
-  function connect(session: CollaborationSession) {
-    return operation(
-      `connect:${session.id}:${session.epoch}`,
-      (api, key) => api.connect(session.id, session.epoch, key),
-      (result) => {
-        if (
-          !canOpenDesktop() ||
-          result.handoff_path !== '/guacamole/' ||
-          result.collaboration.id !== session.id ||
-          result.collaboration.lease_id !== session.lease_id ||
-          result.collaboration.role !== session.role ||
-          result.collaboration.epoch !== session.epoch ||
-          result.collaboration.state !== 'active'
-        )
-          return
-        openDesktopTab('/guacamole/', {
-          leaseId: session.lease_id,
-          ...(session.role === 'guest' ? { collaborationId: session.id } : {}),
-        })
-      },
-    )
+  function cancelDesktopConnect() {
+    blockedDesktop.value = null
+    pendingDesktop?.cancel()
+    pendingDesktop = null
+  }
+
+  function isDesktopPopupBlocked(session: CollaborationSession): boolean {
+    return blockedDesktop.value === `connect:${session.id}:${session.epoch}`
+  }
+
+  async function connect(session: CollaborationSession, mode: DesktopOpenMode = 'new-tab') {
+    if (!active || !getApi() || working.value || stale.value || !canOpenDesktop() ||
+        !status.value.collaborations.some((current) => current.id === session.id &&
+          current.lease_id === session.lease_id && current.role === session.role &&
+          current.epoch === session.epoch && current.state === 'active' && current.capabilities.connect) ||
+        (mode === 'current-page' && !isDesktopPopupBlocked(session))) return
+
+    if (isDesktopOperationBusy()) {
+      blockedDesktop.value = null
+      error.value = desktopOperationBusyGuidance
+      return
+    }
+    error.value = ''
+    const identity = `connect:${session.id}:${session.epoch}`
+    const handoff = prepareDesktopHandoff(mode)
+    if (!handoff) {
+      blockedDesktop.value = identity
+      return
+    }
+    blockedDesktop.value = null
+    pendingDesktop = handoff
+    try {
+      await runDesktopOperation(() => operation(
+        identity,
+        (api, key) => api.connect(session.id, session.epoch, key),
+        (result) => {
+          if (!canOpenDesktop() || pendingDesktop !== handoff) return
+          if (!handoff.isAvailable()) throw new DesktopHandoffUnavailable()
+          if (
+            result.handoff_path !== '/guacamole/' ||
+            result.collaboration.id !== session.id ||
+            result.collaboration.lease_id !== session.lease_id ||
+            result.collaboration.role !== session.role ||
+            result.collaboration.epoch !== session.epoch ||
+            result.collaboration.state !== 'active'
+          ) {
+            error.value = '协作桌面暂未就绪，请刷新状态后重试。'
+            return
+          }
+          handoff.open('/guacamole/', {
+            leaseId: session.lease_id,
+            ...(session.role === 'guest' ? { collaborationId: session.id } : {}),
+          })
+        },
+      ))
+    } catch (failure) {
+      if (pendingDesktop === handoff) {
+        error.value = failure instanceof DesktopOperationBusy ? failure.message : collaborationError(failure)
+      }
+    } finally {
+      handoff.cancel()
+      if (pendingDesktop === handoff) pendingDesktop = null
+    }
   }
 
   function leave(session: CollaborationSession) {
@@ -351,6 +402,8 @@ export function useSessionCollaboration(
     invite,
     accept,
     connect,
+    cancelDesktopConnect,
+    isDesktopPopupBlocked,
     leave,
     end,
   }

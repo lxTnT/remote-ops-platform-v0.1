@@ -18,8 +18,16 @@ function element() {
         addEventListener(type, listener) { this.events.set(type, listener); },
         setAttribute() {},
         append(...children) {
-            children.forEach((child) => { child.isConnected = true; });
+            children.forEach((child) => {
+                child.isConnected = true;
+                child.parentElement = this;
+            });
             this.children.push(...children);
+        },
+        remove() {
+            this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+            this.parentElement = null;
+            this.isConnected = false;
         },
         showModal() { this.open = true; },
         close() { this.open = false; }
@@ -32,15 +40,22 @@ function launch(context, replies = []) {
     const timers = new Map();
     const handlers = new Map();
     const windowEvents = new Map();
+    const documentEvents = new Map();
     const body = element();
     body.classList.remove = body.classList.delete.bind(body.classList);
-    const document = { body, createElement: element };
+    const document = {
+        body,
+        hidden: false,
+        createElement: element,
+        addEventListener: (name, handler) => documentEvents.set(name, handler)
+    };
     const directive = { templateUrl: 'original.html', controller: ['$scope', '$injector', '$element', () => {}] };
     const moduleCalls = [];
     let timerId = 0;
     let closeCalls = 0;
     let location;
     let clientState = 'IDLE';
+    let elapsed = 0;
     let watch;
     const root = {
         $on: (event, handler) => handlers.set(event, handler),
@@ -65,6 +80,7 @@ function launch(context, replies = []) {
     const browser = {
         sessionStorage: { getItem: (key) => storage.get(key), removeItem: (key) => storage.delete(key) },
         location: { replace: (path) => { location = path; } },
+        performance: { now: () => elapsed },
         close: () => { closeCalls += 1; },
         addEventListener: (name, handler) => windowEvents.set(name, handler),
         setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
@@ -75,7 +91,7 @@ function launch(context, replies = []) {
             if (result instanceof Error) throw result;
             if (typeof result === 'function') return result();
             if (typeof result === 'number') return { status: result, ok: false };
-            return { status: 200, ok: true, json: async () => ({ state: result }) };
+            return { status: 200, ok: true, json: async () => typeof result === 'object' ? result : { state: result } };
         }
     };
 
@@ -84,11 +100,18 @@ function launch(context, replies = []) {
         body, directive, requests, moduleCalls, handlers, storage,
         get closeCalls() { return closeCalls; },
         get location() { return location; },
-        get dialog() { return body.children[0]; },
+        get dialog() { return body.children.find((node) => node.className === 'remote-ops-desktop-exit'); },
+        get warning() { return body.children.find((node) => node.className === 'remote-ops-desktop-expiry'); },
+        get timerCount() { return timers.size; },
         state(next) { clientState = next; watch(); },
+        elapse(ms) { elapsed += ms; },
         online() { windowEvents.get('online')(); },
-        async nextRead() {
-            const retry = [...timers].find(([, timer]) => timer.delay === 2000);
+        visibility(hidden) {
+            document.hidden = hidden;
+            documentEvents.get('visibilitychange')();
+        },
+        async nextRead(delay = 2000) {
+            const retry = [...timers].find(([, timer]) => timer.delay === delay);
             assert.ok(retry, 'status retry was scheduled');
             timers.delete(retry[0]);
             retry[1].callback();
@@ -103,11 +126,15 @@ test('direct and malformed contexts leave Guacamole untouched', () => {
     assert.deepEqual(launch({ leaseId, collaborationId: 'invalid', openedByPlatform: true }).moduleCalls, []);
 });
 
-test('healthy desktop preserves native prompts and does not poll', () => {
-    const view = launch({ leaseId, openedByPlatform: true });
+test('healthy desktop preserves native prompts and legacy servers do not start expiry polling', async () => {
+    const view = launch({ leaseId, openedByPlatform: true }, ['active']);
     view.state('WAITING');
-    view.state('CONNECTED');
     assert.equal(view.requests.length, 0);
+    view.state('CONNECTED');
+    await setImmediate();
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.timerCount, 0);
+    assert.equal(view.warning, undefined);
     assert.equal(view.dialog, undefined);
     assert.ok(view.directive.template.includes('ng-if="!remoteOpsConnectionFailed'));
     const scope = {};
@@ -193,4 +220,116 @@ test('network restoration rechecks for a definitive release', async () => {
     await setImmediate();
     assert.equal(view.dialog.dataset.remoteOpsDesktopState, 'force_released');
     assert.equal(view.closeCalls, 1);
+});
+
+const sampleDeadline = Date.UTC(2026, 11, 7, 10, 0);
+
+function activeFor(seconds, { deadline = sampleDeadline, canRenew = true } = {}) {
+    return {
+        state: 'active',
+        lease_expiry: {
+            server_time: new Date(deadline - seconds * 1000).toISOString(),
+            expected_end_at: new Date(deadline).toISOString(),
+            can_renew: canRenew
+        }
+    };
+}
+
+test('active desktop warns once at 10 and 2 minutes, then reads the renewed deadline', async () => {
+    const view = launch({ leaseId, openedByPlatform: true }, [
+        activeFor(612), activeFor(600), activeFor(570), activeFor(120),
+        activeFor(1200, { deadline: sampleDeadline + 1200_000 })
+    ]);
+    view.state('CONNECTED');
+    await setImmediate();
+    assert.equal(view.warning, undefined);
+    assert.equal(view.requests[0].path, `/api/v1/leases/${leaseId}/desktop-exit?include_expiry=true`);
+    assert.equal(view.requests[0].options.credentials, 'same-origin');
+    assert.equal(view.requests[0].options.cache, 'no-store');
+
+    await view.nextRead(12_000);
+    assert.match(view.warning.children[0].textContent, /10 分钟/);
+    const renew = view.warning.children[1];
+    assert.equal(renew.href, `/sessions?lease_id=${leaseId}`);
+    assert.equal(renew.target, '_blank');
+    assert.equal(renew.rel, 'noopener');
+    assert.equal(view.dialog, undefined);
+    view.warning.children[2].events.get('click')();
+    await view.nextRead(30_000);
+    assert.equal(view.warning, undefined);
+
+    await view.nextRead(30_000);
+    assert.match(view.warning.children[0].textContent, /2 分钟/);
+    await view.nextRead(30_000);
+    assert.equal(view.warning, undefined);
+    assert.equal(view.closeCalls, 0);
+    assert.equal(view.location, undefined);
+});
+
+test('guest warning does not offer renewal and is cleared as the collaboration closes', async () => {
+    const view = launch({ leaseId, collaborationId, openedByPlatform: true }, [
+        activeFor(120, { canRenew: false }), 'collaboration_ended', 'collaboration_ended'
+    ]);
+    view.state('CONNECTED');
+    await setImmediate();
+    assert.equal(view.requests[0].path,
+        `/api/v1/leases/${leaseId}/desktop-exit?collaboration_id=${collaborationId}&include_expiry=true`);
+    assert.match(view.warning.children[0].textContent, /2 分钟/);
+    assert.deepEqual(view.warning.children.map((child) => child.href), [undefined, undefined]);
+    await view.nextRead(30_000);
+    assert.equal(view.warning, undefined);
+    assert.equal(view.closeCalls, 0);
+    view.state('DISCONNECTED');
+    await setImmediate();
+    assert.equal(view.dialog.dataset.remoteOpsDesktopState, 'collaboration_ended');
+    assert.equal(view.closeCalls, 1);
+});
+
+test('hidden desktop cancels pending expiry reads and discards late results after resume', async () => {
+    let complete;
+    const stale = new Promise((resolve) => { complete = resolve; });
+    const view = launch({ leaseId, openedByPlatform: true }, [() => stale, activeFor(120)]);
+    view.state('CONNECTED');
+    view.visibility(true);
+    assert.equal(view.requests[0].options.signal.aborted, true);
+    view.visibility(false);
+    await setImmediate();
+    const visibleWarning = view.warning;
+    assert.match(visibleWarning.children[0].textContent, /2 分钟/);
+
+    complete({ status: 200, ok: true, json: async () => activeFor(600) });
+    await setImmediate();
+    assert.equal(view.warning, visibleWarning);
+    view.visibility(true);
+    assert.equal(view.warning, undefined);
+    assert.equal(view.timerCount, 0);
+});
+
+test('auth failure and network outage in an expiry read clear the warning without ending the desktop', async () => {
+    const view = launch({ leaseId, openedByPlatform: false }, [
+        activeFor(600), new Error('offline'), activeFor(120), 401
+    ]);
+    view.state('CONNECTED');
+    await setImmediate();
+    assert.match(view.warning.children[0].textContent, /10 分钟/);
+    await view.nextRead(30_000);
+    assert.equal(view.warning, undefined);
+    view.online();
+    await setImmediate();
+    assert.match(view.warning.children[0].textContent, /2 分钟/);
+    await view.nextRead(30_000);
+    assert.equal(view.warning, undefined);
+    assert.equal(view.dialog, undefined);
+    assert.equal(view.closeCalls, 0);
+    assert.equal(view.timerCount, 0);
+});
+
+test('a response arriving after its deadline cannot show an upcoming-expiry notice', async () => {
+    const view = launch({ leaseId, openedByPlatform: true }, [activeFor(1)]);
+    view.state('CONNECTED');
+    view.elapse(1200);
+    await setImmediate();
+    assert.equal(view.warning, undefined);
+    assert.equal(view.dialog, undefined);
+    assert.equal(view.closeCalls, 0);
 });

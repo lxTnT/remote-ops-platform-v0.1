@@ -10,6 +10,7 @@ import type {
   WorkspaceLeaseDisplayStatus,
   WorkspaceReuseStatus,
 } from '@/api/platform'
+import type { OpsHealthSummary } from '@/api/admin'
 
 type StatusTone = 'success' | 'info' | 'warning' | 'danger' | 'neutral'
 
@@ -24,6 +25,7 @@ type CoreStatus =
   | WorkspaceInstanceStatus
   | WorkspaceLeaseDisplayStatus
   | WorkspaceReuseStatus
+  | OpsHealthSummary['pve']['state']
 
 const statusTones = {
   ACTIVE: 'success',
@@ -34,8 +36,11 @@ const statusTones = {
   CLEANUP_REQUIRED: 'warning',
   CONFIGURATION_ERROR: 'danger',
   CONFIGURING: 'warning',
+  DEGRADED: 'warning',
   DISABLED: 'neutral',
   DISCONNECTED: 'info',
+  DRAIN_BLOCKED: 'danger',
+  DRAINING: 'warning',
   ENABLED: 'success',
   ERROR: 'danger',
   EXPIRED: 'neutral',
@@ -51,6 +56,7 @@ const statusTones = {
   PAUSED: 'warning',
   PENDING_UPDATE: 'warning',
   PROVISIONING: 'warning',
+  PROTECTED: 'warning',
   READY: 'success',
   RELEASED: 'neutral',
   RELEASING: 'warning',
@@ -58,11 +64,13 @@ const statusTones = {
   RUNNING: 'info',
   SOURCE_UNAVAILABLE: 'warning',
   STALE_STATUS: 'warning',
+  STOPPED: 'neutral',
   SUCCEEDED: 'success',
   UNAVAILABLE: 'neutral',
   UNCONFIGURED: 'neutral',
   UNKNOWN: 'warning',
   WAKEABLE: 'info',
+  WAITING: 'info',
 } as const satisfies Record<CoreStatus, StatusTone>
 
 export function statusTone(status?: string | null): `tone-${StatusTone}` {

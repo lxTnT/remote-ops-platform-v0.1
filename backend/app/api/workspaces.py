@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -167,8 +167,15 @@ DESKTOP_TERMINAL_LEASE_STATES: dict[WorkspaceLeaseStatus, DesktopExitState] = {
 }
 
 
+class DesktopLeaseExpiry(ApiModel):
+    server_time: datetime
+    expected_end_at: datetime
+    can_renew: bool
+
+
 class DesktopExitResponse(ApiModel):
     state: DesktopExitState
+    lease_expiry: DesktopLeaseExpiry | None = None
 
 
 def _utc_day_start(day: date) -> datetime:
@@ -2392,6 +2399,30 @@ def _my_wake_requests(session: Session, user_id: UUID) -> list[WorkspaceWakeResp
     return result
 
 
+_HISTORY_TIMESTAMP_PATTERN = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(\.[0-9]{1,6})?(Z|[+-](0[0-9]|1[0-9]|2[0-3]):[0-5][0-9])$"
+)
+_HISTORY_TIMESTAMP_ADAPTER = TypeAdapter(AwareDatetime)
+
+
+def _history_utc_boundary(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        instant = _HISTORY_TIMESTAMP_ADAPTER.validate_python(value)
+        boundary = instant.astimezone(timezone.utc).replace(tzinfo=None)
+        if boundary.date() >= MYSQL_DATETIME_MIN_DATE:
+            return boundary
+    except (ValueError, OverflowError):
+        pass
+    raise AppError(
+        "INVALID_LEASE_FILTER",
+        "ended timestamp filters must resolve to MySQL DATETIME values in UTC",
+        status_code=422,
+    )
+
+
 @router.get("/leases/mine", response_model=WorkspaceLeaseListResponse)
 def list_my_leases(
     session: DBSession,
@@ -2403,6 +2434,8 @@ def list_my_leases(
     status: Annotated[WorkspaceLeaseStatus | None, Query()] = None,
     ended_from: Annotated[date | None, Query()] = None,
     ended_to: Annotated[date | None, Query()] = None,
+    ended_at_from: Annotated[str | None, Query(pattern=_HISTORY_TIMESTAMP_PATTERN)] = None,
+    ended_at_before: Annotated[str | None, Query(pattern=_HISTORY_TIMESTAMP_PATTERN)] = None,
 ) -> WorkspaceLeaseListResponse:
     """List the caller's leases with an optional server-side lifecycle scope.
 
@@ -2410,7 +2443,9 @@ def list_my_leases(
     response.  New clients must request ``current`` or ``history`` explicitly;
     the count is calculated from the scoped query before pagination.  History
     date filters use ``released_at`` in UTC: the lower date is inclusive and
-    the upper date includes the full UTC calendar day.  A terminal record with
+    the upper date includes the full UTC calendar day. Alternatively, use
+    timezone-qualified timestamps with an inclusive lower bound and exclusive
+    upper bound. Calendar dates and timestamps cannot be combined. A terminal record with
     no actual end time remains visible without a date filter but cannot match
     a date range. Date filters accept the MySQL DATETIME calendar range
     1000-01-01 through 9999-12-31. Current includes unknown persisted states
@@ -2418,6 +2453,14 @@ def list_my_leases(
     """
 
     _no_store(response)
+    uses_calendar_dates = ended_from is not None or ended_to is not None
+    uses_timestamps = ended_at_from is not None or ended_at_before is not None
+    if uses_calendar_dates and uses_timestamps:
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "ended calendar dates and timestamp bounds cannot be combined",
+            status_code=422,
+        )
     if ended_from is not None and ended_to is not None and ended_from > ended_to:
         raise AppError(
             "INVALID_LEASE_FILTER",
@@ -2433,7 +2476,7 @@ def list_my_leases(
             status_code=422,
         )
     if scope == "current" and (
-        status in HISTORY_LEASE_STATUSES or ended_from is not None or ended_to is not None
+        status in HISTORY_LEASE_STATUSES or uses_calendar_dates or uses_timestamps
     ):
         raise AppError(
             "INVALID_LEASE_FILTER",
@@ -2444,6 +2487,14 @@ def list_my_leases(
         raise AppError(
             "INVALID_LEASE_FILTER",
             "history scope only accepts terminal lease statuses",
+            status_code=422,
+        )
+    utc_from = _history_utc_boundary(ended_at_from)
+    utc_before = _history_utc_boundary(ended_at_before)
+    if utc_from is not None and utc_before is not None and utc_from >= utc_before:
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "ended_at_from must be earlier than ended_at_before",
             status_code=422,
         )
 
@@ -2473,6 +2524,10 @@ def list_my_leases(
             filters.append(
                 WorkspaceLease.released_at < _utc_day_start(ended_to + timedelta(days=1))
             )
+    if utc_from is not None:
+        filters.append(WorkspaceLease.released_at >= utc_from)
+    if utc_before is not None:
+        filters.append(WorkspaceLease.released_at < utc_before)
     total = session.scalar(select(func.count(WorkspaceLease.id)).where(*filters))
     if scope == "history":
         order_by = (
@@ -2604,13 +2659,18 @@ def _disconnected_desktop_exit_state(session: Session, lease_id: UUID) -> Deskto
     return "reconnectable"
 
 
-@router.get("/leases/{lease_id}/desktop-exit", response_model=DesktopExitResponse)
+@router.get(
+    "/leases/{lease_id}/desktop-exit",
+    response_model=DesktopExitResponse,
+    response_model_exclude_none=True,
+)
 def desktop_exit_status(
     lease_id: Annotated[UUID, Path()],
     response: Response,
     session: DBSession,
     actor: CurrentAuth,
     collaboration_id: Annotated[UUID | None, Query()] = None,
+    include_expiry: Annotated[bool, Query()] = False,
 ) -> DesktopExitResponse:
     """Return only confirmed lifecycle facts for the desktop's own participant."""
 
@@ -2648,14 +2708,31 @@ def desktop_exit_status(
             return DesktopExitResponse(
                 state="ending" if guest_collaboration.release_after_close else "collaboration_ended"
             )
-        return DesktopExitResponse(
-            state="ending" if guest_collaboration.state == "stopping" else "active"
-        )
-    if lease.status == WorkspaceLeaseStatus.DISCONNECTED:
-        return DesktopExitResponse(state=_disconnected_desktop_exit_state(session, lease_id))
-    collaboration = open_collaboration(session, lease.id)
-    stopping = collaboration is not None and collaboration.state == "stopping"
-    return DesktopExitResponse(state="ending" if stopping else "active")
+        if guest_collaboration.state == "stopping":
+            return DesktopExitResponse(state="ending")
+    else:
+        if lease.status == WorkspaceLeaseStatus.DISCONNECTED:
+            return DesktopExitResponse(state=_disconnected_desktop_exit_state(session, lease_id))
+        collaboration = open_collaboration(session, lease.id)
+        if collaboration is not None and collaboration.state == "stopping":
+            return DesktopExitResponse(state="ending")
+
+    if (
+        include_expiry
+        and lease.status in (WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.IN_USE)
+        and (guest_collaboration is None or guest_collaboration.state == "active")
+    ):
+        observed_at = utcnow()
+        if lease.expected_end_at > observed_at:
+            return DesktopExitResponse(
+                state="active",
+                lease_expiry=DesktopLeaseExpiry(
+                    server_time=observed_at,
+                    expected_end_at=lease.expected_end_at,
+                    can_renew=guest_collaboration is None,
+                ),
+            )
+    return DesktopExitResponse(state="active")
 
 
 @router.post("/leases/{lease_id}/renew", response_model=WorkspaceLeaseResponse)

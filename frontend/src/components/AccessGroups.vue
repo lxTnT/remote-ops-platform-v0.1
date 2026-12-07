@@ -2,10 +2,12 @@
 import { nextTick, ref, watch } from 'vue'
 import type { AccessGroup, AccessGroupMember } from '@/api/admin'
 import { navigate } from '@/router'
+import { statusTone } from '@/statusTone'
 import AccessPicker from './AccessPicker.vue'
 import AccessGrantList from './AccessGrantList.vue'
 import AccessDiagnostics from './AccessDiagnostics.vue'
 import AccessPagination from './AccessPagination.vue'
+import DangerConfirmDialog from './DangerConfirmDialog.vue'
 import {
   type AccessChoice,
   type ManagementClient,
@@ -25,6 +27,7 @@ const description = ref('')
 const member = ref<AccessChoice | null>(null)
 const checkedMember = ref<AccessChoice | null>(null)
 const feedback = ref<HTMLElement | null>(null)
+const dangerConfirm = ref<InstanceType<typeof DangerConfirmDialog> | null>(null)
 const { saving, error: writeError, notice, revision, save } = useAccessWrite()
 const list = useAccessRead((signal) => {
   void revision.value
@@ -62,6 +65,7 @@ const members = useAccessRead((signal) => {
     : null
 }, '组成员读取失败。')
 function chooseGroup(id: string) {
+  if (selectedId.value !== id) dangerConfirm.value?.cancel()
   selectedId.value = id
   groupName.value = ''
   description.value = ''
@@ -113,16 +117,20 @@ async function saveGroup() {
   )
 }
 async function toggle(group: AccessGroup) {
-  if (
-    group.enabled &&
-    !window.confirm(
-      `停用「${group.name}」后，成员将失去来自该组的医院权限。确认停用？`,
-    )
-  )
-    return
+  const api = props.api
+  if (saving.value) return
+  if (group.enabled) {
+    const confirmed = await dangerConfirm.value?.confirm({
+      title: '停用用户组',
+      message: `停用「${group.name}」后，成员将失去来自该组的医院权限。`,
+      confirmLabel: '确认停用',
+    })
+    if (!confirmed || api !== props.api || saving.value) return
+    if (!list.data.value?.items.some((item) => item.id === group.id && item.enabled)) return
+  }
   await save(
     async (signal) => {
-      await props.api.updateAccessGroup(
+      await api.updateAccessGroup(
         group.id,
         { enabled: !group.enabled },
         signal,
@@ -138,18 +146,20 @@ function memberLabel(u: AccessGroupMember) {
 }
 async function changeMember(target: AccessChoice, add: boolean) {
   const groupId = selectedId.value
-  if (!groupId || !target.id || !selected.data.value) return
-  if (
-    !add &&
-    !window.confirm(
-      `从「${selected.data.value.name}」移除 ${target.label}？该用户将失去来自该组的医院权限。`,
-    )
-  )
-    return
+  const api = props.api
+  if (!groupId || !target.id || !selected.data.value || saving.value) return
+  if (!add) {
+    const confirmed = await dangerConfirm.value?.confirm({
+      title: '移除组成员',
+      message: `从「${selected.data.value.name}」移除 ${target.label} 后，该用户将失去来自该组的医院权限。`,
+      confirmLabel: '确认移除',
+    })
+    if (!confirmed || api !== props.api || selectedId.value !== groupId || saving.value) return
+  }
   await save(
     async (signal) => {
-      if (add) await props.api.addAccessGroupMember(groupId, target.id, signal)
-      else await props.api.removeAccessGroupMember(groupId, target.id, signal)
+      if (add) await api.addAccessGroupMember(groupId, target.id, signal)
+      else await api.removeAccessGroupMember(groupId, target.id, signal)
     },
     add ? '已确认组成员。' : '组成员已移除。',
     () => {
@@ -163,6 +173,7 @@ async function changeMember(target: AccessChoice, add: boolean) {
 </script>
 <template>
   <section class="content-section" aria-labelledby="access-groups-title">
+    <DangerConfirmDialog ref="dangerConfirm" />
     <div class="section-heading">
       <h1 id="access-groups-title">用户组管理</h1>
       <button class="secondary-button" :disabled="saving" @click="revision++">
@@ -202,7 +213,7 @@ async function changeMember(target: AccessChoice, add: boolean) {
           暂无匹配的用户组。
         </p>
         <div v-else class="table-wrap">
-          <table>
+          <table class="responsive-table" role="table">
             <thead>
               <tr>
                 <th scope="col">名称</th>
@@ -214,12 +225,16 @@ async function changeMember(target: AccessChoice, add: boolean) {
             <tbody>
               <tr v-for="group in list.data.value.items" :key="group.id">
                 <th scope="row">{{ group.name }}</th>
-                <td>{{ group.member_count }}</td>
-                <td>{{ group.enabled ? '启用' : '停用' }}</td>
-                <td>
+                <td data-label="成员" class="table-numeric">{{ group.member_count }}</td>
+                <td data-label="状态">
+                  <span :class="['status-pill', statusTone(group.enabled ? 'ENABLED' : 'DISABLED')]">
+                    {{ group.enabled ? '启用' : '停用' }}
+                  </span>
+                </td>
+                <td data-label="操作">
                   <button
                     type="button"
-                    class="secondary-button compact-button"
+                    class="ghost-button compact-button"
                     :disabled="saving"
                     :aria-pressed="selectedId === group.id"
                     @click="chooseGroup(group.id)"

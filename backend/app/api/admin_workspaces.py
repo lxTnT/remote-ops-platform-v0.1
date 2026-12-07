@@ -755,6 +755,7 @@ def list_workspace_leases(
     limit: int = Query(default=50, ge=1, le=100),
     scope: LeaseScope | None = None,
     occupied_on: date | None = None,
+    sort: Literal["due_asc", "due_desc"] | None = None,
 ) -> AdminWorkspaceLeaseListResponse:
     conditions = _lease_filters(
         status=status,
@@ -780,9 +781,20 @@ def list_workspace_leases(
         conditions.append(_occupancy_overlap(start, min(end, utcnow())))
     total_subquery = _lease_select(conditions).subquery()
     total = int(session.scalar(select(func.count()).select_from(total_subquery)) or 0)
+    order_by: tuple[ColumnElement[Any], ...] = (
+        WorkspaceLease.started_at.desc(),
+        WorkspaceLease.id.desc(),
+    )
+    if sort is not None:
+        due_time = WorkspaceLease.expected_end_at
+        order_by = (
+            case((due_time.is_(None), 1), else_=0).asc(),
+            due_time.asc() if sort == "due_asc" else due_time.desc(),
+            WorkspaceLease.id.desc(),
+        )
     rows = session.execute(
         _lease_select(conditions)
-        .order_by(WorkspaceLease.started_at.desc(), WorkspaceLease.id.desc())
+        .order_by(*order_by)
         .offset(offset)
         .limit(limit)
     ).all()

@@ -445,11 +445,11 @@ function fixedErrorMessage(
     return '当前账号没有接入权限。'
   }
   if (error.status === 404) {
-    return '接入接口暂不可用（ONBOARDING_ENDPOINT_NOT_FOUND）。'
+    return '当前暂时无法登记资产。请刷新后重试。'
   }
   if (error.status === 409)
     return codeLabel(error.code) || '目标正在被其他操作处理。'
-  if (error.status === 422) return '输入未通过校验（INVALID_INPUT）。'
+  if (error.status === 422) return '请核对登记信息后重试。'
   return codeLabel(error.code) || fallback
 }
 
@@ -1231,7 +1231,7 @@ async function submitOperation(): Promise<void> {
   if (!operation.value && !validateForm()) return
   const createOperation = props.api.createResourceOnboardingOperation
   if (!createOperation) {
-    operationError.value = '接入接口尚未加载（ONBOARDING_ENDPOINT_NOT_FOUND）。'
+    operationError.value = '当前暂时无法登记资产。请刷新后重试。'
     return
   }
   submitting.value = true

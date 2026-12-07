@@ -128,6 +128,7 @@ export interface AdminWorkspaceLeaseQuery {
   occupied_on?: string
   current_only?: boolean
   scope?: 'current' | 'history'
+  sort?: 'due_asc' | 'due_desc'
   offset?: number
   limit?: number
 }

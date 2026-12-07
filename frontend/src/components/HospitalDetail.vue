@@ -25,6 +25,7 @@ import {
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
+import FreshnessBadge from './FreshnessBadge.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -621,17 +622,13 @@ onBeforeUnmount(() => {
           <p class="muted">
             医院主数据只读，名称和唯一标识由飞书同步结果决定。
           </p>
-          <p
+          <FreshnessBadge
             v-if="freshness || freshnessIsStale"
-            class="source-state freshness-status"
-          >
-            最近刷新 {{
-              formatDate(freshness?.last_successful_refresh_at)
-            }}<span v-if="user.role === 'ADMIN'"> · 数据更新 {{ formatDate(freshness?.data_updated_at) }}</span>
-            <span v-if="freshnessIsStale" class="form-error">
-              状态可能陈旧，请点击“刷新状态”重试。
-            </span>
-          </p>
+            :freshness="freshness"
+            :received-at="freshnessReceivedAt"
+            :stale="freshnessIsStale"
+            :show-data-time="user.role === 'ADMIN'"
+          />
         </div>
         <div class="detail-heading-actions">
           <a

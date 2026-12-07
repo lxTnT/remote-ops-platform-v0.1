@@ -44,6 +44,8 @@ import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
 import StatePanel from './StatePanel.vue'
+import DangerConfirmDialog from './DangerConfirmDialog.vue'
+import FreshnessBadge from './FreshnessBadge.vue'
 import type {
   HospitalResourceAction,
   HospitalResourceContext,
@@ -80,6 +82,7 @@ const hospitalResourceAction = ref<HospitalResourceAction | null>(null)
 const resourceReturn = ref<HospitalResourceContext>()
 const resourceSection = ref<HTMLElement | null>(null)
 const resourceActionHeading = ref<HTMLElement | null>(null)
+const infrastructureConfirm = ref<InstanceType<typeof DangerConfirmDialog> | null>(null)
 const resourceActionConfirmed = ref(false)
 const pendingPoolCreations = reactive(new Set<string>())
 const pendingPoolReadbacks = reactive(new Map<string, PoolReadback>())
@@ -2171,6 +2174,7 @@ function retryInstanceDetail(): void {
 function closeModal(force = false): void {
   if (!instanceSubmitting.value || force) clearRegistrationSources()
   if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
+  infrastructureConfirm.value?.cancel()
   const restoreGeneration = ++modalLifecycleGeneration
   activeEnvironmentOptionDialogGeneration = 0
   environmentOptionDialogGeneration += 1
@@ -2667,15 +2671,19 @@ async function submitInstance(): Promise<void> {
     )
     return
   }
-  if (
-    instanceMode.value === 'edit' &&
-    hasSensitiveChanges() &&
-    !window.confirm('你正在替换已脱敏的基础设施配置，确认继续吗？')
-  ) {
-    modalError.value = '未确认替换脱敏配置，已保留原配置。'
-    return
-  }
   const modalStillCurrent = currentResourceModal()
+  if (instanceMode.value === 'edit' && hasSensitiveChanges()) {
+    const confirmed = await infrastructureConfirm.value?.confirm({
+      title: '替换基础设施配置',
+      message: '请核对目标资产和新的连接配置，确认后会更新现有配置。',
+      confirmLabel: '确认替换',
+    })
+    if (!modalStillCurrent() || instanceSubmitting.value) return
+    if (!confirmed) {
+      modalError.value = '未确认替换配置，已保留原配置。'
+      return
+    }
+  }
   const vmKey = registrationVmKey.value
   const expectation: RegistrationReadback = {
     powerEnabled: props.api.getVmPowerAsset ? instanceForm.powerEnabled : undefined,
@@ -2950,6 +2958,7 @@ onBeforeUnmount(() => {
     :class="{ 'has-hospital-resource-action': hospitalResourceAction }"
     aria-labelledby="workspace-resources-title"
   >
+    <DangerConfirmDialog ref="infrastructureConfirm" />
     <div
       class="section-heading"
       :class="{ 'asset-page-heading': inventoryPage }"
@@ -3162,17 +3171,14 @@ onBeforeUnmount(() => {
       <template v-else>当前条件下的列表尚未获取。</template>
       可点击“刷新列表”重新检查支持情况。
     </p>
-    <p
+    <FreshnessBadge
       v-if="freshness || freshnessIsStale"
-      class="source-state freshness-status"
       data-testid="resource-freshness"
-    >
-      最近成功刷新：{{ formatDate(freshness?.last_successful_refresh_at) }}；
-      服务端数据时间：{{ formatDate(freshness?.data_updated_at) }}
-      <span v-if="freshnessIsStale" class="form-error">
-        列表可能陈旧，状态可能陈旧，请点击“刷新列表”重读平台数据。
-      </span>
-    </p>
+      :freshness="freshness"
+      :received-at="freshnessReceivedAt"
+      :stale="freshnessIsStale"
+      show-data-time
+    />
     <StatePanel
       v-if="state === 'loading'"
       title="正在读取工作空间资源"
@@ -3343,12 +3349,7 @@ onBeforeUnmount(() => {
               <span
                 :class="[
                   'status-pill',
-                  environmentStatusCategory(environment) === 'AVAILABLE'
-                    ? ''
-                    : environmentStatusCategory(environment) ===
-                        'CONFIGURATION_ERROR'
-                      ? 'audit-failure'
-                      : 'status-configuring',
+                  statusTone(environment.availability_summary?.state ?? environmentStatusCategory(environment)),
                 ]"
               >
                 {{
@@ -3585,7 +3586,7 @@ onBeforeUnmount(() => {
                   <span
                     :class="[
                       'status-pill',
-                      pool.enabled ? '' : 'status-disabled',
+                      statusTone(pool.enabled ? 'ENABLED' : 'DISABLED'),
                     ]"
                     >{{ pool.enabled ? '启用' : '停用' }}</span
                   >

@@ -12,8 +12,14 @@ import {
 
 import type { PlatformApi, RemoteEnvironment, WorkspaceLease } from '@/api/platform'
 import {
+  desktopOperationBusyGuidance, desktopPopupGuidance, DesktopOperationBusy, isDesktopOperationBusy,
+  prepareDesktopHandoff, runDesktopOperation, type DesktopHandoff, type DesktopOpenMode,
+} from '@/desktopTab'
+import {
+  clearEnterOperationKey,
   createIdempotencyKey,
   enterWorkspace,
+  getOrCreateEnterOperationKey,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
 import {
@@ -22,7 +28,6 @@ import {
   type WorkspaceSupportReport,
   workspaceEntryAction,
 } from '@/workspaceSupportReport'
-import { createUuid } from '@/uuid'
 import { navigate } from '@/router'
 import { workspaceAssetCapacity, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
@@ -68,9 +73,10 @@ const form = reactive({
 })
 watch(policy, value => { form.durationMinutes = value?.default_request_minutes ?? 0 }, { immediate: true })
 let acquireKey = createIdempotencyKey('lease-acquire')
-let launchKey = createUuid()
 let requestRevision = 0
+let pendingHandoff: DesktopHandoff | null = null
 const requestState = ref<RequestState>('EDITING')
+const popupBlocked = ref(false)
 const lease = ref<WorkspaceLease | null>(null)
 const errorMessage = ref('')
 const supportReport = ref<WorkspaceSupportReport | null>(null)
@@ -134,45 +140,62 @@ function retryDurationSelection(): void {
   reloadDuration()
 }
 
-async function connect(): Promise<void> {
+async function connect(handoff: DesktopHandoff, mode: DesktopOpenMode): Promise<void> {
   const confirmed = lease.value
   if (!confirmed) return
   const revision = requestRevision
   requestState.value = 'CONNECTING'
   clearFailure()
   try {
-    await enterWorkspace(props.api, confirmed, launchKey)
+    await runDesktopOperation(() => enterWorkspace(
+      props.api, confirmed, getOrCreateEnterOperationKey(confirmed.id), handoff,
+    ))
     if (revision !== requestRevision) return
     requestState.value = 'OPENED'
-    emit('opened', confirmed)
+    if (mode === 'new-tab') emit('opened', confirmed)
     // The parent owns the v-if and receives close only after the handoff is
     // complete, so the request dialog is actually unmounted on success.
     emit('close')
   } catch (error) {
     if (revision !== requestRevision) return
     requestState.value = 'CONNECT_FAILED'
-    recordFailure(workspaceEntryAction(confirmed.status), error, confirmed.id)
+    if (error instanceof DesktopOperationBusy) errorMessage.value = error.message
+    else recordFailure(workspaceEntryAction(confirmed.status), error, confirmed.id)
   }
 }
 
-async function submit(): Promise<void> {
+async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
   if (submitting.value || busyRejected.value || capacityBlocked.value) return
+  if (releaseConfirmOpen.value || (mode === 'current-page' && !popupBlocked.value)) return
   clearFailure()
-  // A failed handoff must never acquire a second lease. It reuses the same
-  // lease and operation key until the handoff succeeds or the user releases it.
-  if (lease.value) {
-    await connect()
-    return
-  }
-  if (!policy.value || !policy.value.options_minutes.includes(form.durationMinutes)) return
   const reason = form.reason.trim()
-  if (!reason) {
-    errorMessage.value = '请填写使用原因。'
+  if (!lease.value) {
+    if (!policy.value || !policy.value.options_minutes.includes(form.durationMinutes)) return
+    if (!reason) {
+      errorMessage.value = '请填写使用原因。'
+      return
+    }
+  }
+  if (isDesktopOperationBusy()) {
+    popupBlocked.value = false
+    errorMessage.value = desktopOperationBusyGuidance
     return
   }
-  requestState.value = 'ACQUIRING'
+  const handoff = prepareDesktopHandoff(mode)
+  if (!handoff) {
+    popupBlocked.value = true
+    return
+  }
+  popupBlocked.value = false
+  pendingHandoff = handoff
   const revision = requestRevision
   try {
+    // A failed handoff always reuses the acquired lease.
+    if (lease.value) {
+      await connect(handoff, mode)
+      return
+    }
+    requestState.value = 'ACQUIRING'
     const acquired = await props.api.acquireLease(props.environment.id, {
       duration_minutes: form.durationMinutes,
       idempotency_key: acquireKey,
@@ -204,12 +227,15 @@ async function submit(): Promise<void> {
     lease.value = acquired
     requestState.value = 'LEASE_ACQUIRED'
     emit('acquired', acquired)
-    await connect()
+    await connect(handoff, mode)
   } catch (error) {
     if (revision !== requestRevision) return
     requestState.value = 'EDITING'
     recordFailure('acquire', error)
     if (busyRejected.value) emit('busy', props.environment.id)
+  } finally {
+    handoff.cancel()
+    if (pendingHandoff === handoff) pendingHandoff = null
   }
 }
 
@@ -223,6 +249,7 @@ async function releaseAcquiredLease(): Promise<void> {
   try {
     const released = await props.api.releaseLease(confirmed.id)
     if (revision !== requestRevision) return
+    clearEnterOperationKey(confirmed.id)
     emit('released', released)
     emit('close')
   } catch (error) {
@@ -292,8 +319,10 @@ watch(
   [() => props.userId, () => props.environment.id, () => props.environment.hospital_id],
   () => {
     requestRevision += 1
+    pendingHandoff?.cancel()
+    pendingHandoff = null
+    popupBlocked.value = false
     acquireKey = createIdempotencyKey('lease-acquire')
-    launchKey = createUuid()
     lease.value = null
     requestState.value = 'EDITING'
     releaseConfirmOpen.value = false
@@ -308,6 +337,7 @@ watch(
 )
 onBeforeUnmount(() => {
   requestRevision += 1
+  pendingHandoff?.cancel()
 })
 
 onMounted(async () => {
@@ -384,7 +414,7 @@ onMounted(async () => {
         <li :class="{ active: requestStep >= 4 }"><span>4</span>完成或恢复</li>
       </ol>
 
-      <form class="environment-form" @submit.prevent="submit">
+      <form class="environment-form" @submit.prevent="submit()">
         <label class="full-width">
           使用原因（必填）
           <textarea
@@ -466,6 +496,9 @@ onMounted(async () => {
           class="full-width"
           :report="supportReport"
         />
+        <p v-if="popupBlocked" class="notice warning-notice full-width" role="status">
+          {{ desktopPopupGuidance }}
+        </p>
         <div class="form-actions">
           <button
             class="secondary-button"
@@ -494,17 +527,28 @@ onMounted(async () => {
           >
             前往我的会话
           </button>
+          <button
+            v-if="popupBlocked"
+            class="secondary-button"
+            type="button"
+            :disabled="submitting || busyRejected || capacityBlocked || (!lease && !policy)"
+            @click="submit('current-page')"
+          >
+            在本页打开
+          </button>
           <button class="primary-button" type="submit" :disabled="submitting || busyRejected || capacityBlocked || (!lease && !policy)">
             {{
               requestState === 'CONNECT_FAILED'
                 ? '重试连接'
-                : requestState === 'ACQUIRING'
-                  ? '申请中…'
-                  : requestState === 'CONNECTING'
-                    ? '连接中…'
-                    : requestState === 'RELEASING'
-                      ? '释放中…'
-                      : '申请并进入工作空间'
+                : popupBlocked
+                  ? '重试打开新标签页'
+                  : requestState === 'ACQUIRING'
+                    ? '申请中…'
+                    : requestState === 'CONNECTING'
+                      ? '连接中…'
+                      : requestState === 'RELEASING'
+                        ? '释放中…'
+                        : '申请并进入工作空间'
             }}
           </button>
         </div>

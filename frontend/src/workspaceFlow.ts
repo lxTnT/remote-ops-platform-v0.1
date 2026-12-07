@@ -1,4 +1,5 @@
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
+import { cancelPendingDesktopHandoffs, DesktopHandoffUnavailable, DesktopOperationBusy, type DesktopHandoff } from '@/desktopTab'
 import { createUuid } from '@/uuid'
 
 const ACTIVE_LEASE_KEY = 'remote-ops-active-lease-id'
@@ -44,8 +45,10 @@ export function getOrCreateEnterOperationKey(leaseId: string): string {
   return created
 }
 
-export function clearEnterOperationKey(leaseId: string): void {
-  enterOperationKeys.delete(leaseId)
+export function clearEnterOperationKey(leaseId: string, expectedKey?: string): void {
+  if (expectedKey === undefined || enterOperationKeys.get(leaseId) === expectedKey) {
+    enterOperationKeys.delete(leaseId)
+  }
 }
 
 /**
@@ -68,6 +71,7 @@ export function clearDisconnectOperationKey(leaseId: string): void {
 
 /** Clear all non-credential state that must not cross authenticated users. */
 export function clearWorkspaceState(): void {
+  cancelPendingDesktopHandoffs()
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(ACTIVE_LEASE_KEY)
   }
@@ -102,13 +106,23 @@ export async function enterWorkspace(
   api: PlatformApi,
   lease: WorkspaceLease,
   operationKey: string,
+  target: DesktopHandoff,
 ): Promise<Window | null> {
+  if (!target.isAvailable()) throw new DesktopHandoffUnavailable()
   rememberActiveLease(lease.id)
   if (lease.status === 'IN_USE') {
     await api.reconnectBrowserSession(operationKey)
-    clearEnterOperationKey(lease.id)
   } else {
-    const launch = await api.launchLease(lease.id, operationKey)
+    const launch = await api.launchLease(lease.id, operationKey).catch((error: unknown) => {
+      // Only the application launch endpoint confirms the old intent ended.
+      // An expired Gateway ticket or ambiguous request must retain its key.
+      if (error instanceof ApiError && error.status === 409 && error.code === 'GUACAMOLE_LAUNCH_EXPIRED') {
+        clearEnterOperationKey(lease.id, operationKey)
+      }
+      throw error
+    })
+    if (launch.status === 'EXPIRED') clearEnterOperationKey(lease.id, operationKey)
+    if (!target.isAvailable()) throw new DesktopHandoffUnavailable()
     if (launch.status === 'FAILED' || launch.status === 'EXPIRED') {
       throw new ApiError(
         409,
@@ -117,14 +131,19 @@ export async function enterWorkspace(
       )
     }
     await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
-    clearEnterOperationKey(lease.id)
   }
-  const handoff = await api.openBrowserHandoff(lease.id)
+  if (!target.isAvailable()) throw new DesktopHandoffUnavailable()
+  const handoff = api.openBrowserHandoff(lease.id, target)
+  clearEnterOperationKey(lease.id, operationKey)
   rememberHandoffWindow(lease.id, handoff)
   return handoff
 }
 
 export function workspaceErrorMessage(error: unknown): string {
+  if (error instanceof DesktopOperationBusy) return error.message
+  if (error instanceof DesktopHandoffUnavailable) {
+    return '远程桌面标签页已关闭或已离开连接页面，请重试连接。'
+  }
   if (!(error instanceof ApiError)) {
     return '远程工作空间操作失败，请稍后重试。'
   }

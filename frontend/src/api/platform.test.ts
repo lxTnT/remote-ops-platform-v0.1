@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cancelPendingDesktopHandoffs, prepareDesktopHandoff } from '@/desktopTab'
+import { desktopTabFixture } from '@/desktopTabTestFixture'
 
 import {
   COMPANY_TEST_RDP_CERTIFICATE_EXCEPTION_APPROVAL,
@@ -9,6 +11,7 @@ import {
 } from './platform'
 
 afterEach(() => {
+  cancelPendingDesktopHandoffs()
   setSessionExpiredHandler(null)
   window.localStorage.removeItem('GUAC_AUTH_TOKEN')
   vi.unstubAllGlobals()
@@ -466,21 +469,16 @@ describe('administrator workspace instance API', () => {
 
 describe('browser handoff', () => {
   const leaseId = 'c8a5cef4-d4f3-4fbf-95d3-de2744ce5100'
-  function desktopTab() {
-    return {
-      closed: false,
-      opener: window,
-      sessionStorage: { setItem: vi.fn() },
-      location: { replace: vi.fn() },
-    }
-  }
 
   it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
     window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')
-    const handoff = desktopTab()
+    const handoff = desktopTabFixture()
     vi.stubGlobal('open', vi.fn().mockReturnValue(handoff))
+    const target = prepareDesktopHandoff('new-tab')!
+    expect(handoff.opener).toBeNull()
+    expect(handoff.location.replace).not.toHaveBeenCalled()
 
-    expect(platformApi.openBrowserHandoff(leaseId)).toBe(handoff)
+    expect(platformApi.openBrowserHandoff(leaseId, target)).toBe(handoff)
     expect(window.localStorage.getItem('GUAC_AUTH_TOKEN')).toBeNull()
     expect(handoff.sessionStorage.setItem).toHaveBeenCalledWith(
       'remote-ops-desktop-context',
@@ -490,16 +488,16 @@ describe('browser handoff', () => {
   })
 
   it('opens each same-origin handoff in a fresh named tab context', () => {
-    const handoff = desktopTab()
-    const secondHandoff = desktopTab()
+    const handoff = desktopTabFixture()
+    const secondHandoff = desktopTabFixture()
     const open = vi
       .fn()
       .mockReturnValueOnce(handoff)
       .mockReturnValueOnce(secondHandoff)
     vi.stubGlobal('open', open)
 
-    expect(platformApi.openBrowserHandoff(leaseId)).toBe(handoff)
-    expect(platformApi.openBrowserHandoff(leaseId)).toBe(secondHandoff)
+    expect(platformApi.openBrowserHandoff(leaseId, prepareDesktopHandoff('new-tab')!)).toBe(handoff)
+    expect(platformApi.openBrowserHandoff(leaseId, prepareDesktopHandoff('new-tab')!)).toBe(secondHandoff)
     expect(open).toHaveBeenCalledTimes(2)
     const firstName = String(open.mock.calls[0]?.[1])
     const secondName = String(open.mock.calls[1]?.[1])
@@ -510,20 +508,37 @@ describe('browser handoff', () => {
     expect(secondHandoff.opener).toBeNull()
   })
 
-  it('falls back to the current tab when a popup is blocked', () => {
+  it('navigates the current page only when it is explicitly selected', () => {
     const assign = vi.fn()
     vi.stubGlobal('open', vi.fn().mockReturnValue(null))
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      value: { assign },
-    })
+    vi.stubGlobal('location', { assign })
 
-    expect(platformApi.openBrowserHandoff(leaseId)).toBeNull()
+    expect(prepareDesktopHandoff('new-tab')).toBeNull()
+    expect(assign).not.toHaveBeenCalled()
+    expect(window.sessionStorage.getItem('remote-ops-desktop-context')).toBeNull()
+    expect(platformApi.openBrowserHandoff(leaseId, prepareDesktopHandoff('current-page')!)).toBeNull()
     expect(assign).toHaveBeenCalledWith('/v1/browser/handoff')
     expect(window.sessionStorage.getItem('remote-ops-desktop-context')).toBe(
       JSON.stringify({ leaseId, openedByPlatform: false }),
     )
     window.sessionStorage.removeItem('remote-ops-desktop-context')
+  })
+
+  it('cleans only blank reservations without closing handed-off or user-navigated tabs', () => {
+    const owned = desktopTabFixture()
+    const handedOff = desktopTabFixture()
+    const moved = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn().mockReturnValueOnce(owned).mockReturnValueOnce(handedOff).mockReturnValueOnce(moved))
+    prepareDesktopHandoff('new-tab')
+    platformApi.openBrowserHandoff(leaseId, prepareDesktopHandoff('new-tab')!)
+    const movingTarget = prepareDesktopHandoff('new-tab')!
+    moved.location.href = '/users'
+
+    expect(() => platformApi.openBrowserHandoff(leaseId, movingTarget)).toThrow()
+    cancelPendingDesktopHandoffs()
+    expect(owned.close).toHaveBeenCalledOnce()
+    expect(handedOff.close).not.toHaveBeenCalled()
+    expect(moved.close).not.toHaveBeenCalled()
   })
 })
 
@@ -892,6 +907,28 @@ describe('platform API session handling', () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       '/api/v1/leases/mine?offset=20&limit=20&scope=history&status=RELEASED&ended_from=2026-08-01&ended_to=2026-08-31',
     )
+  })
+
+  it('serializes optional UTC history bounds and administrator paging order', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 0, limit: 20, total: 0 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listMyLeases(0, 20, 'history', {
+      ended_at_from: '2026-08-01T00:00:00+08:00',
+      ended_at_before: '2026-08-02T00:00:00+08:00',
+    })
+    await platformApi.listAdminWorkspaceLeases({ sort: 'due_desc', offset: 20 })
+
+    const history = new URL(fetchMock.mock.calls[0]?.[0], 'http://localhost')
+    expect(history.searchParams.get('ended_at_from')).toBe('2026-08-01T00:00:00+08:00')
+    expect(history.searchParams.get('ended_at_before')).toBe('2026-08-02T00:00:00+08:00')
+    const dashboard = new URL(fetchMock.mock.calls[1]?.[0], 'http://localhost')
+    expect(dashboard.searchParams.get('sort')).toBe('due_desc')
+    expect(dashboard.searchParams.get('offset')).toBe('20')
   })
 
   it('notifies the app when any child request receives an expired session', async () => {

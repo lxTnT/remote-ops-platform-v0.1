@@ -43,3 +43,46 @@
     outline: 2px solid #0b6163;
     outline-offset: 3px;
 }
+
+.remote-ops-desktop-expiry {
+    position: fixed;
+    z-index: 20;
+    inset-block-start: 1rem;
+    inset-inline-end: 1rem;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: calc(100vw - 2rem);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    padding: 0.75rem 1rem;
+    border: 1px solid #8b6119;
+    border-radius: 0.5rem;
+    background: #fff5df;
+    color: #392804;
+    font: 0.875rem/1.5 system-ui, sans-serif;
+}
+
+.remote-ops-desktop-expiry p {
+    margin: 0;
+}
+
+.remote-ops-desktop-expiry a,
+.remote-ops-desktop-expiry button {
+    padding: 0.25rem;
+    color: #0b6163;
+    font: inherit;
+    text-decoration: underline;
+}
+
+.remote-ops-desktop-expiry button {
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+}
+
+.remote-ops-desktop-expiry :focus-visible {
+    outline: 2px solid #0b6163;
+    outline-offset: 2px;
+}

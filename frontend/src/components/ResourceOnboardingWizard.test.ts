@@ -905,7 +905,7 @@ describe('ResourceOnboardingWizard', () => {
           'OPERATION_NOT_FOUND',
           'secret-not-rendered endpoint detail',
         ),
-        text: '接入接口暂不可用（ONBOARDING_ENDPOINT_NOT_FOUND）。',
+        text: '当前暂时无法登记资产。请刷新后重试。',
       },
     ]
     for (const failure of failures) {

@@ -26,6 +26,10 @@ import { navigate } from '@/router'
 import { statusTone } from '@/statusTone'
 import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
+import DangerConfirmDialog from './DangerConfirmDialog.vue'
+import FreshnessBadge from './FreshnessBadge.vue'
+import ActionFeedback from './SessionActionFeedback.vue'
+import AccessPagination from './AccessPagination.vue'
 
 type AdminDashboardApi = AdminPlatformApi &
   Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
@@ -83,6 +87,8 @@ const selectedHospitalId = ref('')
 const selectedUserId = ref('')
 const startedFrom = ref('')
 const startedTo = ref('')
+const leaseSort = ref<NonNullable<AdminWorkspaceLeaseQuery['sort']> | ''>('')
+const appliedLeaseSort = ref<AdminWorkspaceLeaseQuery['sort']>()
 const hospitals = ref<Hospital[]>([])
 const users = ref<LocalUser[]>([])
 const filterOptionsLoading = ref(false)
@@ -104,6 +110,10 @@ const dashboardHeading = ref<HTMLElement | null>(null)
 const activeLeasePanel = ref<HTMLElement | null>(null)
 const leaseLookupHeading = ref<HTMLElement | null>(null)
 const transferSettingsHeading = ref<HTMLElement | null>(null)
+const transferConfirm = ref<InstanceType<typeof DangerConfirmDialog> | null>(null)
+const transferPanelOpen = ref(props.showTransferSettings === true)
+const transferNotice = ref('')
+let transferWriteGeneration = 0
 let returnFocus: HTMLElement | null = null
 let recoveryReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
@@ -141,33 +151,43 @@ async function loadTransferSettings(): Promise<void> {
 }
 
 async function toggleTransferKillSwitch(): Promise<void> {
-  if (!props.api.updateFileTransferSettings || !transferSettings.value) return
-  const next = !transferSettings.value.kill_switch_enabled
-  if (
-    next &&
-    typeof window !== 'undefined' &&
-    !window.confirm(
-      '开启后会立即取消活动文件传输，但不会关闭 RDP。确认开启吗？',
-    )
-  ) {
-    return
+  const api = props.api
+  const { id, role, status } = props.user
+  const baseline = transferSettings.value
+  if (!api.updateFileTransferSettings || !baseline?.state_available || transferSettingsSaving.value) return
+  const next = !baseline.kill_switch_enabled
+  if (next) {
+    const confirmed = await transferConfirm.value?.confirm({
+      title: '关闭文件中转',
+      message: '开启紧急开关后，平台会取消活动传输并阻断新传输。远程桌面仍可使用。',
+      confirmLabel: '确认开启紧急开关',
+    })
+    if (!confirmed || api !== props.api || id !== props.user.id || role !== props.user.role || status !== props.user.status ||
+        baseline !== transferSettings.value || transferSettingsSaving.value) return
   }
+  const generation = ++transferWriteGeneration
+  const isCurrent = () => generation === transferWriteGeneration && api === props.api &&
+    id === props.user.id && role === props.user.role && status === props.user.status
   transferSettingsSaving.value = true
   transferSettingsError.value = ''
+  transferNotice.value = ''
   try {
-    transferSettings.value = await props.api.updateFileTransferSettings({
+    const settings = await api.updateFileTransferSettings({
       kill_switch_enabled: next,
     })
-    actionNotice.value = next
+    if (!isCurrent()) return
+    transferSettings.value = settings
+    transferNotice.value = next
       ? '文件中转紧急开关已开启，活动传输已取消。'
       : '文件中转紧急开关已关闭，新传输可以按租约策略恢复。'
   } catch (error) {
+    if (!isCurrent()) return
     transferSettingsError.value = safeErrorMessage(
       error,
       '文件中转紧急开关更新失败。',
     )
   } finally {
-    transferSettingsSaving.value = false
+    if (isCurrent()) transferSettingsSaving.value = false
   }
 }
 
@@ -351,6 +371,9 @@ function readUrlState(): void {
   selectedUserId.value = params.get('user_id') ?? ''
   startedFrom.value = params.get('started_from') ?? ''
   startedTo.value = params.get('started_to') ?? ''
+  const sort = params.get('sort')
+  leaseSort.value = sort === 'due_asc' || sort === 'due_desc' ? sort : ''
+  appliedLeaseSort.value = leaseSort.value || undefined
   const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
   offset.value =
     Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
@@ -363,6 +386,7 @@ function dashboardSearchParams(nextOffset: number): URLSearchParams {
     user_id: selectedUserId.value,
     started_from: startedFrom.value,
     started_to: startedTo.value,
+    sort: appliedLeaseSort.value ?? '',
   }
   Object.entries(values).forEach(([key, value]) => {
     if (value) params.set(key, value)
@@ -495,6 +519,7 @@ function leaseQuery(requestedOffset: number): AdminWorkspaceLeaseQuery {
   const to = asIsoDateTime(startedTo.value)
   if (from) query.started_from = from
   if (to) query.started_to = to
+  if (appliedLeaseSort.value) query.sort = appliedLeaseSort.value
   return query
 }
 
@@ -641,10 +666,9 @@ function handlePopState(): void {
   void load(offset.value)
 }
 
-function changePage(delta: number) {
+function changePage(next: number) {
   if (requestInFlight.value || forceReleaseInFlight.value) return
-  const next = Math.max(0, offset.value + delta * pageSize)
-  if (next >= total.value && total.value > 0) return
+  if (next < 0 || next > 100_000 || next >= total.value || next === offset.value) return
   writeUrlState(next)
   void load(next)
 }
@@ -669,6 +693,7 @@ async function pollReleasingLease(leaseId: string): Promise<void> {
 function applyFilters(): void {
   if (requestInFlight.value || forceReleaseInFlight.value) return
   if (!validateFilters()) return
+  appliedLeaseSort.value = leaseSort.value || undefined
   writeUrlState(0)
   void load(0)
 }
@@ -679,6 +704,8 @@ function clearFilters(): void {
   selectedUserId.value = ''
   startedFrom.value = ''
   startedTo.value = ''
+  leaseSort.value = ''
+  appliedLeaseSort.value = undefined
   filterError.value = ''
   writeUrlState(0)
   void load(0)
@@ -874,15 +901,21 @@ watch(
 )
 
 watch(() => props.showTransferSettings, (show) => {
-  if (mounted && show && !transferSettingsSaving.value) void loadTransferSettings()
+  if (!show) return
+  transferPanelOpen.value = true
+  if (mounted && !transferSettingsSaving.value) void loadTransferSettings()
 })
 
 watch(
   [() => props.api, () => props.user.id, () => props.user.role, () => props.user.status],
   () => {
+    transferConfirm.value?.cancel()
+    transferWriteGeneration += 1
     transferReadGeneration += 1
     transferSettings.value = null
     transferSettingsLoading.value = false
+    transferSettingsSaving.value = false
+    transferNotice.value = ''
     leaseActionNotice.value = null
     if (mounted) {
       if (props.initialLeaseId !== undefined) applyLeaseTarget()
@@ -917,6 +950,7 @@ onBeforeUnmount(() => {
   window.clearInterval(leaseClockTimer)
   lookupGeneration += 1
   transferReadGeneration += 1
+  transferWriteGeneration += 1
   polling.stop()
   window.removeEventListener('popstate', handlePopState)
 })
@@ -945,16 +979,19 @@ onBeforeUnmount(() => {
     class="content-section"
     aria-labelledby="admin-dashboard-title"
   >
+    <DangerConfirmDialog ref="transferConfirm" />
     <div class="section-heading dashboard-heading">
       <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
-        工作空间看板
+        会话与占用
       </h1>
       <div class="dashboard-header-actions">
         <button
           v-if="api.getFileTransferSettings || showTransferSettings"
           class="ghost-button"
           type="button"
-          @click="transferSettingsHeading?.focus()"
+          aria-controls="dashboard-transfer-settings"
+          :aria-expanded="transferPanelOpen"
+          @click="transferPanelOpen = !transferPanelOpen"
         >
           文件中转 · {{ !transferSettings?.state_available ? '待确认' : transferSettings.kill_switch_enabled ? '已紧急关闭' : '正常' }}
         </button>
@@ -969,26 +1006,107 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <p
+    <FreshnessBadge
       v-if="freshness || freshnessIsStale"
-      class="source-state freshness-status"
       data-testid="dashboard-freshness"
+      :freshness="freshness"
+      :received-at="freshnessReceivedAt"
+      :stale="freshnessIsStale"
+      show-data-time
+    />
+
+    <section
+      v-if="api.getFileTransferSettings || showTransferSettings"
+      v-show="transferPanelOpen"
+      id="dashboard-transfer-settings"
+      class="panel transfer-settings-panel"
+      aria-labelledby="transfer-settings-title"
+      data-testid="file-transfer-settings"
     >
-      最近成功刷新：{{
-        formatDate(freshness?.last_successful_refresh_at ?? null)
-      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
-      <span v-if="freshnessIsStale" class="form-error">
-        状态可能陈旧，请点击“刷新”重试。
-      </span>
-    </p>
+      <div class="panel-heading">
+        <div>
+          <h2 id="transfer-settings-title" ref="transferSettingsHeading" tabindex="-1">文件中转紧急开关</h2>
+          <p class="muted">
+            仅影响文件传输，不会关闭现有 RDP；开启后会取消活动传输并阻断新传输。
+          </p>
+        </div>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="
+            transferSettingsLoading ||
+            transferSettingsSaving ||
+            !transferSettings?.state_available
+          "
+          @click="loadTransferSettings"
+        >
+          {{ transferSettingsLoading ? '读取中…' : '刷新状态' }}
+        </button>
+      </div>
+      <ActionFeedback
+        :notice="transferNotice"
+        :error="transferSettingsError"
+        @dismiss="transferSettingsError = ''"
+      />
+      <template v-if="transferSettings">
+        <div class="transfer-settings-summary">
+          <span
+            :class="[
+              'status-pill',
+              transferSettings.kill_switch_enabled
+                ? 'status-error'
+                : 'status-enabled',
+            ]"
+          >
+            {{ transferSettings.kill_switch_enabled ? '已停止传输' : '正常' }}
+          </span>
+          <span class="source-state">
+            活动传输 {{ transferSettings.active_transfer_count }} 个
+          </span>
+          <span class="source-state">
+            最后修改：{{ transferSettings.updated_by_name }} ·
+            {{ formatDate(transferSettings.updated_at) }}
+          </span>
+        </div>
+        <button
+          v-if="api.updateFileTransferSettings"
+          class="secondary-button"
+          type="button"
+          :disabled="
+            transferSettingsSaving ||
+            transferSettingsLoading ||
+            !transferSettings.state_available
+          "
+          data-testid="toggle-file-transfer-kill-switch"
+          @click="toggleTransferKillSwitch"
+        >
+          {{
+            transferSettingsSaving
+              ? '更新中…'
+              : transferSettings.kill_switch_enabled
+                ? '关闭紧急开关'
+                : '开启紧急开关'
+          }}
+        </button>
+      </template>
+      <p v-else-if="!transferSettingsLoading" class="muted">
+        文件中转状态暂时不可用，系统按安全策略阻断新传输。
+      </p>
+    </section>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
       <article class="stat-card">
         <span>工作空间总数</span><strong>{{ summary.workspace_total }}</strong>
       </article>
-      <article class="stat-card">
+      <button
+        class="stat-card stat-action"
+        type="button"
+        aria-label="查看全部当前占用"
+        :disabled="requestInFlight || forceReleaseInFlight"
+        @click="clearFilters(); activeLeasePanel?.focus()"
+      >
         <span>当前占用</span><strong>{{ summary.occupied_count }}</strong>
-      </article>
+      </button>
       <article class="stat-card">
         <span>可用</span><strong>{{ summary.available_count }}</strong>
       </article>
@@ -1009,7 +1127,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
-    <section ref="activeLeasePanel" class="panel active-lease-panel" aria-labelledby="active-lease-title">
+    <section ref="activeLeasePanel" class="panel active-lease-panel" aria-labelledby="active-lease-title" tabindex="-1">
       <div class="panel-heading active-lease-heading">
         <div>
           <h2 id="active-lease-title">当前占用</h2>
@@ -1092,6 +1210,18 @@ onBeforeUnmount(() => {
             type="datetime-local"
             :disabled="requestInFlight || forceReleaseInFlight"
         /></label>
+        <label class="control-field">
+          排序
+          <select
+            v-model="leaseSort"
+            data-testid="dashboard-sort"
+            :disabled="requestInFlight || forceReleaseInFlight"
+          >
+            <option value="">最近开始</option>
+            <option value="due_asc">预计结束时间从早到晚</option>
+            <option value="due_desc">预计结束时间从晚到早</option>
+          </select>
+        </label>
         <div class="form-actions">
           <button
             class="secondary-button"
@@ -1254,34 +1384,16 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <nav class="pagination" aria-label="当前占用分页">
-        <span
-          >共 {{ total }} 条，第
-          {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
-        >
-        <div>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="offset === 0 || requestInFlight || forceReleaseInFlight"
-            @click="changePage(-1)"
-          >
-            上一页
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="
-              offset + pageSize >= total ||
-              requestInFlight ||
-              forceReleaseInFlight
-            "
-            @click="changePage(1)"
-          >
-            下一页
-          </button>
-        </div>
-      </nav>
+      <AccessPagination
+        always
+        show-page-number
+        label="当前占用分页"
+        :offset="offset"
+        :limit="pageSize"
+        :total="total"
+        :disabled="requestInFlight || forceReleaseInFlight"
+        @update:offset="changePage"
+      />
     </section>
 
     <section class="panel lease-lookup-panel" aria-labelledby="lease-lookup-title">
@@ -1390,80 +1502,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <section
-      v-if="api.getFileTransferSettings || showTransferSettings"
-      class="panel transfer-settings-panel"
-      aria-labelledby="transfer-settings-title"
-      data-testid="file-transfer-settings"
-    >
-      <div class="panel-heading">
-        <div>
-          <h2 id="transfer-settings-title" ref="transferSettingsHeading" tabindex="-1">文件中转紧急开关</h2>
-          <p class="muted">
-            仅影响文件传输，不会关闭现有 RDP；开启后会取消活动传输并阻断新传输。
-          </p>
-        </div>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="
-            transferSettingsLoading ||
-            transferSettingsSaving ||
-            !transferSettings?.state_available
-          "
-          @click="loadTransferSettings"
-        >
-          {{ transferSettingsLoading ? '读取中…' : '刷新状态' }}
-        </button>
-      </div>
-      <p v-if="transferSettingsError" class="form-error" role="alert">
-        {{ transferSettingsError }}
-      </p>
-      <template v-if="transferSettings">
-        <div class="transfer-settings-summary">
-          <span
-            :class="[
-              'status-pill',
-              transferSettings.kill_switch_enabled
-                ? 'status-error'
-                : 'status-enabled',
-            ]"
-          >
-            {{ transferSettings.kill_switch_enabled ? '已停止传输' : '正常' }}
-          </span>
-          <span class="source-state">
-            活动传输 {{ transferSettings.active_transfer_count }} 个
-          </span>
-          <span class="source-state">
-            最后修改：{{ transferSettings.updated_by_name }} ·
-            {{ formatDate(transferSettings.updated_at) }}
-          </span>
-        </div>
-        <button
-          v-if="api.updateFileTransferSettings"
-          class="secondary-button"
-          type="button"
-          :disabled="
-            transferSettingsSaving ||
-            transferSettingsLoading ||
-            !transferSettings.state_available
-          "
-          data-testid="toggle-file-transfer-kill-switch"
-          @click="toggleTransferKillSwitch"
-        >
-          {{
-            transferSettingsSaving
-              ? '更新中…'
-              : transferSettings.kill_switch_enabled
-                ? '关闭紧急开关'
-                : '开启紧急开关'
-          }}
-        </button>
-      </template>
-      <p v-else-if="!transferSettingsLoading" class="muted">
-        文件中转状态暂时不可用，系统按安全策略阻断新传输。
-      </p>
-    </section>
+
 
     <div v-if="selectedLease" class="modal-backdrop" role="presentation">
       <section
@@ -1602,6 +1641,15 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.stat-action {
+  text-align: start;
+}
+
+.stat-action:hover:not(:disabled) {
+  border-color: var(--fe-brand);
+  background-color: var(--fe-brand-soft);
 }
 
 .dashboard-stat-warning {

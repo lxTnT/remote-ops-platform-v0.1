@@ -72,7 +72,7 @@ watch(data, (result) => {
         {{ emptyText ?? '暂无授权配置。' }}
       </p>
       <div v-else class="table-wrap">
-        <table>
+        <table class="responsive-table" role="table">
           <thead>
             <tr>
               <th scope="col">医院</th>
@@ -86,8 +86,8 @@ watch(data, (result) => {
           <tbody>
             <tr v-for="grant in data.items" :key="grant.id">
               <th scope="row">{{ grant.hospital_name }}</th>
-              <td>{{ grantLabel(grant) }}</td>
-              <td>
+              <td data-label="授权对象">{{ grantLabel(grant) }}</td>
+              <td data-label="当前状态">
                 {{
                   grant.effective_now === false
                     ? '当前无效'
@@ -98,21 +98,21 @@ watch(data, (result) => {
                         : '待核对'
                 }}
               </td>
-              <td>
+              <td data-label="生效时间" class="table-numeric">
                 {{
                   grant.starts_at
                     ? formatApiDateTime(grant.starts_at)
                     : '立即生效'
                 }}
               </td>
-              <td>
+              <td data-label="到期时间" class="table-numeric">
                 {{
                   grant.expires_at
                     ? formatApiDateTime(grant.expires_at)
                     : '长期有效'
                 }}
               </td>
-              <td v-if="editable || transferable">
+              <td v-if="editable || transferable" data-label="操作">
                 <div class="grant-row-actions">
                   <button
                     v-if="transferable"

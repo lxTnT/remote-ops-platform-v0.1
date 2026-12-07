@@ -14,6 +14,7 @@ import {
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import { navigate } from '@/router'
+import { statusTone } from '@/statusTone'
 
 import StatePanel from './StatePanel.vue'
 
@@ -206,7 +207,7 @@ onBeforeUnmount(clearView)
     data-testid="ops-health"
   >
     <div class="section-heading">
-      <h1 id="ops-health-title">系统健康总览</h1>
+      <h1 id="ops-health-title">系统健康</h1>
       <button
         v-if="canView"
         type="button"
@@ -224,7 +225,7 @@ onBeforeUnmount(clearView)
       <p v-if="problem" role="alert" class="notice error-notice">
         {{ problem }}
       </p>
-      <StatePanel v-if="!health && loading" title="正在读取系统健康状态" />
+      <StatePanel v-if="!health && loading" title="正在读取系统健康状态" loading />
       <template v-if="health">
         <p class="source-state" role="status">
           观测时间：{{ formatTime(health.server_time) }}
@@ -235,7 +236,7 @@ onBeforeUnmount(clearView)
           <section class="panel" aria-labelledby="ops-sync-title">
             <div class="panel-heading">
               <h2 id="ops-sync-title">飞书同步</h2>
-              <span class="status-pill">{{
+              <span :class="['status-pill', statusTone(health.sync.state)]">{{
                 syncLabels[health.sync.state] ?? '状态待确认'
               }}</span>
             </div>
@@ -286,7 +287,7 @@ onBeforeUnmount(clearView)
           <section class="panel" aria-labelledby="ops-pve-title">
             <div class="panel-heading">
               <h2 id="ops-pve-title">PVE 刷新</h2>
-              <span class="status-pill">{{
+              <span :class="['status-pill', statusTone(health.pve.state === 'UNAVAILABLE' ? 'UNKNOWN' : health.pve.state)]">{{
                 pveLabels[health.pve.state] ?? '状态待确认'
               }}</span>
             </div>
@@ -385,7 +386,7 @@ onBeforeUnmount(clearView)
           <section class="panel" aria-labelledby="ops-release-title">
             <div class="panel-heading">
               <h2 id="ops-release-title" ref="releaseHeading" tabindex="-1">租约释放</h2>
-              <span class="status-pill">{{ health.releases.total }} 个待完成</span>
+              <span :class="['status-pill', statusTone(health.releases.total ? 'PENDING_UPDATE' : 'READY')]">{{ health.releases.total }} 个待完成</span>
             </div>
             <p v-if="health.releases.total === 0" class="muted">
               当前没有待完成的释放。
@@ -449,7 +450,7 @@ onBeforeUnmount(clearView)
           <section class="panel" aria-labelledby="ops-transfer-title">
             <div class="panel-heading">
               <h2 id="ops-transfer-title">文件中转</h2>
-              <span class="status-pill">{{
+              <span :class="['status-pill', statusTone(health.transfer.enabled ? 'ENABLED' : 'DISABLED')]">{{
                 health.transfer.enabled ? '已启用' : '未启用'
               }}</span>
             </div>

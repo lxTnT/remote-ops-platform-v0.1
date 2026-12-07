@@ -19,6 +19,7 @@ import { navigate } from '@/router'
 import PveRefreshStatus from './PveRefreshStatus.vue'
 import FeishuSchedule from './FeishuSchedule.vue'
 import StatePanel from './StatePanel.vue'
+import FreshnessBadge from './FreshnessBadge.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -351,20 +352,14 @@ onBeforeUnmount(() => {
         查看全部批次
       </button>
 
-      <p
+      <FreshnessBadge
         v-if="freshness || freshnessIsStale"
-        class="source-state freshness-status"
         data-testid="sync-freshness"
-      >
-        最近成功刷新：{{
-          formatDate(freshness?.last_successful_refresh_at ?? null)
-        }}； 服务端数据时间：{{
-          freshness?.data_updated_at ? formatDate(freshness.data_updated_at) : '暂无记录'
-        }}
-        <span v-if="freshnessIsStale" class="form-error">
-          状态可能陈旧，请点击“刷新状态”重试。
-        </span>
-      </p>
+        :freshness="freshness"
+        :received-at="freshnessReceivedAt"
+        :stale="freshnessIsStale"
+        show-data-time
+      />
 
       <FeishuSchedule
 v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required"
@@ -418,7 +413,7 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
             message="系统尚未记录同步批次。"
           />
           <div v-else class="table-wrap">
-            <table>
+            <table class="responsive-table" role="table">
               <thead>
                 <tr>
                   <th>开始时间</th>
@@ -433,18 +428,18 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
               </thead>
               <tbody>
                 <tr v-for="run in runs" :key="run.id">
-                  <td>{{ formatDate(run.started_at) }}</td>
-                  <td>{{ run.trigger === 'scheduled' ? '定时' : ['manual', 'controlled_manual', 'admin_request'].includes(run.trigger) ? '手动' : '其他' }}</td>
-                  <td>
+                  <td data-label="开始时间" class="table-numeric">{{ formatDate(run.started_at) }}</td>
+                  <td data-label="触发方式">{{ run.trigger === 'scheduled' ? '定时' : ['manual', 'controlled_manual', 'admin_request'].includes(run.trigger) ? '手动' : '其他' }}</td>
+                  <td data-label="状态">
                     <span class="status-pill">{{
                       statusLabels[run.status]
                     }}</span>
                   </td>
-                  <td>{{ run.records_read }}</td>
-                  <td>{{ run.records_created }} / {{ run.records_updated }}</td>
-                  <td>{{ run.records_deactivated }}</td>
-                  <td>{{ run.records_failed }}</td>
-                  <td>
+                  <td data-label="读取" class="table-numeric">{{ run.records_read }}</td>
+                  <td data-label="新增／更新" class="table-numeric">{{ run.records_created }} / {{ run.records_updated }}</td>
+                  <td data-label="停用" class="table-numeric">{{ run.records_deactivated }}</td>
+                  <td data-label="失败" class="table-numeric">{{ run.records_failed }}</td>
+                  <td data-label="操作">
                     <span>{{ syncErrorLabel(run.error_code) }}</span>
                     <small v-if="run.error_code" class="status-code">{{
                       run.error_code
