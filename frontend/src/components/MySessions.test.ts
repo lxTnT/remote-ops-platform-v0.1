@@ -116,7 +116,7 @@ describe('MySessions', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('正在启动 Windows')
     expect(wrapper.text()).not.toContain('暂无当前会话')
-    await wrapper.findAll('button').find(button => button.text() === '刷新状态')!.trigger('click')
+    await wrapper.get('button[aria-label="刷新"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('正在启动 Windows')
     expect(wrapper.text()).toContain('进入工作空间')
@@ -147,10 +147,15 @@ describe('MySessions', () => {
 
     expect(wrapper.text()).toContain('医院访问授权已失效。')
     const actions = wrapper.findAll('button').map((button) => button.text())
-    expect(actions).toContain('释放')
+    expect(actions).toContain('释放工作空间')
     expect(actions).not.toContain('重连')
     expect(actions).not.toContain('续用 4 小时')
     expect(wrapper.text()).not.toContain('已断开（可重连）')
+    await wrapper.findAll('button').find((button) => button.text() === '释放工作空间')!.trigger('click')
+    const confirmation = wrapper.get('[data-testid="release-dialog"]')
+    expect(confirmation.get('.confirmation-target-name').text()).toBe('医院访问授权已失效的租约')
+    expect(confirmation.get('.primary-button.danger-button').text()).toBe('确认释放工作空间')
+    expect(api.releaseLease).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -182,6 +187,36 @@ describe('MySessions', () => {
       ...overrides,
     }
   }
+
+  it('names the collaboration target and returns focus on Escape without ending the session', async () => {
+    const end = vi.fn()
+    const api = apiWith({
+      collaboration: collaborationApi({
+        status: vi.fn().mockResolvedValue({ enabled: true, invitations: [], collaborations: [ownerSession] }),
+        end,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator }, attachTo: document.body })
+    await flushPromises()
+
+    const trigger = wrapper.findAll('button').find((button) => button.text() === '结束协作')!
+    ;(trigger.element as HTMLElement).focus()
+    await trigger.trigger('click')
+    const confirmation = wrapper.get('[data-testid="end-collaboration-dialog"]')
+    expect(confirmation.attributes('role')).toBe('alertdialog')
+    expect(confirmation.text()).toContain('确认结束协作')
+    expect(confirmation.get('.confirmation-target-name').text()).toContain(activeLease.environment_name)
+    expect(confirmation.get('.primary-button.danger-button').text()).toBe('结束协作并释放')
+    expect(document.activeElement).toBe(confirmation.get('button').element)
+    expect(end).not.toHaveBeenCalled()
+
+    await confirmation.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="end-collaboration-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(trigger.element)
+    expect(end).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 
   it('focuses linked invitations again after visiting history and emits confirmed invitation changes', async () => {
     const invitations = [{
@@ -532,7 +567,7 @@ describe('MySessions', () => {
     ['connect', 'LEASED', '进入工作空间', '进入远程桌面', 'launchLease'],
     ['reconnect', 'DISCONNECTED', '重连', '重连远程桌面', 'launchLease'],
     ['disconnect', 'IN_USE', '断开连接', '断开远程桌面', 'disconnectLease'],
-    ['release', 'DISCONNECTED', '释放', '释放工作空间', 'releaseLease'],
+    ['release', 'DISCONNECTED', '释放工作空间', '释放工作空间', 'releaseLease'],
   ] as const)(
     'binds a %s failure and clipboard payload to the exact clicked owned lease',
     async (action, status, buttonName, reportAction, endpoint) => {
@@ -570,6 +605,9 @@ describe('MySessions', () => {
         .find((button) => button.text() === buttonName)!
         .trigger('click')
       if (action === 'disconnect') {
+        const confirmation = wrapper.get('[data-testid="disconnect-dialog"]')
+        expect(confirmation.get('.confirmation-target-name').text()).toContain(target.environment_name)
+        expect(confirmation.get('[data-testid="confirm-disconnect"]').classes()).toContain('primary-button')
         await wrapper.get('[data-testid="confirm-disconnect"]').trigger('click')
       } else if (action === 'release') {
         await wrapper.get('[data-testid="release-dialog"] .danger-button').trigger('click')
@@ -857,7 +895,7 @@ describe('MySessions', () => {
     await flushPromises()
 
     expect(
-      wrapper.findAll('button').some((button) => button.text() === '释放'),
+      wrapper.findAll('button').some((button) => button.text() === '释放工作空间'),
     ).toBe(false)
     expect(wrapper.text()).toContain('断开连接')
   })
@@ -972,7 +1010,7 @@ describe('MySessions', () => {
       wrapper
         .findAll('button')
         .some((button) =>
-          ['进入工作空间', '重连', '续用 4 小时', '释放'].includes(
+          ['进入工作空间', '重连', '续用 4 小时', '释放工作空间'].includes(
             button.text(),
           ),
         ),
@@ -1072,14 +1110,50 @@ describe('MySessions', () => {
 
     const releaseButton = wrapper
       .findAll('button')
-      .find((button) => button.text() === '释放')
+      .find((button) => button.text() === '释放工作空间')
     expect(releaseButton).toBeDefined()
     await releaseButton!.trigger('click')
 
     expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
     expect(api.releaseLease).not.toHaveBeenCalled()
+    expect(wrapper.emitted('leasesChanged')).toBeUndefined()
     await wrapper.get('[role="alertdialog"] .secondary-button').trigger('click')
     expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+
+    await releaseButton!.trigger('click')
+    await wrapper.get('[data-testid="release-dialog"] .primary-button.danger-button').trigger('click')
+    await flushPromises()
+    expect(api.releaseLease).toHaveBeenCalledExactlyOnceWith(activeLease.id)
+    expect(wrapper.emitted('leasesChanged')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('updates an open confirmation target if a pending refresh revokes hospital access', async () => {
+    let completeRefresh!: (page: WorkspaceLeasePage) => void
+    const refreshPage = new Promise<WorkspaceLeasePage>((resolve) => { completeRefresh = resolve })
+    const page = { items: [activeLease], offset: 0, limit: 20, total: 1 }
+    const api = apiWith({ listMyLeases: vi.fn().mockResolvedValueOnce(page).mockReturnValueOnce(refreshPage) })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const refreshButton = wrapper.findAll('button').find(
+      (button) => button.attributes('aria-label') === '刷新' || button.text() === '刷新状态',
+    )!
+    await refreshButton.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '释放工作空间')!.trigger('click')
+    const confirmation = wrapper.get('[data-testid="release-dialog"]')
+    expect(confirmation.get('.confirmation-target-name').text()).toContain(activeLease.hospital_name)
+
+    completeRefresh({
+      ...page,
+      items: [{ ...activeLease, hospital_access_revoked: true, hospital_name: null, environment_name: null, workspace_name: null }],
+    })
+    await flushPromises()
+
+    expect(confirmation.get('.confirmation-target-name').text()).toBe('医院访问授权已失效的租约')
+    expect(confirmation.text()).not.toContain(activeLease.hospital_name)
+    expect(api.releaseLease).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('loads the next page using the server page metadata', async () => {
@@ -1133,10 +1207,7 @@ describe('MySessions', () => {
     })
     await flushPromises()
 
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text() === '刷新状态')!
-      .trigger('click')
+    await wrapper.get('button[aria-label="刷新"]').trigger('click')
     expect(wrapper.text()).toContain('脱敏医院')
     expect(
       wrapper
@@ -1152,7 +1223,7 @@ describe('MySessions', () => {
       total: 1,
     })
     await flushPromises()
-    expect(wrapper.text()).toContain('刷新状态')
+    expect(wrapper.get('button[aria-label="刷新"]').text()).toBe('刷新')
   })
 
   it('requests current and history scopes from the server and labels actual end time', async () => {

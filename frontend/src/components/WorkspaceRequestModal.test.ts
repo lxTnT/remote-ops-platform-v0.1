@@ -225,7 +225,6 @@ describe('WorkspaceRequestModal', () => {
         api: apiWith(),
         environment: { ...environment, name: '示例生产环境', environment_type: 'PRODUCTION' },
         hospitalName: '示例医院',
-        environmentTypeLabel: '生产',
         userId,
       },
     })
@@ -233,7 +232,49 @@ describe('WorkspaceRequestModal', () => {
     expect(dialog.attributes('aria-labelledby')).toBe('workspace-request-hospital workspace-request-title')
     expect(dialog.get('#workspace-request-hospital').text()).toBe('示例医院')
     expect(dialog.get('#workspace-request-title').text()).toBe('示例生产环境')
-    expect(dialog.get('.status-pill.tone-warning').text()).toBe('生产')
+    expect(dialog.get('[data-environment-type="PRODUCTION"]').text()).toBe('生产环境')
+    expect(dialog.get('[role="note"]').text()).toContain('这是生产环境')
+    wrapper.unmount()
+  })
+
+  it('associates a missing reason with its field before opening a desktop tab', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceRequestModal, { attachTo: document.body, props: { api, environment, userId } })
+    await flushPromises()
+
+    const reason = wrapper.get('textarea')
+    await reason.setValue('   ')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(reason.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get(`#${reason.attributes('aria-describedby')}`).text()).toBe('请填写使用原因。')
+    expect(document.activeElement).toBe(reason.element)
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(window.open).not.toHaveBeenCalled()
+    await reason.setValue('脱敏报修')
+    expect(reason.attributes('aria-invalid')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('associates an allowlisted validation failure without displaying raw server details', async () => {
+    const api = apiWith({
+      acquireLease: vi.fn().mockRejectedValue(new ApiError(422, 'VALIDATION_ERROR', 'private-validation-detail', [
+        { loc: ['body', 'ticket_no'], msg: 'private-validation-message' },
+      ])),
+    })
+    const wrapper = mount(WorkspaceRequestModal, { attachTo: document.body, props: { api, environment, userId } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    const ticket = wrapper.get('input[maxlength="128"]')
+    expect(ticket.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get(`#${ticket.attributes('aria-describedby')}`).text()).toBe('请核对工单号，最多填写 128 字。')
+    expect(document.activeElement).toBe(ticket.element)
+    expect(wrapper.text()).not.toContain('private-validation')
+    expect(api.launchLease).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -247,6 +288,8 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.get('.request-progress').text()).toContain('取得租约')
     expect(wrapper.get('.request-progress').text()).toContain('连接远程桌面')
     expect(wrapper.get('.request-progress').text()).toContain('完成或恢复')
+    expect(wrapper.get('.request-progress [aria-current="step"]').text()).toContain('填写申请')
+    expect(wrapper.find('.request-progress .done').exists()).toBe(false)
     await flushPromises()
     const duration = wrapper.get<HTMLSelectElement>('select')
     expect(duration.findAll('option').map((option) => option.attributes('value'))).toEqual([
@@ -432,7 +475,8 @@ describe('WorkspaceRequestModal', () => {
       releaseLease,
     })
     const wrapper = mount(WorkspaceRequestModal, {
-      props: { api, environment, userId },
+      attachTo: document.body,
+      props: { api, environment, userId, hospitalName: '脱敏医院' },
     })
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')
@@ -444,12 +488,18 @@ describe('WorkspaceRequestModal', () => {
     expect(
       wrapper.get('.request-progress li:nth-child(4)').classes(),
     ).toContain('active')
+    expect(wrapper.findAll('.request-progress .done')).toHaveLength(3)
     expect(
       wrapper.find('[data-testid="workspace-release-trigger"]').exists(),
     ).toBe(true)
-    await wrapper
-      .get('[data-testid="workspace-release-trigger"]')
-      .trigger('click')
+    const trigger = wrapper.get<HTMLButtonElement>('[data-testid="workspace-release-trigger"]')
+    trigger.element.focus()
+    await trigger.trigger('click')
+    const confirmation = wrapper.get('[role="alertdialog"]')
+    expect(confirmation.get('.confirmation-target').text()).toContain('脱敏医院 · 脱敏生产环境')
+    expect(confirmation.get('.confirmation-production-warning').text()).toContain('这是生产环境')
+    expect(wrapper.get('form').attributes('inert')).toBeDefined()
+    expect(confirmation.get('[data-testid="workspace-release-confirm"]').classes()).toContain('primary-button')
     expect(
       wrapper.find('[data-testid="workspace-release-confirm"]').exists(),
     ).toBe(true)
@@ -461,6 +511,7 @@ describe('WorkspaceRequestModal', () => {
     expect(
       wrapper.find('[data-testid="workspace-release-confirm"]').exists(),
     ).toBe(false)
+    expect(document.activeElement).toBe(trigger.element)
     await wrapper
       .get('[data-testid="workspace-release-trigger"]')
       .trigger('click')
@@ -498,6 +549,7 @@ describe('WorkspaceRequestModal', () => {
     await flushPromises()
     expect(wrapper.emitted('released')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
   })
 
   it('reports an uncertain acquisition without a lease number or raw diagnostics', async () => {

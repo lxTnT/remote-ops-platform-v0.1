@@ -30,7 +30,8 @@ import MySessions from '@/components/MySessions.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import UserManual from '@/components/UserManual.vue'
 import { useInvitationBadge } from '@/invitationBadge'
-import { helpPath, navigate, useRouter } from '@/router'
+import { useLeaseExpiryWatch } from '@/leaseExpiryWatch'
+import { helpPath, navigate, routePath, useRouter } from '@/router'
 import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
 
@@ -69,6 +70,8 @@ const logoutError = ref('')
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
+const confirmPasswordInput = ref<HTMLInputElement | null>(null)
+const confirmPasswordError = ref('')
 const passwordsVisible = ref(false)
 const passwordSubmitting = ref(false)
 const passwordError = ref('')
@@ -165,6 +168,15 @@ const { count: pendingInvitationCount, refresh: refreshInvitationCount } = useIn
     return collaboration?.pendingInvitationCount?.(signal) ?? Promise.reject(new Error('邀请数暂不可用'))
   },
 )
+const { count: activeLeaseCount, expiring, dismiss: dismissLeaseWarning, refresh: refreshLeaseWarnings } = useLeaseExpiryWatch(
+  () => sidebarVisible.value && user.value?.role === 'OPERATOR' && user.value.status === 'ACTIVE' ? user.value.id : null,
+  (signal) => platformApi.listMyLeases(0, 50, 'current', undefined, signal),
+)
+const upcomingExpiry = computed(() => expiring.value[0])
+
+function expiryRoute(leaseId: string) {
+  return { name: 'sessions', initialLeaseId: leaseId } as const
+}
 
 async function loadSession() {
   authState.value = 'loading'
@@ -240,16 +252,21 @@ function clearPasswordChangeDraft() {
   currentPassword.value = ''
   newPassword.value = ''
   confirmPassword.value = ''
+  confirmPasswordError.value = ''
   passwordsVisible.value = false
   passwordError.value = ''
 }
 
 watch([() => user.value?.id, () => user.value?.password_change_required], clearPasswordChangeDraft)
+watch([newPassword, confirmPassword], () => { confirmPasswordError.value = '' })
 
 async function submitPasswordChange() {
   if (passwordSubmitting.value) return
   if (!newPassword.value || newPassword.value !== confirmPassword.value) {
-    passwordError.value = '请确认两次输入的新密码一致。'
+    passwordError.value = ''
+    confirmPasswordError.value = '请确认两次输入的新密码一致。'
+    await nextTick()
+    confirmPasswordInput.value?.focus()
     return
   }
   passwordSubmitting.value = true
@@ -298,9 +315,11 @@ watch(
     authState,
     accessPending,
     () => user.value?.password_change_required,
+    () => upcomingExpiry.value?.label,
   ],
   () => {
-    document.title = `${pageTitle()} · ${platformName}`
+    const prefix = upcomingExpiry.value ? `${upcomingExpiry.value.label} · ` : ''
+    document.title = `${prefix}${pageTitle()} · ${platformName}`
   },
   { immediate: true },
 )
@@ -381,6 +400,12 @@ onBeforeUnmount(() => {
           <span>{{ user.name }}</span>
           <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
           <a
+            v-if="activeLeaseCount"
+            href="/sessions"
+            :class="['secondary-button', { 'lease-expiry-link': expiring.length }]"
+            @click.left.exact.prevent="navigate({ name: 'sessions' })"
+          >{{ expiring.length ? `${expiring.length} 个即将到期` : `活动会话 ${activeLeaseCount}` }}</a>
+          <a
             v-if="canOpenManual"
             :href="helpPath(accessPending ? 'sign-in' : undefined)"
             :aria-current="route.name === 'help' ? 'page' : undefined"
@@ -448,14 +473,30 @@ onBeforeUnmount(() => {
         <p v-if="logoutError" class="form-error" role="alert">
           {{ logoutError }}
         </p>
+        <aside v-if="upcomingExpiry" class="notice warning-notice lease-expiry-banner" aria-label="租约到期提醒">
+          <p role="status">
+            <strong>{{ upcomingExpiry.lease.hospital_name || '医院信息待同步' }} · {{ upcomingExpiry.lease.environment_name || '远程环境' }}</strong>
+            <span>{{ upcomingExpiry.label }}</span>
+          </p>
+          <div class="lease-expiry-actions">
+            <a
+              class="secondary-button"
+              :href="routePath(expiryRoute(upcomingExpiry.lease.id))"
+              @click.left.exact.prevent="navigate(expiryRoute(upcomingExpiry.lease.id))"
+            >前往续用</a>
+            <button class="ghost-button" type="button" @click="dismissLeaseWarning(upcomingExpiry.lease)">暂不提醒</button>
+          </div>
+        </aside>
         <StatePanel
           v-if="authState === 'loading'"
+          variant="loading"
           class="state-panel--standalone"
           title="正在确认登录状态"
           message="请稍候，正在读取平台登录态。"
         />
         <StatePanel
           v-else-if="authState === 'error'"
+          variant="error"
           class="state-panel--standalone"
           title="登录态读取失败"
           :message="authError"
@@ -464,15 +505,17 @@ onBeforeUnmount(() => {
         />
         <StatePanel
           v-else-if="authState === 'disabled'"
+          variant="forbidden"
           class="state-panel--standalone"
           title="账号已被禁用"
           message="当前账号已被平台停用，请联系平台管理员。"
         />
         <StatePanel
           v-else-if="authState === 'forbidden'"
+          variant="forbidden"
           class="state-panel--standalone"
           title="当前账号无访问权限"
-          message="登录身份已确认，但平台拒绝了当前账号的访问请求。"
+          message="当前账号尚无平台访问权限。请联系平台管理员开通。"
           action-label="重试"
           @retry="loadSession"
         />
@@ -593,11 +636,15 @@ onBeforeUnmount(() => {
             <label class="full-width">
               确认新密码
               <input
+                ref="confirmPasswordInput"
                 v-model="confirmPassword"
                 :type="passwordsVisible ? 'text' : 'password'"
                 autocomplete="new-password"
                 required
+                :aria-invalid="confirmPasswordError ? 'true' : undefined"
+                :aria-describedby="confirmPasswordError ? 'confirm-password-error' : undefined"
               />
+              <p v-if="confirmPasswordError" id="confirm-password-error" class="field-error" role="alert">{{ confirmPasswordError }}</p>
             </label>
             <div id="new-password-policy" class="full-width muted">
               <p>密码格式参考</p>
@@ -606,7 +653,7 @@ onBeforeUnmount(() => {
                   {{ hint.label }}<span v-if="newPassword"> · {{ hint.met ? '已满足' : '待满足' }}</span>
                 </li>
               </ul>
-              <p v-if="confirmPassword">{{ newPassword === confirmPassword ? '两次密码一致' : '两次密码不一致' }}</p>
+              <p v-if="confirmPassword && !confirmPasswordError">{{ newPassword === confirmPassword ? '两次密码一致' : '两次密码不一致' }}</p>
             </div>
             <p v-if="passwordError" class="form-error" role="alert">{{ passwordError }}</p>
             <div class="form-actions">
@@ -673,6 +720,7 @@ onBeforeUnmount(() => {
           :api="platformApi"
           :user="user"
           @invitations-changed="refreshInvitationCount"
+          @leases-changed="refreshLeaseWarnings"
         />
         <SystemSettings
           v-else-if="user && route.name === 'admin-settings'"
@@ -732,6 +780,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.lease-expiry-link {
+  color: var(--tone-warning-fg);
+  background: var(--tone-warning-bg);
+}
+
+.lease-expiry-banner,
+.lease-expiry-banner p,
+.lease-expiry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.lease-expiry-banner { justify-content: space-between; margin-bottom: var(--space-4); }
+.lease-expiry-banner p { margin: 0; overflow-wrap: anywhere; }
+
 .brand {
   min-width: 0;
   text-decoration: none;

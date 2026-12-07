@@ -931,6 +931,9 @@ describe('AdminDashboard', () => {
     const forceReleaseDialog = wrapper.get(
       '[aria-labelledby="force-release-title"]',
     )
+    expect(forceReleaseDialog.attributes('role')).toBe('alertdialog')
+    expect(forceReleaseDialog.get('.confirmation-target-name').text()).toContain(lease.remote_environment_name)
+    expect(forceReleaseDialog.get('[type="submit"]').classes()).toEqual(expect.arrayContaining(['primary-button', 'danger-button']))
     expect(forceReleaseDialog.text()).toContain('状态：')
     expect(forceReleaseDialog.text()).toContain('使用中')
     expect(forceReleaseDialog.text()).toContain(`最后活动 ${formatApiDateTime(lease.last_activity_at)}`)

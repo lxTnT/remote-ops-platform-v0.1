@@ -122,7 +122,8 @@ async function toggle(group: AccessGroup) {
   if (group.enabled) {
     const confirmed = await dangerConfirm.value?.confirm({
       title: '停用用户组',
-      message: `停用「${group.name}」后，成员将失去来自该组的医院权限。`,
+      target: group.name,
+      message: '停用后，成员将失去来自该组的医院权限。',
       confirmLabel: '确认停用',
     })
     if (!confirmed || api !== props.api || saving.value) return
@@ -151,7 +152,8 @@ async function changeMember(target: AccessChoice, add: boolean) {
   if (!add) {
     const confirmed = await dangerConfirm.value?.confirm({
       title: '移除组成员',
-      message: `从「${selected.data.value.name}」移除 ${target.label} 后，该用户将失去来自该组的医院权限。`,
+      target: `${selected.data.value.name} · ${target.label}`,
+      message: '移除后，该用户将失去来自该组的医院权限。',
       confirmLabel: '确认移除',
     })
     if (!confirmed || api !== props.api || selectedId.value !== groupId || saving.value) return

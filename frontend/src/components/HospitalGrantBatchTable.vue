@@ -13,7 +13,7 @@ const dispositions = {
 
 <template>
   <div class="table-wrap">
-    <table>
+    <table class="responsive-table" role="table">
       <thead>
         <tr>
           <th scope="col">医院</th>
@@ -26,10 +26,10 @@ const dispositions = {
       <tbody>
         <tr v-for="item in items" :key="item.hospital_id">
           <th scope="row">{{ item.hospital_name }}</th>
-          <td>{{ dispositions[item.disposition] }}</td>
-          <td>{{ item.effective_now ? '当前有效' : '当前未生效' }}</td>
-          <td>{{ item.hospital_ready ? '已就绪' : '医院未就绪，暂不可见' }}</td>
-          <td>
+          <td data-label="处理">{{ dispositions[item.disposition] }}</td>
+          <td data-label="规则状态">{{ item.effective_now ? '当前有效' : '当前未生效' }}</td>
+          <td data-label="医院接入">{{ item.hospital_ready ? '已就绪' : '医院未就绪，暂不可见' }}</td>
+          <td data-label="有效期">
             {{
               item.starts_at ? formatApiDateTime(item.starts_at) : '立即生效'
             }}

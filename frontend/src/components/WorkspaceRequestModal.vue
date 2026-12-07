@@ -7,10 +7,12 @@ import {
   onMounted,
   reactive,
   ref,
+  useId,
   watch,
 } from 'vue'
 
 import type { PlatformApi, RemoteEnvironment, WorkspaceLease } from '@/api/platform'
+import { validationField } from '@/api/validationField'
 import {
   desktopOperationBusyGuidance, desktopPopupGuidance, DesktopOperationBusy, isDesktopOperationBusy,
   prepareDesktopHandoff, runDesktopOperation, type DesktopHandoff, type DesktopOpenMode,
@@ -29,17 +31,19 @@ import {
   workspaceEntryAction,
 } from '@/workspaceSupportReport'
 import { navigate } from '@/router'
+import { isProductionEnvironment, productionImpactWarning } from '@/environmentType'
 import { workspaceAssetCapacity, type WorkspaceOccupancyReadback } from '@/workspaceOccupancy'
 import { useWorkspaceDuration } from '@/workspaceRequestDuration'
 import LeaseSupportReference from './LeaseSupportReference.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
+import ConfirmationTarget from './ConfirmationTarget.vue'
+import EnvironmentTypeBadge from './EnvironmentTypeBadge.vue'
 
 const props = defineProps<{
   api: PlatformApi
   environment: RemoteEnvironment
   hospitalName?: string
-  environmentTypeLabel?: string
   capacityEnvironment?: RemoteEnvironment
   capacityCurrent?: boolean
   userId: string
@@ -86,11 +90,21 @@ const busyRejected = computed(() =>
   supportReport.value.code === 'WORKSPACE_BUSY',
 )
 const currentEnvironment = computed(() => props.capacityEnvironment ?? props.environment)
+const production = computed(() => isProductionEnvironment(currentEnvironment.value.environment_type))
 const showHospitalName = computed(() => Boolean(props.hospitalName && props.hospitalName !== props.environment.name))
 const capacityBlocked = computed(() =>
   !lease.value && workspaceAssetCapacity(currentEnvironment.value, true).empty,
 )
 const dialog = ref<HTMLElement | null>(null)
+const reasonInput = ref<HTMLTextAreaElement | null>(null)
+const ticketInput = ref<HTMLInputElement | null>(null)
+const reasonId = useId()
+const reasonErrorId = useId()
+const ticketId = useId()
+const ticketErrorId = useId()
+const fieldError = ref<{ field: 'reason' | 'ticket_no'; message: string } | null>(null)
+const reasonError = computed(() => fieldError.value?.field === 'reason' ? fieldError.value.message : '')
+const ticketError = computed(() => fieldError.value?.field === 'ticket_no' ? fieldError.value.message : '')
 const submitting = computed(
   () =>
     requestState.value === 'ACQUIRING' ||
@@ -108,19 +122,45 @@ const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
   RELEASING: '正在释放已取得租约，请稍候；释放完成前不能关闭此窗口。',
 }
 
+const requestSteps = ['填写申请', '取得租约', '连接远程桌面', '完成或恢复']
 const requestStep = computed(() => {
   if (requestState.value === 'EDITING') return 1
-  if (requestState.value === 'ACQUIRING') return 1
-  if (requestState.value === 'LEASE_ACQUIRED') return 2
+  if (requestState.value === 'ACQUIRING' || requestState.value === 'LEASE_ACQUIRED') return 2
   if (requestState.value === 'CONNECTING') return 3
   return 4
 })
 const releaseConfirmOpen = ref(false)
 const releaseConfirmDialog = ref<HTMLElement | null>(null)
 const releaseConfirmTrigger = ref<HTMLElement | null>(null)
+const releaseTarget = computed(() => {
+  const confirmed = lease.value
+  if (confirmed?.hospital_access_revoked) return '医院访问授权已失效的租约'
+  return [
+    props.hospitalName || confirmed?.hospital_name || '医院信息待同步',
+    props.environment.name || confirmed?.environment_name || '远程环境',
+    confirmed?.workspace_name,
+  ].filter(Boolean).join(' · ')
+})
+
+function showFieldError(field: 'reason' | 'ticket_no', message: string): void {
+  fieldError.value = { field, message }
+  const revision = requestRevision
+  void nextTick(() => {
+    if (revision === requestRevision) (field === 'reason' ? reasonInput.value : ticketInput.value)?.focus()
+  })
+}
+
+function reportMissingReason(): void {
+  showFieldError('reason', '请填写使用原因。')
+}
+
+function clearFieldError(field: 'reason' | 'ticket_no'): void {
+  if (fieldError.value?.field === field) fieldError.value = null
+}
 
 function clearFailure(): void {
   errorMessage.value = ''
+  fieldError.value = null
   supportReport.value = null
 }
 
@@ -172,7 +212,7 @@ async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
   if (!lease.value) {
     if (!policy.value || !policy.value.options_minutes.includes(form.durationMinutes)) return
     if (!reason) {
-      errorMessage.value = '请填写使用原因。'
+      reportMissingReason()
       return
     }
   }
@@ -232,6 +272,11 @@ async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
     if (revision !== requestRevision) return
     requestState.value = 'EDITING'
     recordFailure('acquire', error)
+    const invalidField = validationField(error, ['reason', 'ticket_no'] as const)
+    if (invalidField) {
+      errorMessage.value = ''
+      showFieldError(invalidField, invalidField === 'reason' ? '请核对使用原因，最多填写 500 字。' : '请核对工单号，最多填写 128 字。')
+    }
     if (busyRejected.value) emit('busy', props.environment.id)
   } finally {
     handoff.cancel()
@@ -241,8 +286,10 @@ async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
 
 async function releaseAcquiredLease(): Promise<void> {
   const confirmed = lease.value
-  if (!confirmed || submitting.value) return
+  if (!releaseConfirmOpen.value || !confirmed || submitting.value) return
   const revision = requestRevision
+  const trigger = releaseConfirmTrigger.value
+  releaseConfirmTrigger.value = null
   requestState.value = 'RELEASING'
   releaseConfirmOpen.value = false
   clearFailure()
@@ -256,11 +303,14 @@ async function releaseAcquiredLease(): Promise<void> {
     if (revision !== requestRevision) return
     requestState.value = 'CONNECT_FAILED'
     recordFailure('release', error, confirmed.id)
+    void nextTick(() => {
+      if (revision === requestRevision) trigger?.focus()
+    })
   }
 }
 
 async function requestReleaseConfirmation(): Promise<void> {
-  if (!lease.value || submitting.value) return
+  if (releaseConfirmOpen.value || !lease.value || submitting.value) return
   releaseConfirmTrigger.value = document.activeElement as HTMLElement | null
   releaseConfirmOpen.value = true
   await nextTick()
@@ -273,19 +323,22 @@ async function requestReleaseConfirmation(): Promise<void> {
 
 async function cancelReleaseConfirmation(): Promise<void> {
   if (submitting.value) return
+  const revision = requestRevision
   releaseConfirmOpen.value = false
   await nextTick()
-  releaseConfirmTrigger.value?.focus()
-  releaseConfirmTrigger.value = null
+  if (revision === requestRevision) {
+    releaseConfirmTrigger.value?.focus()
+    releaseConfirmTrigger.value = null
+  }
 }
 
 function close(): void {
-  if (submitting.value) return
+  if (releaseConfirmOpen.value || submitting.value) return
   emit('close')
 }
 
 function goToSessions(): void {
-  if (submitting.value) return
+  if (releaseConfirmOpen.value || submitting.value) return
   emit('close')
   navigate({ name: 'sessions' })
 }
@@ -297,9 +350,10 @@ function handleDialogKeydown(event: KeyboardEvent): void {
     else close()
     return
   }
-  if (event.key !== 'Tab' || !dialog.value) return
+  const focusRoot = releaseConfirmOpen.value ? releaseConfirmDialog.value : dialog.value
+  if (event.key !== 'Tab' || !focusRoot) return
   const controls = Array.from(
-    dialog.value.querySelectorAll<HTMLElement>(
+    focusRoot.querySelectorAll<HTMLElement>(
       'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href]',
     ),
   )
@@ -326,6 +380,7 @@ watch(
     lease.value = null
     requestState.value = 'EDITING'
     releaseConfirmOpen.value = false
+    releaseConfirmTrigger.value = null
     Object.assign(form, {
       reason: '',
       ticketNo: '',
@@ -342,9 +397,7 @@ onBeforeUnmount(() => {
 
 onMounted(async () => {
   await nextTick()
-  dialog.value
-    ?.querySelector<HTMLElement>('textarea, input, select, button')
-    ?.focus()
+  reasonInput.value?.focus()
 })
 </script>
 
@@ -358,15 +411,12 @@ onMounted(async () => {
       :aria-labelledby="showHospitalName ? 'workspace-request-hospital workspace-request-title' : 'workspace-request-title'"
       @keydown="handleDialogKeydown"
     >
-      <div class="panel-heading">
+      <div class="panel-heading" :inert="releaseConfirmOpen || undefined">
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
           <p v-if="showHospitalName" id="workspace-request-hospital" class="muted">{{ hospitalName }}</p>
-          <span
-            v-if="environmentTypeLabel"
-            :class="['status-pill', environment.environment_type === 'PRODUCTION' ? 'tone-warning' : 'tone-neutral']"
-          >{{ environmentTypeLabel }}</span>
+          <EnvironmentTypeBadge :type="currentEnvironment.environment_type" />
           <WorkspaceAssetCapacity
             v-if="requestState === 'EDITING' && !(busyRejected && busyReadback)"
             :environment="currentEnvironment"
@@ -406,35 +456,53 @@ onMounted(async () => {
       </div>
 
       <ol class="request-progress" aria-label="申请进度">
-        <li :class="{ active: requestStep >= 1 }"><span>1</span>填写申请</li>
-        <li :class="{ active: requestStep >= 2 }"><span>2</span>取得租约</li>
-        <li :class="{ active: requestStep >= 3 }">
-          <span>3</span>连接远程桌面
+        <li
+          v-for="(step, index) in requestSteps"
+          :key="step"
+          :class="{ active: requestStep === index + 1, done: requestStep > index + 1 }"
+          :aria-current="requestStep === index + 1 ? 'step' : undefined"
+        >
+          <span aria-hidden="true">{{ requestStep > index + 1 ? '✓' : index + 1 }}</span>{{ step }}
         </li>
-        <li :class="{ active: requestStep >= 4 }"><span>4</span>完成或恢复</li>
       </ol>
 
-      <form class="environment-form" @submit.prevent="submit()">
-        <label class="full-width">
-          使用原因（必填）
+      <p v-if="production && requestState === 'EDITING'" class="notice warning-notice" role="note">
+        {{ productionImpactWarning }}请核对使用原因和工单后再申请。
+      </p>
+      <form class="environment-form" :inert="releaseConfirmOpen || undefined" @submit.prevent="submit()">
+        <div class="request-field full-width">
+          <label :for="reasonId">使用原因（必填）</label>
           <textarea
+            :id="reasonId"
+            ref="reasonInput"
             v-model="form.reason"
             rows="3"
             maxlength="500"
             required
             placeholder="例如：处理医院报修或执行计划内巡检"
             :disabled="requestState !== 'EDITING'"
+            :aria-invalid="Boolean(reasonError) || undefined"
+            :aria-describedby="reasonError ? reasonErrorId : undefined"
+            @invalid.prevent="reportMissingReason"
+            @input="clearFieldError('reason')"
           />
-        </label>
-        <label>
-          工单号（可选）
+          <p v-if="reasonError" :id="reasonErrorId" class="field-error" role="alert">{{ reasonError }}</p>
+        </div>
+        <div class="request-field">
+          <label :for="ticketId">工单号（可选）</label>
           <input
+            :id="ticketId"
+            ref="ticketInput"
             v-model="form.ticketNo"
             maxlength="128"
             autocomplete="off"
             :disabled="requestState !== 'EDITING'"
+            :aria-invalid="Boolean(ticketError) || undefined"
+            :aria-describedby="ticketError ? ticketErrorId : undefined"
+            @input="clearFieldError('ticket_no')"
           />
-        </label>
+          <p v-if="ticketError" :id="ticketErrorId" class="field-error" role="alert">{{ ticketError }}</p>
+        </div>
         <label>
           预计时长
           <select
@@ -450,6 +518,7 @@ onMounted(async () => {
             </option>
           </select>
         </label>
+        <p class="muted full-width">到期后会断开远程桌面并释放租约。</p>
         <p v-if="!policy" class="full-width muted" role="status">
           {{ durationError || '正在读取申请时长…' }}
           <button v-if="durationError" type="button" class="secondary-button" @click="reloadDuration">重试</button>
@@ -558,11 +627,12 @@ onMounted(async () => {
         ref="releaseConfirmDialog"
         class="inline-confirmation"
         role="alertdialog"
-        aria-modal="false"
+        aria-modal="true"
         aria-labelledby="workspace-release-confirm-title"
         aria-describedby="workspace-release-confirm-description"
       >
         <h3 id="workspace-release-confirm-title">确认释放租约</h3>
+        <ConfirmationTarget :target="releaseTarget" :production="production && !lease?.hospital_access_revoked" />
         <p id="workspace-release-confirm-description">
           释放后将结束当前申请流程，未完成的远程桌面连接不会继续保留。确定要释放这份已取得的租约吗？
         </p>
@@ -576,7 +646,7 @@ onMounted(async () => {
             取消
           </button>
           <button
-            class="secondary-button danger-button"
+            class="primary-button danger-button"
             type="button"
             data-testid="workspace-release-confirm"
             @click="releaseAcquiredLease"
@@ -588,3 +658,10 @@ onMounted(async () => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.request-field {
+  display: grid;
+  gap: var(--space-1);
+}
+</style>

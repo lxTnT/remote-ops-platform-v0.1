@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
 
 import {
   ApiError,
@@ -15,6 +15,7 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
+import { validationField } from '@/api/validationField'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import { navigate, routePath } from '@/router'
 import { statusTone } from '@/statusTone'
@@ -30,6 +31,7 @@ const props = defineProps<{
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
 type DialogMode = 'create' | 'edit' | 'reset' | null
+type AccountField = 'username' | 'name' | 'role' | 'status' | 'password'
 
 interface UserListQuery {
   q: string
@@ -47,12 +49,16 @@ const pendingDraft = ref(false)
 let lastRequest = firstPage
 let listRequest: AbortController | null = null
 const state = ref<ViewState>('loading')
+const canManage = computed(() => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE' && state.value !== 'forbidden')
 const errorMessage = ref('')
 const noticeMessage = ref('')
 const dialogMode = ref<DialogMode>(null)
 const selectedUser = ref<LocalUser | null>(null)
 const submitting = ref(false)
 const dialogError = ref('')
+const fieldIssue = ref<{ field: AccountField; message: string } | null>(null)
+const fieldIdPrefix = useId()
+let dialogRevision = 0
 const dialog = ref<HTMLElement | null>(null)
 const confirmationDialog = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
@@ -83,6 +89,18 @@ const roleLabels: Record<UserRole, string> = {
 const statusLabels: Record<UserStatus, string> = {
   ACTIVE: '启用',
   DISABLED: '停用',
+}
+const accountFields: Record<Exclude<DialogMode, null>, readonly (AccountField | 'new_password')[]> = {
+  create: ['username', 'name', 'role', 'password'],
+  edit: ['name', 'role', 'status'],
+  reset: ['new_password', 'password'],
+}
+const accountFieldLabels: Record<AccountField, string> = {
+  username: '用户名',
+  name: '显示名',
+  role: '角色',
+  status: '账号状态',
+  password: '密码',
 }
 
 function formatDate(value: string | null): string {
@@ -116,15 +134,56 @@ function errorText(error: unknown, fallback: string): string {
   return safeErrorMessage(error, fallback)
 }
 
+function fieldErrorId(field: AccountField): string {
+  return `${fieldIdPrefix}-${field}-error`
+}
+
+function descriptionIds(field: AccountField, other?: string): string | undefined {
+  if (fieldIssue.value?.field !== field) return other
+  return other ? `${other} ${fieldErrorId(field)}` : fieldErrorId(field)
+}
+
+function showFieldIssue(field: AccountField, message: string): void {
+  dialogError.value = ''
+  fieldIssue.value = { field, message }
+  const revision = dialogRevision
+  void nextTick(() => {
+    if (revision === dialogRevision && fieldIssue.value?.field === field) {
+      dialog.value?.querySelector<HTMLElement>(`[data-user-field="${field}"]`)?.focus()
+    }
+  })
+}
+
+function clearFieldIssue(field: AccountField): void {
+  if (fieldIssue.value?.field === field) fieldIssue.value = null
+}
+
+function showDialogError(error: unknown, mode: Exclude<DialogMode, null>, fallback: string): void {
+  const allowed = accountFields[mode]
+  const code = error instanceof ApiError ? error.code : undefined
+  const codeField = code === 'USERNAME_INVALID' || code === 'USERNAME_CONFLICT' ? 'username'
+    : code === 'PASSWORD_POLICY_VIOLATION' ? 'password' : undefined
+  const field = validationField(error, allowed) ?? (codeField && allowed.includes(codeField) ? codeField : undefined)
+  if (!field) {
+    dialogError.value = errorText(error, fallback)
+    return
+  }
+  const visibleField = field === 'new_password' ? 'password' : field
+  showFieldIssue(visibleField, codeField === visibleField
+    ? errorText(error, fallback) : `请核对${accountFieldLabels[visibleField]}后重试。`)
+}
+
 function clearSecrets(): void {
   createForm.password = ''
   resetForm.password = ''
 }
 
 function clearDialog(): void {
+  dialogRevision += 1
   dialogMode.value = null
   selectedUser.value = null
   dialogError.value = ''
+  fieldIssue.value = null
   submitting.value = false
   createForm.username = ''
   createForm.name = ''
@@ -203,14 +262,16 @@ async function confirmRequested(): Promise<void> {
 }
 
 function openCreate(): void {
-  returnFocus = document.activeElement as HTMLElement | null
+  const trigger = document.activeElement as HTMLElement | null
   clearDialog()
+  returnFocus = trigger
   dialogMode.value = 'create'
 }
 
 function openEdit(user: LocalUser): void {
-  returnFocus = document.activeElement as HTMLElement | null
+  const trigger = document.activeElement as HTMLElement | null
   clearDialog()
+  returnFocus = trigger
   selectedUser.value = user
   editForm.name = user.name
   editForm.role = user.role
@@ -220,8 +281,9 @@ function openEdit(user: LocalUser): void {
 
 function openReset(user: LocalUser): void {
   if (user.auth_provider === 'LDAP') return
-  returnFocus = document.activeElement as HTMLElement | null
+  const trigger = document.activeElement as HTMLElement | null
   clearDialog()
+  returnFocus = trigger
   selectedUser.value = user
   dialogMode.value = 'reset'
 }
@@ -309,27 +371,30 @@ async function reloadAfterSuccess(message: string): Promise<void> {
 }
 
 async function createUser(): Promise<void> {
+  if (submitting.value || dialogMode.value !== 'create') return
   const username = createForm.username.trim()
   const name = createForm.name.trim()
   const usernameError = validateUsername(username)
   const passwordError = validatePassword(createForm.password)
   if (usernameError) {
-    dialogError.value = usernameError
+    showFieldIssue('username', usernameError)
     clearSecrets()
     return
   }
   if (!name) {
-    dialogError.value = '请填写显示名。'
+    showFieldIssue('name', '请填写显示名。')
     clearSecrets()
     return
   }
   if (passwordError) {
-    dialogError.value = passwordError
+    showFieldIssue('password', passwordError)
     clearSecrets()
     return
   }
   submitting.value = true
   dialogError.value = ''
+  fieldIssue.value = null
+  const revision = dialogRevision
   try {
     const input: CreateLocalUserInput = {
       username,
@@ -338,22 +403,24 @@ async function createUser(): Promise<void> {
       role: createForm.role,
     }
     await props.api.createLocalUser(input)
-    await reloadAfterSuccess('用户已创建；首次登录必须修改临时密码。')
+    if (revision === dialogRevision) await reloadAfterSuccess('用户已创建；首次登录必须修改临时密码。')
   } catch (error) {
-    dialogError.value = errorText(error, '用户创建失败。')
+    if (revision === dialogRevision) showDialogError(error, 'create', '用户创建失败。')
   } finally {
     // Never leave a temporary password in reactive state after the request.
-    clearSecrets()
-    submitting.value = false
+    if (revision === dialogRevision) {
+      clearSecrets()
+      submitting.value = false
+    }
   }
 }
 
 async function updateUser(skipConfirmation = false): Promise<void> {
   const target = selectedUser.value
-  if (!target) return
+  if (!target || submitting.value || dialogMode.value !== 'edit') return
   const name = editForm.name.trim()
   if (!name) {
-    dialogError.value = '请填写显示名。'
+    showFieldIssue('name', '请填写显示名。')
     return
   }
   const sensitiveChange =
@@ -367,6 +434,8 @@ async function updateUser(skipConfirmation = false): Promise<void> {
   }
   submitting.value = true
   dialogError.value = ''
+  fieldIssue.value = null
+  const revision = dialogRevision
   try {
     const input: UpdateLocalUserInput = {
       name,
@@ -374,20 +443,20 @@ async function updateUser(skipConfirmation = false): Promise<void> {
       status: editForm.status,
     }
     await props.api.updateLocalUser(target.id, input)
-    await reloadAfterSuccess('用户信息已更新。')
+    if (revision === dialogRevision) await reloadAfterSuccess('用户信息已更新。')
   } catch (error) {
-    dialogError.value = errorText(error, '用户信息更新失败。')
+    if (revision === dialogRevision) showDialogError(error, 'edit', '用户信息更新失败。')
   } finally {
-    submitting.value = false
+    if (revision === dialogRevision) submitting.value = false
   }
 }
 
 async function resetUserPassword(skipConfirmation = false): Promise<void> {
   const target = selectedUser.value
-  if (!target || target.auth_provider === 'LDAP') return
+  if (!target || target.auth_provider === 'LDAP' || submitting.value || dialogMode.value !== 'reset') return
   const passwordError = validatePassword(resetForm.password)
   if (passwordError) {
-    dialogError.value = passwordError
+    showFieldIssue('password', passwordError)
     clearSecrets()
     return
   }
@@ -400,14 +469,18 @@ async function resetUserPassword(skipConfirmation = false): Promise<void> {
   }
   submitting.value = true
   dialogError.value = ''
+  fieldIssue.value = null
+  const revision = dialogRevision
   try {
     await props.api.resetLocalUserPassword(target.id, resetForm.password)
-    await reloadAfterSuccess('密码已重置；旧会话已失效。')
+    if (revision === dialogRevision) await reloadAfterSuccess('密码已重置；旧会话已失效。')
   } catch (error) {
-    dialogError.value = errorText(error, '密码重置失败。')
+    if (revision === dialogRevision) showDialogError(error, 'reset', '密码重置失败。')
   } finally {
-    clearSecrets()
-    submitting.value = false
+    if (revision === dialogRevision) {
+      clearSecrets()
+      submitting.value = false
+    }
   }
 }
 
@@ -482,30 +555,32 @@ watch(
 </script>
 
 <template>
-  <StatePanel
-    v-if="user.role !== 'ADMIN' || state === 'forbidden'"
-    title="无权查看用户管理"
-    message="仅管理员可以查看和管理平台用户。"
-    :action-label="state === 'forbidden' ? '重试' : undefined"
-    @retry="load(lastRequest)"
-  />
-  <section v-else class="content-section" aria-labelledby="users-title">
+  <section class="content-section" aria-labelledby="users-title">
     <div class="section-heading">
       <div>
-        <p class="eyebrow">管理员</p>
         <h1 id="users-title">平台用户管理</h1>
-        <p class="muted">
+        <p v-if="canManage" class="muted">
           创建受控本地账号，管理角色、状态和临时密码。密码只在提交时使用，不会被页面保存。
         </p>
-        <p class="muted">
+        <p v-if="canManage" class="muted">
           用户不可硬删除；请使用停用保留租约、事件和审计历史。
         </p>
       </div>
-      <button class="primary-button" type="button" @click="openCreate">
+      <button v-if="canManage" class="primary-button" type="button" @click="openCreate">
         创建用户
       </button>
     </div>
 
+    <StatePanel
+      v-if="!canManage"
+      variant="forbidden"
+      :heading-level="3"
+      title="无权查看用户管理"
+      message="请联系平台管理员开通用户管理权限。"
+      :action-label="user.role === 'ADMIN' && user.status === 'ACTIVE' ? '重新检查权限' : undefined"
+      @retry="load(lastRequest)"
+    />
+    <template v-else>
     <p v-if="noticeMessage" class="notice" role="status">{{ noticeMessage }}</p>
     <p v-if="errorMessage && state === 'ready'" class="notice error-notice" role="alert">
       <span>{{ errorMessage }}</span>
@@ -534,10 +609,14 @@ watch(
       <StatePanel
         v-if="state === 'loading'"
         title="正在加载用户列表"
+        :heading-level="3"
+        loading
       />
       <StatePanel
         v-else-if="state === 'error'"
         title="用户列表加载失败"
+        :heading-level="3"
+        severity="error"
         :message="errorMessage"
         action-label="重试"
         @retry="load(lastRequest)"
@@ -691,36 +770,62 @@ watch(
         <form
           v-if="dialogMode === 'create'"
           class="environment-form"
+          novalidate
           @submit.prevent="createUser"
         >
-          <label
-            >用户名<input
-              v-model="createForm.username"
-              autocomplete="off"
-              maxlength="128"
-              required
-          /></label>
-          <label
-            >显示名<input
-              v-model="createForm.name"
-              autocomplete="off"
-              maxlength="255"
-              required
-          /></label>
-          <label
-            >角色<select v-model="createForm.role">
-              <option value="OPERATOR">运维人员</option>
-              <option value="ADMIN">管理员</option>
-            </select></label
-          >
-          <label
-            >临时密码<input
-              v-model="createForm.password"
-              type="password"
-              autocomplete="new-password"
-              required
-          /></label>
-          <p class="password-policy">
+          <div>
+            <label>用户名<input
+                v-model="createForm.username"
+                data-user-field="username"
+                autocomplete="off"
+                maxlength="128"
+                :aria-invalid="fieldIssue?.field === 'username' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('username')"
+                required
+                @input="clearFieldIssue('username')"
+            /></label>
+            <p v-if="fieldIssue?.field === 'username'" :id="fieldErrorId('username')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <div>
+            <label>显示名<input
+                v-model="createForm.name"
+                data-user-field="name"
+                autocomplete="off"
+                maxlength="255"
+                :aria-invalid="fieldIssue?.field === 'name' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('name')"
+                required
+                @input="clearFieldIssue('name')"
+            /></label>
+            <p v-if="fieldIssue?.field === 'name'" :id="fieldErrorId('name')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <div>
+            <label>角色<select
+                v-model="createForm.role"
+                data-user-field="role"
+                :aria-invalid="fieldIssue?.field === 'role' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('role')"
+                @change="clearFieldIssue('role')"
+              >
+                <option value="OPERATOR">运维人员</option>
+                <option value="ADMIN">管理员</option>
+              </select></label>
+            <p v-if="fieldIssue?.field === 'role'" :id="fieldErrorId('role')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <div>
+            <label>临时密码<input
+                v-model="createForm.password"
+                data-user-field="password"
+                type="password"
+                autocomplete="new-password"
+                :aria-invalid="fieldIssue?.field === 'password' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('password', 'create-password-policy')"
+                required
+                @input="clearFieldIssue('password')"
+            /></label>
+            <p v-if="fieldIssue?.field === 'password'" :id="fieldErrorId('password')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <p id="create-password-policy" class="password-policy">
             密码规则：至少 12
             位，且包含大写、小写、数字和特殊符号。创建后首次登录必须改密。
           </p>
@@ -748,30 +853,51 @@ watch(
         <form
           v-else-if="dialogMode === 'edit'"
           class="environment-form"
+          novalidate
           @submit.prevent="() => updateUser()"
         >
           <label class="full-width"
             >用户名<input :value="selectedUser?.username" readonly
           /></label>
-          <label class="full-width"
-            >显示名<input
-              v-model="editForm.name"
-              autocomplete="off"
-              maxlength="255"
-              required
-          /></label>
-          <label
-            >角色<select v-model="editForm.role">
-              <option value="OPERATOR">运维人员</option>
-              <option value="ADMIN">管理员</option>
-            </select></label
-          >
-          <label
-            >状态<select v-model="editForm.status">
-              <option value="ACTIVE">启用</option>
-              <option value="DISABLED">停用</option>
-            </select></label
-          >
+          <div class="full-width">
+            <label>显示名<input
+                v-model="editForm.name"
+                data-user-field="name"
+                autocomplete="off"
+                maxlength="255"
+                :aria-invalid="fieldIssue?.field === 'name' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('name')"
+                required
+                @input="clearFieldIssue('name')"
+            /></label>
+            <p v-if="fieldIssue?.field === 'name'" :id="fieldErrorId('name')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <div>
+            <label>角色<select
+                v-model="editForm.role"
+                data-user-field="role"
+                :aria-invalid="fieldIssue?.field === 'role' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('role')"
+                @change="clearFieldIssue('role')"
+              >
+                <option value="OPERATOR">运维人员</option>
+                <option value="ADMIN">管理员</option>
+              </select></label>
+            <p v-if="fieldIssue?.field === 'role'" :id="fieldErrorId('role')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <div>
+            <label>状态<select
+                v-model="editForm.status"
+                data-user-field="status"
+                :aria-invalid="fieldIssue?.field === 'status' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('status')"
+                @change="clearFieldIssue('status')"
+              >
+                <option value="ACTIVE">启用</option>
+                <option value="DISABLED">停用</option>
+              </select></label>
+            <p v-if="fieldIssue?.field === 'status'" :id="fieldErrorId('status')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
           <p v-if="dialogError" class="form-error" role="alert">
             {{ dialogError }}
           </p>
@@ -796,19 +922,26 @@ watch(
         <form
           v-else
           class="environment-form"
+          novalidate
           @submit.prevent="() => resetUserPassword()"
         >
           <label class="full-width"
             >账号<input :value="selectedUser?.username" readonly
           /></label>
-          <label class="full-width"
-            >新临时密码<input
-              v-model="resetForm.password"
-              type="password"
-              autocomplete="new-password"
-              required
-          /></label>
-          <p class="password-policy">
+          <div class="full-width">
+            <label>新临时密码<input
+                v-model="resetForm.password"
+                data-user-field="password"
+                type="password"
+                autocomplete="new-password"
+                :aria-invalid="fieldIssue?.field === 'password' ? 'true' : undefined"
+                :aria-describedby="descriptionIds('password', 'reset-password-policy')"
+                required
+                @input="clearFieldIssue('password')"
+            /></label>
+            <p v-if="fieldIssue?.field === 'password'" :id="fieldErrorId('password')" class="field-error" role="alert">{{ fieldIssue.message }}</p>
+          </div>
+          <p id="reset-password-policy" class="password-policy">
             密码规则：至少 12
             位，且包含大写、小写、数字和特殊符号。提交后旧会话失效。
           </p>
@@ -865,6 +998,7 @@ watch(
         </div>
       </section>
     </div>
+    </template>
   </section>
 </template>
 

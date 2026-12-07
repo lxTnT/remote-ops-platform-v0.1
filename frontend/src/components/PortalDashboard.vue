@@ -15,6 +15,7 @@ import { formatApiDateTime } from '@/dateTime'
 import { navigate, routePath, type Route } from '@/router'
 
 import OperatorWorkSummary from './OperatorWorkSummary.vue'
+import PageRefresh from './PageRefresh.vue'
 import WorkspaceOccupancyTrend from './WorkspaceOccupancyTrend.vue'
 
 const props = defineProps<{
@@ -201,14 +202,7 @@ onBeforeUnmount(() => currentRequest?.abort())
   >
     <header class="section-heading dashboard-heading">
       <h1 id="dashboard-title">平台概览</h1>
-      <button
-        type="button"
-        class="secondary-button compact-button"
-        :disabled="loading"
-        @click="refreshDashboard"
-      >
-        {{ loading ? '刷新中…' : '刷新概览' }}
-      </button>
+      <PageRefresh :refreshing="loading" @refresh="refreshDashboard" />
     </header>
 
     <p v-if="problem" class="notice error-notice" role="alert">{{ problem }}</p>

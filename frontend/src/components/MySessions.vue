@@ -8,6 +8,7 @@ import {
 
 import type {
   ApiFreshness,
+  CollaborationSession,
   CurrentUser,
   LeaseListFilters,
   LeaseScope,
@@ -16,7 +17,7 @@ import type {
   WorkspaceWakeRequest,
 } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
-import FreshnessBadge from '@/components/FreshnessBadge.vue'
+import PageRefresh from '@/components/PageRefresh.vue'
 import AccessPagination from '@/components/AccessPagination.vue'
 import {
   formatApiDateTime,
@@ -51,6 +52,7 @@ import {
 } from '@/workspaceSupportReport'
 import { durationLabel, useWorkspaceDuration } from '@/workspaceRequestDuration'
 import SessionActionFeedback from './SessionActionFeedback.vue'
+import ConfirmationTarget from './ConfirmationTarget.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -59,7 +61,7 @@ const props = defineProps<{
   initialSection?: 'invitations' | 'history'
   sectionNavigationId?: number
 }>()
-const emit = defineEmits<{ invitationsChanged: [] }>()
+const emit = defineEmits<{ invitationsChanged: []; leasesChanged: [] }>()
 const { policy: durationPolicy, error: durationError, reload: reloadDuration } = useWorkspaceDuration(
   () => props.api, () => props.user.status === 'ACTIVE' && props.user.id,
 )
@@ -133,12 +135,15 @@ const popupBlockedLeaseId = ref<string | null>(null)
 let pendingLeaseDesktop: DesktopHandoff | null = null
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
 const handoffLeaseIds = ref(new Set<string>(getHandoffLeaseIds()))
-const releasePending = ref<WorkspaceLease | null>(null)
+const releasePendingId = ref<string | null>(null)
 const releaseDialog = ref<HTMLElement | null>(null)
-const disconnectPending = ref<WorkspaceLease | null>(null)
+const disconnectPendingId = ref<string | null>(null)
 const disconnectDialog = ref<HTMLElement | null>(null)
+const releasePending = computed(() => ownLeaseForConfirmation(releasePendingId.value))
+const disconnectPending = computed(() => ownLeaseForConfirmation(disconnectPendingId.value))
 let releaseReturnFocus: HTMLElement | null = null
 let disconnectReturnFocus: HTMLElement | null = null
+let collaborationReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 const clockNow = ref(Date.now())
@@ -187,6 +192,28 @@ const ownedCollaborations = computed(() => new Map(collaborationStatus.value.col
   .map((session) => [session.lease_id, session])))
 const guestCollaborations = computed(() => collaborationStatus.value.collaborations
   .filter((session) => session.role === 'guest' && !['invited', 'closed'].includes(session.state)))
+
+const activeEndConfirmation = computed(() =>
+  isActiveOperator.value && scope.value === 'current' && endSession.value !== null &&
+  [...ownedCollaborations.value.values()].some(
+    (session) => session.id === endSession.value && session.capabilities.end &&
+      visibleLeaseIds.value.has(session.lease_id),
+  ),
+)
+watch(activeEndConfirmation, async (open) => {
+  await nextTick()
+  if (!mounted || open !== activeEndConfirmation.value) return
+  if (open) {
+    sessionSection.value
+      ?.querySelector<HTMLElement>('[data-testid="end-collaboration-dialog"] button')
+      ?.focus()
+  } else {
+    if (endSession.value && !collaborationWorking.value) endSession.value = null
+    const target = collaborationReturnFocus
+    collaborationReturnFocus = null
+    if (target?.isConnected) target.focus()
+  }
+})
 
 watch(pairingInput, () => { recipient.value = null }, { flush: 'sync' })
 watch(recipientQuery, () => { recipientOptions.value = null }, { flush: 'sync' })
@@ -586,8 +613,9 @@ function invalidateActionView(): void {
   actionViewRevision += 1
   cancelPendingDesktopView()
   clearActionError()
-  releasePending.value = null
-  disconnectPending.value = null
+  releasePendingId.value = null
+  disconnectPendingId.value = null
+  endSession.value = null
   closeHistoryDetail()
 }
 
@@ -795,8 +823,11 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (action.resultStillCurrent()) actionNotice.value = {
-      leaseId: lease.id, message: `工作空间租约已续用 ${durationLabel(minutes)}。`,
+    if (action.resultStillCurrent()) {
+      actionNotice.value = {
+        leaseId: lease.id, message: `工作空间租约已续用 ${durationLabel(minutes)}。`,
+      }
+      emit('leasesChanged')
     }
   } catch (error) {
     operationError = workspaceErrorMessage(error)
@@ -805,24 +836,57 @@ async function renew(lease: WorkspaceLease) {
   }
 }
 
+function ownLeaseForConfirmation(id: string | null): WorkspaceLease | null {
+  if (!id || scope.value !== 'current') return null
+  return leases.value.find((lease) => lease.id === id && lease.user_id === props.user.id) ?? null
+}
+
+function leaseConfirmationTarget(lease: WorkspaceLease): string {
+  if (lease.hospital_access_revoked) return '医院访问授权已失效的租约'
+  return [
+    lease.hospital_name || '医院信息待同步',
+    lease.environment_name || '远程环境',
+    lease.workspace_name,
+  ].filter(Boolean).join(' · ')
+}
+
+function beginEndCollaboration(session: CollaborationSession, event: MouseEvent): void {
+  if (!isActiveOperator.value || scope.value !== 'current' || !session.capabilities.end ||
+      collaborationWorking.value || endSession.value) return
+  collaborationReturnFocus = event.currentTarget as HTMLElement
+  endSession.value = session.id
+}
+
+function cancelEndCollaboration(): void {
+  if (!collaborationWorking.value) endSession.value = null
+}
+
+watch(leases, () => {
+  if (releasePendingId.value && !releasePending.value) cancelRelease()
+  if (disconnectPendingId.value && !disconnectPending.value) cancelDisconnect()
+  if (endSession.value && !activeEndConfirmation.value && !collaborationWorking.value) {
+    endSession.value = null
+  }
+})
+
 async function release(lease: WorkspaceLease) {
-  if (!canRelease(lease) || working.value.has(lease.id)) return
+  if (!canRelease(lease) || working.value.has(lease.id) || releasePendingId.value || disconnectPendingId.value) return
   releaseReturnFocus = document.activeElement as HTMLElement | null
-  releasePending.value = lease
+  releasePendingId.value = lease.id
   await nextTick()
   releaseDialog.value?.querySelector<HTMLElement>('button')?.focus()
 }
 
 async function disconnect(lease: WorkspaceLease) {
-  if (!canDisconnect(lease) || working.value.has(lease.id)) return
+  if (!canDisconnect(lease) || working.value.has(lease.id) || releasePendingId.value || disconnectPendingId.value) return
   disconnectReturnFocus = document.activeElement as HTMLElement | null
-  disconnectPending.value = lease
+  disconnectPendingId.value = lease.id
   await nextTick()
   disconnectDialog.value?.querySelector<HTMLElement>('button')?.focus()
 }
 
 function cancelRelease(): void {
-  releasePending.value = null
+  releasePendingId.value = null
   void nextTick(() => {
     releaseReturnFocus?.focus()
     releaseReturnFocus = null
@@ -852,7 +916,7 @@ function handleReleaseDialogKeydown(event: KeyboardEvent): void {
 }
 
 function cancelDisconnect(): void {
-  disconnectPending.value = null
+  disconnectPendingId.value = null
   void nextTick(() => {
     disconnectReturnFocus?.focus()
     disconnectReturnFocus = null
@@ -891,7 +955,7 @@ async function confirmRelease(): Promise<void> {
     !canRelease(lease) ||
     working.value.has(lease.id)
   ) return
-  releasePending.value = null
+  releasePendingId.value = null
   const action = beginLeaseAction(lease.id, 'release')
   actionNotice.value = null
   let operationError = ''
@@ -907,8 +971,11 @@ async function confirmRelease(): Promise<void> {
     )
     syncHandoffLeaseIds()
     rememberedLeaseId.value = getRememberedLeaseId()
-    if (action.resultStillCurrent()) actionNotice.value = {
-      leaseId: lease.id, message: '工作空间已进入释放流程。',
+    if (action.resultStillCurrent()) {
+      actionNotice.value = {
+        leaseId: lease.id, message: '工作空间已进入释放流程。',
+      }
+      emit('leasesChanged')
     }
   } catch (error) {
     report = createWorkspaceSupportReport('release', error, lease.id)
@@ -926,7 +993,7 @@ async function confirmDisconnect(): Promise<void> {
     !canDisconnect(lease) ||
     working.value.has(lease.id)
   ) return
-  disconnectPending.value = null
+  disconnectPendingId.value = null
   const action = beginLeaseAction(lease.id, 'disconnect')
   actionNotice.value = null
   let operationError = ''
@@ -1071,10 +1138,11 @@ onBeforeUnmount(() => {
   cancelPendingDesktopView()
   historyDialog.value?.close?.()
   historyReturnFocus = null
-  releasePending.value = null
+  releasePendingId.value = null
   releaseReturnFocus = null
-  disconnectPending.value = null
+  disconnectPendingId.value = null
   disconnectReturnFocus = null
+  collaborationReturnFocus = null
   mounted = false
   polling.stop()
 })
@@ -1085,6 +1153,15 @@ onBeforeUnmount(() => {
     <div class="section-heading sessions-heading">
       <div class="sessions-heading-copy">
         <h1 id="sessions-title">我的会话</h1>
+        <PageRefresh
+          data-testid="session-freshness"
+          :freshness="freshness"
+          :received-at="freshnessReceivedAt"
+          :stale="freshnessIsStale"
+          :refreshing="refreshing"
+          :disabled="requestInFlight"
+          @refresh="refreshSessions"
+        />
       </div>
       <div class="session-toolbar">
         <div class="session-scope-tabs segmented-control" role="tablist" aria-label="会话范围" @keydown="handleScopeKeydown">
@@ -1122,14 +1199,6 @@ onBeforeUnmount(() => {
           >
             查看操作指南
           </a>
-          <button
-            class="ghost-button"
-            type="button"
-            :disabled="requestInFlight"
-            @click="refreshSessions"
-          >
-            {{ refreshing ? '刷新中…' : '刷新状态' }}
-          </button>
         </div>
       </div>
     </div>
@@ -1209,13 +1278,6 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <FreshnessBadge
-      v-if="freshness || freshnessIsStale"
-      data-testid="session-freshness"
-      :freshness="freshness"
-      :received-at="freshnessReceivedAt"
-      :stale="freshnessIsStale"
-    />
 
     <p v-if="durationError && leases.some(canRenew)" class="notice" role="status">
       {{ durationError }} <button class="secondary-button" type="button" @click="reloadDuration">重新读取续用时长</button>
@@ -1307,6 +1369,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-if="state === 'loading'"
       :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"
+      variant="loading"
       :message="
         scope === 'current'
           ? '正在读取当前账号的活动租约。'
@@ -1316,6 +1379,7 @@ onBeforeUnmount(() => {
     <StatePanel
       v-else-if="state === 'error'"
       title="我的会话加载失败"
+      variant="error"
       severity="error"
       :message="errorMessage"
       action-label="重试"
@@ -1489,7 +1553,7 @@ onBeforeUnmount(() => {
             :disabled="working.has(lease.id)"
             @click="release(lease)"
           >
-            {{ working.get(lease.id) === 'release' ? '释放中…' : '释放' }}
+            {{ working.get(lease.id) === 'release' ? '释放中…' : '释放工作空间' }}
           </button>
         </div>
         <p v-if="scope === 'current' && showEnterButton(lease) && popupBlockedLeaseId === lease.id" class="notice warning-notice" role="status">
@@ -1562,11 +1626,11 @@ onBeforeUnmount(() => {
                   在本页打开
                 </button>
                 <button
-                  v-if="session.capabilities.end && endSession !== session.id"
+                  v-if="session.capabilities.end"
                   class="secondary-button danger-button"
                   type="button"
-                  :disabled="collaborationWorking"
-                  @click="endSession = session.id"
+                  :disabled="collaborationWorking || endSession !== null"
+                  @click="beginEndCollaboration(session, $event)"
                 >
                   结束协作
                 </button>
@@ -1574,10 +1638,24 @@ onBeforeUnmount(() => {
               <p v-if="session.capabilities.connect && !lease.hospital_access_revoked && isCollaborationPopupBlocked(session)" class="notice warning-notice" role="status">
                 {{ desktopPopupGuidance }}
               </p>
-              <div v-if="endSession === session.id && session.capabilities.end" class="collaboration-panel">
-                <p>结束后，两人的远程桌面都会断开。</p>
+              <div
+                v-if="endSession === session.id && session.capabilities.end"
+                class="inline-confirmation"
+                role="alertdialog"
+                aria-modal="false"
+                :aria-labelledby="`end-collaboration-title-${session.id}`"
+                :aria-describedby="`end-collaboration-target-${session.id} end-collaboration-effect-${session.id}`"
+                data-testid="end-collaboration-dialog"
+                @keydown.esc.prevent.stop="cancelEndCollaboration"
+              >
+                <h4 :id="`end-collaboration-title-${session.id}`">确认结束协作</h4>
+                <ConfirmationTarget
+                  :id="`end-collaboration-target-${session.id}`"
+                  :target="leaseConfirmationTarget(lease)"
+                />
+                <p :id="`end-collaboration-effect-${session.id}`">结束后，两人的远程桌面都会断开。</p>
                 <div class="session-actions">
-                  <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="endSession = null">
+                  <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="cancelEndCollaboration">
                     取消
                   </button>
                   <button
@@ -1589,7 +1667,7 @@ onBeforeUnmount(() => {
                     结束并保留租约
                   </button>
                   <button
-                    class="secondary-button danger-button"
+                    class="primary-button danger-button"
                     type="button"
                     :disabled="collaborationWorking"
                     @click="endCollaboration(session, true)"
@@ -1789,11 +1867,13 @@ onBeforeUnmount(() => {
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="release-confirm-title"
+        aria-describedby="release-confirm-target release-confirm-effect"
         data-testid="release-dialog"
         @keydown="handleReleaseDialogKeydown"
       >
         <h2 id="release-confirm-title">确认释放工作空间？</h2>
-        <p class="muted">
+        <ConfirmationTarget id="release-confirm-target" :target="leaseConfirmationTarget(releasePending)" />
+        <p id="release-confirm-effect" class="muted">
           正在进行的远程操作可能会中断，释放后可按状态重新申请。
         </p>
         <p v-if="releasePending?.workspace_policy === 'POOL'" class="muted">
@@ -1804,15 +1884,15 @@ onBeforeUnmount(() => {
             取消
           </button>
           <button
-            class="secondary-button danger-button"
+            class="primary-button danger-button"
             type="button"
-            :disabled="releasePending ? working.has(releasePending.id) : false"
+            :disabled="!canRelease(releasePending) || working.has(releasePending.id)"
             @click="confirmRelease"
           >
             {{
-              releasePending && working.get(releasePending.id) === 'release'
+              working.get(releasePending.id) === 'release'
                 ? '释放中…'
-                : '确认释放'
+                : '确认释放工作空间'
             }}
           </button>
         </div>
@@ -1825,11 +1905,13 @@ onBeforeUnmount(() => {
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="disconnect-confirm-title"
+        aria-describedby="disconnect-confirm-target disconnect-confirm-effect"
         data-testid="disconnect-dialog"
         @keydown="handleDisconnectDialogKeydown"
       >
         <h2 id="disconnect-confirm-title">确认断开远程桌面？</h2>
-        <p class="muted">
+        <ConfirmationTarget id="disconnect-confirm-target" :target="leaseConfirmationTarget(disconnectPending)" />
+        <p id="disconnect-confirm-effect" class="muted">
           断开远程桌面后，租约会保留，可按需重连。工作完成后可单独释放工作空间。
         </p>
         <div class="form-actions">
@@ -1841,9 +1923,9 @@ onBeforeUnmount(() => {
             取消
           </button>
           <button
-            class="secondary-button"
+            class="primary-button"
             type="button"
-            :disabled="working.has(disconnectPending.id)"
+            :disabled="!canDisconnect(disconnectPending) || working.has(disconnectPending.id)"
             data-testid="confirm-disconnect"
             @click="confirmDisconnect"
           >
@@ -1954,7 +2036,7 @@ onBeforeUnmount(() => {
 .history-secondary {
   display: block;
   margin-top: var(--space-1);
-  color: var(--fe-subtle);
+  color: var(--fe-muted);
 }
 .history-title {
   display: flex;
@@ -2003,6 +2085,12 @@ onBeforeUnmount(() => {
 }
 .collaboration-panel {
   margin-block: 0.75rem;
+}
+.inline-confirmation {
+  margin-block-start: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--fe-border);
+  border-radius: var(--fe-radius);
 }
 .collaboration-row {
   display: flex;

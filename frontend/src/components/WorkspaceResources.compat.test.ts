@@ -81,10 +81,7 @@ async function apply(wrapper: ReturnType<typeof component>, value: string) {
   await flushPromises()
 }
 async function refresh(wrapper: ReturnType<typeof component>) {
-  await wrapper
-    .findAll('button')
-    .find((button) => button.text() === '刷新列表')!
-    .trigger('click')
+  await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
   await flushPromises()
 }
 function deferred<T>() {

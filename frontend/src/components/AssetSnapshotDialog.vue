@@ -540,7 +540,7 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .snapshot-warning {
-  color: var(--fe-danger);
+  color: var(--tone-danger-fg);
 }
 .snapshot-dialog .snapshot-check {
   display: flex;

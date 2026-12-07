@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
 import { navigate as defaultNavigate, routePath, type AuditView, type Route } from '@/router'
@@ -18,6 +18,7 @@ const props = defineProps<{
   pendingInvitationCount?: number | null
   navigate?: (route: SidebarRoute) => void
 }>()
+const groupHeadingPrefix = useId()
 
 const invitationCount = computed(() => {
   const count = props.pendingInvitationCount
@@ -64,11 +65,12 @@ function auditRoute(view: AuditView): SidebarRoute {
       <span>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</span>
     </div>
     <nav class="sidebar-nav">
-      <template v-for="group in groups()" :key="group.label">
+      <template v-for="(group, index) in groups()" :key="group.label">
         <section
           class="sidebar-group"
+          :aria-labelledby="`${groupHeadingPrefix}-${index}`"
         >
-          <h2>{{ group.label }}</h2>
+          <p :id="`${groupHeadingPrefix}-${index}`" class="sidebar-group-label">{{ group.label }}</p>
           <a
             v-for="item in group.items"
             :key="item.name"
@@ -235,7 +237,7 @@ function auditRoute(view: AuditView): SidebarRoute {
 
 .audit-sidebar-sections h3 {
   margin: 6px 12px 2px;
-  color: var(--fe-subtle);
+  color: var(--fe-muted);
   font-size: var(--text-xs, 0.75rem);
 }
 

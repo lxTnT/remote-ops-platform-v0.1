@@ -27,7 +27,8 @@ import { statusTone } from '@/statusTone'
 import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
 import DangerConfirmDialog from './DangerConfirmDialog.vue'
-import FreshnessBadge from './FreshnessBadge.vue'
+import ConfirmationTarget from './ConfirmationTarget.vue'
+import PageRefresh from './PageRefresh.vue'
 import ActionFeedback from './SessionActionFeedback.vue'
 import AccessPagination from './AccessPagination.vue'
 
@@ -160,6 +161,7 @@ async function toggleTransferKillSwitch(): Promise<void> {
   if (next) {
     const confirmed = await transferConfirm.value?.confirm({
       title: '关闭文件中转',
+      target: '全平台文件中转',
       message: '开启紧急开关后，平台会取消活动传输并阻断新传输。远程桌面仍可使用。',
       confirmLabel: '确认开启紧急开关',
     })
@@ -962,34 +964,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <StatePanel
-    v-if="user.role !== 'ADMIN' || state === 'forbidden'"
-    title="无权查看管理员看板"
-    message="仅管理员可以查看工作空间运行状态。"
-  />
-  <StatePanel
-    v-else-if="state === 'loading'"
-    title="正在加载工作空间看板"
-    message="正在读取服务端工作空间和外部状态快照。"
-  />
-  <StatePanel
-    v-else-if="state === 'error'"
-    title="管理员看板加载失败"
-    :message="errorMessage"
-    action-label="重试"
-    @retry="load"
-  />
   <section
-    v-else
     class="content-section"
     aria-labelledby="admin-dashboard-title"
   >
-    <DangerConfirmDialog ref="transferConfirm" />
     <div class="section-heading dashboard-heading">
-      <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
-        会话与占用
-      </h1>
-      <div class="dashboard-header-actions">
+      <div>
+        <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">会话与占用</h1>
+        <PageRefresh
+          v-if="user.role === 'ADMIN' && state === 'ready'"
+          data-testid="dashboard-freshness"
+          :freshness="freshness"
+          :received-at="freshnessReceivedAt"
+          :stale="freshnessIsStale"
+          :refreshing="refreshing"
+          :disabled="requestInFlight || forceReleaseInFlight"
+          show-data-time
+          @refresh="polling.refreshManually"
+        />
+      </div>
+      <div v-if="user.role === 'ADMIN' && state === 'ready'" class="dashboard-header-actions">
         <button
           v-if="api.getFileTransferSettings || showTransferSettings"
           class="ghost-button"
@@ -1000,26 +994,34 @@ onBeforeUnmount(() => {
         >
           文件中转 · {{ !transferSettings?.state_available ? '待确认' : transferSettings.kill_switch_enabled ? '已紧急关闭' : '正常' }}
         </button>
-        <button
-          class="ghost-button"
-          type="button"
-          :disabled="requestInFlight || forceReleaseInFlight"
-          @click="polling.refreshManually"
-        >
-          {{ refreshing ? '刷新中…' : '刷新' }}
-        </button>
       </div>
     </div>
 
-    <FreshnessBadge
-      v-if="freshness || freshnessIsStale"
-      data-testid="dashboard-freshness"
-      :freshness="freshness"
-      :received-at="freshnessReceivedAt"
-      :stale="freshnessIsStale"
-      show-data-time
+    <StatePanel
+      v-if="user.role !== 'ADMIN' || state === 'forbidden'"
+      variant="forbidden"
+      :heading-level="3"
+      title="无权查看管理员看板"
+      message="请联系平台管理员开通看板权限。"
     />
-
+    <StatePanel
+      v-else-if="state === 'loading'"
+      variant="loading"
+      :heading-level="3"
+      title="正在加载工作空间看板"
+      message="正在读取工作空间和外部状态快照。"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      variant="error"
+      :heading-level="3"
+      title="管理员看板加载失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load"
+    />
+    <template v-else>
+    <DangerConfirmDialog ref="transferConfirm" />
     <section
       v-if="api.getFileTransferSettings || showTransferSettings"
       v-show="transferPanelOpen"
@@ -1513,23 +1515,23 @@ onBeforeUnmount(() => {
       <section
         ref="dialog"
         class="modal-card"
-        role="dialog"
+        role="alertdialog"
         aria-modal="true"
         aria-labelledby="force-release-title"
+        aria-describedby="force-release-target force-release-effect"
         @keydown="handleDialogKeydown"
       >
         <h2 id="force-release-title">确认强制释放</h2>
-        <p>
-          医院：{{ selectedLease.hospital_name }}；工作空间：{{
-            selectedLease.vm_name
-          }}
-        </p>
+        <ConfirmationTarget
+          id="force-release-target"
+          :target="[selectedLease.hospital_name || '医院信息待同步', selectedLease.remote_environment_name || '远程环境', selectedLease.vm_name].filter(Boolean).join(' · ')"
+        />
         <p>
           当前用户：{{ selectedLease.user_name }}；状态：
           <strong>{{ leaseStatusLabel(selectedLease.status) }}</strong>
         </p>
         <p>最后活动 {{ formatDate(selectedLease.last_activity_at) }}</p>
-        <p class="warning-text">
+        <p id="force-release-effect" class="warning-text">
           这会中断当前租约。释放后需重新读取服务端事实，不能恢复当前会话。
         </p>
         <form @submit.prevent="submitForceRelease">
@@ -1560,7 +1562,7 @@ onBeforeUnmount(() => {
               取消
             </button>
             <button
-              class="secondary-button danger-button"
+              class="primary-button danger-button"
               type="submit"
               :disabled="releaseSubmitting || !releaseReason.trim() || !releaseConfirmed"
             >
@@ -1637,6 +1639,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+    </template>
   </section>
 </template>
 

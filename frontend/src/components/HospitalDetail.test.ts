@@ -177,7 +177,14 @@ describe('HospitalDetail', () => {
     expect(card.get('[data-testid="workspace-asset-capacity"]').element.closest('details')).toBeNull()
     expect(card.get('[data-testid="environment-file-transfer-policy"]').text()).toBe('仅下载')
     expect(card.get('[data-testid="workspace-request-guidance"]').element.closest('details')).toBeNull()
+    expect(card.get('[data-environment-type="TEST"]').text()).toBe('测试环境')
     expect(card.get('.environment-instructions').text()).toContain('先完成本院 VPN 验证。')
+    expect(wrapper.findAll('a[href="/sessions"]')).toHaveLength(1)
+    const masterData = wrapper.get('details.master-data-panel')
+    expect(masterData.attributes('open')).toBeUndefined()
+    expect(masterData.get('summary').text()).toBe('医院信息')
+    expect(masterData.text()).not.toContain(operatorHospital.external_hospital_id)
+    expect(wrapper.findAll('[data-testid="refresh-hospital"]')).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -234,6 +241,15 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).toContain('待确认')
     expect(wrapper.text()).toContain('VPN 入口')
     expect(wrapper.text()).toContain('堡垒机 URL（仅状态）')
+    expect(wrapper.get('[data-environment-type="PRODUCTION"]').text()).toBe('生产环境')
+    const masterData = wrapper.get('section.master-data-panel')
+    expect(masterData.text()).toContain('已启用')
+    expect(masterData.text()).not.toContain('ACTIVE')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await masterData.get('[aria-label="复制飞书记录标识"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('record-redacted-1')
     expect(wrapper.text()).not.toContain('password-redacted')
     expect(wrapper.text()).not.toContain('token-redacted')
     expect(wrapper.find('input').exists()).toBe(false)
@@ -792,21 +808,20 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).toContain('运维甲')
     expect(wrapper.text()).toContain('预计释放（仅供参考）')
 
-    const card = wrapper.get('.environment-card')
-    const refresh = () => card.findAll('button').find((button) => button.text() === '刷新状态')
-    await refresh()!.trigger('click')
+    const refresh = wrapper.get('[data-testid="refresh-hospital"]')
+    await refresh.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('运维甲')
     expect(wrapper.text()).not.toContain('预计释放（仅供参考）')
     expect(wrapper.text()).toContain('状态待确认 1 台')
     expect(wrapper.get('button.primary-button').text()).toBe('暂无可申请资产')
 
-    await refresh()!.trigger('click')
+    await refresh.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('运维甲')
     expect(wrapper.get('button.primary-button').text()).toBe('申请工作空间')
     expect(wrapper.get('button.primary-button').attributes('disabled')).toBeUndefined()
-    expect(refresh()).toBeUndefined()
+    expect(wrapper.findAll('[data-testid="refresh-hospital"]')).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -942,7 +957,7 @@ describe('HospitalDetail', () => {
     await flushPromises()
 
     const card = wrapper.get('.environment-card')
-    expect(card.find('.card-topline .source-state').text()).toContain(
+    expect(card.get('[data-testid="environment-runtime-status"]').text()).toContain(
       '检查失败',
     )
     expect(card.text()).toContain('工作空间状态检查失败，请稍后重试。')
@@ -990,7 +1005,7 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
 
-    expect(wrapper.get('.card-topline .source-state').text()).toContain(
+    expect(wrapper.get('[data-testid="environment-runtime-status"]').text()).toContain(
       '待更新',
     )
     const button = wrapper.get('button.primary-button')
@@ -1037,7 +1052,7 @@ describe('HospitalDetail', () => {
     await flushPromises()
 
     const card = wrapper.get('.environment-card')
-    expect(card.find('.card-topline .source-state').text()).toContain(
+    expect(card.get('[data-testid="environment-runtime-status"]').text()).toContain(
       '确定不可用',
     )
     expect(card.text()).toContain('VM 当前未处于运行状态。')
@@ -1308,7 +1323,7 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
 
-    expect(wrapper.get('.card-topline .source-state').text()).toContain(
+    expect(wrapper.get('[data-testid="environment-runtime-status"]').text()).toContain(
       '状态待确认',
     )
     expect(
@@ -1477,6 +1492,7 @@ describe('HospitalDetail', () => {
     ).toBe(requested.id)
     expect(api.acquireLease).not.toHaveBeenCalled()
     const modal = wrapper.get('.workspace-request-modal')
+    expect(modal.text()).toContain('到期后会断开远程桌面并释放租约')
     const cancel = modal
       .findAll('button')
       .find((button) => button.text() === '取消')!
@@ -1490,9 +1506,7 @@ describe('HospitalDetail', () => {
     )
     const card = wrapper.get('[data-environment-id="same-name-environment"]')
     const guide = card.get('[data-testid="workspace-request-guidance"]')
-    expect(guide.text()).toContain('30 分钟、1 小时、2 小时、4 小时（默认）、8 小时')
-    expect(guide.text()).toContain('到期后会触发远程桌面断开和租约释放')
-    expect(guide.text()).toContain('实际到期时间以租约记录为准')
+    expect(guide.text()).toBe('时长 30 分钟–8 小时')
     expect(card.get('[data-testid="workspace-asset-capacity"]').text()).toContain('当前可申请 待确认')
     await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
     await flushPromises()

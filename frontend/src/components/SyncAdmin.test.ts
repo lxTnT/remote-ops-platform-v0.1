@@ -155,7 +155,8 @@ describe('SyncAdmin', () => {
 
     await wrapper.setProps({ user: operator, initialRunId: secondRun })
     await flushPromises()
-    expect(wrapper.text()).toContain('无权查看同步状态')
+    expect(wrapper.get('h1').text()).toBe('飞书同步状态')
+    expect(wrapper.get('.state-panel-forbidden h3').text()).toBe('无权查看同步状态')
     expect(getSyncRun).toHaveBeenCalledTimes(3)
     wrapper.unmount()
   })
@@ -213,7 +214,9 @@ describe('SyncAdmin', () => {
       },
     })
     await flushPromises()
-    expect(forbidden.text()).toContain('无权查看同步状态')
+    expect(forbidden.get('h1').text()).toBe('飞书同步状态')
+    expect(forbidden.get('.state-panel-forbidden h3').text()).toBe('无权查看同步状态')
+    expect(forbidden.get('.state-panel-forbidden button').text()).toBe('重新检查权限')
   })
 
   it('displays freshness metadata when the sync run list is empty', async () => {

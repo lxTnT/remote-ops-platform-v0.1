@@ -87,7 +87,7 @@ const states = {
         <p v-if="!data.enforced" class="notice">医院访问控制尚未启用。</p>
         <p v-if="!data.total" class="muted">没有已配置的医院授权。</p>
         <div v-else class="table-wrap">
-          <table>
+          <table class="responsive-table" role="table">
             <thead>
               <tr>
                 <th scope="col">医院</th>
@@ -98,7 +98,7 @@ const states = {
             <tbody>
               <tr v-for="hospital in data.items" :key="hospital.hospital_id">
                 <th scope="row">{{ hospital.hospital_name }}</th>
-                <td>
+                <td data-label="目录可见性">
                   {{ hospital.visible ? '当前可见' : '已配置，当前不可见' }}
                   <p v-if="hospital.reason_codes.length" class="muted">
                     {{
@@ -108,7 +108,7 @@ const states = {
                     }}
                   </p>
                 </td>
-                <td>
+                <td data-label="授权来源与期限">
                   <div
                     v-for="source in hospital.sources"
                     :key="source.grant_id"

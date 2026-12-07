@@ -1435,6 +1435,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     limit?: number,
     scope?: LeaseScope,
     filters?: LeaseListFilters,
+    signal?: AbortSignal,
   ): Promise<WorkspaceLeasePage>
   renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
   disconnectLease(
@@ -1882,6 +1883,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     limit = 50,
     scope?: LeaseScope,
     filters?: LeaseListFilters,
+    signal?: AbortSignal,
   ) =>
     request<WorkspaceLeasePage>(
       pathWithQuery('/api/v1/leases/mine', {
@@ -1890,6 +1892,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         scope,
         ...filters,
       }),
+      { signal, cache: 'no-store' },
     ),
 
   renewLease: (leaseId, input) =>

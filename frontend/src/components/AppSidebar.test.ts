@@ -47,7 +47,7 @@ describe('AppSidebar', () => {
       props: { user: admin, route: { name: 'admin-dashboard' }, navigate },
     })
 
-    expect(wrapper.findAll('.sidebar-group').map((group) => group.get('h2, summary').text())).toEqual([
+    expect(wrapper.findAll('.sidebar-group').map((group) => group.get('.sidebar-group-label, summary').text())).toEqual([
       '核心工作', '运维管理', '审计中心', '系统管理', '用户与权限',
     ])
     expect(wrapper.text()).toContain('用户与权限')

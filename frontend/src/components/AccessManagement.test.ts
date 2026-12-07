@@ -401,6 +401,10 @@ describe('Hospital access management', () => {
     expect(editor.get('[data-testid="scope-review"]').text()).toContain(
       '保留医院',
     )
+    const reviewTable = editor.get('[data-testid="scope-review"] table.responsive-table')
+    expect(reviewTable.get('th[scope="row"]').text()).toBeTruthy()
+    expect(reviewTable.findAll('tbody tr:first-child td').map((cell) => cell.attributes('data-label')))
+      .toEqual(['变更', '授权对象', '有效期'])
     expect(editor.get('[data-testid="scope-impact"]').text()).toContain(
       operator.name,
     )
@@ -587,6 +591,7 @@ describe('Hospital access management', () => {
     const w = mount(AccessManagement, { props: { api, user: operator } })
     await flushPromises()
     expect(w.text()).toContain('无权查看访问授权')
+    expect(w.get('.state-panel-forbidden').text()).toContain('请联系平台管理员')
     expect(api.listAccessGroups).not.toHaveBeenCalled()
     await w.setProps({ user: { ...admin, status: 'DISABLED' } })
     expect(api.listHospitalGrants).not.toHaveBeenCalled()
@@ -625,6 +630,9 @@ describe('Hospital access management', () => {
     expect(w.get('[data-testid="access-diagnostics"]').text()).toContain(
       group.name,
     )
+    const diagnosticsTable = w.get('[data-testid="access-diagnostics"] table.responsive-table')
+    expect(diagnosticsTable.findAll('tbody tr:first-child td').map((cell) => cell.attributes('data-label')))
+      .toEqual(['目录可见性', '授权来源与期限'])
     expect(w.get('.access-members').text()).toContain(operator.username)
     await button(w, '管理本组医院').trigger('click')
     expect(parseRoute()).toEqual({ name: 'admin-access', groupId: group.id })
@@ -838,6 +846,8 @@ describe('Hospital access management', () => {
     await w.get('[data-testid="hospital-grant-form"]').trigger('submit')
     await flushPromises()
     const preview = w.get('[data-testid="batch-grant-preview"]')
+    expect(preview.get('table.responsive-table').findAll('tbody tr:first-child td').map((cell) => cell.attributes('data-label')))
+      .toEqual(['处理', '规则状态', '医院接入', '有效期'])
     expect(preview.text()).toContain('已授权（保留原有效期）')
     expect(preview.text()).toContain('待新增')
     expect(preview.text()).toContain('医院未就绪，暂不可见')

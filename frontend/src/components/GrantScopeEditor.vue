@@ -416,13 +416,13 @@ onBeforeUnmount(() => {
     >
       <h3 ref="resultHeading" tabindex="-1">变更预览</h3>
       <div class="table-wrap">
-        <table class="scope-rules">
+        <table class="scope-rules responsive-table" role="table">
           <thead>
             <tr>
               <th scope="col">变更</th>
-              <th>医院</th>
-              <th>授权对象</th>
-              <th>有效期</th>
+              <th scope="col">医院</th>
+              <th scope="col">授权对象</th>
+              <th scope="col">有效期</th>
             </tr>
           </thead>
           <tbody>
@@ -430,10 +430,10 @@ onBeforeUnmount(() => {
               v-for="row in review.result.rows"
               :key="row.hospital_id + ':' + (row.user_id || row.group_id)"
             >
-              <td class="scope-disposition">{{ dispositions[row.disposition] }}</td>
+              <td class="scope-disposition" data-label="变更">{{ dispositions[row.disposition] }}</td>
               <th scope="row">{{ row.hospital_name }}</th>
-              <td data-field="授权对象">{{ rowSubject(row) }}</td>
-              <td data-field="有效期">{{ dates(row) }}</td>
+              <td data-label="授权对象">{{ rowSubject(row) }}</td>
+              <td data-label="有效期">{{ dates(row) }}</td>
             </tr>
           </tbody>
         </table>
@@ -530,31 +530,7 @@ onBeforeUnmount(() => {
 }
 .scope-rules { min-width: 0; }
 .scope-rules th, .scope-rules td { white-space: normal; overflow-wrap: anywhere; }
-.scope-disposition { font-weight: 700; }
-@media (max-width: 600px) {
-  .scope-rules thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  .scope-rules, .scope-rules tbody { display: block; }
-  .scope-rules tbody tr {
-    display: grid;
-    grid-template-columns: 4rem minmax(0, 1fr);
-    gap: 4px 6px;
-    padding: 10px;
-  }
-  .scope-rules tbody tr + tr { border-top: 1px solid var(--fe-border); }
-  .scope-rules tbody :is(td, th) { padding: 0; border: 0; background: transparent; }
-  .scope-rules tbody th { font-size: inherit; color: var(--fe-ink); }
-  .scope-rules [data-field] { grid-column: 2; }
-  .scope-rules [data-field]::before {
-    content: attr(data-field) '：';
-    color: var(--fe-muted);
-  }
-}
+.scope-disposition { font-weight: 600; }
 .scope-impact {
   padding: 8px 0;
   border-bottom: 1px solid var(--fe-border);

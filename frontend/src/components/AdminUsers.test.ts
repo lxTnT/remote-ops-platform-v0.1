@@ -93,6 +93,8 @@ describe('AdminUsers', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('无权查看用户管理')
+    expect(wrapper.get('h1').text()).toBe('平台用户管理')
+    expect(wrapper.find('.state-panel-forbidden').exists()).toBe(true)
     expect(api.listLocalUsers).not.toHaveBeenCalled()
     expect(api.listAccessUsers).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('创建用户')
@@ -130,7 +132,7 @@ describe('AdminUsers', () => {
   it('validates and clears a temporary password after creating a user', async () => {
     const createLocalUser = vi.fn().mockResolvedValue(users[0])
     const api = baseApi({ createLocalUser })
-    const wrapper = mount(AdminUsers, { props: { api, user: admin } })
+    const wrapper = mount(AdminUsers, { props: { api, user: admin }, attachTo: document.body })
     await flushPromises()
 
     await wrapper.get('button.primary-button').trigger('click')
@@ -142,6 +144,10 @@ describe('AdminUsers', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('至少需要 12 位')
     expect(createLocalUser).not.toHaveBeenCalled()
+    const password = dialog.get('input[type="password"]')
+    expect(password.attributes('aria-invalid')).toBe('true')
+    expect(password.attributes('aria-describedby')?.split(' ')).toContain(dialog.get('.field-error').attributes('id'))
+    expect(document.activeElement).toBe(password.element)
     expect(
       (dialog.get('input[type="password"]').element as HTMLInputElement).value,
     ).toBe('')
@@ -157,6 +163,43 @@ describe('AdminUsers', () => {
     })
     expect(wrapper.text()).toContain('用户已创建')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('uses allowlisted create and edit validation fields without rendering any raw error details', async () => {
+    const createLocalUser = vi.fn().mockRejectedValue(new ApiError(422, 'VALIDATION_ERROR', 'internal-error', [
+      { loc: ['body', 'name'], msg: 'internal-diagnostic', input: 'protected-input' },
+    ]))
+    const updateLocalUser = vi.fn().mockRejectedValue(new ApiError(422, 'VALIDATION_ERROR', 'internal-error', {
+      field: 'role', message: 'internal-diagnostic', value: 'protected-input',
+    }))
+    const wrapper = mount(AdminUsers, { props: { api: baseApi({ createLocalUser, updateLocalUser }), user: admin }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('button.primary-button').trigger('click')
+    const create = wrapper.get('[role="dialog"]')
+    await create.get('[data-user-field="username"]').setValue('new-user')
+    await create.get('[data-user-field="name"]').setValue('新用户')
+    await create.get('[data-user-field="password"]').setValue('Strong-Password-123!')
+    await create.get('form').trigger('submit.prevent')
+    await flushPromises()
+    const name = create.get('[data-user-field="name"]')
+    expect(name.attributes('aria-describedby')).toBe(create.get('.field-error').attributes('id'))
+    expect(name.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(name.element)
+    expect(create.get('.field-error').text()).toBe('请核对显示名后重试。')
+    expect(create.get<HTMLInputElement>('[data-user-field="password"]').element.value).toBe('')
+    await create.get('button[aria-label="关闭"]').trigger('click')
+
+    await wrapper.get('tbody .table-actions button').trigger('click')
+    const edit = wrapper.get('[role="dialog"]')
+    await edit.get('form').trigger('submit.prevent')
+    await flushPromises()
+    const role = edit.get('[data-user-field="role"]')
+    expect(role.attributes('aria-describedby')).toBe(edit.get('.field-error').attributes('id'))
+    expect(role.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(role.element)
+    expect(wrapper.text()).not.toMatch(/internal-error|internal-diagnostic|protected-input/)
+    wrapper.unmount()
   })
 
   it('shows last-admin protection returned by the server', async () => {
@@ -213,12 +256,39 @@ describe('AdminUsers', () => {
     await flushPromises()
     expect(resetLocalUserPassword).toHaveBeenCalled()
     expect(wrapper.text()).toContain('密码不符合规则')
+    expect(password.attributes('aria-invalid')).toBe('true')
+    expect(password.attributes('aria-describedby')?.split(' ')).toContain(wrapper.get('.field-error').attributes('id'))
     expect(
       (
         wrapper.get('[role="dialog"] input[type="password"]')
           .element as HTMLInputElement
       ).value,
     ).toBe('')
+  })
+
+  it('maps new_password to the reset field and keeps unknown validation fields at form level', async () => {
+    const resetLocalUserPassword = vi.fn()
+      .mockRejectedValueOnce(new ApiError(422, 'VALIDATION_ERROR', 'raw-error', { field: 'new_password' }))
+      .mockRejectedValueOnce(new ApiError(422, 'VALIDATION_ERROR', 'raw-error', { field: 'unsupported-field' }))
+    const wrapper = mount(AdminUsers, { props: { api: baseApi({ resetLocalUserPassword }), user: admin } })
+    await flushPromises()
+    await wrapper.get('tbody .table-actions button:nth-child(2)').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    const password = dialog.get<HTMLInputElement>('[data-user-field="password"]')
+    const tryReset = async () => {
+      await password.setValue('Strong-Password-123!')
+      await dialog.get('form').trigger('submit.prevent')
+      await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
+      await flushPromises()
+    }
+    await tryReset()
+    expect(dialog.get('.field-error').text()).toBe('请核对密码后重试。')
+    expect(password.element.value).toBe('')
+    await tryReset()
+    expect(password.attributes('aria-invalid')).toBeUndefined()
+    expect(dialog.get('.form-error').text()).toContain('请检查后重试')
+    expect(dialog.text()).not.toMatch(/raw-error|unsupported-field/)
+    wrapper.unmount()
   })
 
   it('unlocks only after confirmation and reloads the list', async () => {
@@ -358,7 +428,10 @@ describe('AdminUsers', () => {
     await wrapper.get('form[role="search"]').trigger('submit.prevent')
     await flushPromises()
     expect(wrapper.text()).toContain('用户列表加载失败')
+    expect(wrapper.get('h1').text()).toBe('平台用户管理')
+    expect(wrapper.get('.state-panel-error').attributes('role')).toBe('alert')
     await wrapper.get('.state-panel button').trigger('click')
+    expect(wrapper.get('.state-panel-loading').attributes('aria-busy')).toBe('true')
     expect(listAccessUsers.mock.lastCall?.[0]).toEqual(listAccessUsers.mock.calls[1][0])
     await wrapper.setProps({ user: operator })
     expect(listAccessUsers.mock.lastCall?.[1].aborted).toBe(true)

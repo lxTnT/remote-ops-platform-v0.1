@@ -220,7 +220,7 @@ onBeforeUnmount(clearView)
       </button>
     </div>
 
-    <StatePanel v-if="!canView" :title="unavailableTitle" />
+    <StatePanel v-if="!canView" variant="forbidden" :title="unavailableTitle" />
     <template v-else>
       <p v-if="problem" role="alert" class="notice error-notice">
         {{ problem }}

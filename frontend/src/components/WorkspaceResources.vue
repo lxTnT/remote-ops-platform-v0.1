@@ -44,8 +44,9 @@ import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
 import HospitalRemoteAccessAdmin from './HospitalRemoteAccessAdmin.vue'
 import WorkspaceRebindDialog from './WorkspaceRebindDialog.vue'
 import StatePanel from './StatePanel.vue'
+import EnvironmentTypeBadge from './EnvironmentTypeBadge.vue'
 import DangerConfirmDialog from './DangerConfirmDialog.vue'
-import FreshnessBadge from './FreshnessBadge.vue'
+import PageRefresh from './PageRefresh.vue'
 import type {
   HospitalResourceAction,
   HospitalResourceContext,
@@ -396,13 +397,6 @@ const environmentOptionLastOffset = computed(
 )
 const displayedEnvironments = computed(() => environments.value)
 const displayedEnvironmentTotal = computed(() => environmentTotal.value)
-const listRefreshLabel = computed(() =>
-  refreshingInstanceId.value
-    ? '运行状态更新中…'
-    : requestInFlight.value
-      ? '刷新列表中…'
-      : '刷新列表',
-)
 
 const poolForm = reactive({ name: '', compatibility_key: '' })
 const instanceForm = reactive({
@@ -915,12 +909,6 @@ const resourceCheckLabels: Record<string, string> = {
   WORKSPACE_POLICY_BINDING: '工作空间策略绑定正确',
   POOL_ENABLED: '共享池已启用',
   POOL_COMPATIBILITY: '共享池兼容性已配置',
-}
-const environmentTypeLabels: Record<string, string> = {
-  PRODUCTION: '生产',
-  TEST: '测试',
-  DISASTER_RECOVERY: '灾备',
-  OTHER: '其他',
 }
 const environmentStatusLabels: Record<string, string> = {
   CONFIGURING: '配置中',
@@ -2675,6 +2663,8 @@ async function submitInstance(): Promise<void> {
   if (instanceMode.value === 'edit' && hasSensitiveChanges()) {
     const confirmed = await infrastructureConfirm.value?.confirm({
       title: '替换基础设施配置',
+      target: selectedInstance.value?.vm_name || '当前工作空间',
+      tone: 'default',
       message: '请核对目标资产和新的连接配置，确认后会更新现有配置。',
       confirmLabel: '确认替换',
     })
@@ -2973,6 +2963,17 @@ onBeforeUnmount(() => {
               : '管理共享池、专属实例、复用复核和 Proxmox 状态。'
           }}
         </p>
+        <PageRefresh
+          v-if="isAdmin"
+          data-testid="resource-freshness"
+          button-test-id="refresh-resources"
+          :freshness="freshness"
+          :received-at="freshnessReceivedAt"
+          :stale="freshnessIsStale"
+          :refreshing="requestInFlight"
+          show-data-time
+          @refresh="polling.refreshManually"
+        />
       </div>
       <div class="page-actions" :class="{ 'asset-page-actions': inventoryPage }">
         <ResourceOnboardingWizard
@@ -2982,6 +2983,7 @@ onBeforeUnmount(() => {
           :user="props.user"
           :instances="instances"
           :inventory-pool-id="inventoryPoolId"
+          :entry-tone="inventoryPage ? 'primary' : 'secondary'"
           :hide-create-entry="
             assetInventoryEnabled && Boolean(hospitalResourceAction)
           "
@@ -2989,15 +2991,6 @@ onBeforeUnmount(() => {
           @open-existing="focusInventoryAsset($event, 'existing')"
           @asset-registered="focusInventoryAsset($event, 'registered')"
         />
-        <a
-          v-if="isAdmin && !hospitalResourceAction"
-          :href="helpPath('windows-assets')"
-          class="secondary-button compact-button"
-          data-testid="assets-manual-link"
-          @click.exact.prevent="navigate({ name: 'help', chapterId: 'windows-assets' })"
-        >
-          查看操作指南
-        </a>
         <button
           v-if="isAdmin && !hospitalResourceAction"
           :class="inventoryPage ? 'secondary-button' : 'primary-button'"
@@ -3009,45 +3002,32 @@ onBeforeUnmount(() => {
           配置医院远程访问
         </button>
         <button
-          class="secondary-button"
-          type="button"
-          :disabled="requestInFlight || !isAdmin"
-          data-testid="refresh-resources"
-          @click="polling.refreshManually"
-        >
-          {{ listRefreshLabel }}
-        </button>
-        <button
-          v-if="isAdmin && !hospitalResourceAction"
-          class="secondary-button"
-          type="button"
-          data-testid="view-current-occupancy"
-          @click="navigate({ name: 'admin-dashboard' })"
-        >
-          查看当前占用
-        </button>
-        <button
           v-if="!hospitalResourceAction && showLegacyResources"
-          class="primary-button"
+          class="secondary-button"
           type="button"
           :disabled="requestInFlight || !isAdmin"
           @click="openPoolDialog"
         >
           新建共享池
         </button>
-        <button
-          v-if="
-            !hospitalResourceAction &&
-            !unifiedAssetRegistration &&
-            (showLegacyResources || api.prepareWindowsAssetInventory)
-          "
-          class="secondary-button"
-          type="button"
-          :disabled="requestInFlight || !isAdmin || preparingApprovedRegistration"
-          @click="openApprovedRegistration"
-        >
-          使用已批准的 RDP 连接
-        </button>
+        <details v-if="isAdmin && !hospitalResourceAction" class="asset-row-more">
+          <summary class="secondary-button">更多</summary>
+          <div class="asset-row-more-actions">
+            <button
+              v-if="!unifiedAssetRegistration && (showLegacyResources || api.prepareWindowsAssetInventory)"
+              class="ghost-button"
+              type="button"
+              :disabled="requestInFlight || preparingApprovedRegistration"
+              @click="openApprovedRegistration"
+            >使用已批准的 RDP 连接</button>
+            <a
+              :href="helpPath('windows-assets')"
+              class="ghost-button"
+              data-testid="assets-manual-link"
+              @click.left.exact.prevent="navigate({ name: 'help', chapterId: 'windows-assets' })"
+            >查看操作指南</a>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -3171,26 +3151,21 @@ onBeforeUnmount(() => {
       <template v-else>当前条件下的列表尚未获取。</template>
       可点击“刷新列表”重新检查支持情况。
     </p>
-    <FreshnessBadge
-      v-if="freshness || freshnessIsStale"
-      data-testid="resource-freshness"
-      :freshness="freshness"
-      :received-at="freshnessReceivedAt"
-      :stale="freshnessIsStale"
-      show-data-time
-    />
     <StatePanel
       v-if="state === 'loading'"
+      variant="loading"
       title="正在读取工作空间资源"
       message="请稍候。"
     />
     <StatePanel
       v-else-if="state === 'forbidden'"
+      variant="forbidden"
       title="无权管理工作空间资源"
-      message="仅管理员可以查看和修改资源配置。"
+      message="资源配置仅对管理员开放。请联系平台管理员开通所需权限。"
     />
     <StatePanel
       v-else-if="state === 'error'"
+      variant="error"
       title="工作空间资源读取失败"
       :message="errorMessage"
       action-label="重试"
@@ -3330,10 +3305,7 @@ onBeforeUnmount(() => {
               <div>
                 <strong>{{ environment.name }}</strong>
                 <small class="muted resource-meta">
-                  {{
-                    environmentTypeLabels[environment.environment_type] ??
-                    '其他'
-                  }}
+                  <EnvironmentTypeBadge :type="environment.environment_type" />
                   ·
                   {{
                     environment.workspace_policy === 'POOL'
@@ -3559,15 +3531,15 @@ onBeforeUnmount(() => {
           "
         />
         <div v-else class="table-wrap">
-          <table class="data-table">
+          <table class="data-table responsive-table" role="table">
             <thead>
               <tr>
-                <th>名称</th>
-                <th>状态</th>
-                <th>池内实例</th>
-                <th>可复用实例</th>
-                <th>兼容性</th>
-                <th>操作</th>
+                <th scope="col">名称</th>
+                <th scope="col">状态</th>
+                <th scope="col">池内实例</th>
+                <th scope="col">可复用实例</th>
+                <th scope="col">兼容性</th>
+                <th scope="col">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -3581,8 +3553,8 @@ onBeforeUnmount(() => {
                   hospitalResourceAction?.kind === 'pool' ? -1 : undefined
                 "
               >
-                <td>{{ pool.name }}</td>
-                <td>
+                <th scope="row">{{ pool.name }}</th>
+                <td data-label="状态">
                   <span
                     :class="[
                       'status-pill',
@@ -3591,12 +3563,12 @@ onBeforeUnmount(() => {
                     >{{ pool.enabled ? '启用' : '停用' }}</span
                   >
                 </td>
-                <td>{{ pool.member_count }}</td>
-                <td>{{ pool.ready_member_count }}</td>
-                <td>
+                <td data-label="池内实例" class="table-numeric">{{ pool.member_count }}</td>
+                <td data-label="可复用" class="table-numeric">{{ pool.ready_member_count }}</td>
+                <td data-label="兼容性">
                   {{ pool.compatibility_configured ? '已配置' : '未配置' }}
                 </td>
-                <td>
+                <td data-label="操作">
                   <button
                     v-if="focusedPoolCreationPending"
                     class="secondary-button compact-button"

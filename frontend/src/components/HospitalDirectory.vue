@@ -18,11 +18,13 @@ import {
   writeFavoriteHospitals,
 } from '@/favoriteHospitals'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { navigate, routePath } from '@/router'
 import { statusTone } from '@/statusTone'
 
+import AccessPagination from './AccessPagination.vue'
 import HospitalDirectoryActions from './HospitalDirectoryActions.vue'
+import PageRefresh from './PageRefresh.vue'
 import StatePanel from './StatePanel.vue'
-import FreshnessBadge from './FreshnessBadge.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -67,12 +69,8 @@ type DirectoryPage = {
 const maxOffset = 100_000
 const firstPage: DirectoryPage = { query: '', status: '', limit: 20, offset: 0 }
 const applied = ref<DirectoryPage>(firstPage)
-const jumpInput = ref<number | string>('')
 const pageNumber = computed(() => Math.floor(applied.value.offset / applied.value.limit) + 1)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / applied.value.limit)))
-const lastSelectablePage = computed(() =>
-  Math.min(totalPages.value, Math.floor(maxOffset / applied.value.limit) + 1),
-)
 const scope = ref<'all' | 'favorites'>('all')
 const favoriteIds = ref<string[]>([])
 const favoriteNotice = ref('')
@@ -95,8 +93,8 @@ const errorMessage = ref('')
 const total = ref(0)
 const pageLoading = ref(false)
 const backgroundRefreshing = ref(false)
+const manuallyRefreshing = ref(false)
 const pageError = ref('')
-const pageNotice = ref('')
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let directoryRequest: AbortController | null = null
@@ -162,7 +160,6 @@ function clearDirectoryResults(): void {
   freshnessReceivedAt.value = null
   errorMessage.value = ''
   pageError.value = ''
-  pageNotice.value = ''
   state.value = 'loading'
 }
 
@@ -237,7 +234,6 @@ async function load(
   pageLoading.value = !background
   backgroundRefreshing.value = background
   pageError.value = ''
-  if (!background) pageNotice.value = ''
   try {
     if (view === 'favorites' && favoriteIds.value.length === 0) {
       clearDirectoryResults()
@@ -271,10 +267,7 @@ async function load(
     freshness.value = result.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
-    if (!background) {
-      jumpInput.value = ''
-      polling.markFresh()
-    }
+    if (!background) polling.markFresh()
     writeUrlState(applied.value, push)
     return true
   } catch (error) {
@@ -326,20 +319,14 @@ function search() {
   }, true)
 }
 
-function goToPage(number: number) {
-  if (!Number.isInteger(number) || number < 1 || number > lastSelectablePage.value) {
-    pageNotice.value = `请输入 1 至 ${lastSelectablePage.value} 之间的整数页码。`
-    return
-  }
-  if (number !== pageNumber.value) {
-    void load({ ...applied.value, offset: (number - 1) * applied.value.limit }, true)
-  }
+function goToOffset(offset: number) {
+  if (!Number.isInteger(offset) || offset < 0 || offset > maxOffset || offset >= total.value ||
+      offset % applied.value.limit !== 0 || offset === applied.value.offset) return
+  void load({ ...applied.value, offset }, true)
 }
 
-function changePageSize(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const limit = parsePageSize(select.value)
-  select.value = String(applied.value.limit)
+function changePageSize(limit: number) {
+  if ((limit !== 20 && limit !== 50 && limit !== 100) || limit === applied.value.limit) return
   void load({ ...applied.value, limit, offset: 0 }, true)
 }
 
@@ -357,9 +344,15 @@ function handlePopState() {
   void load(applied.value, false, true)
 }
 
-function refreshDirectory(): void {
+async function refreshDirectory(): Promise<void> {
+  if (pageLoading.value || backgroundRefreshing.value || manuallyRefreshing.value) return
   restoreFavorites()
-  void polling.refreshManually()
+  manuallyRefreshing.value = true
+  try {
+    await polling.refreshManually()
+  } finally {
+    manuallyRefreshing.value = false
+  }
 }
 
 watch(
@@ -398,7 +391,24 @@ onBeforeUnmount(() => {
 <template>
   <section class="content-section hospital-directory" aria-labelledby="directory-title">
     <div class="section-heading directory-heading">
-      <h1 id="directory-title">医院目录</h1>
+      <div class="directory-heading-copy">
+        <h1 id="directory-title">医院目录</h1>
+        <div class="directory-summary">
+          <span v-if="state === 'ready' && !(scope === 'favorites' && favoriteReadFailed)" class="muted">
+            共 {{ total }} 家{{ scope === 'favorites' ? '常用医院' : applied.query || applied.status ? '匹配的医院' : '可访问医院' }}
+          </span>
+          <PageRefresh
+            :freshness="freshness"
+            :received-at="freshnessReceivedAt"
+            :stale="state === 'ready' && freshnessIsStale"
+            :refreshing="manuallyRefreshing || backgroundRefreshing"
+            :disabled="pageLoading || backgroundRefreshing"
+            :show-data-time="user.role === 'ADMIN'"
+            button-test-id="refresh-directory"
+            @refresh="refreshDirectory"
+          />
+        </div>
+      </div>
       <div v-if="user.role === 'ADMIN'" class="layout-options segmented-control" role="group" aria-label="目录显示方式">
         <button
           class="secondary-button compact-button"
@@ -419,35 +429,39 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="directory-scope segmented-control" role="group" aria-label="医院目录范围">
-      <button
-        type="button"
-        class="secondary-button"
-        :aria-pressed="scope === 'all'"
-        data-testid="all-hospitals-tab"
-        @click="changeScope('all')"
-      >
-        全部医院
-      </button>
-      <button
-        type="button"
-        class="secondary-button"
-        :aria-pressed="scope === 'favorites'"
-        data-testid="favorite-hospitals-tab"
-        @click="changeScope('favorites')"
-      >
-        常用医院
-      </button>
-    </div>
     <p v-if="favoriteNotice" class="notice" role="status">{{ favoriteNotice }}</p>
 
     <form class="toolbar directory-toolbar" @submit.prevent="search">
+      <div class="directory-scope segmented-control" role="group" aria-label="医院目录范围">
+        <button
+          type="button"
+          class="secondary-button"
+          :aria-pressed="scope === 'all'"
+          data-testid="all-hospitals-tab"
+          @click="changeScope('all')"
+        >
+          全部医院
+        </button>
+        <button
+          type="button"
+          class="secondary-button"
+          :aria-pressed="scope === 'favorites'"
+          data-testid="favorite-hospitals-tab"
+          @click="changeScope('favorites')"
+        >
+          常用医院
+        </button>
+      </div>
       <label class="search-field control-field">
-        <span>搜索医院名称</span>
+        <svg class="directory-search-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="6" />
+          <path d="m16 16 4 4" />
+        </svg>
         <input
           v-model="query"
           type="search"
-          placeholder="输入关键词"
+          aria-label="搜索医院名称"
+          placeholder="搜索医院名称"
           maxlength="128"
         />
       </label>
@@ -472,23 +486,10 @@ onBeforeUnmount(() => {
         <button class="primary-button" type="submit" :disabled="pageLoading">
           {{ pageLoading ? '搜索中…' : '搜索' }}
         </button>
-        <button
-          class="ghost-button"
-          type="button"
-          :disabled="pageLoading || backgroundRefreshing"
-          data-testid="refresh-directory"
-          @click="refreshDirectory"
-        >
-          {{ pageLoading ? '刷新中…' : '刷新状态' }}
-        </button>
       </div>
     </form>
 
     <p v-if="backgroundRefreshing" class="source-state directory-refresh-status" role="status">正在更新医院状态…</p>
-
-    <p v-if="state === 'ready' && freshnessIsStale" class="notice" role="status">
-      状态可能陈旧，请点击“刷新状态”重试。
-    </p>
 
     <div v-if="pageError" class="notice error-notice" role="alert">
       <span>{{ pageError }}</span>
@@ -501,18 +502,18 @@ onBeforeUnmount(() => {
         重试当前页
       </button>
     </div>
-    <div v-if="pageNotice" class="notice" role="status">{{ pageNotice }}</div>
-
     <StatePanel
       v-if="state === 'loading'"
       title="正在加载医院目录"
       message="正在读取最近同步的目录缓存。"
+      loading
     />
     <StatePanel
       v-else-if="state === 'forbidden'"
       title="暂无目录权限"
-      message="当前账号没有访问医院目录的权限。"
-      action-label="重试"
+      message="请联系平台管理员开通医院目录权限。"
+      variant="forbidden"
+      action-label="重新检查权限"
       @retry="retryPage"
     />
     <StatePanel
@@ -581,20 +582,23 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
     </div>
-    <div v-else class="hospital-grid" aria-label="医院搜索结果">
+    <div v-else class="hospital-grid" :class="{ 'short-directory': total <= 6 }" aria-label="医院搜索结果">
       <article
         v-for="hospital in hospitals"
         :key="hospital.id"
         class="hospital-card"
+        :class="{ 'operator-card': user.role !== 'ADMIN' }"
       >
         <div class="directory-identity">
-          <svg class="directory-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              d="M5 21V6.8L12 3l7 3.8V21M8.5 21v-4h7v4M9 9h.1m2.9 0h.1m2.9 0h.1M9 12h.1m2.9 0h.1m2.9 0h.1"
-            />
-          </svg>
+          <span class="directory-icon" aria-hidden="true">{{ [...hospital.name.trim()][0] || '院' }}</span>
           <div class="directory-identity-text">
-            <h2>{{ hospital.name }}</h2>
+            <h2>
+              <a
+                class="hospital-card-link"
+                :href="routePath({ name: 'hospital', id: hospital.id })"
+                @click.left.exact.prevent="navigate({ name: 'hospital', id: hospital.id })"
+              >{{ hospital.name }}</a>
+            </h2>
             <span v-if="user.role === 'ADMIN' || duplicateNames.has(hospital.name)" class="directory-id">
               医院 ID · {{ hospital.external_hospital_id }}
             </span>
@@ -620,137 +624,148 @@ onBeforeUnmount(() => {
           :hospital="hospital"
           :favorite="favoriteIds.includes(hospital.id)"
           :admin="user.role === 'ADMIN'"
+          card
           @favorite="toggleFavorite"
         />
       </article>
     </div>
 
-    <nav
+    <AccessPagination
       v-if="state === 'ready' && hospitals.length > 0"
-      class="pagination directory-pagination"
-      aria-label="医院目录分页"
+      label="医院目录分页"
+      :offset="applied.offset"
+      :limit="applied.limit"
+      :total="total"
+      :disabled="pageLoading"
+      :page-sizes="pageSizes"
+      numbered
+      @update:offset="goToOffset"
+      @update:limit="changePageSize"
     >
-      <span>
-        第 {{ pageNumber }} / {{ totalPages }} 页， 共
-        {{ total }} 条
-      </span>
-      <div>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="pageNumber <= 1 || pageLoading"
-          @click="goToPage(pageNumber - 1)"
-        >
-          上一页
-        </button>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="pageNumber >= lastSelectablePage || pageLoading"
-          @click="goToPage(pageNumber + 1)"
-        >
-          下一页
-        </button>
-      </div>
-      <label>
-        每页
-        <select
-          aria-label="每页条数"
-          :value="applied.limit"
-          :disabled="pageLoading"
-          @change="changePageSize"
-        >
-          <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} 条</option>
-        </select>
-      </label>
-      <form @submit.prevent="goToPage(Number(jumpInput))">
-        <label>
-          跳至
-          <input
-            v-model="jumpInput"
-            aria-label="目标页码"
-            type="number"
-            inputmode="numeric"
-            min="1"
-            :max="lastSelectablePage"
-            required
-            :disabled="pageLoading"
-          />
-          页
-        </label>
-        <button class="secondary-button" type="submit" :disabled="pageLoading">跳转</button>
-      </form>
-    </nav>
-
-    <FreshnessBadge
-      v-if="state === 'ready' && freshness"
-      :freshness="freshness"
-      :received-at="freshnessReceivedAt"
-      :show-data-time="user.role === 'ADMIN'"
-    />
+      <template #summary>第 {{ pageNumber }} / {{ totalPages }} 页</template>
+    </AccessPagination>
   </section>
 </template>
 
 <style scoped>
-.directory-pagination {
-  flex-wrap: wrap;
-  justify-content: flex-start;
-  gap: 0.75rem;
-}
-.directory-pagination form,
-.directory-pagination label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-}
-.directory-pagination input {
-  width: 5rem;
-}
-.directory-pagination select {
-  width: auto;
-}
 .directory-heading {
-  margin-bottom: 0.875rem;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  margin-bottom: var(--space-4);
 }
-.directory-scope {
+.directory-heading-copy {
+  min-width: 0;
+}
+.directory-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-bottom: 0.625rem;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+}
+.directory-scope {
+  display: inline-flex;
+  flex-wrap: wrap;
+  width: fit-content;
+  max-width: 100%;
+  flex: 0 0 auto;
+  gap: var(--space-1);
 }
 .directory-toolbar {
-  margin-bottom: 0.75rem;
+  margin-bottom: var(--space-3);
+  gap: var(--space-3);
+}
+.directory-toolbar .search-field {
+  position: relative;
+  flex: 1 1 13rem;
+  max-width: 28rem;
+}
+.directory-toolbar .search-field > input {
+  padding-inline-start: 2.125rem;
+}
+.directory-search-icon {
+  position: absolute;
+  top: 50%;
+  inset-inline-start: 0.625rem;
+  width: 1.125rem;
+  height: 1.125rem;
+  color: var(--fe-muted);
+  transform: translateY(-50%);
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  fill: none;
+  pointer-events: none;
 }
 
 .hospital-directory {
   container-type: inline-size;
 }
 .hospital-grid {
-  gap: 0.75rem;
+  gap: var(--space-3);
 }
 @container (min-width: 36rem) {
-  .hospital-grid {
+  .hospital-grid:not(.short-directory) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @container (min-width: 58rem) {
-  .hospital-grid {
+  .hospital-grid:not(.short-directory) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 .hospital-card {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-areas: none;
-  grid-template-rows: 1fr;
-  align-items: start;
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'identity actions'
+    'status status'
+    'sync sync';
+  grid-template-rows: auto;
+  align-items: center;
   min-width: 0;
-  padding: 0.875rem;
-  gap: 0.625rem;
+  padding: var(--space-3) var(--space-4);
+  gap: var(--space-2) var(--space-3);
+  transition: border-color var(--fe-transition), box-shadow var(--fe-transition);
+}
+.operator-card {
+  grid-template-areas:
+    'identity actions'
+    'status status';
+}
+.hospital-card:hover {
+  border-color: var(--fe-border-strong);
+  box-shadow: var(--fe-shadow-hover);
+}
+@container (min-width: 36rem) {
+  .short-directory .hospital-card {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      'identity status actions'
+      'sync sync sync';
+  }
+  .short-directory .operator-card {
+    grid-template-areas: 'identity status actions';
+  }
 }
 .directory-identity {
-  grid-area: auto;
+  grid-area: identity;
   min-width: 0;
-  align-items: start;
+  align-items: center;
+  gap: var(--space-3);
+}
+.directory-icon {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  flex: 0 0 2.25rem;
+  border-radius: var(--fe-control-radius);
+  background: var(--fe-brand-soft);
+  color: var(--fe-brand-strong);
+  font-size: var(--text-lg);
+  font-weight: 600;
 }
 .directory-identity-text {
   min-width: 0;
@@ -761,29 +776,50 @@ onBeforeUnmount(() => {
   text-overflow: clip;
   overflow-wrap: anywhere;
   line-height: 1.4;
-  font-size: 0.9375rem;
+  font-size: var(--text-lg);
+}
+.hospital-card h2 {
+  margin: 0;
+}
+.hospital-card-link {
+  color: inherit;
+  text-decoration: none;
+}
+.hospital-card-link::after {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--fe-radius);
+  content: '';
+}
+.hospital-card-link:hover {
+  color: var(--fe-brand-strong);
+}
+.hospital-card-link:focus-visible {
+  outline: none;
+}
+.hospital-card-link:focus-visible::after {
+  outline: 2px solid var(--fe-brand);
+  outline-offset: 2px;
 }
 .directory-id {
   overflow-wrap: anywhere;
 }
-.directory-status,
-.directory-sync {
-  grid-area: auto;
+.directory-status {
+  grid-area: status;
   justify-items: start;
 }
-.directory-actions {
+.directory-sync {
+  grid-area: sync;
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0.375rem;
-  padding-top: 0.625rem;
-  border-top: 1px solid var(--fe-border);
+  gap: var(--space-1) var(--space-2);
 }
-.directory-actions :deep(.secondary-button) {
-  width: auto;
-}
-.freshness-status {
-  margin-top: 0.625rem;
+.directory-actions {
+  grid-area: actions;
+  position: relative;
+  z-index: 1;
+  justify-self: end;
+  justify-content: end;
 }
 
 .layout-options {
@@ -809,6 +845,45 @@ onBeforeUnmount(() => {
 .directory-table .directory-id {
   display: block;
   font-weight: normal;
+}
+
+@container (max-width: 27rem) {
+  .directory-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .directory-scope {
+    grid-column: 1 / -1;
+  }
+  .directory-toolbar .search-field {
+    grid-column: 1;
+    grid-row: 2;
+    max-width: none;
+  }
+  .directory-toolbar .filter-field {
+    grid-column: 1 / -1;
+    width: auto;
+  }
+  .directory-toolbar .filter-actions {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+
+@container (min-width: 18rem) {
+  .short-directory .operator-card {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: 'identity status actions';
+  }
+}
+
+@container (max-width: 22rem) {
+  .hospital-card:not(.operator-card) {
+    grid-template-areas:
+      'identity identity'
+      'status actions'
+      'sync sync';
+  }
 }
 
 </style>

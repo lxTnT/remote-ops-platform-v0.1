@@ -505,8 +505,9 @@ onBeforeUnmount(() => {
 <template>
   <StatePanel
     v-if="!canViewAudit || state === 'forbidden'"
+    variant="forbidden"
     title="无权查看审计记录"
-    message="仅管理员可以查询脱敏审计记录。"
+    message="仅管理员可以查询脱敏审计记录。请联系平台管理员开通所需权限。"
   />
   <section v-else class="content-section" aria-labelledby="admin-audit-title">
     <div class="section-heading">
@@ -874,7 +875,7 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .audit-navigation-group strong {
-  color: var(--fe-subtle);
+  color: var(--fe-muted);
   font-size: 0.75rem;
 }
 .audit-nav-link {

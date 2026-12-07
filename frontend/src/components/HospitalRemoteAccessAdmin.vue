@@ -12,7 +12,6 @@ import {
 import {
   ApiError,
   safeErrorMessage,
-  type EnvironmentType,
   type Hospital,
   type HospitalDetailsResponse,
   type PlatformApi,
@@ -25,6 +24,8 @@ import {
   type WorkspacePool,
   type WorkspaceReuseStatus,
 } from '@/api/platform'
+import { environmentTypeLabels } from '@/environmentType'
+import EnvironmentTypeBadge from './EnvironmentTypeBadge.vue'
 import StatePanel from './StatePanel.vue'
 import {
   environmentBlocker,
@@ -210,12 +211,6 @@ const reuseLabels: Record<WorkspaceReuseStatus, string> = {
   BLOCKED: '暂不可复用，请核对资产',
 }
 
-const environmentTypes: Record<EnvironmentType, string> = {
-  PRODUCTION: '生产',
-  TEST: '测试',
-  DISASTER_RECOVERY: '灾备',
-  OTHER: '其他',
-}
 const statuses: Record<RemoteEnvironmentStatus, string> = {
   CONFIGURING: '配置中',
   ENABLED: '已启用',
@@ -1123,11 +1118,13 @@ onBeforeUnmount(() => {
 
     <StatePanel
       v-if="state === 'loading' && !selectedHospital"
+      variant="loading"
       title="正在读取医院"
       message="请稍候。"
     />
     <StatePanel
       v-else-if="state === 'error' && !selectedHospital"
+      variant="error"
       title="医院读取失败"
       :message="errorMessage"
       action-label="重试"
@@ -1230,12 +1227,12 @@ onBeforeUnmount(() => {
               <span class="status-pill">{{
                 statuses[environment.status]
               }}</span>
-              <span class="source-state">{{ environmentTypes[environment.environment_type] }}
-                <template v-if="!assetsEnabled"> · {{
-                  environment.workspace_policy === 'POOL'
-                    ? '共享池'
-                    : '专属环境'
-                }}</template></span>
+              <EnvironmentTypeBadge :type="environment.environment_type" />
+              <span v-if="!assetsEnabled" class="source-state">{{
+                environment.workspace_policy === 'POOL'
+                  ? '共享池'
+                  : '专属环境'
+              }}</span>
             </div>
             <h3>{{ environment.name }}</h3>
             <p class="source-state" data-testid="environment-readiness">
@@ -1447,7 +1444,7 @@ onBeforeUnmount(() => {
               :disabled="saving || Boolean(pendingSave)"
             >
               <option
-                v-for="(label, value) in environmentTypes"
+                v-for="(label, value) in environmentTypeLabels"
                 :key="value"
                 :value="value"
               >

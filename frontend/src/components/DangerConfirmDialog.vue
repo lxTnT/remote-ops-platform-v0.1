@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, shallowRef, useId } from 'vue'
+import ConfirmationTarget from './ConfirmationTarget.vue'
 
 interface Confirmation {
   title: string
   message: string
   confirmLabel: string
+  target?: string
+  production?: boolean
+  tone?: 'danger' | 'default'
 }
 
 interface PendingConfirmation {
@@ -18,6 +22,7 @@ const cancelButton = ref<HTMLButtonElement | null>(null)
 const pending = shallowRef<PendingConfirmation | null>(null)
 const titleId = useId()
 const messageId = useId()
+const targetId = useId()
 
 function finish(accepted: boolean) {
   const request = pending.value
@@ -63,15 +68,28 @@ onBeforeUnmount(cancel)
     v-if="pending"
     ref="dialog"
     class="modal-card danger-confirm-dialog"
+    role="alertdialog"
+    aria-modal="true"
     :aria-labelledby="titleId"
-    :aria-describedby="messageId"
+    :aria-describedby="pending.options.target || pending.options.production ? `${targetId} ${messageId}` : messageId"
     @cancel.prevent="cancel"
   >
     <h2 :id="titleId">{{ pending.options.title }}</h2>
+    <ConfirmationTarget
+      v-if="pending.options.target || pending.options.production"
+      :id="targetId"
+      :target="pending.options.target ?? ''"
+      :production="pending.options.production"
+    />
     <p :id="messageId">{{ pending.options.message }}</p>
     <div class="form-actions">
       <button ref="cancelButton" class="secondary-button" type="button" @click="cancel">取消</button>
-      <button class="secondary-button danger-button" type="button" @click="finish(true)">
+      <button
+        class="primary-button"
+        :class="{ 'danger-button': pending.options.tone !== 'default' }"
+        type="button"
+        @click="finish(true)"
+      >
         {{ pending.options.confirmLabel }}
       </button>
     </div>

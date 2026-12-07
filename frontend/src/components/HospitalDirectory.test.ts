@@ -381,17 +381,17 @@ describe('HospitalDirectory', () => {
       expect.any(AbortSignal),
     )
     expect(listHospitals.mock.calls.at(-1)?.[0]).not.toHaveProperty('region')
-    expect(wrapper.text()).toContain('搜索医院名称')
+    expect(wrapper.get('input[type="search"]').attributes('aria-label')).toBe('搜索医院名称')
     expect(wrapper.text()).not.toContain('区域')
 
-    await wrapper.get('.pagination button:last-child').trigger('click')
+    await wrapper.get('.pagination button[aria-label="下一页"]').trigger('click')
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
       expect.objectContaining({ q: '医院关键词', offset: 20, limit: 20 }),
       expect.any(AbortSignal),
     )
     expect(wrapper.text()).toContain('第 2 / 2 页')
-    expect(wrapper.text()).toContain('共 40 条')
+    expect(wrapper.text()).toContain('共 40 家匹配的医院')
   })
 
   it('queries favorites across directory pages and restores them on a new mount', async () => {
@@ -408,7 +408,9 @@ describe('HospitalDirectory', () => {
     const wrapper = mount(HospitalDirectory, { props })
     await flushPromises()
     await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
-    await wrapper.get('.pagination button:last-child').trigger('click')
+    expect(wrapper.get('[data-testid="hospital-favorite-toggle"]').attributes('aria-label')).toBe(`取消收藏 ${first.name}`)
+    expect(window.location.pathname).toBe('/')
+    await wrapper.get('.pagination button[aria-label="下一页"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="hospital-favorite-toggle"]').trigger('click')
     await wrapper.get('[data-testid="favorite-hospitals-tab"]').trigger('click')
@@ -437,10 +439,11 @@ describe('HospitalDirectory', () => {
       expect.objectContaining({ hospitalIds: [first.id, second.id], q: '合成' }),
       expect.any(AbortSignal),
     )
-    const detailLink = reopened.get('.directory-actions a')
+    const detailLink = reopened.get('.hospital-card-link')
     expect(detailLink.attributes('href')).toBe(`/hospitals/${first.id}`)
     await detailLink.trigger('click')
     expect(window.location.pathname).toBe(`/hospitals/${first.id}`)
+    expect(window.history.state.directorySearch).toBe('?view=favorites&q=%E5%90%88%E6%88%90')
     reopened.unmount()
   })
 
@@ -611,14 +614,16 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     await wrapper.get('input[type="search"]').setValue('尚未查询')
-    await wrapper.get('input[aria-label="目标页码"]').setValue(5)
-    await wrapper.get('.pagination form').trigger('submit')
+    expect(wrapper.get('.pagination-numbers button[aria-current="page"]').text()).toBe('1')
+    expect(wrapper.find('.pagination-numbers button[aria-label="第 6 页"]').exists()).toBe(true)
+    await wrapper.get('.pagination-numbers button[aria-label="第 6 页"]').trigger('click')
     await flushPromises()
 
-    expect(listHospitals.mock.calls.map(([criteria]) => criteria.offset)).toEqual([0, 80])
-    expect(wrapper.text()).toContain('第 5 / 6 页')
-    expect(wrapper.text()).toContain(items[80].name)
-    expect(new URLSearchParams(window.location.search).get('offset')).toBe('80')
+    expect(listHospitals.mock.calls.map(([criteria]) => criteria.offset)).toEqual([0, 100])
+    expect(wrapper.text()).toContain('第 6 / 6 页')
+    expect(wrapper.get('.pagination-numbers button[aria-current="page"]').text()).toBe('6')
+    expect(wrapper.text()).toContain(items[100].name)
+    expect(new URLSearchParams(window.location.search).get('offset')).toBe('100')
     await wrapper.get('select[aria-label="每页条数"]').setValue('50')
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -667,6 +672,8 @@ describe('HospitalDirectory', () => {
     await input.setValue('9')
     await wrapper.get('.pagination form').trigger('submit')
     expect(listHospitals).toHaveBeenCalledTimes(1)
+    expect(input.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('.page-jump [role="alert"]').text()).toContain('1 至 6')
     await input.setValue('6')
     await wrapper.get('.pagination form').trigger('submit')
     await flushPromises()
@@ -677,6 +684,22 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('第 6 / 6 页')
     expect(window.location.search).toBe('?offset=100')
+    wrapper.unmount()
+  })
+
+  it('caps numbered navigation at the supported server offset', async () => {
+    window.history.replaceState({}, '', '/?offset=100000')
+    const listHospitals = vi.fn().mockResolvedValue(hospitalPage([favoriteFixture(1)], 150_000))
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+
+    expect(wrapper.get('.pagination-numbers button[aria-current="page"]').text()).toBe('5001')
+    expect(wrapper.find('.pagination-numbers button[aria-label="第 7500 页"]').exists()).toBe(false)
+    expect(wrapper.get('.pagination button[aria-label="下一页"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('input[aria-label="目标页码"]').setValue(5002)
+    await wrapper.get('.pagination form').trigger('submit')
+    expect(listHospitals).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('.page-jump [role="alert"]').text()).toContain('1 至 5001')
     wrapper.unmount()
   })
 
@@ -704,7 +727,8 @@ describe('HospitalDirectory', () => {
     window.history.replaceState({}, '', '/?view=favorites&limit=100')
     window.dispatchEvent(new PopStateEvent('popstate'))
     await flushPromises()
-    expect(wrapper.text()).toContain('第 1 / 1 页')
+    expect(wrapper.text()).toContain('共 42 家常用医院')
+    expect(wrapper.find('.pagination button[aria-label="下一页"]').exists()).toBe(false)
     expect(listHospitals).toHaveBeenLastCalledWith(expect.objectContaining({
       offset: 0, limit: 100, hospitalIds: items.map((item) => item.id),
     }), expect.any(AbortSignal))

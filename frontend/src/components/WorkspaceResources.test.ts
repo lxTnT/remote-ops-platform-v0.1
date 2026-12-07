@@ -762,17 +762,15 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
-  it('offers administrators a link to the existing current-occupancy dashboard', async () => {
+  it('keeps resource setup prominent and places the guide in the additional-actions menu', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
-    const occupancyLink = wrapper.get('[data-testid="view-current-occupancy"]')
-    expect(occupancyLink.text()).toContain('查看当前占用')
-
-    await occupancyLink.trigger('click')
-
-    expect(window.location.pathname).toBe('/admin/workspaces')
+    expect(wrapper.get('.page-actions .primary-button').text()).toContain('配置医院远程访问')
+    expect(wrapper.find('[data-testid="view-current-occupancy"]').exists()).toBe(false)
+    expect(wrapper.get('.page-actions details [data-testid="assets-manual-link"]').attributes('href')).toBe('/help?chapter=windows-assets')
+    wrapper.unmount()
   })
 
   it('shows safe pool/member state and requires an explicit reuse confirmation', async () => {

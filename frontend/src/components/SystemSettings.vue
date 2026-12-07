@@ -44,8 +44,9 @@ function observed(value: string | null) {
 <template>
   <StatePanel
     v-if="!allowed"
+    variant="forbidden"
     title="无权查看系统设置"
-    message="请使用已启用的管理员账号。"
+    message="此页面仅向已启用的管理员账号开放。请联系平台管理员开通所需权限。"
   />
   <section v-else class="content-section settings-page" aria-labelledby="settings-title">
     <div class="section-heading"><h1 id="settings-title">系统设置</h1></div>

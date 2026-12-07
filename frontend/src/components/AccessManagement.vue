@@ -50,8 +50,9 @@ function openRuleList() {
 <template>
   <StatePanel
     v-if="!allowed || denied"
+    variant="forbidden"
     title="无权查看访问授权"
-    message="请使用已启用的管理员账号。"
+    message="此页面仅向已启用的管理员账号开放。请联系平台管理员开通所需权限。"
   />
   <AccessGroups
     v-else-if="module === 'groups'"

@@ -5,7 +5,6 @@ import {
   ApiError,
   type ApiFreshness,
   type CurrentUser,
-  type EnvironmentType,
   type HospitalDetailsResponse,
   type PlatformApi,
   type RemoteEnvironment,
@@ -15,17 +14,18 @@ import {
 } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
-import { directoryPathWithPreservedSearch, helpPath, navigate, navigateToDirectoryPreservingSearch } from '@/router'
+import { directoryPathWithPreservedSearch, helpPath, navigate, navigateToDirectoryPreservingSearch, routePath } from '@/router'
 import { statusTone } from '@/statusTone'
 import {
   blockedPoolDetails,
   workspaceAssetCapacity,
   type WorkspaceOccupancyReadback,
 } from '@/workspaceOccupancy'
-import { useWorkspaceDuration } from '@/workspaceRequestDuration'
+import { durationLabel, useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
-import FreshnessBadge from './FreshnessBadge.vue'
+import PageRefresh from './PageRefresh.vue'
+import EnvironmentTypeBadge from './EnvironmentTypeBadge.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -43,7 +43,13 @@ const canUseOperatorGuidance = computed(
 const { options: durationOptions } = useWorkspaceDuration(
   () => props.api, () => canUseOperatorGuidance.value && props.user.id,
 )
-const workspaceDurationLabels = computed(() => durationOptions.value.map(({ label }) => label).join('、'))
+const workspaceDurationLabel = computed(() => {
+  const options = durationOptions.value.map(({ minutes }) => minutes)
+  if (!options.length) return '待确认'
+  const min = Math.min(...options)
+  const max = Math.max(...options)
+  return min === max ? durationLabel(min) : `${durationLabel(min)}–${durationLabel(max)}`
+})
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const freshness = ref<ApiFreshness | null>(null)
@@ -62,6 +68,8 @@ const hasRequestNoticeCard = computed(() =>
 )
 const shortcutNotice = ref('')
 const detailSection = ref<HTMLElement | null>(null)
+const copyNotice = ref('')
+let copyAttempt = 0
 let pendingShortcutId: string | undefined
 let requestTrigger: HTMLElement | null = null
 let requestSequence = 0
@@ -77,12 +85,6 @@ let availabilityPollAttempts = 0
 type WorkspaceAvailability =
   'loading' | 'available' | 'refreshable' | 'busy' | 'empty' | 'offline' | 'unknown'
 
-const environmentTypeLabels: Record<EnvironmentType, string> = {
-  PRODUCTION: '生产',
-  TEST: '测试',
-  DISASTER_RECOVERY: '灾备',
-  OTHER: '其他',
-}
 const statusLabels: Record<RemoteEnvironmentStatus, string> = {
   CONFIGURING: '配置中',
   ENABLED: '已启用',
@@ -113,6 +115,34 @@ const availabilitySummaryPollStates = new Set([
   'PENDING_UPDATE',
   'CHECK_FAILED',
 ])
+
+const masterDataStatus = computed(() => {
+  if (hospital.value?.source_status === 'MISSING') return { label: '源记录缺失', tone: 'tone-warning' }
+  if (hospital.value?.enabled === true) return { label: '已启用', tone: 'tone-success' }
+  if (hospital.value?.enabled === false) return { label: '已停用', tone: 'tone-neutral' }
+  return { label: '状态待确认', tone: 'tone-warning' }
+})
+
+const masterDataIdentifiers = computed(() => [
+  { label: '唯一标识', value: hospital.value?.external_hospital_id },
+  { label: '飞书记录标识', value: hospital.value?.feishu_record_id },
+])
+
+async function copyIdentifier(label: string, value: string): Promise<void> {
+  if (props.user.role !== 'ADMIN' || !hospital.value) return
+  const attempt = ++copyAttempt
+  const currentHospitalId = hospital.value.id
+  copyNotice.value = ''
+  let message: string
+  try {
+    await navigator.clipboard.writeText(value)
+    message = `已复制${label}。`
+  } catch {
+    message = '无法复制，请手动选中标识后复制。'
+  }
+  if (attempt !== copyAttempt || props.user.role !== 'ADMIN' || hospital.value?.id !== currentHospitalId) return
+  copyNotice.value = message
+}
 
 function formatDate(value: string | null | undefined): string {
   return value ? formatApiDateTime(value) : '暂无记录'
@@ -483,6 +513,8 @@ function resetRequestShortcut(): void {
   requestEnvironment.value = null
   busyReadbackStatus.value = null
   requestTrigger = null
+  copyAttempt += 1
+  copyNotice.value = ''
 }
 
 watch(
@@ -541,18 +573,21 @@ onBeforeUnmount(() => {
   mounted = false
   polling.stop()
   requestTrigger = null
+  copyAttempt += 1
 })
 </script>
 
 <template>
   <section ref="detailSection" class="content-section" aria-labelledby="detail-title">
-    <a
-      class="back-link"
-      :href="directoryPathWithPreservedSearch()"
-      @click.left.exact.prevent="navigateToDirectoryPreservingSearch"
-    >
-      ← 返回医院目录
-    </a>
+    <nav class="breadcrumb" aria-label="当前位置">
+      <a
+        :href="directoryPathWithPreservedSearch()"
+        @click.left.exact.prevent="navigateToDirectoryPreservingSearch"
+      >医院目录</a>
+      <span aria-hidden="true">/</span>
+      <span aria-current="page">{{ hospital?.name ?? '医院详情' }}</span>
+    </nav>
+    <h1 v-if="state !== 'ready'" id="detail-title">医院详情</h1>
 
     <div
       v-if="canUseOperatorGuidance && shortcutNotice"
@@ -583,15 +618,17 @@ onBeforeUnmount(() => {
     <StatePanel
       v-if="state === 'loading'"
       loading
+      :heading-level="2"
       title="正在加载医院详情"
       message="正在读取医院主数据与远程环境信息。"
     />
     <StatePanel
       v-else-if="state === 'forbidden'"
+      variant="forbidden"
       title="无权查看该医院"
-      message="服务端拒绝了当前账号的医院详情请求。"
-      action-label="重试"
-      @retry="load"
+      message="请联系平台管理员开通医院访问权限。"
+      action-label="返回医院目录"
+      @retry="navigateToDirectoryPreservingSearch"
     />
     <StatePanel
       v-else-if="state === 'error'"
@@ -619,15 +656,17 @@ onBeforeUnmount(() => {
               }}
             </span>
           </div>
-          <p class="muted">
+          <p v-if="user.role === 'ADMIN'" class="muted">
             医院主数据只读，名称和唯一标识由飞书同步结果决定。
           </p>
-          <FreshnessBadge
-            v-if="freshness || freshnessIsStale"
+          <PageRefresh
             :freshness="freshness"
             :received-at="freshnessReceivedAt"
             :stale="freshnessIsStale"
+            :refreshing="refreshing"
             :show-data-time="user.role === 'ADMIN'"
+            button-test-id="refresh-hospital"
+            @refresh="polling.refreshManually"
           />
         </div>
         <div class="detail-heading-actions">
@@ -635,10 +674,20 @@ onBeforeUnmount(() => {
             :href="helpPath('request-workspace')"
             class="ghost-button"
             data-testid="hospital-manual-link"
-            @click.exact.prevent="navigate({ name: 'help', chapterId: 'request-workspace' })"
+            @click.left.exact.prevent="navigate({ name: 'help', chapterId: 'request-workspace' })"
           >
+            <svg class="detail-help-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M9.75 9.25a2.25 2.25 0 1 1 3.75 1.68c-.9.8-1.5 1.12-1.5 2.32m0 3v.01" />
+            </svg>
             查看操作指南
           </a>
+          <a
+            v-if="canUseOperatorGuidance"
+            :href="routePath({ name: 'sessions' })"
+            class="secondary-button"
+            @click.left.exact.prevent="navigate({ name: 'sessions' })"
+          >我的会话</a>
           <button
             v-if="user.role === 'ADMIN'"
             class="primary-button"
@@ -681,9 +730,6 @@ onBeforeUnmount(() => {
             :heading-level="3"
             message="请刷新后重试。如持续出现，请联系平台管理员。"
             severity="error"
-            action-label="刷新状态"
-            :action-disabled="refreshing"
-            @retry="polling.refreshManually"
           />
           <StatePanel
             v-else-if="environments.length === 0"
@@ -699,27 +745,39 @@ onBeforeUnmount(() => {
               :data-environment-id="environment.id"
               :tabindex="initialEnvironmentId === environment.id ? -1 : undefined"
             >
-              <div class="card-topline">
-                <span :class="['status-pill', statusTone(environment.status)]">{{
-                  statusLabels[environment.status]
-                }}</span>
-                <span class="source-state">
-                  {{ environmentTypeLabels[environment.environment_type] }}
-                  <template v-if="user.role !== 'ADMIN'">
-                    ·
-                    {{ environmentAvailabilityLabel(environment) }}
-                  </template>
-                </span>
-              </div>
-              <div v-if="canUseOperatorGuidance" class="environment-overview">
+              <div class="environment-overview">
                 <div class="environment-overview-title">
-                  <h3>{{ environment.name }}</h3>
-                  <WorkspaceAssetCapacity
-                    :environment="environment"
-                    :current="poolDetailsCurrent"
-                  />
+                  <div class="card-topline environment-identity">
+                    <h3>{{ environment.name }}</h3>
+                    <EnvironmentTypeBadge :type="environment.environment_type" />
+                    <span :class="['status-pill', statusTone(environment.status)]">
+                      {{ statusLabels[environment.status] }}
+                    </span>
+                    <span
+                      v-if="user.role !== 'ADMIN' && (environment.availability_summary ? environment.availability_summary.state !== 'AVAILABLE' : !environment.requestable)"
+                      :class="['status-pill', statusTone(environment.availability_summary?.state ?? 'UNKNOWN')]"
+                      data-testid="environment-runtime-status"
+                    >{{ environmentAvailabilityLabel(environment) }}</span>
+                  </div>
+                  <div class="environment-meta muted">
+                    <WorkspaceAssetCapacity
+                      v-if="canUseOperatorGuidance"
+                      :environment="environment"
+                      :current="poolDetailsCurrent"
+                    />
+                    <span v-if="!environment.asset_list_enabled">
+                      工作空间策略 {{ environment.workspace_policy === 'POOL' ? '共享池' : '固定工作空间' }}
+                    </span>
+                    <span>
+                      文件中转
+                      <span data-testid="environment-file-transfer-policy">
+                        {{ transferPolicyLabel(environment.file_upload_enabled, environment.file_download_enabled) }}
+                      </span>
+                    </span>
+                    <span v-if="canUseOperatorGuidance" data-testid="workspace-request-guidance">时长 {{ workspaceDurationLabel }}</span>
+                  </div>
                 </div>
-                <div class="workspace-actions">
+                <div v-if="canUseOperatorGuidance" class="workspace-actions">
                   <button
                     class="primary-button"
                     type="button"
@@ -732,25 +790,8 @@ onBeforeUnmount(() => {
                         : availabilityLabels[environmentAvailability(environment)]
                     }}
                   </button>
-                  <button
-                    v-if="workspaceAssetCapacity(environment, true).empty"
-                    class="ghost-button"
-                    type="button"
-                    :disabled="refreshing"
-                    @click="polling.refreshManually"
-                  >
-                    {{ refreshing ? '刷新中…' : '刷新状态' }}
-                  </button>
-                  <button
-                    class="secondary-button"
-                    type="button"
-                    @click="navigate({ name: 'sessions' })"
-                  >
-                    我的会话
-                  </button>
                 </div>
               </div>
-              <h3 v-else>{{ environment.name }}</h3>
               <p v-if="requestNotice?.environmentId === environment.id" class="notice" role="status">
                 {{ requestNotice.message }}
               </p>
@@ -766,36 +807,6 @@ onBeforeUnmount(() => {
                 :environment="environment"
                 :pool-details-current="poolDetailsCurrent"
               />
-              <dl class="compact-details">
-                <div v-if="!environment.asset_list_enabled">
-                  <dt>工作空间策略</dt>
-                  <dd>
-                    {{
-                      environment.workspace_policy === 'POOL'
-                        ? '共享池'
-                        : '固定工作空间'
-                    }}
-                  </dd>
-                </div>
-                <div>
-                  <dt>文件中转</dt>
-                  <dd data-testid="environment-file-transfer-policy">
-                    {{
-                      transferPolicyLabel(
-                        environment.file_upload_enabled,
-                        environment.file_download_enabled,
-                      )
-                    }}
-                  </dd>
-                </div>
-              </dl>
-              <p
-                v-if="canUseOperatorGuidance"
-                class="muted"
-                data-testid="workspace-request-guidance"
-              >
-                <template v-if="workspaceDurationLabels">可选时长：{{ workspaceDurationLabels }}。</template>到期后会触发远程桌面断开和租约释放，实际到期时间以租约记录为准。
-              </p>
               <div v-if="environment.instructions" class="environment-instructions">
                 <h4>使用须知</h4>
                 <p class="instructions">{{ environment.instructions }}</p>
@@ -847,44 +858,43 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section
+        <component
+          :is="user.role === 'ADMIN' ? 'section' : 'details'"
           class="panel master-data-panel"
           aria-labelledby="master-data-title"
         >
-          <div class="panel-heading">
-            <div>
-              <h2 id="master-data-title">医院主数据</h2>
-              <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
-            </div>
-            <button
-              class="ghost-button"
-              type="button"
-              :disabled="refreshing"
-              data-testid="refresh-hospital"
-              @click="polling.refreshManually"
-            >
-              {{ refreshing ? '刷新中…' : '刷新状态' }}
-            </button>
-          </div>
+          <h2 v-if="user.role === 'ADMIN'" id="master-data-title">医院主数据</h2>
+          <summary v-else id="master-data-title">医院信息</summary>
           <dl class="data-list">
-            <div>
-              <dt>唯一标识</dt>
-              <dd>{{ hospital.external_hospital_id }}</dd>
-            </div>
-            <div>
-              <dt>飞书记录标识</dt>
-              <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
-            </div>
+            <template v-if="user.role === 'ADMIN'">
+              <div v-for="entry in masterDataIdentifiers" :key="entry.label">
+                <dt>{{ entry.label }}</dt>
+                <dd class="master-data-identifier">
+                  <code v-if="entry.value">{{ entry.value }}</code>
+                  <span v-else>未提供</span>
+                  <button
+                    v-if="entry.value"
+                    class="ghost-button compact-button"
+                    type="button"
+                    :aria-label="`复制${entry.label}`"
+                    @click="copyIdentifier(entry.label, entry.value)"
+                  >
+                    复制
+                  </button>
+                </dd>
+              </div>
+            </template>
             <div>
               <dt>源状态</dt>
-              <dd>{{ hospital.source_status }}</dd>
+              <dd><span :class="['status-pill', masterDataStatus.tone]">{{ masterDataStatus.label }}</span></dd>
             </div>
             <div>
               <dt>最近同步</dt>
               <dd>{{ formatDate(hospital.last_synced_at) }}</dd>
             </div>
           </dl>
-        </section>
+          <p v-if="user.role === 'ADMIN' && copyNotice" class="muted" role="status">{{ copyNotice }}</p>
+        </component>
       </div>
 
       <WorkspaceRequestModal
@@ -892,7 +902,6 @@ onBeforeUnmount(() => {
         :api="api"
         :environment="requestEnvironment"
         :hospital-name="hospital.name"
-        :environment-type-label="environmentTypeLabels[requestEnvironment.environment_type]"
         :capacity-environment="requestCapacityEnvironment"
         :capacity-current="poolDetailsCurrent && Boolean(requestCapacityEnvironment)"
         :user-id="user.id"
@@ -908,6 +917,40 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.breadcrumb a {
+  color: var(--fe-muted);
+  text-decoration: none;
+}
+
+.breadcrumb a:hover {
+  color: var(--fe-brand);
+  text-decoration: underline;
+}
+
+.breadcrumb [aria-current='page'] {
+  margin: 0;
+  color: var(--fe-ink);
+  overflow-wrap: anywhere;
+}
+
+.detail-heading {
+  align-items: flex-start;
+}
+
+.detail-heading-actions {
+  margin-top: var(--space-1);
+}
+
+.detail-help-icon {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .hospital-identity {
   display: flex;
   flex-wrap: wrap;
@@ -920,9 +963,33 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.master-data-panel .panel-heading > button {
+.master-data-panel summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.master-data-panel .data-list dt {
   flex: none;
   white-space: nowrap;
+}
+
+.master-data-panel .data-list dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.master-data-identifier {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+.master-data-identifier code {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  overflow-wrap: anywhere;
 }
 
 .environment-panel .environment-list {
@@ -934,7 +1001,7 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--fe-border);
   border-radius: 0;
   box-shadow: none;
-  padding: var(--space-4) 0;
+  padding: var(--space-5) 0;
 }
 
 @media (min-width: 1280px) {
@@ -945,6 +1012,10 @@ onBeforeUnmount(() => {
   .environment-panel,
   .master-data-panel {
     grid-column: auto;
+  }
+  .master-data-panel {
+    position: sticky;
+    top: 88px;
   }
 }
 
@@ -962,8 +1033,28 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.environment-overview-title h3 {
-  margin-bottom: 0.25rem;
+.environment-identity {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.environment-identity h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.environment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.environment-meta :deep(p) {
+  margin: 0;
 }
 
 .environment-overview .workspace-actions {

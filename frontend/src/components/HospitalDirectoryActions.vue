@@ -6,24 +6,29 @@ defineProps<{
   hospital: Hospital
   favorite: boolean
   admin: boolean
+  card?: boolean
 }>()
 defineEmits<{ favorite: [id: string] }>()
 </script>
 
 <template>
-  <div>
+  <div :class="{ 'card-actions': card }">
     <button
       class="ghost-button compact-button"
+      :class="{ 'favorite-icon': card }"
       type="button"
       data-testid="hospital-favorite-toggle"
       :data-hospital-id="hospital.id"
       :aria-pressed="favorite"
-      :aria-label="'收藏 ' + hospital.name"
+      :aria-label="`${favorite ? '取消收藏' : '收藏'} ${hospital.name}`"
+      :title="card ? (favorite ? '取消收藏' : '收藏') : undefined"
       @click="$emit('favorite', hospital.id)"
     >
-      {{ favorite ? '已收藏' : '收藏' }}
+      <span v-if="card" aria-hidden="true">{{ favorite ? '★' : '☆' }}</span>
+      <template v-else>{{ favorite ? '已收藏' : '收藏' }}</template>
     </button>
     <a
+      v-if="!card"
       class="ghost-button compact-button"
       :href="routePath({ name: 'hospital', id: hospital.id })"
       @click.left.exact.prevent="navigate({ name: 'hospital', id: hospital.id })"
@@ -48,5 +53,24 @@ defineEmits<{ favorite: [id: string] }>()
 button[aria-pressed='true'] {
   border-color: var(--fe-brand);
   color: var(--fe-brand-strong);
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.card-actions .favorite-icon {
+  width: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  font-size: var(--text-lg);
+}
+@media (max-width: 760px) {
+  .card-actions .favorite-icon {
+    width: 44px;
+    min-height: 44px;
+  }
 }
 </style>

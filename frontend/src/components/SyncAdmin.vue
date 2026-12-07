@@ -318,23 +318,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <StatePanel
-    v-if="user.role !== 'ADMIN'"
-    title="无权查看同步状态"
-    message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
-  />
-  <template v-else>
-    <section class="content-section" aria-labelledby="sync-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">管理员</p>
-          <h1 id="sync-title">飞书同步状态</h1>
-          <p class="muted">
-            查看医院主数据同步批次与脱敏失败原因；同步由受控 sync-worker 执行。
-          </p>
-        </div>
+  <section class="content-section" aria-labelledby="sync-title">
+    <div class="section-heading">
+      <div>
+        <h1 id="sync-title">飞书同步状态</h1>
+        <p v-if="user.role === 'ADMIN'" class="muted">
+          查看医院主数据同步批次与脱敏失败原因。同步由受控 sync-worker 执行。
+        </p>
       </div>
-
+    </div>
+    <StatePanel
+      v-if="user.role !== 'ADMIN'"
+      variant="forbidden"
+      :heading-level="3"
+      title="无权查看同步状态"
+      message="仅管理员可以查看同步批次。请联系平台管理员开通所需权限。"
+    />
+    <template v-else>
       <button
         class="secondary-button"
         type="button"
@@ -366,16 +366,20 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
         ref="schedule" :key="user.id" :api="api" :user-id="user.id" @completed="load()" />
       <PveRefreshStatus :api="api" :user="user" />
 
-      <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
+      <StatePanel v-if="state === 'loading'" variant="loading" :heading-level="3" title="正在加载同步状态" />
       <StatePanel
         v-else-if="state === 'forbidden'"
+        variant="forbidden"
+        :heading-level="3"
         title="无权查看同步状态"
-        message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
-        action-label="重试"
+        message="仅管理员可以查看同步批次。请联系平台管理员开通所需权限。"
+        action-label="重新检查权限"
         @retry="load"
       />
       <StatePanel
         v-else-if="state === 'error'"
+        variant="error"
+        :heading-level="3"
         :title="targetRunId === undefined ? '同步状态加载失败' : '同步批次待核对'"
         :message="errorMessage"
         action-label="重试"
@@ -409,6 +413,7 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
           </div>
           <StatePanel
             v-if="runs.length === 0"
+            :heading-level="3"
             title="暂无同步记录"
             message="系统尚未记录同步批次。"
           />
@@ -439,7 +444,7 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
                   <td data-label="新增／更新" class="table-numeric">{{ run.records_created }} / {{ run.records_updated }}</td>
                   <td data-label="停用" class="table-numeric">{{ run.records_deactivated }}</td>
                   <td data-label="失败" class="table-numeric">{{ run.records_failed }}</td>
-                  <td data-label="操作">
+                  <td data-label="错误码">
                     <span>{{ syncErrorLabel(run.error_code) }}</span>
                     <small v-if="run.error_code" class="status-code">{{
                       run.error_code
@@ -512,6 +517,7 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
           </div>
           <StatePanel
             v-if="errors.length === 0"
+            :heading-level="3"
             title="暂无失败明细"
             message="最近同步没有记录逐条失败。"
           />
@@ -565,6 +571,6 @@ v-if="!targetRunId && user.status === 'ACTIVE' && !user.password_change_required
           </nav>
         </section>
       </template>
-    </section>
-  </template>
+    </template>
+  </section>
 </template>

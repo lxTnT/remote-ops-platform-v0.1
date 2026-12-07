@@ -38,6 +38,7 @@ const props = defineProps<{
   instances: WorkspaceInstanceAdmin[]
   inventoryPoolId?: string
   hideCreateEntry?: boolean
+  entryTone?: 'primary' | 'secondary'
 }>()
 
 type RegistrationContext = {
@@ -1309,7 +1310,7 @@ watch([() => props.user.id, isAdmin], () => {
   >
     <button
       v-if="!hideCreateEntry"
-      class="primary-button"
+      :class="entryTone === 'secondary' ? 'secondary-button' : 'primary-button'"
       type="button"
       data-testid="open-resource-onboarding"
       :disabled="

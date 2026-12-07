@@ -349,11 +349,15 @@ onBeforeUnmount(() => {
 
     <StatePanel
       v-if="state === 'forbidden'"
+      variant="forbidden"
+      :heading-level="3"
       title="无权查看 PVE 自动刷新状态"
-      message="当前账号无权读取管理员状态卡。"
+      message="请联系平台管理员开通所需权限。"
     />
     <StatePanel
       v-else-if="state === 'error'"
+      variant="error"
+      :heading-level="3"
       title="PVE 自动刷新状态加载失败"
       :message="errorMessage"
       action-label="重试"
@@ -416,7 +420,12 @@ onBeforeUnmount(() => {
           <dd>15分钟</dd>
         </div>
       </dl>
-      <p v-if="state === 'loading'" class="muted">正在读取状态…</p>
+      <StatePanel
+        v-if="state === 'loading'"
+        variant="loading"
+        :heading-level="3"
+        title="正在读取 PVE 自动刷新状态"
+      />
     </template>
   </section>
 </template>
