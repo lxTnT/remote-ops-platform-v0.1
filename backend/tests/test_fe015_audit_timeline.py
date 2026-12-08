@@ -21,6 +21,7 @@ from app.db.models import (
     User,
     UserRole,
     WorkspaceCollaboration,
+    WorkspaceInstance,
     WorkspaceLease,
     WorkspaceLeaseRenewal,
     WorkspaceLeaseStatus,
@@ -293,7 +294,31 @@ def test_timeline_redacts_historical_snapshot(admin_context, monkeypatch) -> Non
         lease = response.json()["lease"]
         assert lease["vm_name"] == "VM 111"
         assert lease["historical_binding"] == {"proxmox_vm_id": 111}
+        assert lease["allocated_asset"] is None
         assert "private-original" not in response.text
+
+
+def test_audit_uses_saved_allocation_after_current_asset_changes(admin_context) -> None:
+    factory, admin, _operator = admin_context
+    with factory() as session:
+        lease = session.scalars(select(WorkspaceLease)).one()
+        lease.status = WorkspaceLeaseStatus.RELEASED
+        lease.released_at = lease.started_at + timedelta(minutes=1)
+        lease.allocated_proxmox_vm_id = 111
+        lease.allocated_vm_name = "asset at allocation"
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        instance.proxmox_vm_id = 112
+        instance.vm_name = "current asset name"
+        lease_id = lease.id
+        session.commit()
+    with _client(factory, admin=admin) as client:
+        listing = client.get("/api/v1/admin/workspace-leases?scope=history")
+        detail = client.get(f"/api/v1/admin/workspace-leases/{lease_id}/audit-timeline")
+        assert listing.status_code == 200, listing.text
+        assert detail.status_code == 200, detail.text
+        expected = {"proxmox_vm_id": 111, "vm_name": "asset at allocation"}
+        assert listing.json()["items"][0]["allocated_asset"] == expected
+        assert detail.json()["lease"]["allocated_asset"] == expected
 
 
 def test_timeline_does_not_report_a_closure_witness_as_a_connection(admin_context) -> None:

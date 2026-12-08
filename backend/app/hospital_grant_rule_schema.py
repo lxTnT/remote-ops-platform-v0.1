@@ -11,7 +11,7 @@ ERROR = "HOSPITAL_GRANT_RULE_SCHEMA_INVALID"
 
 
 def require_hospital_grant_rule_schema(inspector: Inspector, revision: str) -> None:
-    if revision != HEAD:
+    if revision not in {HEAD, "20261208_0038"}:
         return
     mysql = inspector.bind.dialect.name == "mysql"
     if not inspector.has_table(RULES) or not inspector.has_table(GRANTS):

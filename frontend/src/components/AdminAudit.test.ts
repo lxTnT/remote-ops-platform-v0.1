@@ -520,6 +520,7 @@ describe('AdminAudit', () => {
     const second = {
       ...lease,
       lease_id: 'lease-second',
+      allocated_asset: null,
       binding_history_state: 'RECORDED' as const,
       historical_binding: {
         proxmox_vm_id: 117,
@@ -609,6 +610,84 @@ describe('AdminAudit', () => {
       wrapper.get('[data-testid="lease-audit-timeline"]').text(),
     ).not.toContain('lease-first')
     expect(wrapper.find('[data-testid="audit-view-login"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps the allocated asset for each historical lease in the list and timeline', async () => {
+    const first: AdminWorkspaceLease = {
+      lease_id: 'lease-before-rebind',
+      workspace_instance_id: 'same-business-asset',
+      remote_environment_id: 'environment-redacted',
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      user_name: '测试运维',
+      hospital_name: '测试医院',
+      remote_environment_name: '测试环境',
+      vm_name: null,
+      current_business_name: '当前资产名称',
+      allocated_asset: { proxmox_vm_id: 911, vm_name: '原分配资产' },
+      binding_history_state: 'RECORDED',
+      historical_binding: {
+        proxmox_vm_id: 900,
+        proxmox_node: 'synthetic-node',
+        guacamole_connection_id: null,
+      },
+      status: 'RELEASED',
+      started_at: '2026-08-11T00:00:00Z',
+      expected_end_at: '2026-08-11T01:00:00Z',
+      last_activity_at: null,
+      released_at: '2026-08-11T00:30:00Z',
+      occupied_seconds: 1800,
+      current_occupancy: false,
+      consistency: 'CONSISTENT',
+      proxmox: null,
+    }
+    const second: AdminWorkspaceLease = {
+      ...first,
+      lease_id: 'lease-after-rebind',
+      allocated_asset: { proxmox_vm_id: 912, vm_name: '换绑后分配资产' },
+      binding_history_state: 'UNKNOWN',
+      historical_binding: null,
+      started_at: '2026-08-11T02:00:00Z',
+      expected_end_at: '2026-08-11T03:00:00Z',
+      released_at: '2026-08-11T02:30:00Z',
+    }
+    const wrapper = mount(AdminAudit, {
+      props: {
+        api: {
+          ...apiWith(vi.fn()),
+          listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+            items: [second, first], offset: 0, limit: 20, total: 2,
+          }),
+          getAdminLeaseAuditTimeline: vi.fn(async (leaseId: string) => ({
+            lease: leaseId === first.lease_id ? first : second,
+            items: [], offset: 0, limit: 20, total: 0,
+          })),
+        },
+        user: admin,
+      },
+    })
+
+    await wrapper.get('[data-testid="audit-view-history"]').trigger('click')
+    await flushPromises()
+    const cells = wrapper.findAll('td[data-label="工作空间资产"]')
+    expect(cells.map((cell) => cell.text())).toEqual([
+      '换绑后分配资产 · VM 912',
+      '原分配资产 · VM 911',
+    ])
+
+    for (const [index, label] of [
+      '换绑后分配资产 · VM 912',
+      '原分配资产 · VM 911',
+    ].entries()) {
+      await wrapper.findAll('[data-testid="open-lease-audit-timeline"]')[index]!.trigger('click')
+      await flushPromises()
+      const timeline = wrapper.get('[data-testid="lease-audit-timeline"]')
+      expect(timeline.text()).toContain(label)
+      expect(timeline.text()).not.toMatch(/当前资产名称|VM 900/)
+      await wrapper.get('[data-testid="lease-audit-return"]').trigger('click')
+      await flushPromises()
+    }
     wrapper.unmount()
   })
 

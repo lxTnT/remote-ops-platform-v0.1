@@ -1087,6 +1087,9 @@ class WorkspaceLease(TimestampMixin, Base):
     last_activity_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     release_reason: Mapped[str | None] = mapped_column(String(500))
+    # Allocation-time display identity. Existing leases may predate this record.
+    allocated_proxmox_vm_id: Mapped[int | None] = mapped_column(Integer)
+    allocated_vm_name: Mapped[str | None] = mapped_column(String(255))
     # A user disconnect is a durable control request, not a lease state.  The
     # timestamp remains visible until a later connect starts a new tunnel so a
     # refreshed browser can render "断开中" without relying on a Window handle.

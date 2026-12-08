@@ -222,6 +222,13 @@ class HistoricalTargetResponse(ApiModel):
     guacamole_connection_id: str | None
 
 
+class AllocatedAssetResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proxmox_vm_id: int
+    vm_name: str
+
+
 class AdminWorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -237,6 +244,7 @@ class AdminWorkspaceLeaseResponse(ApiModel):
     current_business_name: str
     binding_history_state: Literal["RECORDED", "UNKNOWN"] = "UNKNOWN"
     historical_binding: HistoricalTargetResponse | None = None
+    allocated_asset: AllocatedAssetResponse | None = None
     status: WorkspaceLeaseStatus
     started_at: datetime
     expected_end_at: datetime
@@ -721,6 +729,14 @@ def _lease_response(
                 }
             )
             if historical_binding
+            else None
+        ),
+        allocated_asset=(
+            AllocatedAssetResponse(
+                proxmox_vm_id=lease.allocated_proxmox_vm_id,
+                vm_name=lease.allocated_vm_name,
+            )
+            if lease.allocated_proxmox_vm_id is not None and lease.allocated_vm_name is not None
             else None
         ),
         status=lease.status,

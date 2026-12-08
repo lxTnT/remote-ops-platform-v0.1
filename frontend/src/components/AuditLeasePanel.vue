@@ -113,6 +113,11 @@ const eventActions: Record<string, string> = {
 }
 
 function assetLabel(lease: AdminLeaseAuditPage['lease']): string {
+  if (lease.allocated_asset) {
+    const { proxmox_vm_id, vm_name } = lease.allocated_asset
+    const vmNumber = `VM ${proxmox_vm_id}`
+    return vm_name ? `${vm_name} · ${vmNumber}` : vmNumber
+  }
   if (
     lease.current_occupancy &&
     lease.consistency !== 'ORPHAN_ACTIVE_SESSION'

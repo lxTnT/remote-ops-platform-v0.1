@@ -35,6 +35,7 @@ from .schema_versions import (
     BACKEND_0035,
     BACKEND_0036,
     BACKEND_0037,
+    BACKEND_0038,
     GATEWAY_0003,
     GATEWAY_0004,
     RETAINED_SCHEMA_PAIRS,
@@ -196,9 +197,10 @@ def fe010_schema_mode(source, target, services):
     snapshots = ((BACKEND_0035,), (GATEWAY_0004,))
     asset_snapshots = ((BACKEND_0036,), (GATEWAY_0004,))
     grant_rules = ((BACKEND_0037,), (GATEWAY_0004,))
-    recent = {grant_rules, new, asset_lists, hospital_access, domain_admission, business_settings, power, preference, snapshots, asset_snapshots}
+    lease_allocations = ((BACKEND_0038,), (GATEWAY_0004,))
+    recent = {grant_rules, lease_allocations, new, asset_lists, hospital_access, domain_admission, business_settings, power, preference, snapshots, asset_snapshots}
     if not any(
-        set(pair[0]) & {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}
+        set(pair[0]) & {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}
         or GATEWAY_0004 in pair[1]
         for pair in (source_heads, target_heads)
     ):
@@ -208,7 +210,7 @@ def fe010_schema_mode(source, target, services):
     if (source_heads, target_heads) in {
         (new, asset_lists), (asset_lists, hospital_access), (hospital_access, domain_admission),
         (domain_admission, business_settings), (business_settings, power), (business_settings, preference), (power, preference), (preference, snapshots),
-        (preference, asset_snapshots), (snapshots, asset_snapshots), (asset_snapshots, grant_rules),
+        (preference, asset_snapshots), (snapshots, asset_snapshots), (asset_snapshots, grant_rules), (grant_rules, lease_allocations),
     }:
         return "app_upgrade"
     if source_heads != target_heads or source_heads not in recent:
@@ -227,9 +229,9 @@ def require_hospital_access_transition(source_head, target_head, source_values, 
     if source == "true" and target != "true":
         fail("SCHEMA_HOSPITAL_ACCESS_DOWNGRADE_FORBIDDEN")
     domain_upgrade = (source_head, target_head) == (BACKEND_0030, BACKEND_0031)
-    same_grant_schema = source_head == target_head and source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}
+    same_grant_schema = source_head == target_head and source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}
     preserves_access_policy = (source_head, target_head) in {
-        (BACKEND_0031, BACKEND_0032), (BACKEND_0032, BACKEND_0033), (BACKEND_0032, BACKEND_0034), (BACKEND_0033, BACKEND_0034), (BACKEND_0034, BACKEND_0035), (BACKEND_0034, BACKEND_0036), (BACKEND_0035, BACKEND_0036), (BACKEND_0036, BACKEND_0037)
+        (BACKEND_0031, BACKEND_0032), (BACKEND_0032, BACKEND_0033), (BACKEND_0032, BACKEND_0034), (BACKEND_0033, BACKEND_0034), (BACKEND_0034, BACKEND_0035), (BACKEND_0034, BACKEND_0036), (BACKEND_0035, BACKEND_0036), (BACKEND_0036, BACKEND_0037), (BACKEND_0037, BACKEND_0038)
     }
     if preserves_access_policy and (source != target or source_values.get("APP_LDAP_SELF_SERVICE_ENABLED", "false")
                              != target_values.get("APP_LDAP_SELF_SERVICE_ENABLED", "false")):
@@ -397,7 +399,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
     app_upgrade = mode == "app_upgrade"
     source_head, target_head = (source["backend"]["heads"][0], target["backend"]["heads"][0])
     activates_hospital_access = False
-    if {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}.intersection((source_head, target_head)):
+    if {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}.intersection((source_head, target_head)):
         activates_hospital_access = require_hospital_access_transition(
             source_head, target_head,
             parse_env(read_ordinary(source_root / ".env", private=True).decode()),
@@ -560,7 +562,7 @@ def optional_plan(plan, source_revision, *, docker="docker", default_services=Fa
         spec["guacd_replacement"] = _guacd_replacement(
             plan, native, old, new, source_root, target_root, target_env
         )
-    if source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
+    if source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
         native.assert_hospital_access_source()
     if target_env.get(HOSPITAL_ACCESS_KEY) == "true":
         native.assert_hospital_access_target()
@@ -1497,7 +1499,7 @@ class SchemaTransition:
                     if paired and name == ".env" and (axis == "target" or retained or app_upgrade):
                         if parse_env(raw.decode()).get("REMOTE_OPS_COLLABORATION_ENABLED", "false") != "false":
                             fail("SCHEMA_FE010_MUST_BE_DISABLED")
-                    if name == ".env" and {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}.intersection(
+                    if name == ".env" and {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}.intersection(
                         (self.source_head, self.target_head)
                     ):
                         access_values[axis] = parse_env(raw.decode())
@@ -1532,7 +1534,7 @@ class SchemaTransition:
             if restore_source:
                 return self.restore_source(context, high, native, plan)
             if phase == "PREPARED":
-                if self.source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037}:
+                if self.source_head in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
                     native.assert_hospital_access_source()
                 if access_values and access_values["target"].get(HOSPITAL_ACCESS_KEY) == "true":
                     native.assert_hospital_access_target()

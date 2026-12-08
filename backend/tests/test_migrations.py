@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261204_0037"
+_BACKEND_HEAD = "20261208_0038"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1915,6 +1915,53 @@ def test_snapshot_migration_resumes_safely_and_downgrade_retains_owned_history(t
         _assert_migration_revision(engine,"20261127_0036")
         with engine.connect() as conn:
             assert conn.scalar(text("SELECT COUNT(*) FROM vm_snapshot_scope_bindings")) == 1
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_lease_allocation_migration_preserves_history_and_resumes(tmp_path, monkeypatch):
+    from app.lease_allocation_schema import require_lease_allocation_schema
+
+    previous_revision = "20261204_0037"
+    url = f"sqlite:///{(tmp_path / 'lease-allocations.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    try:
+        command.upgrade(config, previous_revision)
+        _seed_terminal_migration_evidence(engine)
+        with engine.begin() as conn:
+            before = conn.execute(
+                text("SELECT id, workspace_instance_id, status FROM workspace_leases")
+            ).one()
+            conn.execute(
+                text("ALTER TABLE workspace_leases ADD COLUMN allocated_proxmox_vm_id INTEGER")
+            )
+        command.upgrade(config, _BACKEND_HEAD)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        require_lease_allocation_schema(inspect(engine), _BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert conn.execute(
+                text(
+                    "SELECT id, workspace_instance_id, status, allocated_proxmox_vm_id, "
+                    "allocated_vm_name FROM workspace_leases"
+                )
+            ).one() == (*before, None, None)
+            conn.execute(
+                text(
+                    "UPDATE workspace_leases SET allocated_proxmox_vm_id = 111, "
+                    "allocated_vm_name = 'fixture asset'"
+                )
+            )
+        with pytest.raises(RuntimeError, match="Retain recorded lease allocations"):
+            command.downgrade(config, previous_revision)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.connect() as conn:
+            assert conn.execute(
+                text("SELECT allocated_proxmox_vm_id, allocated_vm_name FROM workspace_leases")
+            ).one() == (111, "fixture asset")
     finally:
         engine.dispose()
         get_settings.cache_clear()

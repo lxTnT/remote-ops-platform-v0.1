@@ -1240,6 +1240,8 @@ def acquire_lease(
             remote_environment_id=environment.id,
             user_id=user_id,
             status=WorkspaceLeaseStatus.LEASED,
+            allocated_proxmox_vm_id=selected.proxmox_vm_id,
+            allocated_vm_name=selected.vm_name,
             reason=reason,
             ticket_no=ticket_no,
             started_at=now,

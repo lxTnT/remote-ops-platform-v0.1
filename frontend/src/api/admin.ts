@@ -98,6 +98,7 @@ export interface AdminWorkspaceLease {
   remote_environment_name: string
   vm_name: string | null
   current_business_name?: string
+  allocated_asset?: { proxmox_vm_id: number; vm_name: string } | null
   binding_history_state?: 'RECORDED' | 'UNKNOWN'
   historical_binding?: Pick<
     WorkspaceBinding,

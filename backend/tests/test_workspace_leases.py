@@ -1634,6 +1634,8 @@ def test_acquire_is_idempotent_and_replays_first_lease(workspace_db) -> None:
             )
         )
         assert len(leases) == 1
+        assert leases[0].allocated_proxmox_vm_id == instance.proxmox_vm_id
+        assert leases[0].allocated_vm_name == instance.vm_name
 
 
 def test_instance_maintenance_is_admin_only_and_returns_admin_readback(workspace_db) -> None:

@@ -24,6 +24,7 @@ from runtime_release.schema_versions import (
     BACKEND_0035,
     BACKEND_0036,
     BACKEND_0037,
+    BACKEND_0038,
     GATEWAY_0003,
     GATEWAY_0004,
     require_schema_source_commit,
@@ -75,10 +76,26 @@ def test_release_supports_only_qualified_named_rule_upgrade_and_same_head():
 
 def test_release_material_derives_current_migration_graph():
     actual = {c["service"]: c for c in material._derive_db_schema_contract(ROOT)}
-    assert actual["backend"]["heads"] == [BACKEND_0037]
+    assert actual["backend"]["heads"] == [BACKEND_0038]
     assert actual["gateway"]["heads"] == [GATEWAY_0004]
     assert actual["backend"]["revisions"][BACKEND_0037] == BACKEND_0036
     assert _migration_graph(actual["backend"], BACKEND_0036, BACKEND_0037)
+    assert actual["backend"]["revisions"][BACKEND_0038] == BACKEND_0037
+    assert _migration_graph(actual["backend"], BACKEND_0037, BACKEND_0038)
+
+
+def test_lease_allocation_upgrade_preserves_gateway_head_and_source_scope():
+    source, target = heads(BACKEND_0037), heads(BACKEND_0038)
+    assert fe010_schema_mode(source, target, ["api"]) == "app_upgrade"
+    assert fe010_schema_mode(target, target, ["api"]) == "retained_rollback"
+    assert spec_schema_pair(specification(BACKEND_0037, BACKEND_0038, "app_upgrade")) == (
+        BACKEND_0037, BACKEND_0038,
+    )
+    require_schema_source_commit(BACKEND_0037, BACKEND_0038, "d6e72ee70593dda1cfb3ac93b0517b4d277a70d4")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0037, BACKEND_0038, "1" * 40)
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        fe010_schema_mode(target, source, ["api"])
 
 
 def test_release_requires_graph_in_0037_material(monkeypatch, tmp_path):
@@ -236,9 +253,12 @@ class NamedRuleInspector(Inspector):
 
 
 @pytest.mark.parametrize("mode", ["host", "service"])
-@pytest.mark.parametrize("drift", [None, "named_rule", "legacy_snapshot"])
-def test_complete_0037_preflight_preserves_prior_checks(
-    mode, drift, tmp_path, monkeypatch
+@pytest.mark.parametrize(("revision", "drift"), [
+    *[(BACKEND_0037, drift) for drift in (None, "named_rule", "legacy_snapshot")],
+    *[(BACKEND_0038, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation")],
+])
+def test_complete_0037_and_0038_preflight_preserves_prior_checks(
+    mode, revision, drift, tmp_path, monkeypatch
 ):
     # Register the same independently declared models used by earlier full consumers.
     from app.integration_observation import BrowserCertificateObservation
@@ -253,7 +273,7 @@ def test_complete_0037_preflight_preserves_prior_checks(
             WorkspaceWakeRequest,
         )
     )
-    inspector, connection = NamedRuleInspector(revision=BACKEND_0037), Connection()
+    inspector, connection = NamedRuleInspector(revision=revision), Connection()
     if drift == "named_rule":
         inspector.columns["hospital_access_grants"] = [
             c
@@ -262,7 +282,11 @@ def test_complete_0037_preflight_preserves_prior_checks(
         ]
     if drift == "legacy_snapshot":
         del inspector.columns["vm_snapshot_scope_bindings"]
-    connection.revision = BACKEND_0037
+    if drift == "allocation":
+        inspector.columns["workspace_leases"] = [
+            c for c in inspector.columns["workspace_leases"] if c["name"] != "allocated_vm_name"
+        ]
+    connection.revision = revision
     monkeypatch.setenv("APP_COLLABORATION_ENABLED", "true")
     monkeypatch.setenv("FE010_PACKAGE_ENABLED", "true")
     code, stdout, stderr, _, _, _, marker = execute_consumer(
@@ -274,11 +298,11 @@ def test_complete_0037_preflight_preserves_prior_checks(
         connection=connection,
     )
     if drift:
-        reason = (
-            "HOSPITAL_GRANT_RULE_SCHEMA_INVALID"
-            if drift == "named_rule"
-            else "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID"
-        )
+        reason = {
+            "named_rule": "HOSPITAL_GRANT_RULE_SCHEMA_INVALID",
+            "legacy_snapshot": "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID",
+            "allocation": "LEASE_ALLOCATION_SCHEMA_INVALID",
+        }[drift]
         assert code == 1 and reason in stderr and not marker.exists(), (stdout, stderr)
     else:
         assert code == 0 and not stderr, (stdout, stderr)

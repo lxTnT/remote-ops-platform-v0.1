@@ -97,6 +97,8 @@ def test_single_wake_and_readiness_after_shutdown_or_already_parked(workspace_db
             lease = db.scalars(select(WorkspaceLease)).one()
             assert lease.started_at >= ready_at
             assert lease.expected_end_at - lease.started_at == timedelta(hours=1)
+            assert lease.allocated_proxmox_vm_id == instance.proxmox_vm_id
+            assert lease.allocated_vm_name == instance.vm_name
             assert db.scalar(select(func.count()).select_from(WorkspaceLeaseSlot)) == 1
         replay = request(client, env, "wake-same")
         assert replay.status_code == 201, replay.text
