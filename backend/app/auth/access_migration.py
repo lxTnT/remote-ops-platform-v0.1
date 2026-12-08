@@ -27,6 +27,7 @@ from app.db.models import (
     WorkspaceLeaseStatus,
 )
 from app.db.session import SessionLocal
+from app.lease_allocation_schema import LEASE_ALLOCATION_REVISION
 
 if TYPE_CHECKING:
     from app.db.models import AccessGroup
@@ -44,6 +45,7 @@ GRANT_SCHEMA_HEADS = frozenset(
         "20261127_0035",
         "20261127_0036",
         NAMED_RULES_HEAD,
+        LEASE_ALLOCATION_REVISION,
     }
 )
 GROUP_NAME = "迁移前运维访问范围"
@@ -193,7 +195,7 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
         grants = [
             {"group_id": GROUP_ID, "hospital_id": hospital} for hospital in snapshot.hospital_ids
         ]
-        if head == NAMED_RULES_HEAD:
+        if head in {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION}:
             owner = default_rule_id(session, None, GROUP_ID, None, None)
             for grant in grants:
                 grant["rule_id"] = owner
