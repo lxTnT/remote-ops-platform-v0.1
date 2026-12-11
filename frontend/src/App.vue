@@ -11,6 +11,7 @@ import {
   safeErrorMessage,
   setAccessPendingHandler,
   setSessionExpiredHandler,
+  type AuthMethods,
   type CurrentUser,
 } from '@/api/platform'
 import companyLogo from '@/assets/company-logo.png'
@@ -46,7 +47,7 @@ const loginUsernameInput = ref<HTMLInputElement | null>(null)
 const loginPassword = ref('')
 const localLoginSelected = ref(false)
 const loginOptionsOpen = ref(false)
-const authMethods = ref({
+const authMethods = ref<AuthMethods>({
   local_enabled: true,
   ldap_enabled: false,
   ldap_configured: false,
@@ -238,7 +239,9 @@ async function submitLogin() {
       error instanceof ApiError &&
       error.code === 'DIRECTORY_UNAVAILABLE'
     ) {
-      loginError.value = '域账号登录暂不可用，请稍后重试或使用本地账号。'
+      loginError.value = authMethods.value.ldap_direct_bind
+        ? '域服务暂时无法完成认证，请稍后重试。若持续失败，请联系管理员检查 LDAP 连接。'
+        : '域账号登录暂不可用，请稍后重试或使用本地账号。'
     } else {
       loginError.value = safeErrorMessage(error, '登录失败')
     }

@@ -64,6 +64,9 @@ export interface VmPowerAsset {
 }
 
 export interface SettingsApi {
+  testDirectoryConnection?(signal?: AbortSignal): Promise<{
+    status: 'OK' | 'NOT_CONFIGURED' | 'DIRECTORY_IDENTITY_FAILED' | 'DIRECTORY_PROFILE_FAILED' | 'UNAVAILABLE'
+  }>
   getVmPowerPolicy?(signal?: AbortSignal): Promise<VmPowerPolicy>
   updateVmPowerPolicy?(
     input: VmPowerPolicy,

@@ -32,6 +32,7 @@ from app.auth.directory import (
     Outcome,
     Subject,
     configuration,
+    normalize_login,
     password_valid,
 )
 from app.auth.domain_sessions import directory_for, revoke_subject
@@ -201,6 +202,10 @@ def _verification_reason(outcome: Outcome) -> str:
         "NOT_FOUND",
         "AMBIGUOUS",
         "UNAVAILABLE",
+        "DIRECTORY_CONNECT_FAILED",
+        "DIRECTORY_BIND_FAILED",
+        "DIRECTORY_IDENTITY_FAILED",
+        "DIRECTORY_PROFILE_FAILED",
     }:
         return outcome.code
     return "verification_failed"
@@ -287,6 +292,12 @@ def _accept_self_service(
             unavailable=outcome.code in {"UNAVAILABLE", "BUSY"},
         )
 
+    return _enroll_verified(session, request, verified, deadline)
+
+
+def _enroll_verified(
+    session: Session, request: Request, verified: Subject, deadline: float
+) -> tuple[User, LdapIdentityState, Subject]:
     # Manual approval and account lifecycle updates use this same guard.
     # Re-read current rows after the external operation and never merge names.
     lock_admin_guard(session, nowait=True)
@@ -323,6 +334,61 @@ def _accept_self_service(
         provider="ldap",
     )
     return user, state, verified
+
+
+def _accept_direct(
+    session: Session,
+    request: Request,
+    settings: Settings,
+    payload: Login,
+    provider: Directory,
+    deadline: float,
+) -> tuple[User, LdapIdentityState, Subject]:
+    login_name = normalize_login(payload.username)
+    if not login_name:
+        raise failure(session, request, "invalid_input")
+    # Reserve before sending the credential. Changing case or the UPN suffix
+    # must not multiply the password budget for the same short login.
+    bucket = "ldap-direct:" + login_name.partition("@")[0].casefold()
+    if not _reserve_attempt(
+        session,
+        bucket,
+        limit=settings.ldap_login_max_attempts,
+        seconds=settings.ldap_login_lock_seconds,
+        restart_on_limit=True,
+    ):
+        raise failure(session, request, "limited")
+    outcome = provider.perform(
+        settings, "login", login_name, payload.password.get_secret_value(), deadline=deadline
+    )
+    payload.password = SecretStr("")
+    subject = outcome.subject
+    if outcome.code != "OK" or subject is None:
+        unavailable = outcome.code in {"UNAVAILABLE", "BUSY"} or outcome.code.startswith(
+            "DIRECTORY_"
+        )
+        raise failure(session, request, _verification_reason(outcome), unavailable=unavailable)
+    if not subject.active or subject.directory_id != settings.ldap_directory_id:
+        raise failure(session, request, "identity_changed")
+    if time.monotonic() >= deadline:
+        raise failure(session, request, "unavailable", unavailable=True)
+    identity = _identity_for_subject(session, subject)
+    if identity is not None:
+        user, state = _approved_account(session, request, identity, subject)
+    else:
+        if not (settings.ldap_self_service_enabled and settings.hospital_access_enforced):
+            raise failure(session, request, "not_approved")
+        user, state, subject = _enroll_verified(session, request, subject, deadline)
+    # Release the successful reservation, preserving concurrent failed attempts.
+    session.execute(
+        update(LdapSourceLimit)
+        .where(
+            LdapSourceLimit.source_hash == hashlib.sha256(bucket.encode()).hexdigest(),
+            LdapSourceLimit.attempts > 0,
+        )
+        .values(attempts=LdapSourceLimit.attempts - 1)
+    )
+    return user, state, subject
 
 
 def _issue_session(
@@ -376,6 +442,7 @@ def methods(settings: CONFIG):
         "local_enabled": settings.local_password_enabled or settings.ldap_enabled,
         "ldap_enabled": settings.ldap_enabled,
         "ldap_configured": configuration(settings) is not None,
+        **({"ldap_direct_bind": True} if settings.ldap_netbios_domain else {}),
     }
 
 
@@ -393,28 +460,32 @@ def login(
 
         deadline = time.monotonic() + settings.ldap_request_timeout_seconds
         provider = directory_for(request)
-        found = provider.perform(settings, "lookup", payload.username, deadline=deadline)
-        if found.code in {"NOT_FOUND", "INVALID_INPUT"}:
-            raise failure(session, request, "invalid_credentials")
-        if found.code == "AMBIGUOUS":
-            raise failure(session, request, "ambiguous_login")
-        subject = found.subject
-        if (
-            found.code != "OK"
-            or subject is None
-            or subject.directory_id != settings.ldap_directory_id
-        ):
-            raise failure(session, request, "unavailable", unavailable=True)
-
-        identity = _identity_for_subject(session, subject)
-        if identity is None:
-            user, state, verified = _accept_self_service(
-                session, request, settings, payload, provider, subject, deadline
+        if settings.ldap_netbios_domain:
+            user, state, verified = _accept_direct(
+                session, request, settings, payload, provider, deadline
             )
         else:
-            user, state, verified = _accept_approved(
-                session, request, settings, payload, provider, subject, identity, deadline
-            )
+            found = provider.perform(settings, "lookup", payload.username, deadline=deadline)
+            if found.code in {"NOT_FOUND", "INVALID_INPUT"}:
+                raise failure(session, request, "invalid_credentials")
+            if found.code == "AMBIGUOUS":
+                raise failure(session, request, "ambiguous_login")
+            subject = found.subject
+            if (
+                found.code != "OK"
+                or subject is None
+                or subject.directory_id != settings.ldap_directory_id
+            ):
+                raise failure(session, request, "unavailable", unavailable=True)
+            identity = _identity_for_subject(session, subject)
+            if identity is None:
+                user, state, verified = _accept_self_service(
+                    session, request, settings, payload, provider, subject, deadline
+                )
+            else:
+                user, state, verified = _accept_approved(
+                    session, request, settings, payload, provider, subject, identity, deadline
+                )
         token, result = _issue_session(session, request, settings, user, state, verified)
     except (OperationalError, IntegrityError):
         session.rollback()
@@ -427,8 +498,25 @@ def login(
     return result
 
 
+@router.post("/admin/ldap/connection-test")
+def check_connection(request: Request, response: Response, _admin: ADMIN, settings: CONFIG):
+    response.headers["Cache-Control"] = "no-store"
+    if configuration(settings) is None:
+        return {"status": "NOT_CONFIGURED"}
+    code = directory_for(request).perform(settings, "probe").code
+    return {
+        "status": code
+        if code in {"OK", "DIRECTORY_IDENTITY_FAILED", "DIRECTORY_PROFILE_FAILED"}
+        else "UNAVAILABLE"
+    }
+
+
 @router.post("/admin/ldap/lookup")
 def lookup(payload: Lookup, request: Request, _admin: ADMIN, settings: CONFIG):
+    if settings.ldap_netbios_domain:
+        raise AppError(
+            "DIRECTORY_SELF_ENROLLMENT_ONLY", "Sign in with the domain account first", 409
+        )
     outcome = directory_for(request).perform(settings, "lookup", payload.username)
     if outcome.code == "AMBIGUOUS":
         raise AppError("DIRECTORY_USER_AMBIGUOUS", "Use the employee's full sign-in name", 409)
@@ -452,6 +540,10 @@ def lookup(payload: Lookup, request: Request, _admin: ADMIN, settings: CONFIG):
 
 @router.post("/admin/ldap/users", status_code=201)
 def enroll(payload: Enroll, request: Request, admin: ADMIN, session: DB, settings: CONFIG):
+    if settings.ldap_netbios_domain:
+        raise AppError(
+            "DIRECTORY_SELF_ENROLLMENT_ONLY", "Sign in with the domain account first", 409
+        )
     if str(payload.directory_id) != settings.ldap_directory_id or not payload.name.strip():
         raise AppError("DIRECTORY_IDENTITY_INVALID", "Directory identity unavailable", 409)
     outcome = directory_for(request).perform(settings, "guid", str(payload.object_guid))

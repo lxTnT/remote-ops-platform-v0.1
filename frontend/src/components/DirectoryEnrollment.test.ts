@@ -28,6 +28,18 @@ function fixture() {
 }
 
 describe('individual domain user enrollment', () => {
+  it('guides direct-bind employees to first login without an administrator directory search', async () => {
+    const { api } = fixture()
+    api.getAuthMethods.mockResolvedValue({
+      ldap_enabled: true, ldap_configured: true, ldap_direct_bind: true,
+    })
+    const wrapper = mount(DirectoryEnrollment, { props: { api: api as unknown as PlatformApi } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('首次使用域账号登录')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(api.lookupDirectoryUser).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('asks for a full sign-in name when a directory lookup is ambiguous', async () => {
     const { api } = fixture()
     api.lookupDirectoryUser.mockRejectedValue(new ApiError(409, 'DIRECTORY_USER_AMBIGUOUS', 'Ambiguous'))

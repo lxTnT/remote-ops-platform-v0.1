@@ -78,6 +78,10 @@ def verify_domain_session(session, request, token, user):
         revoke_subject(session, user.id)
         session.commit()
         raise AppError("AUTHENTICATION_REQUIRED", "Authentication required", 401)
+    # Direct binds have no reusable credential. The absolute session expiry,
+    # platform account status and current authorization still apply per request.
+    if settings.ldap_netbios_domain and settings.ldap_recheck_seconds == 0:
+        return
     if not 30 <= settings.ldap_recheck_seconds <= 900:
         raise AppError("DIRECTORY_UNAVAILABLE", "Authentication temporarily unavailable", 503)
     if token.ldap_verified_at + timedelta(seconds=settings.ldap_recheck_seconds) > now:

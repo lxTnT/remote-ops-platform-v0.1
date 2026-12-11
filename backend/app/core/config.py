@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     ldap_port: int = 389
     ldap_base_dn: str = ""
     ldap_directory_id: str = ""
+    ldap_netbios_domain: str = ""
     ldap_query_username: str = ""
     ldap_query_password_file: str = ""
     ldap_ca_file: str = ""

@@ -217,6 +217,7 @@ export interface AuthMethods {
   local_enabled: boolean
   ldap_enabled: boolean
   ldap_configured: boolean
+  ldap_direct_bind?: boolean
 }
 
 export interface DirectoryUser {
@@ -1472,6 +1473,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request('/api/v1/admin/settings/feishu-sync', { signal, cache: 'no-store' }),
   getIntegrationSettings: (signal) =>
     request('/api/v1/admin/settings/integrations', { signal, cache: 'no-store' }),
+  testDirectoryConnection: (signal) =>
+    request('/api/v1/admin/ldap/connection-test', { method: 'POST', signal, cache: 'no-store' }),
   getVmSnapshots: (id, signal) =>
     request(snapshotPath(id), { signal, cache: 'no-store' }),
   createVmSnapshot: (id, input, signal) =>

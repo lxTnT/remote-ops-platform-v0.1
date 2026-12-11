@@ -625,7 +625,7 @@ watch(
         v-else-if="users.length === 0"
         :title="applied.q || applied.pendingOnly ? '没有匹配的账号' : '暂无用户'"
         :heading-level="3"
-        :message="applied.q || applied.pendingOnly ? '请调整搜索词或授权状态筛选。' : '可使用上方入口新增本地账号或预先开通域账号。'"
+        :message="applied.q || applied.pendingOnly ? '请调整搜索词或授权状态筛选。' : '可新增本地账号，或让员工使用域账号首次登录。'"
       />
       <div v-else class="table-wrap">
         <table class="responsive-table" role="table">
@@ -719,14 +719,11 @@ watch(
       />
     </section>
 
-    <details class="panel enrollment-options">
-      <summary>预先开通域账号</summary>
-      <DirectoryEnrollment
-        :key="user.id"
-        :api="api"
-        @created="reloadAfterSuccess('域账号已创建，可在账号列表办理医院权限。')"
-      />
-    </details>
+    <DirectoryEnrollment
+      :key="user.id"
+      :api="api"
+      @created="reloadAfterSuccess('域账号已创建，可在账号列表办理医院权限。')"
+    />
 
     <div v-if="dialogMode" class="modal-backdrop" role="presentation">
       <section

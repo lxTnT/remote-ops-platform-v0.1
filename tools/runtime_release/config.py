@@ -217,6 +217,7 @@ LDAP_DEFAULTS = {
     'APP_LDAP_ENABLED': 'false', 'APP_LDAP_HOST': '', 'APP_LDAP_PORT': '389',
     'APP_LDAP_TRANSPORT': 'starttls',
     'APP_LDAP_UPN_SUFFIX': '', 'APP_LDAP_BASE_DN': '', 'APP_LDAP_DIRECTORY_ID': '',
+    'APP_LDAP_NETBIOS_DOMAIN': '',
     'APP_LDAP_QUERY_USERNAME': '', 'APP_LDAP_QUERY_PASSWORD_FILE': '', 'APP_LDAP_CA_FILE': '',
     'APP_LDAP_CONNECT_TIMEOUT_SECONDS': '5', 'APP_LDAP_RECEIVE_TIMEOUT_SECONDS': '5',
     'APP_LDAP_REQUEST_TIMEOUT_SECONDS': '20', 'APP_LDAP_RECHECK_SECONDS': '300',
@@ -227,6 +228,7 @@ LDAP_DEFAULTS = {
 LDAP_LEGACY_SUFFIX = "APP_LDAP_UPN_SUFFIX"
 LDAP_DIRECTORY_LOOKUP = "directory_attributes"
 LDAP_DIRECTORY_LOOKUP_MARKER = "# remoteops-ldap-login: " + LDAP_DIRECTORY_LOOKUP
+LDAP_DIRECT_BIND_MARKER = "# remoteops-ldap-direct-bind: netbios"
 LDAP_SELF_SERVICE_KEY = "APP_LDAP_SELF_SERVICE_ENABLED"
 LDAP_REVOKE_POLICY_FIELD = "APP_LDAP_RECHECK_SECONDS"
 LDAP_REVOKE_COMPAT_SOURCE = "fa9799421524673b67e7417d0a8308d00725ec64"
@@ -3754,10 +3756,22 @@ def _active_ldap_secrets(values):
         raise _error("CONFIG_LDAP_INVALID")
     if str(enabled).lower() != "true":
         return {}
+    direct = values.get("APP_LDAP_NETBIOS_DOMAIN", "")
+    if direct and (
+        not re.fullmatch("[a-zA-Z0-9_-]{1,15}", str(direct))
+        or str(values.get("APP_LDAP_RECHECK_SECONDS")) != "0"
+        or any(values.get(key) for key in (
+            "APP_LDAP_QUERY_USERNAME", "APP_LDAP_QUERY_PASSWORD_FILE",
+            "APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256", LDAP_LEGACY_SUFFIX,
+        ))
+    ):
+        raise _error("CONFIG_LDAP_INVALID")
     if transport == "plain":
         if values.get("APP_LDAP_CA_FILE", "") or values.get(LDAP_SOURCE_HASHES["ldap_ca"], ""):
             raise _error("CONFIG_LDAP_INVALID")
-        return {"ldap_query_password": LDAP_SECRET_TARGETS["ldap_query_password"]}
+        return {} if direct else {"ldap_query_password": LDAP_SECRET_TARGETS["ldap_query_password"]}
+    if direct:
+        return {"ldap_ca": LDAP_SECRET_TARGETS["ldap_ca"]}
     return LDAP_SECRET_TARGETS
 
 
@@ -3784,7 +3798,7 @@ def validate_ldap_lookup_contract(values, *, directory_attributes):
 def validate_ldap_configuration(values, *, check_files=False):
     """Optional, default-OFF extension; no directory/network calls."""
     required_secrets = _active_ldap_secrets(values)
-    if not required_secrets:
+    if str(values.get("APP_LDAP_ENABLED", "false")).lower() != "true":
         return
     selected = {
         **LDAP_DEFAULTS,
@@ -3801,7 +3815,8 @@ def validate_ldap_configuration(values, *, check_files=False):
             != selected["APP_LDAP_DIRECTORY_ID"]
         ):
             raise ValueError()
-        for key in ("APP_LDAP_BASE_DN", "APP_LDAP_QUERY_USERNAME"):
+        direct = bool(selected["APP_LDAP_NETBIOS_DOMAIN"])
+        for key in ("APP_LDAP_BASE_DN",) if direct else ("APP_LDAP_BASE_DN", "APP_LDAP_QUERY_USERNAME"):
             if not selected[key].strip() or any(c in selected[key] for c in "\x00\r\n"):
                 raise ValueError()
         for key, lower, upper in [
@@ -3809,7 +3824,7 @@ def validate_ldap_configuration(values, *, check_files=False):
             ("APP_LDAP_CONNECT_TIMEOUT_SECONDS", 1, 30),
             ("APP_LDAP_RECEIVE_TIMEOUT_SECONDS", 1, 30),
             ("APP_LDAP_REQUEST_TIMEOUT_SECONDS", 1, 20),
-            ("APP_LDAP_RECHECK_SECONDS", 30, 900),
+            ("APP_LDAP_RECHECK_SECONDS", 0, 0) if direct else ("APP_LDAP_RECHECK_SECONDS", 30, 900),
             ("APP_LDAP_LOGIN_MAX_ATTEMPTS", 1, 20),
             ("APP_LDAP_LOGIN_LOCK_SECONDS", 60, 3600),
         ]:
@@ -3843,7 +3858,7 @@ def validate_ldap_configuration(values, *, check_files=False):
 
 def _ldap_environment(values):
     required_secrets = _active_ldap_secrets(values)
-    if not required_secrets:
+    if str(values.get("APP_LDAP_ENABLED", "false")).lower() != "true":
         return {"APP_LDAP_ENABLED": "false"} if "APP_LDAP_ENABLED" in values else {}
     result = {
         **LDAP_DEFAULTS,
@@ -3860,6 +3875,10 @@ def _ldap_environment(values):
         result.pop(LDAP_SELF_SERVICE_KEY)
     if LDAP_LEGACY_SUFFIX not in values:
         result.pop(LDAP_LEGACY_SUFFIX)
+    if values.get("APP_LDAP_NETBIOS_DOMAIN"):
+        result.pop("APP_LDAP_QUERY_USERNAME")
+    else:
+        result.pop("APP_LDAP_NETBIOS_DOMAIN")
     for name, (key, target) in LDAP_SECRET_TARGETS.items():
         if name in required_secrets:
             result[key] = target
@@ -3970,6 +3989,8 @@ def _ldap_roles(roles, values, *, worker_policy=None):
 
 
 def _ldap_compose(text, values, *, worker_policy=None):
+    if values.get("APP_LDAP_NETBIOS_DOMAIN") and LDAP_DIRECT_BIND_MARKER not in text.splitlines():
+        raise _error("CONFIG_LDAP_DIRECT_BIND_UNSUPPORTED")
     validate_ldap_lookup_contract(
         values, directory_attributes=LDAP_DIRECTORY_LOOKUP_MARKER in text.splitlines()
     )

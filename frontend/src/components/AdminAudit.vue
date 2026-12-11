@@ -157,6 +157,12 @@ const resultLabels: Record<string, string> = {
   UNKNOWN: '结果待确认',
 }
 const authLabels = { LOCAL: '本地账号', LDAP: '域账号', FEISHU: '飞书' }
+const directoryReasons: Record<string, string> = {
+  DIRECTORY_CONNECT_FAILED: '无法连接域控，请检查网络和传输配置',
+  DIRECTORY_BIND_FAILED: '域控未完成认证请求',
+  DIRECTORY_IDENTITY_FAILED: '无法核对域或登录身份',
+  DIRECTORY_PROFILE_FAILED: '无法读取员工目录信息',
+}
 
 const objectTypeLabels: Record<string, string> = {
   WORKSPACE_LEASE: '工作空间租约',
@@ -798,7 +804,7 @@ onBeforeUnmount(() => {
                     </div>
                     <div v-if="auditView === 'login' || log.reason_code">
                       <dt>原因</dt>
-                      <dd>{{ log.reason_code || '未记录' }}</dd>
+                      <dd>{{ log.reason_code ? (directoryReasons[log.reason_code] ?? log.reason_code) : '未记录' }}</dd>
                     </div>
                     <div
                       v-if="

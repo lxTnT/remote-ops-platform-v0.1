@@ -18,6 +18,28 @@ const allowed = computed(
 const integrations = ref<IntegrationSettings | null>(null)
 const error = ref('')
 const revision = ref(0)
+const testing = ref(false)
+const directoryResult = ref('')
+const directoryMessages = {
+  OK: '连接成功，已读取目录服务信息。',
+  NOT_CONFIGURED: '域登录配置不完整，请核对接入参数。',
+  DIRECTORY_IDENTITY_FAILED: '域控缺少身份核对能力，请检查目录服务配置。',
+  DIRECTORY_PROFILE_FAILED: '无法读取目录根信息，请核对域控配置。',
+  UNAVAILABLE: '无法连接目录，请核对域控网络、端口和证书。',
+}
+async function testDirectory() {
+  if (!allowed.value || !props.api.testDirectoryConnection || testing.value) return
+  testing.value = true
+  directoryResult.value = ''
+  try {
+    const result = await props.api.testDirectoryConnection()
+    directoryResult.value = directoryMessages[result.status] ?? directoryMessages.UNAVAILABLE
+  } catch {
+    directoryResult.value = '连接检测失败，请刷新页面后重试。'
+  } finally {
+    testing.value = false
+  }
+}
 watch(
   [() => props.api, () => props.user.id, allowed, revision],
   async ([api, , authorized], _, cleanup) => {
@@ -83,6 +105,16 @@ function observed(value: string | null) {
             <small>最近成功身份核验：{{
               observed(integrations.ldap.last_verified_at)
             }}</small>
+            <button
+              v-if="integrations.ldap.enabled && api.testDirectoryConnection"
+              type="button"
+              class="secondary-button compact-button"
+              :disabled="testing"
+              @click="testDirectory"
+            >
+              {{ testing ? '检测中…' : '测试 LDAP 连接' }}
+            </button>
+            <small v-if="directoryResult" role="status">{{ directoryResult }}</small>
           </dd>
         </div>
         <div>

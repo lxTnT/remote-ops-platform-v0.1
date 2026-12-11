@@ -29,9 +29,10 @@ def check_config(settings, *, discover=False):
             or importlib.metadata.version("pyasn1") != "0.6.5"
         ):
             return False
-        password = _private_bytes(config.password_file).decode("utf-8")
-        if not password_valid(password):
-            return False
+        if not config.netbios_domain:
+            password = _private_bytes(config.password_file).decode("utf-8")
+            if not password_valid(password):
+                return False
         if config.transport == "starttls":
             raw = _private_bytes(config.ca_file)
             pattern = rb"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"

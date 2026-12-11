@@ -114,7 +114,7 @@ def _auth_remaining_ms(session: Session, user_id: UUID, auth_session_id: UUID | 
             or ldap_state is None
             or token.ldap_verified_at is None
             or config.ldap_directory_id != ldap_state.directory_id
-            or not 30 <= config.ldap_recheck_seconds <= 900
+            or not (config.ldap_recheck_seconds == 0 or 30 <= config.ldap_recheck_seconds <= 900)
         ):
             return 0
         identity = ldap_state.directory_id + ":" + str(ldap_state.object_guid)
@@ -130,10 +130,11 @@ def _auth_remaining_ms(session: Session, user_id: UUID, auth_session_id: UUID | 
             is None
         ):
             return 0
-        expires = min(
-            expires,
-            token.ldap_verified_at + timedelta(seconds=config.ldap_recheck_seconds),
-        )
+        if config.ldap_recheck_seconds:
+            expires = min(
+                expires,
+                token.ldap_verified_at + timedelta(seconds=config.ldap_recheck_seconds),
+            )
     return max(0, int((expires - now).total_seconds() * 1000))
 
 

@@ -31,6 +31,7 @@ afterEach(() => {
 describe('system settings', () => {
   it('only the admin loads editable strategy and the integrations summary', async () => {
     const read = vi.fn().mockResolvedValue(durationFixture())
+    const connection = vi.fn().mockResolvedValue({ status: 'OK' })
     const integrations = vi.fn().mockResolvedValue({
       ldap: {
         enabled: true,
@@ -52,6 +53,7 @@ describe('system settings', () => {
         api: api({
           getWorkspaceDurationPolicy: read,
           getIntegrationSettings: integrations,
+          testDirectoryConnection: connection,
         }),
         user: { ...admin, role: 'OPERATOR' },
       },
@@ -64,6 +66,11 @@ describe('system settings', () => {
     expect(wrapper.text()).toContain('当前申请默认 4 小时')
     expect(wrapper.text()).toContain('暂无核验记录')
     expect(wrapper.text()).toContain('HTTPS')
+    expect(connection).not.toHaveBeenCalled()
+    await wrapper.get('.integration-details button').trigger('click')
+    await flushPromises()
+    expect(connection).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('连接成功，已读取目录服务信息')
     wrapper.unmount()
   })
   it('validates duration choices, preserves edits on conflict, and explicitly reloads', async () => {

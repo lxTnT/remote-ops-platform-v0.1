@@ -57,6 +57,7 @@ class DirectoryConfig:
     receive_timeout: int
     budget: int
     transport: str = "starttls"
+    netbios_domain: str = ""
 
 
 def configuration(settings: Settings, *, discover: bool = False) -> DirectoryConfig | None:
@@ -74,7 +75,16 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
             or any(c in settings.ldap_base_dn for c in "\x00\r\n")
         ):
             return None
-        if not settings.ldap_query_username.strip() or any(
+        domain = settings.ldap_netbios_domain
+        if domain:
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", domain)
+                or settings.ldap_query_username
+                or settings.ldap_query_password_file
+                or settings.ldap_recheck_seconds != 0
+            ):
+                return None
+        elif not settings.ldap_query_username.strip() or any(
             c in settings.ldap_query_username for c in "\x00\r\n"
         ):
             return None
@@ -83,7 +93,7 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
                 return None
         if not 1 <= settings.ldap_request_timeout_seconds <= 20:
             return None
-        if not 30 <= settings.ldap_recheck_seconds <= 900:
+        if not domain and not 30 <= settings.ldap_recheck_seconds <= 900:
             return None
         if (
             not 1 <= settings.ldap_login_max_attempts <= 20
@@ -96,7 +106,7 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
                 return None
         elif not discover:
             return None
-        files = (settings.ldap_query_password_file,)
+        files = () if domain else (settings.ldap_query_password_file,)
         if settings.ldap_transport == "starttls":
             files += (settings.ldap_ca_file,)
         elif settings.ldap_transport != "plain" or settings.ldap_ca_file:
@@ -117,6 +127,7 @@ def configuration(settings: Settings, *, discover: bool = False) -> DirectoryCon
             settings.ldap_receive_timeout_seconds,
             settings.ldap_request_timeout_seconds,
             transport=settings.ldap_transport,
+            netbios_domain=domain,
         )
     except (OSError, TypeError, ValueError):
         return None
@@ -427,6 +438,80 @@ class LdapTransport:
             active,
         )
 
+    def _direct_login(self, login: str, password: str) -> Outcome:
+        from ldap3.utils.conv import escape_filter_chars
+
+        domain = self.config.netbios_domain
+        principal = login if "@" in login else f"{domain}\\{login}"
+        connection = None
+        stage = "CONNECT"
+        attempted = False
+        try:
+            connection = self.connect(principal)
+            connection.password = password
+            self.remaining()
+            stage = "BIND"
+            attempted = True
+            event = getattr(self, "credential_event", None)
+            if event is not None:
+                event.set()
+            if not connection.bind() or not connection.bound:
+                return Outcome(bind_failure(connection.result), credential_attempted=True)
+            connection.password = None
+            stage = "IDENTITY"
+            directory_id = self.directory_id(connection)
+            # Resolve the principal actually bound by AD. A successful bind by
+            # itself does not prove the caller owns the submitted directory name.
+            self.remaining()
+            identity = connection.extend.standard.who_am_i()
+            prefix = f"u:{domain}\\"
+            if not isinstance(identity, str) or not identity.casefold().startswith(
+                prefix.casefold()
+            ):
+                return Outcome("IDENTITY_CHANGED", credential_attempted=True)
+            sam = identity[len(prefix) :]
+            if not sam or "\\" in sam or ("@" not in login and sam.casefold() != login.casefold()):
+                return Outcome("IDENTITY_CHANGED", credential_attempted=True)
+            clause = "(sAMAccountName=" + escape_filter_chars(sam) + ")"
+            if "@" in login:
+                clause += "(userPrincipalName=" + escape_filter_chars(login) + ")"
+            stage = "PROFILE"
+            subject = self.subject(connection, clause, directory_id)
+            if not subject.active:
+                return Outcome("ACCOUNT_DISABLED", credential_attempted=True)
+            return Outcome("OK", subject, credential_attempted=True)
+        except _Missing:
+            return Outcome("NOT_FOUND", credential_attempted=True)
+        except _Ambiguous:
+            return Outcome("AMBIGUOUS", credential_attempted=True)
+        except Exception:
+            return Outcome(f"DIRECTORY_{stage}_FAILED", credential_attempted=attempted)
+        finally:
+            self.close(connection)
+
+    def _probe(self) -> Outcome:
+        connection = None
+        try:
+            connection = self.connect("")
+            root = self.search(
+                connection,
+                "",
+                "(objectClass=*)",
+                ["defaultNamingContext", "supportedExtension"],
+                base_scope=True,
+            ).entry_attributes_as_dict
+            if not root.get("defaultNamingContext"):
+                return Outcome("DIRECTORY_PROFILE_FAILED")
+            if self.config.netbios_domain and "1.3.6.1.4.1.4203.1.11.3" not in root.get(
+                "supportedExtension", []
+            ):
+                return Outcome("DIRECTORY_IDENTITY_FAILED")
+            return Outcome("OK")
+        except Exception:
+            return Outcome("DIRECTORY_CONNECT_FAILED")
+        finally:
+            self.close(connection)
+
     def execute(
         self, mode: str, identifier: str, password: str, *, expected_key: str | None = None
     ) -> Outcome:
@@ -437,6 +522,19 @@ class LdapTransport:
             return Outcome("INVALID_INPUT")
         if mode == "login" and not password_valid(password):
             return Outcome("INVALID_INPUT")
+        if mode == "probe":
+            return self._probe()
+        if self.config.netbios_domain:
+            if mode != "login" or login is None:
+                return Outcome("UNAVAILABLE")
+            verified = self._direct_login(login, password)
+            if (
+                expected_key is not None
+                and verified.subject
+                and verified.subject.key != expected_key
+            ):
+                return Outcome("IDENTITY_CHANGED", credential_attempted=True)
+            return verified
 
         service = user = None
         attempted = False

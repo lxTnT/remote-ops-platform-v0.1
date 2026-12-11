@@ -1,4 +1,5 @@
 # remoteops-ldap-login: directory_attributes
+# remoteops-ldap-direct-bind: netbios
 name: ${COMPOSE_PROJECT_NAME:-remote-ops-p2-003}
 
 services:

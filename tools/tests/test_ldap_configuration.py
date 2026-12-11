@@ -65,6 +65,32 @@ def test_old_disabled_snapshot_retains_exact_roles_and_needs_no_files():
     assert config.DEFAULT_SCHEMA.authoritative_expected_count == 113
 
 
+@pytest.mark.parametrize("transport", ["plain", "starttls"])
+def test_direct_bind_projects_no_query_identity_or_password(tmp_path, transport):
+    ldap = selected(tmp_path, transport)
+    for key in (
+        "APP_LDAP_QUERY_USERNAME", "APP_LDAP_QUERY_PASSWORD_FILE",
+        "APP_LDAP_QUERY_PASSWORD_SOURCE_SHA256", "APP_LDAP_UPN_SUFFIX",
+    ):
+        ldap.pop(key, None)
+    ldap.update(APP_LDAP_NETBIOS_DOMAIN="DEMO", APP_LDAP_RECHECK_SECONDS="0")
+    config.validate_ldap_configuration(ldap, check_files=True)
+    environment = config._ldap_environment(ldap)
+    assert environment["APP_LDAP_ENABLED"] == "true"
+    assert environment["APP_LDAP_NETBIOS_DOMAIN"] == "DEMO"
+    assert not any("QUERY_" in key for key in environment)
+    template = (Path(__file__).parents[2] / "deploy/p2-003/docker-compose.yml").read_text()
+    compose = config._ldap_compose(template, ldap)
+    assert "APP_LDAP_NETBIOS_DOMAIN" in compose and "ldap_query_password" not in compose
+    assert ("ldap_ca" in compose) == (transport == "starttls")
+    with pytest.raises(ReleaseError):
+        config.validate_ldap_configuration({**ldap, "APP_LDAP_QUERY_USERNAME": "unexpected"})
+    with pytest.raises(ReleaseError):
+        config.validate_ldap_configuration({**ldap, "APP_LDAP_HOST": ""})
+    with pytest.raises(ReleaseError):
+        config._ldap_compose(template.replace(config.LDAP_DIRECT_BIND_MARKER, ""), ldap)
+
+
 @pytest.mark.parametrize("transport", [None, "starttls", "plain"])
 def test_enabled_old_facts_derive_exact_api_env_and_only_api_secrets(tmp_path, transport):
     ldap = selected(tmp_path, transport)

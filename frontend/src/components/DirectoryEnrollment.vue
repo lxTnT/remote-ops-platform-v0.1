@@ -13,6 +13,7 @@ const props = defineProps<{ api: PlatformApi }>()
 const emit = defineEmits<{ created: [] }>()
 const enabled = ref(false)
 const configured = ref(false)
+const directBind = ref(false)
 const username = ref('')
 const subject = ref<DirectoryUser | null>(null)
 const name = ref('')
@@ -37,6 +38,7 @@ onMounted(async () => {
     const methods = await props.api.getAuthMethods()
     if (alive) {
       enabled.value = methods.ldap_enabled
+      directBind.value = methods.ldap_direct_bind === true
       configured.value = methods.ldap_configured
     }
   } catch {
@@ -103,8 +105,11 @@ async function approve() {
 </script>
 
 <template>
-  <section v-if="enabled" class="panel" aria-label="逐人开通域账号">
-    <h2>开通域账号</h2>
+  <p v-if="enabled && directBind" class="muted">
+    员工首次使用域账号登录后，可在「等待授权」中找到该用户，再分配医院权限或加入用户组。
+  </p>
+  <details v-else-if="enabled" class="panel enrollment-options">
+    <summary>预先开通域账号</summary>
     <p class="muted">按 Windows 短账号或完整域登录名查找，核对目录账号后开通。</p>
     <p v-if="!configured" role="status">目录尚未配置，本地用户管理仍可使用。</p>
     <form v-else class="environment-form" @submit.prevent="lookup">
@@ -141,5 +146,5 @@ async function approve() {
       </button>
     </form>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-  </section>
+  </details>
 </template>

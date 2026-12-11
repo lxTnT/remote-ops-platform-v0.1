@@ -261,7 +261,7 @@ def _redact_projection(value: Any) -> Any:
         result: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key).upper()
-            if name in {'APP_LDAP_HOST','APP_LDAP_UPN_SUFFIX','APP_LDAP_BASE_DN',
+            if name in {'APP_LDAP_HOST','APP_LDAP_UPN_SUFFIX','APP_LDAP_BASE_DN','APP_LDAP_NETBIOS_DOMAIN',
                         'APP_LDAP_DIRECTORY_ID','APP_LDAP_QUERY_USERNAME','APP_LDAP_CA_FILE','LDAP_CA'} or any(
                 token in name
                 for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY", "PVE_HOST_MAPPING")
