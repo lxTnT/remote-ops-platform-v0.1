@@ -115,6 +115,8 @@ def test_direct_bind_checks_actual_ad_principal_before_using_profile(domain, mon
         unbind=lambda: None,
         closed=True,
     )
+    authenticated_sid = b"synthetic-original-sid"
+    profile_sid = authenticated_sid
 
     class Transport(LdapTransport):
         def connect(self, principal):
@@ -124,16 +126,30 @@ def test_direct_bind_checks_actual_ad_principal_before_using_profile(domain, mon
         def directory_id(self, _connection):
             return settings.ldap_directory_id
 
-        def subject(self, _connection, clause, directory_id):
+        def search(self, _connection, base, clause, attributes, *, base_scope=False, **kwargs):
+            if base_scope:
+                assert base == "" and attributes == ["tokenGroups"]
+                return SimpleNamespace(entry_raw_attributes={"tokenGroups": [authenticated_sid]})
             assert "(sAMAccountName=alice)" in clause
             assert ("(userPrincipalName=alice@region.invalid)" in clause) == ("@" in name)
-            return provider.subject
+            assert "objectSid" in attributes
+            return SimpleNamespace(
+                entry_attributes_as_dict={"userPrincipalName": ["alice@region.invalid"]},
+                entry_raw_attributes={
+                    "objectGUID": [UUID(provider.subject.object_guid).bytes_le],
+                    "objectSid": [profile_sid],
+                    "userAccountControl": [b"512"],
+                    "accountExpires": [b"0"],
+                },
+            )
 
     directory = Directory(transport_factory=Transport)
     assert directory.perform(settings, "login", name, "fixture").code == "OK"
     assert bound == [name if "@" in name else "DEMO\\alice"]
     assert connection.password is None
+    profile_sid = b"replacement-account-sid"
+    assert directory.perform(settings, "login", name, "fixture").code == "IDENTITY_CHANGED"
     connection.extend.standard.who_am_i = lambda: "u:OTHER\\alice"
     assert directory.perform(settings, "login", name, "fixture").code == "IDENTITY_CHANGED"
     assert directory.perform(settings, "lookup", name).code == "UNAVAILABLE"
-    assert len(bound) == 2
+    assert len(bound) == 3

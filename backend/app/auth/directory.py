@@ -207,6 +207,10 @@ class _Ambiguous(_Stop):
     pass
 
 
+class _IdentityChanged(_Stop):
+    pass
+
+
 def _private_bytes(name: str) -> bytes:
     import os
 
@@ -401,9 +405,23 @@ class LdapTransport:
                 "displayName",
                 "userAccountControl",
                 "accountExpires",
+                *(["objectSid"] if self.config.netbios_domain else []),
             ],
             allow_missing=True,
         )
+        if self.config.netbios_domain:
+            # RootDSE tokenGroups describes the authenticated connection. A name
+            # reassigned between bind and search must not confer its new owner's role.
+            token = self.search(connection, "", "(objectClass=*)", ["tokenGroups"], base_scope=True)
+            sids = token.entry_raw_attributes.get("tokenGroups", [])
+            user_sids = entry.entry_raw_attributes.get("objectSid", [])
+            if (
+                len(user_sids) != 1
+                or not isinstance(user_sids[0], bytes)
+                or not user_sids[0]
+                or user_sids[0] not in sids
+            ):
+                raise _IdentityChanged()
         values = entry.entry_attributes_as_dict
 
         def single(key):
@@ -480,6 +498,8 @@ class LdapTransport:
             if not subject.active:
                 return Outcome("ACCOUNT_DISABLED", credential_attempted=True)
             return Outcome("OK", subject, credential_attempted=True)
+        except _IdentityChanged:
+            return Outcome("IDENTITY_CHANGED", credential_attempted=True)
         except _Missing:
             return Outcome("NOT_FOUND", credential_attempted=True)
         except _Ambiguous:
