@@ -46,7 +46,8 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
                 }
             }
             String lease = leaseId.toString();
-            LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(lease,
+            LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(
+                    admissionKey(lease, operatorId),
                     () -> runtime == null
                             ? gateway.transferStatus(cookies.getTicket(), cookies.getBrowserSession())
                             : gateway.collaborationTransferStatus(cookies, runtime, transport),
@@ -63,6 +64,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
 
     private final LeaseTransferInterpreter interpreter;
     private final String leaseId;
+    private final String admissionKey;
     private final LeaseTransferStatusMonitor statusMonitor;
     private final LeaseTransferDiagnostics.Sink diagnostics;
     private volatile String connectionGeneration = "UNKNOWN";
@@ -145,6 +147,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
                 clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics,
                 pathResolver, transferIdGenerator);
         this.leaseId = leaseId;
+        this.admissionKey = admissionKey(leaseId, operatorId);
         this.statusMonitor = statusMonitor;
         this.diagnostics = diagnostics;
         this.protocolGeneration = LeaseTransferDiagnostics.generationDigest(this);
@@ -312,8 +315,13 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
             socket.cancelActive(reason);
     }
 
+    // Scope the guest monitor independently. Activity and audit retain the real lease UUID.
+    static String admissionKey(String lease, String actor) {
+        return "guest".equals(actor) ? lease + ":guest" : lease;
+    }
+
     String leaseId() {
-        return leaseId;
+        return admissionKey;
     }
 
     /** Global transfer kill switch; only live decorated tunnel sockets are targeted. */

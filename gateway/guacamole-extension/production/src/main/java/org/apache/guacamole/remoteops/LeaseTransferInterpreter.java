@@ -852,7 +852,7 @@ final class LeaseTransferInterpreter {
                 // asking each live socket to cancel; holding it through admission
                 // prevents a racing caller from inserting after cancellation.
                 String rejectionReason = LeaseTransferRegistry
-                        .transferRejectionReason(leaseId);
+                        .transferRejectionReason(LeaseTransferProtocol.admissionKey(leaseId, operatorId));
                 if (rejectionReason != null) {
                     rejectTransfer(socket, protocolDirection, direction, stream, opcode,
                             rejectionReason);

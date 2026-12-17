@@ -16,6 +16,7 @@ final class CollaborationFileFilter {
 
     private static final int MAX_PENDING_GETS = 1024;
     private final CollaborationDisplayFilter display = new CollaborationDisplayFilter();
+    private final CollaborationClipboard clipboard = new CollaborationClipboard();
     private final BooleanSupplier live;
     private final BooleanSupplier confirmed;
     private final boolean inputAllowed;
@@ -30,6 +31,17 @@ final class CollaborationFileFilter {
         this.confirmed = confirmed;
         this.inputAllowed = inputAllowed;
         this.confirm = confirm;
+    }
+
+    // A newly opened clipboard may reuse a finished file stream index. Keep its
+    // frames out of file terminal handling without bypassing live file checks.
+    boolean textFrame(GuacamoleInstruction frame, boolean server, LeaseTransferSocket socket,
+            LeaseTransferProtocol protocol) throws GuacamoleException {
+        if (!inputAllowed || !confirmed.getAsBoolean() || !live.getAsBoolean())
+            return false;
+        if (server && "clipboard".equals(frame.getOpcode()))
+            display.filter(frame);
+        return clipboard.accept(frame, server, socket, protocol);
     }
 
     GuacamoleInstruction fromServer(GuacamoleInstruction frame, LeaseTransferSocket socket,

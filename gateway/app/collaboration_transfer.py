@@ -149,7 +149,7 @@ def append_transfer_event(
 
 def settle_closed_transfers(session: Session, transport: CollaborationTransportRow) -> bool:
     """Cancel only unfinished starts after positive closure, then await audit delivery."""
-    if not transport.writable:
+    if not transport.writable and not (transport.source == "member" and transport.actor == "guest"):
         return True
     events = session.scalars(
         select(EventRow)
