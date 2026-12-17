@@ -224,7 +224,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
      * this ownership check; otherwise an internal cross-lease/cross-generation
      * caller could make this interpreter emit audit state for a foreign socket.
      */
-    private void requireOwnedSocket(LeaseTransferSocket socket, String direction,
+    void requireOwnedSocket(LeaseTransferSocket socket, String direction,
             GuacamoleInstruction instruction)
             throws GuacamoleException {
         if (socket == null || !socket.isActive() || !sockets.contains(socket)) {

@@ -143,7 +143,11 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
     }
 
     private boolean textFrame(GuacamoleInstruction frame, boolean server) throws GuacamoleException {
-        return collaborationFilter != null && collaborationFilter.textFrame(frame, server, this, owner);
+        if (collaborationFilter == null || !isActive()
+                || !collaborationFilter.textFrame(frame, server, this, owner))
+            return false;
+        owner.requireOwnedSocket(this, server ? "SERVER" : "CLIENT", frame);
+        return true;
     }
 
     private GuacamoleInstruction filterServer(GuacamoleInstruction instruction)

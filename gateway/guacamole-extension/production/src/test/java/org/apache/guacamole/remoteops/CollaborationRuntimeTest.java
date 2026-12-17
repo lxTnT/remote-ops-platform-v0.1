@@ -643,6 +643,37 @@ public class CollaborationRuntimeTest {
         }
     }
 
+    @Test(timeout = 10000)
+    public void disconnectStopsClipboardInSameBufferBeforeTransportClose() throws Exception {
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        "/transfer/0123456789abcdefghijklmn", false),
+                new LeaseTransferEventBridge((context, kind, bytes, reason) -> fail()),
+                UUID.randomUUID().toString(), "guest");
+        CollaborationRuntime.Transport transport = new CollaborationRuntime.Transport(
+                UUID.randomUUID(), true, 1);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            ConfiguredGuacamoleSocket raw = transport.begin().open(
+                    guacd.configuration(), new GuacamoleClientInformation());
+            Connected peer = guacd.nextConnection();
+            LeaseTransferSocket socket = protocol.decorate(raw,
+                    new CollaborationFileFilter(() -> true, () -> true, true, () -> {}));
+            char[] frames = (new GuacamoleInstruction("disconnect").toString()
+                    + new GuacamoleInstruction("clipboard", "0", "text/plain")
+                    + new GuacamoleInstruction("blob", "0", "YQ==")
+                    + new GuacamoleInstruction("end", "0")).toCharArray();
+            socket.getWriter().write(frames, 0, frames.length);
+            assertFalse(socket.isActive());
+            assertEquals("disconnect", peer.nextInput().getOpcode());
+            socket.close();
+            assertTrue(peer.closed.await(2, TimeUnit.SECONDS));
+            assertTrue(peer.input.isEmpty());
+        }
+        finally {
+            transport.close();
+        }
+    }
+
     @Test
     public void clipboardStreamsAreDirectionalAndCannotCarryFileFrames() throws Exception {
         CollaborationClipboard clipboard = new CollaborationClipboard();
@@ -660,6 +691,8 @@ public class CollaborationRuntimeTest {
         assertFalse(clipboard.accept(new GuacamoleInstruction("clipboard", "0", "text/html"),
                 true, null, null));
         assertFalse(clipboard.accept(blob, true, null, null));
+        assertFalse(clipboard.accept(new GuacamoleInstruction("disconnect"), true, null, null));
+        assertFalse(clipboard.accept(text, false, null, null));
         assertEquals("false", CollaborationRuntime.joinConfiguration("id", true)
                 .getParameter("disable-copy"));
         assertEquals("true", CollaborationRuntime.joinConfiguration("id", false)

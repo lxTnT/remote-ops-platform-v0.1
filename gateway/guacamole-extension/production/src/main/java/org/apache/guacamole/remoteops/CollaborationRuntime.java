@@ -273,7 +273,8 @@ final class CollaborationRuntime {
             if ("sync".equals(instruction.getOpcode()) && !transport.frameConfirmed)
                 group.confirmParticipant(transport);
             GuacamoleInstruction drawing = display.filter(instruction);
-            if (inputAllowed && transport.frameConfirmed && clipboard.accept(instruction, true, null, null))
+            if (inputAllowed && (transport.frameConfirmed || "disconnect".equals(instruction.getOpcode()))
+                    && clipboard.accept(instruction, true, null, null))
                 return instruction;
             return drawing;
         };
@@ -788,11 +789,12 @@ final class CollaborationRuntime {
                     CollaborationClipboard clipboard = new CollaborationClipboard();
                     decorated = new FilteredGuacamoleSocket(socket,
                             displayFilter(this, participant, clipboard, grant.inputAllowed),
-                            instruction -> mayForward(participant) && (allowedInput(
-                                    instruction.getOpcode(),
-                                    grant.inputAllowed && participant.frameConfirmed)
-                                    || (grant.inputAllowed && participant.frameConfirmed
-                                    && clipboard.accept(instruction, false, null, null)))
+                            instruction -> mayForward(participant)
+                                    && ((grant.inputAllowed && (participant.frameConfirmed
+                                    || "disconnect".equals(instruction.getOpcode()))
+                                    && clipboard.accept(instruction, false, null, null))
+                                    || allowedInput(instruction.getOpcode(),
+                                            grant.inputAllowed && participant.frameConfirmed))
                                     ? instruction : null);
                 }
                 ParticipantTunnel tunnel = new ParticipantTunnel(this, participant, decorated);

@@ -8,8 +8,14 @@ import org.apache.guacamole.protocol.GuacamoleInstruction;
 final class CollaborationClipboard {
     private final String[] streams = new String[2];
 
+    private boolean disconnected;
+
     synchronized boolean accept(GuacamoleInstruction frame, boolean server,
             LeaseTransferSocket socket, LeaseTransferProtocol protocol) throws GuacamoleException {
+        if ("disconnect".equals(frame.getOpcode()))
+            disconnected = true;
+        if (disconnected)
+            return false;
         List<String> args = frame.getArgs();
         if (args.isEmpty())
             return false;
