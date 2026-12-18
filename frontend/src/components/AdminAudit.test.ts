@@ -62,7 +62,7 @@ describe('AdminAudit', () => {
     })
     await flushPromises()
     const form = wrapper.get('[data-testid="lease-audit-filters"]')
-    const hospital = form.get('input[list="audit-lease-hospitals"]')
+    const hospital = form.get('[data-testid="lease-picker-hospital"]')
     expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_name).toBe('示例医院')
     expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_id).toBeUndefined()
     await hospital.setValue('  示例市第二  ')
@@ -78,6 +78,41 @@ describe('AdminAudit', () => {
     await flushPromises()
     expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_id).toBe(uuid)
     expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_name).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('links choices, clears dependent selections and applies the date preset', async () => {
+    window.history.replaceState({}, '', '/admin/audit?view=history')
+    const listAdminWorkspaceLeases = vi.fn().mockResolvedValue({items:[],total:0,limit:20,offset:0})
+    const hospital = '10000000-0000-4000-8000-000000000001'
+    const environment = '10000000-0000-4000-8000-000000000002'
+    const listLeaseOptions = vi.fn(async ({kind}: {kind:string}) => ({
+      items: kind === 'hospital' ? [
+        {value: '10000000-0000-4000-8000-000000000003', label:'示例医院', detail:'A'},
+        {value: hospital,label:'示例医院',detail:'B'},
+      ] : kind === 'environment' ? [{value: environment,label:'生产环境',detail:'示例医院'}]
+        : [{value:'103',label:'VM 103',detail:'示例资产'}],
+      has_more:false,
+    }))
+    const wrapper = mount(AdminAudit,{props:{api:{...apiWith(vi.fn()),listAdminWorkspaceLeases,listLeaseOptions},user:admin}})
+    await flushPromises()
+    const pick = (name:string) => wrapper.get('[data-testid="lease-picker-'+name+'"]')
+    for(const kind of ['hospital','environment','asset']){
+      await pick(kind).trigger('focus')
+      await flushPromises()
+      const items = wrapper.findAll('[role="option"]')
+      await items[items.length-1]!.trigger('click')
+    }
+    expect(listLeaseOptions.mock.lastCall?.[0]).toMatchObject({kind:'asset',hospital_id:hospital,remote_environment_id:environment})
+    await wrapper.get('[data-testid="lease-period"]').setValue('最近7天')
+    await wrapper.get('[data-testid="lease-audit-filters"]').trigger('submit')
+    await flushPromises()
+    const query = listAdminWorkspaceLeases.mock.lastCall?.[0]
+    expect(query).toMatchObject({scope:'history',hospital_id:hospital,remote_environment_id:environment,asset:'VM 103'})
+    expect(new Date(query.started_to).getTime()-new Date(query.started_from).getTime()).toBe(7*86400000)
+    await pick('hospital').setValue('其他')
+    expect((pick('environment').element as HTMLInputElement).value).toBe('')
+    expect((pick('asset').element as HTMLInputElement).value).toBe('')
     wrapper.unmount()
   })
 

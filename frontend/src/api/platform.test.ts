@@ -1105,6 +1105,17 @@ describe('platform API session handling', () => {
     expect(init.method ?? 'GET').toBe('GET')
   })
 
+  it('sends scoped lease option lookups and independent search fields', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ok:true,status:200,json:async()=>({items:[]})})
+    vi.stubGlobal('fetch',fetchMock)
+    await platformApi.listLeaseOptions?.({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:20})
+    await platformApi.listAdminWorkspaceLeases({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
+    const urls=fetchMock.mock.calls.map(call=>new URL(String(call[0]),'https://example.test'))
+    expect(urls[0]!.pathname).toBe('/api/v1/admin/workspace-lease-options')
+    expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:'20'})
+    expect(Object.fromEntries(urls[1]!.searchParams)).toMatchObject({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
+  })
+
   it('sends user disconnect as a separate idempotent lease command', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

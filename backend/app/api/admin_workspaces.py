@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.api import lease_search
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
@@ -757,6 +758,57 @@ def _lease_response(
     )
 
 
+class LeaseOption(ApiModel):
+    value: str
+    label: str
+    detail: str
+
+
+class LeaseOptions(ApiModel):
+    items: list[LeaseOption]
+    has_more: bool
+
+
+@router.get("/workspace-lease-options", response_model=LeaseOptions)
+def lease_options(
+    session: DBSession,
+    _admin: AdminUser,
+    kind: lease_search.FieldName,
+    scope: LeaseScope,
+    q: Annotated[str, Query(max_length=320)] = "",
+    hospital_id: UUID | None = None,
+    hospital_name: Annotated[str | None, Query(max_length=255)] = None,
+    remote_environment_id: UUID | None = None,
+    environment_name: Annotated[str | None, Query(max_length=255)] = None,
+    user_id: UUID | None = None,
+    offset: int = Query(0, ge=0, le=100_000),
+    limit: int = Query(20, ge=1, le=50),
+):
+    conditions = _lease_filters(
+        scope=scope,
+        status=None,
+        user_id=user_id,
+        hospital_id=hospital_id,
+        remote_environment_id=remote_environment_id,
+        workspace_instance_id=None,
+        started_from=None,
+        started_to=None,
+        current_only=False,
+    )
+    lease_search.add_search(
+        session,
+        conditions,
+        ACTIVE_LEASE_STATUSES,
+        hospital_name=hospital_name,
+        environment_name=environment_name,
+        user_name=None,
+        asset=None,
+    )
+    return lease_search.options(
+        session, conditions, ACTIVE_LEASE_STATUSES, kind, q.strip(), offset, limit
+    )
+
+
 @router.get("/workspace-leases", response_model=AdminWorkspaceLeaseListResponse)
 def list_workspace_leases(
     session: DBSession,
@@ -767,6 +819,9 @@ def list_workspace_leases(
     user_id: UUID | None = None,
     hospital_id: UUID | None = None,
     hospital_name: Annotated[str | None, Query(max_length=255)] = None,
+    environment_name: Annotated[str | None, Query(max_length=255)] = None,
+    user_name: Annotated[str | None, Query(max_length=320)] = None,
+    asset: Annotated[str | None, Query(max_length=255)] = None,
     remote_environment_id: UUID | None = None,
     workspace_instance_id: UUID | None = None,
     started_from: datetime | None = None,
@@ -789,8 +844,15 @@ def list_workspace_leases(
         current_only=current_only,
         scope=scope,
     )
-    if hospital_name and hospital_name.strip():
-        conditions.append(Hospital.name.icontains(hospital_name.strip(), autoescape=True))
+    lease_search.add_search(
+        session,
+        conditions,
+        ACTIVE_LEASE_STATUSES,
+        hospital_name=hospital_name,
+        environment_name=environment_name,
+        user_name=user_name,
+        asset=asset,
+    )
     if lease_id is not None:
         conditions.append(WorkspaceLease.id == lease_id)
     if occupied_on is not None:
@@ -816,10 +878,7 @@ def list_workspace_leases(
             WorkspaceLease.id.desc(),
         )
     rows = session.execute(
-        _lease_select(conditions)
-        .order_by(*order_by)
-        .offset(offset)
-        .limit(limit)
+        _lease_select(conditions).order_by(*order_by).offset(offset).limit(limit)
     ).all()
     historical_bindings = lease_binding_snapshots(session, [row[0] for row in rows])
     items = [

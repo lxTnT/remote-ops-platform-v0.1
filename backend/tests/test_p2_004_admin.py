@@ -18,6 +18,7 @@ from app.db.models import (
     EnvironmentType,
     GuacamoleRevokeOutbox,
     Hospital,
+    LdapIdentityState,
     LocalCredential,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -25,6 +26,7 @@ from app.db.models import (
     RemoteSession,
     User,
     UserRole,
+    UserStatus,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -265,16 +267,18 @@ def test_admin_lease_due_sort_is_stable_before_pagination(admin_context) -> None
             (tie_later_id, -2, 0),
             (latest_id, -3, 10),
         ):
-            session.add(WorkspaceLease(
-                id=identifier,
-                workspace_instance_id=active.workspace_instance_id,
-                remote_environment_id=active.remote_environment_id,
-                user_id=operator.id,
-                status=WorkspaceLeaseStatus.RELEASED,
-                started_at=due + timedelta(hours=relative_start),
-                expected_end_at=due + timedelta(hours=relative_due),
-                released_at=due,
-            ))
+            session.add(
+                WorkspaceLease(
+                    id=identifier,
+                    workspace_instance_id=active.workspace_instance_id,
+                    remote_environment_id=active.remote_environment_id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    started_at=due + timedelta(hours=relative_start),
+                    expected_end_at=due + timedelta(hours=relative_due),
+                    released_at=due,
+                )
+            )
         session.commit()
 
     endpoint = "/api/v1/admin/workspace-leases"
@@ -333,6 +337,67 @@ def test_admin_lease_query_exposes_fixed_force_release_alert(admin_context) -> N
         item = response.json()["items"][0]
         assert item["release_delivery_status"] == "WAITING_FOR_DISCONNECT"
         assert item["release_error_code"] == "GUACAMOLE_DISCONNECT_TIMEOUT"
+
+
+def test_lease_picker_scopes_searches_and_never_exposes_credentials(admin_context):
+    factory, admin, operator = admin_context
+    path = "/api/v1/admin/workspace-lease-options"
+    base = {"scope": "current"}
+    with _client(factory, admin=None, operator=operator) as client:
+        assert client.get(path, params={**base, "kind": "user"}).status_code == 403
+    with factory() as session:
+        session.get(User, operator.id).status = UserStatus.DISABLED
+        session.add(
+            LdapIdentityState(
+                user_id=operator.id,
+                directory_id="qa",
+                object_guid=uuid.uuid4(),
+                login_name="sample.domain@example.test",
+            )
+        )
+        env = session.scalars(select(RemoteEnvironment)).one()
+        env.status = RemoteEnvironmentStatus.DISABLED
+        session.commit()
+    with _client(factory, admin=admin) as client:
+        for kind, q in [
+            ("user", "operator"),
+            ("user", "sample.domain"),
+            ("hospital", "redacted-hospital"),
+            ("environment", "生产"),
+            ("asset", "VM 100"),
+            ("asset", "脱敏工作"),
+        ]:
+            response = client.get(path, params={**base, "kind": kind, "q": q})
+            assert response.status_code == 200, response.text
+            (row,) = response.json()["items"]
+            assert "192.0.2.10" not in response.text and "password" not in response.text
+            if kind in ("user", "environment"):
+                assert "已停用" in row["detail"]
+            assert client.get(path, params={"kind": kind, "scope": "history"}).json()["items"] == []
+        for key in ("remote_environment_id", "hospital_id"):
+            assert (
+                client.get(path, params={**base, "kind": "asset", key: str(uuid.uuid4())}).json()[
+                    "items"
+                ]
+                == []
+            )
+        filters = {
+            "hospital_name": "redacted-hospital",
+            "environment_name": "生产",
+            "asset": "100",
+            "user_name": "sample.domain",
+        }
+        for key in filters:
+            assert (
+                client.get(
+                    "/api/v1/admin/workspace-leases", params={**base, **filters, key: "other"}
+                ).json()["total"]
+                == 0
+            )
+        assert (
+            client.get("/api/v1/admin/workspace-leases", params={**base, **filters}).json()["total"]
+            == 1
+        )
 
 
 def test_admin_lease_hospital_keyword_search(admin_context) -> None:
