@@ -241,6 +241,23 @@ class CollaborationCoordinator:
         row: CollaborationRow | None,
         transport: CollaborationTransportRow,
     ) -> None:
+        # Shared-input guests have an independent file channel, never the
+        # legacy exclusive writer role. Only their opened reservation qualifies.
+        if transport.actor == "guest":
+            if (
+                not self._enabled()
+                or launch.state != LaunchState.ISSUED.value
+                or row is None
+                or row.state != "active"
+                or row.selected_writer != "owner"
+                or row.guest_departed
+                or transport.source != "member"
+                or transport.writable
+                or transport.state != "open"
+                or transport.epoch != row.epoch
+            ):
+                raise _conflict("COLLABORATION_TRANSFER_NOT_WRITER")
+            return
         if (
             launch.state != LaunchState.ISSUED.value
             or transport.actor != "owner"

@@ -250,8 +250,10 @@ def _counts(session: Session, lease_id: UUID) -> tuple[int, int, int]:
     )
 
 
-def test_shared_collaboration_files_are_owner_only_and_preserve_historical_audit(
+@pytest.mark.parametrize("direction", [TransferDirection.UPLOAD, TransferDirection.DOWNLOAD])
+def test_shared_collaboration_files_preserve_actual_actor_and_historical_audit(
     session: Session,
+    direction: TransferDirection,
     tracked_transfer_fixture: TransferFixture,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -295,13 +297,14 @@ def test_shared_collaboration_files_are_owner_only_and_preserve_historical_audit
     context = file_transfers.CollaborationTransferContext(
         id=collaboration.id, actor="guest", epoch=2, transport_id=uuid4()
     )
-    payload = _payload(fixture).model_copy(update={"collaboration": context})
-    for direction in (TransferDirection.UPLOAD, TransferDirection.DOWNLOAD):
-        with pytest.raises(AppError) as refused:
-            _receive(
-                session, payload.model_copy(update={"direction": direction}), monkeypatch, service
-            )
-        assert refused.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    payload = _payload(fixture).model_copy(
+        update={"collaboration": context, "direction": direction}
+    )
+    monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", False)
+    with pytest.raises(AppError) as refused:
+        _receive(session, payload, monkeypatch, service)
+    assert refused.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    monkeypatch.setattr(settings, "collaboration_file_transfer_enabled", True)
     assert _counts(session, fixture.lease.id) == (0, 0, 0)
 
     owner_payload = payload.model_copy(
@@ -325,16 +328,8 @@ def test_shared_collaboration_files_are_owner_only_and_preserve_historical_audit
         service,
     )
 
-    # Represent a transfer already admitted under the previous exclusive mode.
-    historical = service.start(
-        lease=fixture.lease,
-        operator_id=guest.id,
-        transfer_id=payload.transfer_id,
-        direction=payload.direction,
-        extension=payload.extension,
-        file_name_digest=payload.file_name_digest,
-    )
-    session.commit()
+    historical = _receive(session, payload, monkeypatch, service)
+    assert historical.operator_id == guest.id
 
     terminal = payload.model_copy(
         update={
@@ -346,7 +341,11 @@ def test_shared_collaboration_files_are_owner_only_and_preserve_historical_audit
         {"collaboration": context.model_copy(update={"actor": "owner"})},
         {"file_name_digest": "b" * 64},
         {"extension": "pdf"},
-        {"direction": TransferDirection.DOWNLOAD},
+        {
+            "direction": TransferDirection.DOWNLOAD
+            if direction == TransferDirection.UPLOAD
+            else TransferDirection.UPLOAD
+        },
     ):
         with pytest.raises(AppError, match="does not match") as error:
             _receive(session, terminal.model_copy(update=tampering), monkeypatch, service)

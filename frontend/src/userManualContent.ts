@@ -100,7 +100,7 @@ export const manualChapters: readonly ManualChapter[] = [
       '上传时，在侧栏点「上传文件」选取本机文件，完成后在远程 Windows 的 RemoteOps-Files 中查看。',
       '下载时，把需要的文件复制到 RemoteOps-Files 的根目录，再在侧栏「共享驱动器」双击对应文件，查看本机浏览器的下载结果。',
     ],
-    tip: '协作时由租约持有人进行浏览器文件中转。入口不可用时，请核对租约的传输策略和当前连接。',
+    tip: '协作双方均可双向复制文本，上传和下载遵循当前租约的文件中转策略。请在自己的浏览器侧栏发起传输，审计记录实际发起人。退出协作后，受邀人的传输随连接结束。',
   },
   {
     id: 'operator-troubleshooting',
