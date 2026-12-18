@@ -2082,6 +2082,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         status: query.status,
         user_id: query.user_id,
         hospital_id: query.hospital_id,
+        hospital_name: query.hospital_name,
         remote_environment_id: query.remote_environment_id,
         workspace_instance_id: query.workspace_instance_id,
         started_from: query.started_from,

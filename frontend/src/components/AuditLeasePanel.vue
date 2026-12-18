@@ -136,7 +136,7 @@ function formatDate(value: string | null): string {
 
 const filters = ref({
   user_id: '',
-  hospital_id: '',
+  hospital_name: '',
   remote_environment_id: '',
   workspace_instance_id: '',
   status: '',
@@ -145,14 +145,25 @@ const filters = ref({
 })
 const hasAppliedFilters = computed(() => {
   const params = new URLSearchParams(props.queryString)
-  return Object.keys(filters.value).some((key) => Boolean(params.get(key)))
+  return Boolean(params.get('hospital_id')) || Object.keys(filters.value).some((key) => Boolean(params.get(key)))
 })
+
+// Older links also stored free-form hospital names in hospital_id.
+function hospitalInput(params: URLSearchParams): string {
+  return params.get('hospital_name')?.trim() || params.get('hospital_id')?.trim() || ''
+}
+
+function hospitalKey(value: string) {
+  return /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(value)
+    ? 'hospital_id'
+    : 'hospital_name'
+}
 
 function readFilters(params: URLSearchParams): void {
   for (const key of Object.keys(
     filters.value,
   ) as (keyof typeof filters.value)[]) {
-    filters.value[key] = params.get(key) ?? ''
+    filters.value[key] = key === 'hospital_name' ? hospitalInput(params) : params.get(key) ?? ''
   }
 }
 
@@ -176,7 +187,8 @@ function submitFilters(): void {
   }
   const params = new URLSearchParams({ view: props.scope })
   for (const [key, value] of Object.entries(filters.value)) {
-    if (value.trim()) params.set(key, value.trim())
+    const text = value.trim()
+    if (text) params.set(key === 'hospital_name' ? hospitalKey(text) : key, text)
   }
   filterError.value = ''
   emit('search', params)
@@ -259,12 +271,13 @@ async function loadLeasePage(): Promise<void> {
   }
   try {
     const status = field('status')
+    const hospital = hospitalInput(params)
     const page = await props.api.listAdminWorkspaceLeases({
       scope: props.scope,
       offset: pageOffset(params),
       limit: pageSize,
       user_id: field('user_id'),
-      hospital_id: field('hospital_id'),
+      ...(hospital ? { [hospitalKey(hospital)]: hospital } : {}),
       remote_environment_id: field('remote_environment_id'),
       workspace_instance_id: field('workspace_instance_id'),
       status:
@@ -540,15 +553,13 @@ onBeforeUnmount(() => {
       <label class="control-field">
         医院
         <input
-          v-model="filters.hospital_id"
+          v-model="filters.hospital_name"
           list="audit-lease-hospitals"
-          placeholder="选择医院或输入医院 ID"
-          maxlength="64"
+          placeholder="输入医院名称、关键词或医院 ID"
+          maxlength="255"
         >
         <datalist id="audit-lease-hospitals">
-          <option v-for="item in hospitals" :key="item.id" :value="item.id">
-            {{ item.name }}
-          </option>
+          <option v-for="item in hospitals" :key="item.id" :value="item.name" />
         </datalist>
       </label>
       <label class="control-field">环境 ID<input v-model="filters.remote_environment_id" maxlength="64"></label>

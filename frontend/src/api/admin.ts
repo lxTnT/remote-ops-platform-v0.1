@@ -122,6 +122,7 @@ export interface AdminWorkspaceLeaseQuery {
   status?: WorkspaceLeaseStatus
   user_id?: string
   hospital_id?: string
+  hospital_name?: string
   remote_environment_id?: string
   workspace_instance_id?: string
   started_from?: string

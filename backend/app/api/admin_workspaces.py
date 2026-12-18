@@ -766,6 +766,7 @@ def list_workspace_leases(
     status: WorkspaceLeaseStatus | None = None,
     user_id: UUID | None = None,
     hospital_id: UUID | None = None,
+    hospital_name: Annotated[str | None, Query(max_length=255)] = None,
     remote_environment_id: UUID | None = None,
     workspace_instance_id: UUID | None = None,
     started_from: datetime | None = None,
@@ -788,6 +789,8 @@ def list_workspace_leases(
         current_only=current_only,
         scope=scope,
     )
+    if hospital_name and hospital_name.strip():
+        conditions.append(Hospital.name.icontains(hospital_name.strip(), autoescape=True))
     if lease_id is not None:
         conditions.append(WorkspaceLease.id == lease_id)
     if occupied_on is not None:

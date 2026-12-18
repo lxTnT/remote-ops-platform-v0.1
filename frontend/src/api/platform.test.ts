@@ -1091,11 +1091,14 @@ describe('platform API session handling', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await platformApi.listAdminWorkspaceLeases({ scope: 'history' })
+    await platformApi.listAdminWorkspaceLeases({ scope: 'history', hospital_name: '示例 医院' })
     await platformApi.listAdminAuditLogs({ category: 'PASSWORD' })
     await platformApi.getAdminLeaseAuditTimeline?.('lease-redacted', { offset: 20, limit: 20 })
 
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('scope=history')
+    const search = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://example.test').searchParams
+    expect(search.get('hospital_name')).toBe('示例 医院')
+    expect(search.has('hospital_id')).toBe(false)
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain('category=PASSWORD')
     const [path, init] = fetchMock.mock.calls[2] as [string, RequestInit]
     expect(path).toBe('/api/v1/admin/workspace-leases/lease-redacted/audit-timeline?offset=20&limit=20')

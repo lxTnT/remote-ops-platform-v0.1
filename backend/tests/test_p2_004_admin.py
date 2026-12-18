@@ -335,6 +335,26 @@ def test_admin_lease_query_exposes_fixed_force_release_alert(admin_context) -> N
         assert item["release_error_code"] == "GUACAMOLE_DISCONNECT_TIMEOUT"
 
 
+def test_admin_lease_hospital_keyword_search(admin_context) -> None:
+    factory, admin, _ = admin_context
+    with factory() as session:
+        hospital = session.scalars(select(Hospital)).one()
+        hospital.name = "示例市第一医院（东区）"
+        key = str(hospital.id)
+        session.commit()
+    url = "/api/v1/admin/workspace-leases"
+    with _client(factory, admin=admin) as client:
+        assert client.get(url, params={"hospital_id": "示例市第一医院"}).status_code == 422
+        for keyword in ("示例市第一医院（东区）", "  第一医院  ", "东区"):
+            response = client.get(url, params={"hospital_name": keyword, "scope": "current"})
+            assert response.status_code == 200
+            assert response.json()["total"] == 1
+        for keyword in ("另一个", "%", "_", "/"):
+            assert client.get(url, params={"hospital_name": keyword}).json()["total"] == 0
+        assert client.get(url, params={"hospital_id": key}).json()["total"] == 1
+        assert client.get(url, params={"hospital_name": "长" * 256}).status_code == 422
+
+
 def test_admin_current_view_includes_orphan_sessions_without_double_counting_status(
     admin_context,
 ) -> None:
@@ -411,6 +431,13 @@ def test_admin_current_view_includes_orphan_sessions_without_double_counting_sta
         assert scoped_history["total"] == 1
         assert [item["lease_id"] for item in scoped_history["items"]] == [str(ended_lease.id)]
         assert scoped_history["items"][0]["current_occupancy"] is False
+        for keyword, count in (("脱敏", 1), ("另一家", 0)):
+            result = client.get(
+                "/api/v1/admin/workspace-leases",
+                params={"scope": "history", "hospital_name": keyword, "limit": 1},
+            ).json()
+            assert result["total"] == count
+            assert result["items"] == (scoped_history["items"] if count else [])
         all_leases = client.get("/api/v1/admin/workspace-leases").json()
         assert all_leases["total"] == 3
 

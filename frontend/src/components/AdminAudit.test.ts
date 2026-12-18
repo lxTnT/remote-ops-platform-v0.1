@@ -54,6 +54,33 @@ describe('AdminAudit', () => {
     window.history.replaceState({}, '', '/admin/audit')
   })
 
+  it.each(['current', 'history'])('routes hospital keywords and IDs separately for %s leases', async (view) => {
+    window.history.replaceState({}, '', '/admin/audit?view=' + view + '&offset=20&hospital_id=示例医院')
+    const listAdminWorkspaceLeases = vi.fn().mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 })
+    const wrapper = mount(AdminAudit, {
+      props: { api: { ...apiWith(vi.fn()), listAdminWorkspaceLeases }, user: admin },
+    })
+    await flushPromises()
+    const form = wrapper.get('[data-testid="lease-audit-filters"]')
+    const hospital = form.get('input[list="audit-lease-hospitals"]')
+    expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_name).toBe('示例医院')
+    expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_id).toBeUndefined()
+    await hospital.setValue('  示例市第二  ')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(listAdminWorkspaceLeases.mock.lastCall?.[0]).toMatchObject({
+      scope: view, offset: 0, hospital_name: '示例市第二',
+    })
+    expect(new URLSearchParams(location.search).has('hospital_id')).toBe(false)
+    const uuid = 'aaaaaaaa-0000-0000-0000-000000000001'
+    await hospital.setValue(uuid)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_id).toBe(uuid)
+    expect(listAdminWorkspaceLeases.mock.lastCall?.[0].hospital_name).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('submits filters and uses server pagination metadata', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [
