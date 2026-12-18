@@ -18,6 +18,8 @@ def run(*args):
 
 
 def main():
+    script = Path(__file__).resolve().with_name("fixture-nginx.sh")
+    run("sh", str(script), "--check-host")
     if len(sys.argv) == 1:
         raise SystemExit(
             subprocess.call(
@@ -45,7 +47,6 @@ def main():
     build = subprocess.check_output(["nginx", "-V"], stderr=subprocess.STDOUT).decode()
     if any("-temp-path=" + str(p) not in build for p in paths):
         raise RuntimeError("unsupported nginx layout")
-    script = Path(__file__).resolve().with_name("fixture-nginx.sh")
     received = []
 
     class Receiver(http.server.BaseHTTPRequestHandler):

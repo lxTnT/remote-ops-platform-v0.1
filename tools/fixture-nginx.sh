@@ -2,6 +2,15 @@
 # Ubuntu host-side test proxies only. Never run a fixture against the host's
 # compiled-in Nginx cache paths, even for -t/-T or signalling.
 set -eu
+# Refuse deployed hosts before nginx (including -V), mounts or signals.
+registry=/etc/remote-ops/environments
+if [ -e "$registry" ] || [ -L "$registry" ]; then
+    echo "DEPLOYED_HOST_FORBIDDEN" >&2
+    exit 78
+fi
+if [ "$#" -eq 1 ] && [ "$1" = --check-host ]; then
+    exit 0
+fi
 [ "$#" -ge 2 ] && [ "$1" = "-c" ] && [ -f "$2" ] || exit 64
 case "$2" in /*) ;; *) exit 64 ;; esac
 case "$#:${3-}:${4-}" in 2::|3:-t:|3:-T:|4:-s:quit) ;; *) exit 64 ;; esac
