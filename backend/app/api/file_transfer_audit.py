@@ -275,7 +275,11 @@ def export_file_transfer_audit(
             (
                 _utc_query_time(started_at).isoformat() + "Z",
                 _CSV_DIRECTIONS[direction],
-                _CSV_RESULTS[status],
+                "0 字节，待核实"
+                if direction == TransferDirection.UPLOAD
+                and status == TransferStatus.COMPLETED
+                and byte_count == 0
+                else _CSV_RESULTS[status],
                 byte_count,
                 str(lease_id),
             )

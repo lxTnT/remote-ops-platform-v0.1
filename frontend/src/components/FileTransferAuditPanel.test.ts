@@ -45,6 +45,26 @@ const boundedFilters = new URLSearchParams({
 const exportButton = '[data-testid="file-transfer-audit-export"]'
 
 describe('FileTransferAuditPanel', () => {
+  it('does not present an empty upload as verified delivery', async () => {
+    const items = [
+      { ...result.items[0], status: 'COMPLETED', byte_count: 0, reason_code: 'TRANSFER_COMPLETED' },
+      { ...result.items[0], id: 'other', status: 'COMPLETED', byte_count: 35, reason_code: 'TRANSFER_COMPLETED' },
+    ]
+    const wrapper = mount(FileTransferAuditPanel, {
+      props: {
+        api: { listAdminFileTransferAudit: vi.fn().mockResolvedValue({ ...result, total: 2, items }) },
+        queryString: 'view=files',
+        user: admin,
+      },
+    })
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0].text()).toContain('0 字节，待核实')
+    expect(rows[0].find('.audit-success').exists()).toBe(false)
+    expect(rows[1].text()).toContain('已完成')
+    wrapper.unmount()
+  })
+
   it('keeps query failures distinct from an empty result and retries with the same query', async () => {
     const listAdminFileTransferAudit = vi
       .fn()

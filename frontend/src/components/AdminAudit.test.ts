@@ -543,10 +543,22 @@ describe('AdminAudit', () => {
           byte_count: 20,
           reason_code: null,
         },
+        {
+          key: 'empty-upload',
+          category: 'FILE_TRANSFER',
+          action: 'FILE_TRANSFER_COMPLETED',
+          outcome: 'SUCCESS',
+          occurred_at: '2026-08-11T00:16:00Z',
+          actor_name: '实际发起人',
+          subject_name: null,
+          direction: 'UPLOAD',
+          byte_count: 0,
+          reason_code: null,
+        },
       ],
       offset: 0,
       limit: 20,
-      total: 1,
+      total: 2,
     }
     let finishFirst!: (value: AdminLeaseAuditPage) => void
     const first = new Promise<AdminLeaseAuditPage>((resolve) => {
@@ -604,6 +616,9 @@ describe('AdminAudit', () => {
     const event = wrapper.get('[data-testid="lease-audit-event"]').text()
     for (const text of ['文件中转已取消', '下载', '实际发起人', '20 字节'])
       expect(event).toContain(text)
+    const empty = wrapper.findAll('[data-testid="lease-audit-event"]')[1]!
+    expect(empty.text()).toContain('0 字节，待核实')
+    expect(empty.find('.audit-success').exists()).toBe(false)
     finishFirst({ ...detail, lease })
     await flushPromises()
     expect(

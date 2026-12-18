@@ -63,6 +63,10 @@ const eventCategories: Record<AdminLeaseAuditEvent['category'], string> = {
   COLLABORATION: '协作',
   FILE_TRANSFER: '文件中转',
 }
+function emptyUpload(event: AdminLeaseAuditEvent) {
+  return event.action === 'FILE_TRANSFER_COMPLETED' && event.direction === 'UPLOAD' && event.byte_count === 0
+}
+
 const outcomes: Record<AdminLeaseAuditEvent['outcome'], string> = {
   SUCCESS: '成功',
   FAILURE: '失败',
@@ -432,7 +436,8 @@ onBeforeUnmount(() => {
             <span class="muted">{{
               eventCategories[event.category] ?? '其他事件'
             }}</span>
-            <strong>{{
+            <strong v-if="emptyUpload(event)">上传结束</strong>
+            <strong v-else>{{
               Object.hasOwn(eventActions, event.action)
                 ? eventActions[event.action]
                 : '租约相关事件'
@@ -440,13 +445,13 @@ onBeforeUnmount(() => {
             <span
               class="status-pill"
               :class="
-                event.outcome === 'SUCCESS'
+                event.outcome === 'SUCCESS' && !emptyUpload(event)
                   ? 'audit-success'
                   : ['FAILURE', 'DENIED'].includes(event.outcome)
                     ? 'audit-failure'
                     : ''
               "
-            >{{ outcomes[event.outcome] ?? '结果待确认' }}</span>
+            >{{ emptyUpload(event) ? '0 字节，待核实' : outcomes[event.outcome] ?? '结果待确认' }}</span>
           </div>
           <p
             v-if="event.actor_name || event.subject_name || event.direction"

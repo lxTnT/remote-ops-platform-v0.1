@@ -277,6 +277,31 @@ def _quoted_rows(response) -> list[list[str]]:
     return list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"), newline="")))
 
 
+def test_export_marks_empty_upload_without_changing_protocol_history(transfer_audit_context):
+    factory, admin, _, first_lease, _ = transfer_audit_context
+    with factory() as db:
+        row = db.scalars(
+            select(FileTransferRecord).where(
+                FileTransferRecord.lease_id == first_lease,
+                FileTransferRecord.direction == TransferDirection.UPLOAD,
+                FileTransferRecord.status == TransferStatus.COMPLETED,
+                FileTransferRecord.started_at == ANCHOR,
+            )
+        ).one()
+        row.byte_count = 0
+        db.commit()
+    filters = {
+        **CSV_WINDOW,
+        "lease_id": str(first_lease),
+        "status": "COMPLETED",
+        "direction": "UPLOAD",
+    }
+    with _client(factory, admin=admin) as client:
+        rows = _quoted_rows(client.post(EXPORT_ROUTE, params=filters))
+        assert rows[1][2:4] == ["0 字节，待核实", "0"]
+        assert client.get(ROUTE, params=filters).json()["items"][0]["status"] == "COMPLETED"
+
+
 def test_export_matches_filtered_list_beyond_one_page_without_leaking_metadata(
     transfer_audit_context,
 ) -> None:

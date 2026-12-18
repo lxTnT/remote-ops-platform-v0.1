@@ -44,6 +44,10 @@ const statuses: Record<AdminFileTransferStatus, string> = {
   CANCELLED: '已取消',
 }
 
+function emptyUpload(item: AdminFileTransferAuditPage['items'][number]) {
+  return item.direction === 'UPLOAD' && item.status === 'COMPLETED' && item.byte_count === 0
+}
+
 const filters = reactive({
   hospital_name: '',
   operator_name: '',
@@ -496,11 +500,12 @@ onBeforeUnmount(() => {
                     'status-pill',
                     item.status === 'FAILED'
                       ? 'audit-failure'
-                      : item.status === 'COMPLETED'
+                      : item.status === 'COMPLETED' && !emptyUpload(item)
                         ? 'audit-success'
                         : '',
                   ]"
-                >{{ statuses[item.status] }}</span>
+                >{{ emptyUpload(item) ? '0 字节，待核实' : statuses[item.status] }}</span>
+                <small v-if="emptyUpload(item)" class="status-code">未记录上传内容，请核对原文件大小和目标文件。</small>
                 <small v-if="item.reason_code" class="status-code">{{
                   item.reason_code
                 }}</small>
