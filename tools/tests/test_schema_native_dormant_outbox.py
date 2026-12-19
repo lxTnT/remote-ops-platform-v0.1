@@ -253,3 +253,211 @@ def test_historical_idle_proof_accepts_only_mirrored_jdbc_on_bound_source(
     )
     monkeypatch.setattr("runtime_release.schema_native._proc_tcp_tables", table_by_pid.get)
     assert gateway._dormant_tunnel_retired(datetime(2026, 1, 1, tzinfo=timezone.utc)) is retired
+
+
+def rejected_start():
+    row = rows()[0]
+    tunnel = str(UUID(int=21))
+    body = {
+        "guacamole_session_id": tunnel,
+        "direction": "UPLOAD",
+        "lease_id": str(UUID(int=1)),
+        "launch_reference": row["launch_reference"],
+        "reason_code": "TRANSFER_STARTED",
+        "status": "STARTED",
+        "transfer_id": "fixture-1",
+        "byte_count": 0,
+        "file_name_digest": "e" * 64,
+        "extension": "txt",
+    }
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    reason = "COLLABORATION_TRANSFER_START_REJECTED"
+    row.update(
+        event_id=UUID(int=4).hex,
+        session_id=tunnel,
+        event_type="transfer",
+        event_key=f"transfer-v2|{tunnel}|fixture-1|STARTED",
+        body=text,
+        body_sha256=sha256(text.encode()),
+        error_class=reason,
+        error_code=reason,
+    )
+    return row
+
+
+def test_all_history_must_be_proven_without_rewriting_rows():
+    from runtime_release.schema_native import _historical_groups
+
+    items = [rows()[1], rejected_start(), rows()[0]]
+    raw = encoded(items)
+    pairs, transfers = _historical_groups(raw, 3)
+    assert len(pairs) == 1 and transfers == [items[1]]
+    assert _historical_groups(raw, 4) is None
+    assert _historical_groups(encoded(items[:2]), 2) is None
+    assert _historical_groups(encoded(items + [items[1]]), 4) is None
+    assert _historical_groups(raw, 65) is None
+    assert _historical_groups(b"invalid", 1) is None
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"attempts": 2},
+        {"error_code": "COMMIT_RESULT_UNKNOWN"},
+        {"error_class": "TIMEOUT"},
+        {"status": "IN_FLIGHT"},
+        {"status": "READY"},
+        {"http_status": 500},
+        {"no_delivery_or_worker": 0},
+        {"predecessor": "other"},
+        {"event_key": "bad"},
+        {"ticket_digest": None},
+        {"browser_digest": ""},
+        {"body_sha256": "0" * 64},
+        {"session_id": str(UUID(int=5))},
+        {"event_type": "unknown"},
+    ],
+)
+def test_transfer_rejection_cannot_be_inferred_from_unsettled_status(update):
+    from runtime_release.schema_native import _historical_groups
+
+    assert _historical_groups(encoded([rejected_start() | update]), 1) is None
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"status": "COMPLETED"},
+        {"byte_count": 1},
+        {"direction": "OTHER"},
+        {"transfer_id": "another"},
+        {"reason_code": "UNKNOWN"},
+        {"collaboration": {}},
+        {"lease_id": str(UUID(int=20))},
+        {"launch_reference": "other"},
+    ],
+)
+def test_rehashed_mismatched_transfer_is_blocked(update):
+    from runtime_release.schema_native import _historical_groups
+
+    item = rejected_start()
+    text = json.dumps(
+        json.loads(item["body"]) | update, sort_keys=True, separators=(",", ":")
+    )
+    item.update(body=text, body_sha256=sha256(text.encode()))
+    assert _historical_groups(encoded([item]), 1) is None
+
+
+def test_retained_guard_requires_every_cross_database_and_physical_check(monkeypatch):
+    from runtime_release.schema_native import FE010_GATEWAY_HEAD, BACKEND_0038
+
+    g = object.__new__(NativeGatewaySchemaTransition)
+    sample = encoded(rows() + [rejected_start()])
+    first = b"3\n" + b"0\n" * 7
+    flags = {
+        "counts": first,
+        "recheck": first,
+        "physical": True,
+        "raw": sample,
+        "app": [1, 1] + [0] * 9 + [1],
+        "auth": [1, 0],
+    }
+
+    def sql(query):
+        assert all(q.startswith("SELECT ") for q in query.split(";") if q)
+        if "information_schema.innodb_trx" in query:
+            return flags.pop("pre", flags["recheck"])
+        assert "gateway_collaboration_transports" in query and "REVOKED" in query
+        return encode(flags["auth"])
+
+    def encode(parts):
+        return ("\n".join(map(str, parts)) + "\n").encode()
+
+    def app_sql(query):
+        if query.startswith("SELECT version_num"):
+            return BACKEND_0038.encode()
+        assert "file_transfer_records" in query and "workspace_lease_slots" in query
+        return encode(flags["app"])
+
+    g.parent = SimpleNamespace(retained_rollback=True, sql=app_sql)
+    monkeypatch.setattr(g, "schema", lambda: {"head": FE010_GATEWAY_HEAD})
+    monkeypatch.setattr(g, "sql", sql)
+    monkeypatch.setattr(g, "_dormant_authorizations_closed", lambda *args: True)
+
+    def retired(latest):
+        assert latest == datetime(2026, 1, 1, 0, 0, 1, 1, tzinfo=timezone.utc)
+        return flags["physical"]
+
+    monkeypatch.setattr(g, "_dormant_tunnel_retired", retired)
+
+    def verify():
+        chunks = iter([sample, flags["raw"]])
+        flags["pre"] = flags["counts"]
+        monkeypatch.setattr(g, "_dormant_outbox_rows", lambda: next(chunks))
+        g.assert_no_activity()
+
+    verify()
+    for k, value in [
+        ("physical", False),
+        ("raw", encoded(rows())),
+        ("auth", [0, 0]),
+        ("auth", [1, 1]),
+        ("counts", b"3\n1\n" + b"0\n" * 6),
+        ("recheck", b"3\n" + b"0\n" * 6 + b"1\n"),
+    ]:
+        old = flags[k]
+        flags[k] = value
+        with pytest.raises(
+            ReleaseError, match="SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT"
+        ):
+            verify()
+        flags[k] = old
+    for i in range(len(flags["app"])):
+        flags["app"][i] ^= 1
+        with pytest.raises(ReleaseError):
+            verify()
+        flags["app"][i] ^= 1
+    g.parent.retained_rollback = False
+    with pytest.raises(ReleaseError):
+        verify()
+
+def test_recent_denied_connection_requires_closed_transport_and_no_receipts(monkeypatch):
+    from runtime_release.schema_native import BACKEND_0038
+
+    sample = rows()
+    tunnel = str(UUID(int=9))
+    for item in sample:
+        item["session_id"] = tunnel
+        item["event_key"] = item["event_key"].replace("fixture-tunnel", tunnel)
+        item["body"] = item["body"].replace("fixture-tunnel", tunnel)
+        item["body_sha256"] = sha256(item["body"].encode())
+    sample[1]["predecessor"] = sample[0]["event_key"]
+    g = object.__new__(NativeGatewaySchemaTransition)
+    state = {"proof": [1, 1] + [0] * 10, "closed": 1}
+
+    def app_sql(query):
+        if query.startswith("SELECT version_num"):
+            return BACKEND_0038.encode()
+        assert "BINARY status='EXPIRED'" in query and "released_at IS NOT NULL" in query
+        assert "guacamole_event_receipts" in query
+        return "\n".join(map(str, state["proof"])).encode()
+
+    def gateway_sql(query):
+        assert "BINARY g.state='closed'" in query and "BINARY l.connection_id=" in query
+        return str(state["closed"]).encode() + b"\n0\n"
+
+    g.parent = SimpleNamespace(retained_rollback=True, sql=app_sql)
+    monkeypatch.setattr(g, "sql", gateway_sql)
+    monkeypatch.setattr(g, "_dormant_outbox_rows", lambda: encoded(sample))
+    monkeypatch.setattr(g, "_dormant_authorizations_closed", lambda *args: False)
+    monkeypatch.setattr(g, "_dormant_tunnel_retired", lambda restart: restart is None)
+    assert g._prove_retained_history(2)
+    state["closed"] = 0
+    assert not g._prove_retained_history(2)
+    state["closed"] = 1
+    for i in range(len(state["proof"])):
+        state["proof"][i] ^= 1
+        assert not g._prove_retained_history(2)
+        state["proof"][i] ^= 1
+    g.parent.retained_rollback = False
+    assert not g._prove_retained_history(2)
