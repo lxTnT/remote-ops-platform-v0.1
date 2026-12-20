@@ -25,6 +25,18 @@ def _assert_history(client, expected):
         item["lease_id"]: item["allocated_asset"] for item in listing.json()["items"]
     } == expected
     for lease_id, asset in expected.items():
+        vm = asset["proxmox_vm_id"]
+        for keyword in (str(vm), f"VM{vm}", f"VM {vm}", asset["vm_name"]):
+            page = client.get(
+                LEASES, params={"scope": "history", "asset": keyword, "limit": 1}
+            ).json()
+            assert page["total"] == 1
+            assert page["items"][0]["lease_id"] == lease_id
+        options = client.get(
+            "/api/v1/admin/workspace-lease-options",
+            params={"scope": "history", "kind": "asset", "q": f"VM{vm}"},
+        )
+        assert [row["value"] for row in options.json()["items"]] == [str(vm)]
         response = client.get(f"{LEASES}/{lease_id}/audit-timeline")
         assert response.status_code == 200, response.text
         detail = response.json()["lease"]

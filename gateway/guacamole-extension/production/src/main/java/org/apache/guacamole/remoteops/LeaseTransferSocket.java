@@ -142,6 +142,14 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
         return active.compareAndSet(true, false);
     }
 
+    private boolean textFrame(GuacamoleInstruction frame, boolean server) throws GuacamoleException {
+        if (collaborationFilter == null || !isActive()
+                || !collaborationFilter.textFrame(frame, server, this, owner))
+            return false;
+        owner.requireOwnedSocket(this, server ? "SERVER" : "CLIENT", frame);
+        return true;
+    }
+
     private GuacamoleInstruction filterServer(GuacamoleInstruction instruction)
             throws GuacamoleException {
         return collaborationFilter == null ? instruction
@@ -214,6 +222,10 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
             try {
                 StringBuilder forwarded = new StringBuilder(chars.length);
                 frames.append(chars, 0, chars.length, (encoded, instruction) -> {
+                    if (socket.textFrame(instruction, true)) {
+                        forwarded.append(encoded);
+                        return;
+                    }
                     GuacamoleInstruction allowed = socket.filterServer(instruction);
                     if (allowed != null && socket.owner.observeServer(socket, allowed))
                         forwarded.append(allowed == instruction ? encoded : allowed.toString());
@@ -256,6 +268,8 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
                 if (instruction == null)
                     return null;
                 try {
+                    if (socket.textFrame(instruction, true))
+                        return instruction;
                     GuacamoleInstruction allowed = socket.filterServer(instruction);
                     if (allowed == null)
                         continue;
@@ -289,6 +303,11 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
         public void write(char[] chars, int offset, int length) throws GuacamoleException {
             try {
                 frames.append(chars, offset, length, (encoded, instruction) -> {
+                    if (socket.textFrame(instruction, false)) {
+                        char[] data = encoded.toCharArray();
+                        delegate.write(data, 0, data.length);
+                        return;
+                    }
                     GuacamoleInstruction allowed = socket.filterClient(instruction);
                     if (allowed != null && socket.owner.observeClient(socket, allowed)) {
                         char[] data = allowed == instruction ? encoded.toCharArray()
@@ -312,6 +331,10 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
         public void writeInstruction(GuacamoleInstruction instruction)
                 throws GuacamoleException {
             try {
+                if (socket.textFrame(instruction, false)) {
+                    delegate.writeInstruction(instruction);
+                    return;
+                }
                 GuacamoleInstruction allowed = socket.filterClient(instruction);
                 if (allowed != null && socket.owner.observeClient(socket, allowed))
                     delegate.writeInstruction(allowed);

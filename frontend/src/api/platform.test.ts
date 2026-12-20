@@ -1091,15 +1091,29 @@ describe('platform API session handling', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await platformApi.listAdminWorkspaceLeases({ scope: 'history' })
+    await platformApi.listAdminWorkspaceLeases({ scope: 'history', hospital_name: '示例 医院' })
     await platformApi.listAdminAuditLogs({ category: 'PASSWORD' })
     await platformApi.getAdminLeaseAuditTimeline?.('lease-redacted', { offset: 20, limit: 20 })
 
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('scope=history')
+    const search = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://example.test').searchParams
+    expect(search.get('hospital_name')).toBe('示例 医院')
+    expect(search.has('hospital_id')).toBe(false)
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain('category=PASSWORD')
     const [path, init] = fetchMock.mock.calls[2] as [string, RequestInit]
     expect(path).toBe('/api/v1/admin/workspace-leases/lease-redacted/audit-timeline?offset=20&limit=20')
     expect(init.method ?? 'GET').toBe('GET')
+  })
+
+  it('sends scoped lease option lookups and independent search fields', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ok:true,status:200,json:async()=>({items:[]})})
+    vi.stubGlobal('fetch',fetchMock)
+    await platformApi.listLeaseOptions?.({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:20})
+    await platformApi.listAdminWorkspaceLeases({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
+    const urls=fetchMock.mock.calls.map(call=>new URL(String(call[0]),'https://example.test'))
+    expect(urls[0]!.pathname).toBe('/api/v1/admin/workspace-lease-options')
+    expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:'20'})
+    expect(Object.fromEntries(urls[1]!.searchParams)).toMatchObject({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
   })
 
   it('sends user disconnect as a separate idempotent lease command', async () => {

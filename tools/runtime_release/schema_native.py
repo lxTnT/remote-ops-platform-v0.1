@@ -275,6 +275,76 @@ def _dormant_v1_pair(raw):
         return None
 
 
+def _rejected_transfer(row):
+    """Only an authenticated START which the application explicitly did not admit."""
+    body = json.loads(row["body"])
+    if not isinstance(body, dict) or set(body) != {
+        "byte_count", "direction", "extension", "file_name_digest", "guacamole_session_id",
+        "launch_reference", "lease_id", "reason_code", "status", "transfer_id",
+    }:
+        return False
+    denied = "COLLABORATION_TRANSFER_START_REJECTED"
+    return (
+        row["event_type"] == "transfer" and row["status"] == "DEAD_LETTER"
+        and row["error_class"] == row["error_code"] == denied and row["attempts"] == 1
+        and row["http_status"] in (None, 409) and row["predecessor"] is None
+        and row["no_delivery_or_worker"] == 1
+        and row["body"] == json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        and sha256(row["body"].encode()) == row["body_sha256"]
+        and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (
+            row["ticket_digest"], row["browser_digest"], body["file_name_digest"]))
+        and _v1_event_text(row["launch_reference"], 255)
+        and row["launch_reference"] == body["launch_reference"]
+        and str(uuid.UUID(row["lease_id"])) == body["lease_id"]
+        and str(uuid.UUID(row["session_id"])) == row["session_id"] == body["guacamole_session_id"]
+        and body["direction"] in ("UPLOAD", "DOWNLOAD")
+        and body["status"] == "STARTED" and body["reason_code"] == "TRANSFER_STARTED"
+        and type(body["byte_count"]) is int and body["byte_count"] == 0
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", body["extension"])
+        and re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", body["transfer_id"])
+        and row["event_key"] == f"transfer-v2|{row['session_id']}|{body['transfer_id']}|STARTED"
+    )
+
+
+def _historical_groups(raw, count):
+    """Partition the whole sample, never a subset. Unknown or incomplete chains block."""
+    try:
+        pairs, transfers, ids, keys, transfer_ids = {}, [], set(), set(), set()
+        lines = raw.splitlines()
+        if not 1 <= count <= 64 or len(lines) != count:
+            return None
+        now = datetime.now(timezone.utc)
+        for line in lines:
+            row = json.loads(bytes.fromhex(line.decode("ascii")))
+            stamp = datetime.fromisoformat(row["created_at"])
+            if stamp.tzinfo != timezone.utc or stamp >= now:
+                return None
+            event_id = uuid.UUID(row["event_id"])
+            if event_id in ids or row["event_key"] in keys:
+                return None
+            ids.add(event_id)
+            keys.add(row["event_key"])
+            if row["event_type"] == "transfer":
+                if not _rejected_transfer(row):
+                    return None
+                transfer_id = json.loads(row["body"])["transfer_id"]
+                if transfer_id in transfer_ids:
+                    return None
+                transfer_ids.add(transfer_id)
+                transfers.append(row)
+            elif row["event_type"] in ("connect", "disconnect"):
+                pairs.setdefault(row["session_id"], []).append(line)
+            else:
+                return None
+        proofs = [_dormant_v1_pair(b"\n".join(group)) for group in pairs.values()]
+        if any(p is None for p in proofs) or any(r["session_id"] in pairs for r in transfers):
+            return None
+        return proofs, transfers
+    except (KeyError, TypeError, ValueError, AttributeError, UnicodeError):
+        return None
+
+
+
 def _utf8_sql_literal(value):
     # Metadata comes from database rows, never interpolate it as SQL syntax.
     return "X'" + value.encode("utf-8").hex() + "'"
@@ -2778,7 +2848,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "'predecessor',predecessor_key,'created_at',DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
             "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
             "AND lease_expires_at IS NULL,1,0))) FROM gateway_event_outbox "
-            "WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED') LIMIT 3;"
+            "WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED') ORDER BY event_id LIMIT 65;"
         )
 
     def _dormant_authorizations_closed(self, first, second):
@@ -2860,7 +2930,8 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         try:
             guacamole = self.parent.service("guacamole")
             started = datetime.fromisoformat(guacamole["State"]["StartedAt"])
-            if started.tzinfo != timezone.utc or not latest_event < started <= datetime.now(timezone.utc):
+            if (started.tzinfo != timezone.utc or started > datetime.now(timezone.utc)
+                    or (latest_event is not None and latest_event >= started)):
                 return False
             guacd = self.parent.service("guacd")
             for row in (guacamole, guacd):
@@ -2889,6 +2960,113 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             return False
         return True
 
+    def _closed_history(self, body, event_ids, *, transfer=False):
+        # Only a positively closed ordinary transport with the same credentials,
+        # a terminal lease and a matching expired launch can replace the old
+        # process-restart proof. Physical TCP quiescence is still mandatory.
+        lit = _utf8_sql_literal
+        lease = "UNHEX(" + lit(uuid.UUID(body["lease_id"]).hex) + ")"
+        sid = lit(body["guacamole_session_id"])
+        try:
+            tunnel_id = uuid.UUID(body["guacamole_session_id"])
+        except ValueError:
+            return False
+        if str(tunnel_id) != body["guacamole_session_id"]:
+            return False
+        transport = "UNHEX(" + lit(tunnel_id.hex) + ")"
+        launch = lit(body["launch_reference"])
+        ticket = lit(body["ticket_digest"])
+        browser = lit(body["browser_session_digest"])
+        events = ",".join("UNHEX(" + lit(uuid.UUID(e).hex) + ")" for e in event_ids)
+        match = (
+            "SELECT COUNT(*) FROM gateway_launches l "
+            "JOIN gateway_browser_sessions b ON BINARY b.launch_reference=BINARY l.launch_reference "
+            "AND b.lease_id=l.lease_id JOIN gateway_browser_tickets t ON t.session_id=b.id "
+            "AND BINARY t.launch_reference=BINARY l.launch_reference "
+            "JOIN gateway_collaboration_transports g ON BINARY g.launch_reference=BINARY l.launch_reference "
+            "AND BINARY g.browser_ticket_digest=BINARY t.ticket_digest "
+            "AND BINARY g.browser_session_digest=BINARY b.session_digest "
+            f"WHERE l.lease_id={lease} AND BINARY l.launch_reference={launch} "
+            f"AND BINARY t.ticket_digest={ticket} AND BINARY b.session_digest={browser} "
+            f"AND g.id={transport} AND BINARY g.state='closed' AND BINARY g.source='ordinary' "
+            "AND BINARY g.actor='owner' AND BINARY l.state='REVOKED' AND l.expires_at<=UTC_TIMESTAMP(6) "
+            "AND BINARY t.state='REVOKED' AND t.expires_at<=UTC_TIMESTAMP(6) "
+            "AND (t.handoff_claim_expires_at IS NULL OR t.handoff_claim_expires_at<=UTC_TIMESTAMP(6)) "
+            "AND b.active=0 AND b.expires_at<=UTC_TIMESTAMP(6)"
+        )
+        if transfer:
+            tid = lit(body["transfer_id"])
+            other = "SELECT COUNT(*) FROM gateway_event_outbox WHERE event_id NOT IN (" + events + (
+                f") AND event_type='transfer' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(body,'$.transfer_id'))={tid}"
+            )
+        else:
+            match += " AND BINARY l.connection_id=" + lit(body["connection_id"])
+            other = f"SELECT COUNT(*) FROM gateway_event_outbox WHERE BINARY guacamole_session_id={sid} AND event_id NOT IN ({events})"
+        if self.sql(match + ";" + other + ";").splitlines() != [b"1", b"0"]:
+            return False
+        linked = f"lease_id={lease} AND BINARY launch_reference={launch}"
+        checks = [
+            f"SELECT COUNT(*) FROM workspace_leases WHERE id={lease} AND released_at IS NOT NULL "
+            "AND BINARY status IN ('RELEASED','EXPIRED','FORCE_RELEASED')",
+            f"SELECT COUNT(*) FROM guacamole_launch_intents WHERE {linked} AND BINARY status='EXPIRED'",
+            f"SELECT COUNT(*) FROM guacamole_launch_claims WHERE BINARY launch_reference={launch} "
+            f"AND (lease_id<>{lease} OR state IS NULL OR BINARY state<>'CANCELLED')",
+            f"SELECT COUNT(*) FROM workspace_lease_slots WHERE lease_id={lease}",
+            f"SELECT COUNT(*) FROM remote_sessions WHERE (lease_id={lease} OR BINARY launch_reference={launch} "
+            f"OR BINARY guacamole_session_id={sid}) AND disconnected_at IS NULL",
+            f"SELECT COUNT(*) FROM remote_sessions WHERE connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
+            f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id IN ({events})",
+            f"SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
+            "AND (status IS NULL OR BINARY status<>'SUCCEEDED')",
+            f"SELECT COUNT(*) FROM workspace_collaborations WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
+            "AND (active_parent_id IS NOT NULL OR BINARY state<>'closed')",
+            f"SELECT COUNT(*) FROM file_transfer_records WHERE lease_id={lease} AND "
+            "(status IS NULL OR BINARY status NOT IN ('COMPLETED','FAILED','CANCELLED'))",
+        ]
+        if transfer:
+            checks.extend([
+                f"SELECT COUNT(*) FROM file_transfer_records WHERE transfer_id={tid}",
+                f"SELECT COUNT(*) FROM remote_sessions WHERE {linked} AND BINARY guacamole_session_id={sid} "
+                "AND disconnected_at IS NOT NULL",
+            ])
+        else:
+            checks.extend([
+                f"SELECT COUNT(*) FROM remote_sessions WHERE BINARY guacamole_session_id={sid}",
+                f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE BINARY guacamole_session_id={sid}",
+            ])
+        expected = [b"1", b"1"] + [b"0"] * (len(checks)-2)
+        if transfer:
+            expected[-1] = b"1"
+        return self.parent.sql(";".join(checks) + ";").splitlines() == expected
+
+    def _prove_retained_history(self, count):
+        parent = getattr(self, "parent", None)
+        if not getattr(parent, "retained_rollback", False) or count > 64:
+            return False
+        if parent.sql("SELECT version_num FROM alembic_version;").splitlines() != [BACKEND_0038.encode()]:
+            return False
+        raw = self._dormant_outbox_rows()
+        groups = _historical_groups(raw, count)
+        if groups is None:
+            return False
+        pairs, transfers = groups
+        restart_after = None
+        for first, second, latest in pairs:
+            if self._dormant_authorizations_closed(first, second):
+                restart_after = max(restart_after or latest, latest)
+            elif not self._closed_history(first, [first["event_id"], second["event_id"]]):
+                return False
+        for row in transfers:
+            body = json.loads(row["body"])
+            body.update(ticket_digest=row["ticket_digest"], browser_session_digest=row["browser_digest"])
+            if not self._closed_history(body, [row["event_id"]], transfer=True):
+                return False
+        return (
+            self._dormant_tunnel_retired(restart_after)
+            and sorted(raw.splitlines()) == sorted(self._dormant_outbox_rows().splitlines())
+        )
+
+
     def _prove_dormant_outbox_pair(self):
         raw = self._dormant_outbox_rows()
         proof = _dormant_v1_pair(raw)
@@ -2910,14 +3088,20 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "SELECT COUNT(*) FROM gateway_claims WHERE state IS NULL OR BINARY state NOT IN ('AUTHORIZED','COMMITTED','CONSUMED','CANCELLED') OR (BINARY state IN ('AUTHORIZED','COMMITTED','CONSUMED') AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP(6)))",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
-        if self.schema()["head"] == FE010_GATEWAY_HEAD:
+        current_schema = self.schema()["head"] == FE010_GATEWAY_HEAD
+        if current_schema:
             queries.extend([
                 "SELECT COUNT(*) FROM gateway_collaborations WHERE BINARY state<>'closed' OR desktop_retired<>1 OR witness_id IS NULL OR witness_delivered<>1",
                 "SELECT COUNT(*) FROM gateway_collaboration_transports WHERE BINARY state NOT IN ('closed','never_opened')",
             ])
         counts = self.sql(";".join(queries) + ";").decode().splitlines()
-        if (
-            len(counts) != len(queries) or counts[1:] != ["0"] * (len(queries) - 1)
-            or (counts[0] != "0" and (counts[0] != "2" or not self._prove_dormant_outbox_pair()))
-        ):
+        if len(counts) != len(queries) or counts[1:] != ["0"] * (len(queries) - 1):
+            fail("SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT")
+        if counts[0] == "0":
+            return
+        if counts[0] == "2" and self._prove_dormant_outbox_pair():
+            return
+        if (not current_schema or not re.fullmatch(r"[1-9][0-9]?", counts[0])
+                or not self._prove_retained_history(int(counts[0]))
+                or self.sql(";".join(queries) + ";").decode().splitlines() != counts):
             fail("SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT")

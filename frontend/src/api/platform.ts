@@ -7,6 +7,7 @@ import type {
   AdminFileTransferAuditPage,
   AdminTaskAuditPage,
   AdminLeaseAuditPage,
+  LeaseOptionPage,
   AdminPlatformApi,
   AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
@@ -2075,6 +2076,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       body: JSON.stringify(input),
     }),
 
+  listLeaseOptions: (query, signal) =>
+    request<LeaseOptionPage>(pathWithQuery('/api/v1/admin/workspace-lease-options', { ...query }), { signal }),
   listAdminWorkspaceLeases: (query = {}, signal) =>
     request<AdminWorkspaceLeasePage>(
       pathWithQuery('/api/v1/admin/workspace-leases', {
@@ -2082,6 +2085,10 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
         status: query.status,
         user_id: query.user_id,
         hospital_id: query.hospital_id,
+        hospital_name: query.hospital_name,
+        user_name: query.user_name,
+        environment_name: query.environment_name,
+        asset: query.asset,
         remote_environment_id: query.remote_environment_id,
         workspace_instance_id: query.workspace_instance_id,
         started_from: query.started_from,

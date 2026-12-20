@@ -264,14 +264,19 @@ final class CollaborationRuntime {
         throw new GuacamoleException("Transfer transport is already closed");
     }
 
-    private static GuacamoleFilter displayFilter(Group group, Transport transport) {
+    private static GuacamoleFilter displayFilter(Group group, Transport transport,
+            CollaborationClipboard clipboard, boolean inputAllowed) {
         CollaborationDisplayFilter display = new CollaborationDisplayFilter();
         return instruction -> {
             if (!group.mayForward(transport))
                 throw new GuacamoleException("Collaboration authorization ended");
             if ("sync".equals(instruction.getOpcode()) && !transport.frameConfirmed)
                 group.confirmParticipant(transport);
-            return display.filter(instruction);
+            GuacamoleInstruction drawing = display.filter(instruction);
+            if (inputAllowed && (transport.frameConfirmed || "disconnect".equals(instruction.getOpcode()))
+                    && clipboard.accept(instruction, true, null, null))
+                return instruction;
+            return drawing;
         };
     }
 
@@ -299,8 +304,8 @@ final class CollaborationRuntime {
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setConnectionID(guacdConnectionId);
         configuration.setParameter("read-only", Boolean.toString(!inputAllowed));
-        configuration.setParameter("disable-copy", "true");
-        configuration.setParameter("disable-paste", "true");
+        configuration.setParameter("disable-copy", Boolean.toString(!inputAllowed));
+        configuration.setParameter("disable-paste", Boolean.toString(!inputAllowed));
         configuration.setParameter("disable-audio", "true");
         configuration.setParameter("enable-audio-input", "false");
         configuration.setParameter("enable-drive", "false");
@@ -729,7 +734,8 @@ final class CollaborationRuntime {
         ParticipantTunnel openParticipant(CollaborationWire.Grant grant, CookieClaims browser,
                 GuacamoleClientInformation information) throws GuacamoleException {
             Transport participant;
-            boolean sharedDrive = grant.writable && transfers != null && transfers.enabled();
+            boolean sharedDrive = (grant.writable || (grant.guest && grant.inputAllowed))
+                    && transfers != null && transfers.enabled();
             synchronized (this) {
                 if (!canAdmit(grant, System.nanoTime(), false))
                     throw new GuacamoleException("Participant admission is unavailable");
@@ -780,11 +786,15 @@ final class CollaborationRuntime {
                     decorated = decoratedTransfer;
                 }
                 else {
+                    CollaborationClipboard clipboard = new CollaborationClipboard();
                     decorated = new FilteredGuacamoleSocket(socket,
-                            displayFilter(this, participant),
-                            instruction -> mayForward(participant) && allowedInput(
-                                    instruction.getOpcode(),
-                                    grant.inputAllowed && participant.frameConfirmed)
+                            displayFilter(this, participant, clipboard, grant.inputAllowed),
+                            instruction -> mayForward(participant)
+                                    && ((grant.inputAllowed && (participant.frameConfirmed
+                                    || "disconnect".equals(instruction.getOpcode()))
+                                    && clipboard.accept(instruction, false, null, null))
+                                    || allowedInput(instruction.getOpcode(),
+                                            grant.inputAllowed && participant.frameConfirmed))
                                     ? instruction : null);
                 }
                 ParticipantTunnel tunnel = new ParticipantTunnel(this, participant, decorated);

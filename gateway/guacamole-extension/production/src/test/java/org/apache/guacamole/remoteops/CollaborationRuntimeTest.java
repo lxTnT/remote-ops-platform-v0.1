@@ -120,10 +120,11 @@ public class CollaborationRuntimeTest {
             joiningWriter.writeInstruction(new GuacamoleInstruction("key", "65", "1"));
             assertDisplayOnly(writer);
             assertEquals(EXISTING_DESKTOP, writerSocket.selected);
-            assertEquals(Arrays.asList("false", "true", "false"), writerSocket.parameters);
+            assertEquals(Arrays.asList("false", "false", "false"), writerSocket.parameters);
             writeInput(writer);
             assertEquals("key", writerSocket.nextInput().getOpcode());
             assertEquals("mouse", writerSocket.nextInput().getOpcode());
+            assertEquals("clipboard", writerSocket.nextInput().getOpcode());
             assertEquals("sync", writerSocket.nextInput().getOpcode());
 
             UUID pending = UUID.randomUUID();
@@ -423,7 +424,7 @@ public class CollaborationRuntimeTest {
     }
 
     @Test(timeout = 15000)
-    public void bothMembersSendInputToSameDesktopWithoutGivingGuestFileChannels()
+    public void bothMembersShareDesktopAndGuestGetsConfirmedTextAndDrive()
             throws Exception {
         TestGateway gateway = new TestGateway();
         CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
@@ -457,7 +458,7 @@ public class CollaborationRuntimeTest {
             try {
                 Connected guestPeer = guacd.nextConnection();
                 assertEquals(EXISTING_DESKTOP, guestPeer.selected);
-                assertEquals(Arrays.asList("false", "true", "false", ""), guestPeer.parameters);
+                assertEquals(Arrays.asList("false", "false", "false", "true"), guestPeer.parameters);
                 GuacamoleWriter guestWriter = guest.getSocket().getWriter();
                 guestWriter.writeInstruction(new GuacamoleInstruction("key", "66", "1"));
                 guestWriter.writeInstruction(new GuacamoleInstruction("mouse", "40", "50", "1"));
@@ -474,18 +475,30 @@ public class CollaborationRuntimeTest {
                 GuacdFixture.writeDisplayFrame(guestPeer.writer);
                 assertDisplayOnly(guest);
                 assertEquals("opened", gateway.fileWriterOrder.poll());
-                assertTrue(gateway.fileWriterOrder.isEmpty());
-
+                assertEquals("status", gateway.fileWriterOrder.poll());
+                GuacamoleReader reader = guest.getSocket().getReader();
+                assertEquals("filesystem", reader.readInstruction().getOpcode());
+                for (GuacamoleInstruction message : Arrays.asList(
+                        new GuacamoleInstruction("clipboard", "4", "text/plain"),
+                        new GuacamoleInstruction("blob", "4", "5Lit5paHCg=="),
+                        new GuacamoleInstruction("end", "4"))) {
+                    guestPeer.writer.writeInstruction(message);
+                    assertEquals(message.toString(), reader.readInstruction().toString());
+                }
                 owner.getWriter().writeInstruction(new GuacamoleInstruction("key", "65", "1"));
-                guestWriter.writeInstruction(new GuacamoleInstruction("file", "2",
-                        "text/plain", "not-uploaded.txt"));
                 guestWriter.writeInstruction(new GuacamoleInstruction("get", "0", "/"));
-                guestWriter.writeInstruction(new GuacamoleInstruction("put", "0", "2",
-                        "text/plain", "not-uploaded.txt"));
-                guestWriter.writeInstruction(new GuacamoleInstruction("blob", "2", "aGk="));
+                assertEquals("get", guestPeer.nextInput().getOpcode());
+                guestWriter.writeInstruction(new GuacamoleInstruction("clipboard", "3", "image/png"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("blob", "3", "AAAA"));
                 guestWriter.writeInstruction(new GuacamoleInstruction("argv", "3",
                         "text/plain", "read-only"));
                 guestWriter.writeInstruction(new GuacamoleInstruction("clipboard", "4", "text/plain"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("blob", "4", "5Lit5paHCg=="));
+                guestWriter.writeInstruction(new GuacamoleInstruction("end", "4"));
+                guestWriter.writeInstruction(new GuacamoleInstruction("blob", "4", "AAAA"));
+                assertEquals("clipboard", guestPeer.nextInput().getOpcode());
+                assertEquals("blob", guestPeer.nextInput().getOpcode());
+                assertEquals("end", guestPeer.nextInput().getOpcode());
                 guestWriter.writeInstruction(new GuacamoleInstruction("key", "66", "1"));
                 owner.getWriter().writeInstruction(new GuacamoleInstruction("mouse", "20", "30", "1"));
                 guestWriter.writeInstruction(new GuacamoleInstruction("mouse", "40", "50", "1"));
@@ -566,7 +579,7 @@ public class CollaborationRuntimeTest {
                     grant, COOKIES, new GuacamoleClientInformation());
             try {
                 Connected joined = guacd.nextConnection();
-                assertEquals(Arrays.asList("false", "true", "false", "true"), joined.parameters);
+                assertEquals(Arrays.asList("false", "false", "false", "true"), joined.parameters);
                 assertTrue(gateway.fileWriterOrder.isEmpty());
                 assertDisplayOnly(writer);
                 assertEquals("filesystem", writer.getSocket().getReader().readInstruction().getOpcode());
@@ -627,6 +640,91 @@ public class CollaborationRuntimeTest {
             transport.close();
             cleanup.shutdown();
             assertTrue(cleanup.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void disconnectStopsClipboardInSameBufferBeforeTransportClose() throws Exception {
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
+                        "/transfer/0123456789abcdefghijklmn", false),
+                new LeaseTransferEventBridge((context, kind, bytes, reason) -> fail()),
+                UUID.randomUUID().toString(), "guest");
+        CollaborationRuntime.Transport transport = new CollaborationRuntime.Transport(
+                UUID.randomUUID(), true, 1);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            ConfiguredGuacamoleSocket raw = transport.begin().open(
+                    guacd.configuration(), new GuacamoleClientInformation());
+            Connected peer = guacd.nextConnection();
+            LeaseTransferSocket socket = protocol.decorate(raw,
+                    new CollaborationFileFilter(() -> true, () -> true, true, () -> {}));
+            char[] frames = (new GuacamoleInstruction("disconnect").toString()
+                    + new GuacamoleInstruction("clipboard", "0", "text/plain")
+                    + new GuacamoleInstruction("blob", "0", "YQ==")
+                    + new GuacamoleInstruction("end", "0")).toCharArray();
+            socket.getWriter().write(frames, 0, frames.length);
+            assertFalse(socket.isActive());
+            assertEquals("disconnect", peer.nextInput().getOpcode());
+            socket.close();
+            assertTrue(peer.closed.await(2, TimeUnit.SECONDS));
+            assertTrue(peer.input.isEmpty());
+        }
+        finally {
+            transport.close();
+        }
+    }
+
+    @Test
+    public void clipboardStreamsAreDirectionalAndCannotCarryFileFrames() throws Exception {
+        CollaborationClipboard clipboard = new CollaborationClipboard();
+        GuacamoleInstruction text = new GuacamoleInstruction("clipboard", "0", "text/plain");
+        GuacamoleInstruction blob = new GuacamoleInstruction("blob", "0", "YQ==");
+        GuacamoleInstruction ack = new GuacamoleInstruction("ack", "0", "OK", "0");
+        assertTrue(clipboard.accept(text, false, null, null));
+        assertTrue(clipboard.accept(ack, true, null, null));
+        assertFalse(clipboard.accept(blob, true, null, null));
+        assertTrue(clipboard.accept(text, true, null, null));
+        assertFalse(clipboard.accept(new GuacamoleInstruction("put", "1", "0",
+                "text/plain", "/file"), false, null, null));
+        assertFalse(clipboard.accept(blob, false, null, null));
+        assertTrue(clipboard.accept(blob, true, null, null));
+        assertFalse(clipboard.accept(new GuacamoleInstruction("clipboard", "0", "text/html"),
+                true, null, null));
+        assertFalse(clipboard.accept(blob, true, null, null));
+        assertFalse(clipboard.accept(new GuacamoleInstruction("disconnect"), true, null, null));
+        assertFalse(clipboard.accept(text, false, null, null));
+        assertEquals("false", CollaborationRuntime.joinConfiguration("id", true)
+                .getParameter("disable-copy"));
+        assertEquals("true", CollaborationRuntime.joinConfiguration("id", false)
+                .getParameter("disable-copy"));
+    }
+
+    @Test
+    public void guestStatusMonitorDoesNotReplaceOwnerGeneration() {
+        String lease = UUID.randomUUID().toString();
+        String owner = LeaseTransferProtocol.admissionKey(lease, "owner");
+        String guest = LeaseTransferProtocol.admissionKey(lease, "guest");
+        boolean enabled = LeaseTransferRegistry.transfersEnabled();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        long version = LeaseTransferRegistry.globalStateVersion() + 1;
+        LeaseTransferRegistry.initializeLease(owner, false);
+        LeaseTransferRegistry.initializeLease(guest, true);
+        long a = LeaseTransferRegistry.activateStatusMonitor(owner);
+        long b = LeaseTransferRegistry.activateStatusMonitor(guest);
+        try {
+            assertEquals(lease, owner);
+            assertNotEquals(owner, guest);
+            LeaseTransferRegistry.applyTransferStatus(owner, new TransferStatus(
+                    false, version, true, "IN_USE", "TRANSFER_ALLOWED", Instant.now(), "LEASE"), a);
+            LeaseTransferRegistry.applyTransferStatus(guest, new TransferStatus(
+                    false, version, false, "IN_USE", "LEASE_DISABLED", Instant.now(), "LEASE"), b);
+            assertTrue(LeaseTransferRegistry.isTransferAllowed(owner));
+            assertFalse(LeaseTransferRegistry.isTransferAllowed(guest));
+        }
+        finally {
+            LeaseTransferRegistry.deactivateStatusMonitor(guest, b);
+            LeaseTransferRegistry.deactivateStatusMonitor(owner, a);
+            LeaseTransferRegistry.setTransfersEnabled(enabled);
         }
     }
 
@@ -874,7 +972,7 @@ public class CollaborationRuntimeTest {
                 } while (!"connect".equals(message.getOpcode()));
                 connected = new Connected(selected, message.getArgs(), writer);
                 writer.writeInstruction(new GuacamoleInstruction("ready", EXISTING_DESKTOP));
-                if (supportsSharedDrive && Arrays.asList("false", "true", "false", "true")
+                if (supportsSharedDrive && Arrays.asList("false", "false", "false", "true")
                         .equals(message.getArgs()))
                     writer.writeInstruction(new GuacamoleInstruction("filesystem", "0", "Shared Drive"));
                 if (!holdJoinedFrames || "rdp".equals(selected))

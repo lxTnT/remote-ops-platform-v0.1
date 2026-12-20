@@ -209,6 +209,15 @@ def test_normal_rebind_replay_and_exact_common_history(c3):
             by_id[str(old.id)]["historical_binding"]["guacamole_connection_id"]
             == c.instance.guacamole_connection_id
         )
+        # This pair predates allocation snapshots. Only the authenticated old
+        # binding can be found by VM number; the unknown lease stays unknown.
+        original_vm = by_id[str(old.id)]["historical_binding"]["proxmox_vm_id"]
+        for vm, expected in [(original_vm, [str(old.id)]), (c.target.vm_id, [])]:
+            filtered = client.get(
+                "/api/v1/admin/workspace-leases",
+                params={"scope": "history", "asset": f"VM {vm}"},
+            ).json()
+            assert [row["lease_id"] for row in filtered["items"]] == expected
         assert by_id[str(old.id)]["proxmox"] is None and by_id[str(unknown.id)]["vm_name"] is None
     with c.factory() as session:
         resource = session.get(WorkspaceInstance, c.instance.id)

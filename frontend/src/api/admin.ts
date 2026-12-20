@@ -117,11 +117,29 @@ export interface AdminWorkspaceLease {
   proxmox: AdminSnapshot | null
 }
 
+export type LeaseField = 'user' | 'hospital' | 'environment' | 'asset'
+export interface LeaseOption {
+  value: string
+  label: string
+  detail: string
+}
+export interface LeaseOptionPage {
+  items: LeaseOption[]
+  has_more: boolean
+}
+export type LeaseOptionQuery = Pick<AdminWorkspaceLeaseQuery,
+  'user_id' | 'hospital_id' | 'hospital_name' | 'remote_environment_id' | 'environment_name' | 'offset'
+> & { kind: LeaseField; scope: 'current' | 'history'; q?: string }
+
 export interface AdminWorkspaceLeaseQuery {
+  user_name?: string
+  environment_name?: string
+  asset?: string
   lease_id?: string
   status?: WorkspaceLeaseStatus
   user_id?: string
   hospital_id?: string
+  hospital_name?: string
   remote_environment_id?: string
   workspace_instance_id?: string
   started_from?: string
@@ -653,6 +671,7 @@ export interface AdminPlatformApi {
     days: 7 | 30,
     signal?: AbortSignal,
   ): Promise<AdminWorkspaceOccupancyTrend>
+  listLeaseOptions?(query: LeaseOptionQuery, signal?: AbortSignal): Promise<LeaseOptionPage>
   listAdminWorkspaceLeases(
     query?: AdminWorkspaceLeaseQuery,
     signal?: AbortSignal,
