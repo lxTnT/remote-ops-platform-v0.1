@@ -851,6 +851,72 @@ class FakeActionAdapter(FakeControlAdapter):
             'dependencies_verified': True, 'healthy': True})
 
 
+@contextmanager
+def _source_host_check(plan, phase, values, docker, env):
+    """Resolve rebooted DB endpoints only for the old release's read-only check."""
+    import tempfile
+    from types import SimpleNamespace
+    from .legacy import HOST_FIELDS, relocated_values
+    from .config import parse_env, _render_env_text
+    from .schema_native import NativeSchemaTransition
+
+    spec = plan.metadata.get("schema_transition", {})
+    root = Path(plan.version_root)
+    if (phase != "before" or spec.get("mode") != "app_upgrade"
+            or spec["source"]["root"] != str(root)):
+        yield []
+        return
+    def inspect(kind, key):
+        result = subprocess.run([docker, kind, "inspect", key], env=env,
+                                capture_output=True, check=False, timeout=20)
+        if result.returncode:
+            raise ReleaseError("DB_LOCATION_UNAVAILABLE")
+        row, = json.loads(result.stdout)
+        return row
+
+    def resolve():
+        locations = {}
+        for role, binding in (("app-mysql", spec), ("gateway-db", spec["gateway"])):
+            expected = binding["database"]
+            row = inspect("container", expected["id"])
+            labels = row["Config"]["Labels"]
+            if (NativeSchemaTransition.identity(row) != expected or not row["State"]["Running"]
+                    or labels["com.docker.compose.project"] != plan.project
+                    or labels["com.docker.compose.service"] != role):
+                raise ReleaseError("DB_LOCATION_IDENTITY_CHANGED")
+            (name, network), = row["NetworkSettings"]["Networks"].items()
+            nid, host = network["NetworkID"], network["IPAddress"]
+            net = inspect("network", nid)
+            if (net["Id"] != nid or net["Name"] != name
+                    or net["Containers"][row["Id"]]["IPv4Address"].split("/")[0] != host):
+                raise ReleaseError("DB_LOCATION_NETWORK_CHANGED")
+            locations[role] = dict(cid=row["Id"], network=name, network_id=nid, host=host, port=3306)
+        return relocated_values(SimpleNamespace(values=values), locations)
+
+    actual = resolve()
+    target = spec["target"]
+    raw = read_ordinary(Path(target["root"]) / ".env", private=True)
+    desired = parse_env(raw.decode())
+    if sha256(raw) != target["env_sha256"] or any(actual[k] != desired[k] for k in HOST_FIELDS.values()):
+        raise ReleaseError("DB_LOCATION_TARGET_MISMATCH")
+    if actual == values:
+        yield []
+        return
+    # Only the preflight subprocess sees the location change. Its script, source
+    # revision, role, secrets, and all non-location values stay source-bound.
+    with tempfile.TemporaryDirectory(dir="/run", prefix="remoteops-check-") as directory:
+        view = Path(directory) / "host.env"
+        atomic_write(view, _render_env_text(actual).encode(), mode=0o600, replace=False)
+        if parse_env(read_ordinary(view, private=True).decode()) != actual:
+            raise ReleaseError("DB_LOCATION_PROJECTION_INVALID")
+        yield ["/usr/bin/unshare", "--mount", "--propagation", "private", "--",
+               "/usr/bin/bash", "-ec",
+               '/usr/bin/mount --bind "$1" "$2"; shift 2; exec "$@"',
+               "host-check", str(view), str(root / ".env")]
+        if resolve() != actual:
+            raise ReleaseError("DB_LOCATION_DRIFT")
+
+
 class SubprocessActionAdapter:
     """Production adapter with fixed argv and no inherited operator PATH."""
 
@@ -1467,13 +1533,14 @@ class SubprocessActionAdapter:
                 if checked.returncode != 0 or checked.stdout.strip() != name:
                     return ActionOutcome('UNKNOWN', 'DEPLOY_DEPENDENCY_UNVERIFIED')
             h = root / 'scripts/fe012-21-contract-preflight.sh'
-            for role in ('backend', 'gateway'):
-                gate = subprocess.run([str(h), 'SERVICE', '--host-preflight'],
-                    cwd=root, env=self._h_env(role), capture_output=True, timeout=90)
-                lines = gate.stdout.decode('utf-8').splitlines()
-                if (gate.returncode != 0
-                        or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
-                    return ActionOutcome('UNKNOWN', 'DEPLOY_SCHEMA_UNVERIFIED')
+            with _source_host_check(plan, phase, values, self.docker, self._env()) as prefix:
+                for role in ('backend', 'gateway'):
+                    gate = subprocess.run([*prefix, str(h), 'SERVICE', '--host-preflight'],
+                        cwd=root, env=self._h_env(role), capture_output=True, timeout=90)
+                    lines = gate.stdout.decode('utf-8').splitlines()
+                    if (gate.returncode != 0
+                            or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_SCHEMA_UNVERIFIED')
             if phase == 'after':
                 for service in RUNTIME_ROLE_NAMES:
                     if service == 'proxmox-refresh-worker':
