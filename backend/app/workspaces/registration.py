@@ -28,6 +28,45 @@ from app.onboarding_contract import CERTIFICATE_EXCEPTION_APPROVAL, CERTIFICATE_
 from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError, ProxmoxVmSnapshot
 from app.registration_source import RegistrationSource, SourceError, active_source, selection_marker
 
+EDITABLE_CONNECTION_STATES = frozenset(
+    {
+        WorkspaceInstanceStatus.AVAILABLE,
+        WorkspaceInstanceStatus.MAINTENANCE,
+        WorkspaceInstanceStatus.OFFLINE,
+        WorkspaceInstanceStatus.ERROR,
+    }
+)
+
+
+def connection_update_source(
+    session: Session, instance: WorkspaceInstance
+) -> tuple[RegistrationSource, str]:
+    source = current_source()
+    matches = [
+        item for item in source.declared
+        if item["connection_id"] == instance.guacamole_connection_id
+        or (item["proxmox_node"], item["proxmox_vm_id"])
+        == (instance.proxmox_node, instance.proxmox_vm_id)
+    ]
+    if (
+        source.state != "ACTIVE"
+        or len(matches) != 1
+        or not source.permits(
+            instance.proxmox_node, instance.proxmox_vm_id, instance.guacamole_connection_id or ""
+        )
+    ):
+        raise AppError("SOURCE_CHANGED", "Approved resource mapping changed", 409)
+    policy = matches[0]["certificate_policy"]
+    if not _policy_assignment_allowed(
+        session,
+        certificate_policy=policy,
+        pool_id=instance.pool_id,
+        dedicated_environment_id=instance.dedicated_environment_id,
+        settings=get_settings(),
+    ):
+        raise AppError("SOURCE_CHANGED", "Approved resource policy changed", 409)
+    return source, policy
+
 
 def pool_configuration_version(pool: WorkspacePool) -> str:
     """Return an opaque token for the current pool assignment configuration."""
@@ -363,7 +402,7 @@ def validate_final_registration_policy(
         )
         if (
             instance is None
-            or instance.status != WorkspaceInstanceStatus.MAINTENANCE
+            or instance.status not in EDITABLE_CONNECTION_STATES
             or instance.proxmox_node != proxmox_node
             or instance.proxmox_vm_id != proxmox_vm_id
             or instance.guacamole_connection_id != connection_id

@@ -7,6 +7,8 @@ socket client; no request, response, audit, or exception contains them.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -21,7 +23,13 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
 from app.core.config import Settings, get_settings
-from app.db.models import ResourceOnboardingOperation, User
+from app.db.models import (
+    ResourceOnboardingOperation,
+    User,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceLease,
+)
 from app.onboarding_contract import (
     MAX_REQUEST_BYTES,
     PROTOCOL_VERSION,
@@ -37,13 +45,17 @@ from app.proxmox.provider import ProxmoxProvider, ProxmoxProviderError
 from app.registration_source import SourceError, active_source, configuration_identity
 from app.workspaces.assets import WINDOWS_ASSET_INVENTORY_POOL_ID
 from app.workspaces.onboarding import (
+    ACTIVE_LEASE_STATUSES,
     apply_host_projection,
     confirm_operation,
     create_operation,
+    lock_maintenance_fence,
     operation_projection,
+    require_connection_update_target,
     submit_credentials,
 )
-from app.workspaces.onboarding_rpc import OnboardingRpcClient
+from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
+from app.workspaces.registration import connection_update_source
 
 router = APIRouter(prefix="/api/v1/admin/resource-onboarding", tags=["resource-onboarding"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -111,11 +123,36 @@ class CreateCredentials(ApiModel):
 class UpdateCredentials(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    password: SecretStr
+    password: SecretStr | None = None
+    hostname: str | None = Field(default=None, min_length=1, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535, strict=True)
+    revision: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     username_action: Literal["KEEP", "SET"]
     username: str | None = Field(default=None, max_length=255)
     domain_action: Literal["KEEP", "SET", "CLEAR"]
     domain: str | None = Field(default=None, max_length=255)
+
+    @field_validator("hostname")
+    @classmethod
+    def validate_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        host = _clean_text(value, field="hostname")
+        if "%" in host:
+            raise ValueError("Invalid host")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if (
+                len(host) > 253
+                or re.fullmatch(r"[0-9.]+", host)
+                or not all(
+                    re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                    for label in host.split(".")
+                )
+            ):
+                raise ValueError("Invalid host") from None
+        return host
 
     @field_validator("username")
     @classmethod
@@ -133,19 +170,33 @@ class UpdateCredentials(ApiModel):
 
     @field_validator("password")
     @classmethod
-    def validate_password(cls, value: SecretStr) -> SecretStr:
+    def validate_password(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None or not value.get_secret_value():
+            return None
         secret = value.get_secret_value()
-        if not secret or "\x00" in secret or "\r" in secret or "\n" in secret:
+        if len(secret) > 4096 or any(char in secret for char in "\x00\r\n"):
             raise ValueError("password is invalid")
         return value
 
     @model_validator(mode="after")
     def validate_actions(self) -> UpdateCredentials:
+        if not self.revision and (
+            self.hostname is not None or self.port is not None or self.password is None
+        ):
+            raise ValueError("Read the current connection before editing")
+        if (
+            self.password is None
+            and self.hostname is None
+            and self.port is None
+            and self.username_action == "KEEP"
+            and self.domain_action == "KEEP"
+        ):
+            raise ValueError("Select a connection field to change")
         if self.username_action == "SET" and self.username is None:
             raise ValueError("username is required when username_action is SET")
         if self.username_action == "KEEP" and self.username is not None:
             raise ValueError("username must be omitted when username_action is KEEP")
-        if self.domain_action == "SET" and self.domain is None:
+        if self.domain_action == "SET" and not self.domain:
             raise ValueError("domain is required when domain_action is SET")
         if self.domain_action != "SET" and self.domain is not None:
             raise ValueError("domain must be omitted unless domain_action is SET")
@@ -209,6 +260,10 @@ class ResourceOnboardingCreateRequest(ApiModel):
             if self.instance_id is not None:
                 raise ValueError("CREATE cannot include instance_id")
         else:
+            if self.proxmox_node is not None or self.proxmox_vm_id is not None:
+                raise ValueError("The asset determines the target")
+            if self.pve_selection_marker is not None:
+                raise ValueError("The service determines the target version")
             if "vm_power_enabled" in self.model_fields_set:
                 raise ValueError("CREDENTIAL_UPDATE cannot change power settings")
             if not isinstance(self.credentials, UpdateCredentials):
@@ -389,11 +444,16 @@ def _credential_mapping(credentials: CreateCredentials | UpdateCredentials) -> d
             "password": credentials.password.get_secret_value(),
             "domain": credentials.domain,
         }
-    result = {
-        "password": credentials.password.get_secret_value(),
+    result: dict[str, Any] = {
         "username_action": credentials.username_action,
         "domain_action": credentials.domain_action,
     }
+    if credentials.password is not None:
+        result["password"] = credentials.password.get_secret_value()
+    for key in ("revision", "hostname", "port"):
+        value = getattr(credentials, key)
+        if value is not None:
+            result[key] = value
     if credentials.username_action == "SET":
         result["username"] = credentials.username
     if credentials.domain_action == "SET":
@@ -401,6 +461,84 @@ def _credential_mapping(credentials: CreateCredentials | UpdateCredentials) -> d
     elif credentials.domain_action == "CLEAR":
         result["domain"] = None
     return result
+
+
+class ConnectionProfile(ApiModel):
+    instance_id: UUID
+    editable: bool = False
+    reason_code: str | None = None
+    occupant_name: str | None = None
+    hostname: str | None = None
+    port: int | None = None
+    username: str | None = None
+    domain: str | None = None
+    revision: str | None = None
+
+
+def _connection_profile(
+    session: Session, settings: Settings, instance_id: UUID
+) -> ConnectionProfile:
+    lock_maintenance_fence(session)
+    instance = session.scalar(
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id == instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    occupant = session.scalar(
+        select(User.name)
+        .join(WorkspaceLease, WorkspaceLease.user_id == User.id)
+        .where(
+            WorkspaceLease.workspace_instance_id == instance_id,
+            WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES),
+        )
+        .order_by(WorkspaceLease.started_at.desc())
+        .limit(1)
+    )
+    if occupant is not None:
+        return ConnectionProfile(
+            instance_id=instance_id, reason_code="WORKSPACE_IN_USE", occupant_name=occupant
+        )
+    if not settings.resource_onboarding_enabled:
+        return ConnectionProfile(instance_id=instance_id, reason_code="FEATURE_DISABLED")
+    try:
+        require_connection_update_target(session, instance)
+        connection_update_source(session, instance)
+    except AppError as exc:
+        return ConnectionProfile(instance_id=instance_id, reason_code=exc.code)
+    target = (
+        instance.guacamole_connection_id or "",
+        instance.proxmox_node,
+        instance.proxmox_vm_id,
+    )
+    session.rollback()
+    try:
+        profile = OnboardingRpcClient(settings).connection(instance_id, *target)
+    except OnboardingRpcError as exc:
+        return ConnectionProfile(instance_id=instance_id, reason_code=exc.code)
+    return ConnectionProfile(
+        instance_id=instance_id,
+        editable=True,
+        hostname=profile["hostname"],
+        port=profile["port"],
+        username=profile["username"],
+        domain=profile["domain"],
+        revision=profile["revision"],
+    )
+
+
+@router.get("/instances/{instance_id}/connection", response_model=ConnectionProfile)
+def connection_profile(
+    instance_id: UUID,
+    session: DBSession,
+    settings: SettingsDependency,
+    response: Response,
+    _admin: AdminUser,
+) -> ConnectionProfile:
+    response.headers["Cache-Control"] = "no-store"
+    return _connection_profile(session, settings, instance_id)
 
 
 @router.get("/capabilities", response_model=ResourceOnboardingCapabilitiesResponse)
@@ -521,14 +659,33 @@ def create_onboarding_operation(
             # The browser does not carry a PVE marker for a credential
             # correction. Read the current VM before create_operation takes
             # its target lock; completion obtains a second fresh proof.
-            from app.db.models import WorkspaceInstance
             from app.registration_source import selection_marker
 
+            assert payload.instance_id is not None
+            assert isinstance(payload.credentials, UpdateCredentials)
             instance = session.get(WorkspaceInstance, payload.instance_id)
             if instance is None:
                 raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
             node = instance.proxmox_node
             vm_id = instance.proxmox_vm_id
+            if payload.credentials.revision:
+                current = _connection_profile(session, settings, payload.instance_id)
+                if not current.editable:
+                    raise AppError(
+                        current.reason_code or "TARGET_CHANGED", "Connection unavailable", 409
+                    )
+                if current.revision != payload.credentials.revision:
+                    raise AppError("SOURCE_CHANGED", "Reload connection settings", 409)
+            elif instance.status != WorkspaceInstanceStatus.MAINTENANCE or not session.scalar(
+                select(ResourceOnboardingOperation.id)
+                .where(
+                    ResourceOnboardingOperation.result_instance_id == instance.id,
+                    ResourceOnboardingOperation.mode == OnboardingMode.CREATE.value,
+                    ResourceOnboardingOperation.status == "COMPLETED",
+                )
+                .limit(1)
+            ):
+                raise AppError("SOURCE_CHANGED", "Reload connection settings", 409)
             session.rollback()
             try:
                 snapshot = provider.get_vm_status(node, vm_id)

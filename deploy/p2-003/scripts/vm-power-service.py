@@ -85,6 +85,32 @@ def registered_snapshot_targets(values, api, targets):
     return allowed
 
 
+def current_rdp_endpoints(values, targets, root, reader):
+    from runtime_release.c2_shared import source
+    from runtime_release.core import ReleaseError, read_ordinary
+    from runtime_release.onboarding import _connection_values
+
+    active = source.active_source(
+        values.get("APP_REGISTRATION_SOURCE_JSON"), values.get("APP_REGISTRATION_ENABLED") == "true"
+    )
+    path = root / values["GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"]
+    try:
+        raw = read_ordinary(path, private=True)
+        digest, identity = reader.loaded_catalog()
+        require(identity and hashlib.sha256(raw).hexdigest() == digest, "WORKER_CATALOG_MISMATCH")
+        endpoints = {}
+        policies = {item["connection_id"]: item["certificate_policy"] for item in active.declared}
+        for target in targets["targets"]:
+            connection = target["connection_id"]
+            if not active.permits(target["node"], target["vm_id"], connection):
+                continue
+            profile = _connection_values(raw, connection, policies[connection])
+            endpoints[str(UUID(target["instance_id"]))] = [profile["hostname"], profile["port"]]
+        return endpoints
+    except ReleaseError:
+        raise ValueError("WORKER_CATALOG_UNAVAILABLE") from None
+
+
 class SnapshotAdmissionServer:
     """One fixed read-only question on a root-private Unix socket."""
     def __init__(self, path, check, *, lock=nullcontext):
@@ -233,8 +259,20 @@ def main(environment):
     # stale worker container from inheriting an earlier socket connection.
     with tempfile.TemporaryDirectory(prefix=".snap-", dir=target_path.parent) as socket_dir:
         admission_socket = Path(socket_dir) / "admit.sock"
+        worker_config = target_path
+        if env.get("APP_REGISTRATION_ENABLED") == "true":
+            from runtime_release.c2_producer import DockerSourceReader
+
+            reader = DockerSourceReader(root, project, docker="/usr/bin/docker")
+            endpoints = current_rdp_endpoints(env, targets, root, reader)
+            require(read_private(current_path) == current and read_private(target_path) == targets,
+                    "WORKER_CONFIG_CHANGED")
+            worker_config = Path(socket_dir) / "power.json"
+            with worker_config.open("x", encoding="utf-8") as output:
+                os.fchmod(output.fileno(), 0o600)
+                json.dump({**targets, "rdp_endpoints": endpoints}, output)
         with SnapshotAdmissionServer(admission_socket, admission, lock=configuration_read_lock):
-            return supervise(root, project, api, refresh, env, url, address, target_path, token,
+            return supervise(root, project, api, refresh, env, url, address, worker_config, token,
                              template, pointers, initial, admission_socket)
 
 

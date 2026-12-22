@@ -60,6 +60,9 @@ class PowerConfig(BaseModel):
     ca_file: Path
     min_free_memory_mib: int = Field(default=1024, ge=1, strict=True)
     targets: list[Target] = Field(min_length=1, max_length=256)
+    rdp_endpoints: dict[
+        UUID, tuple[str, Annotated[int, Field(ge=1, le=65535, strict=True)]]
+    ] | None = None
     snapshot_vm_ids: list[Annotated[int, Field(strict=True, ge=1, le=999_999_999)]] = Field(
         default_factory=list, max_length=256
     )
@@ -67,6 +70,11 @@ class PowerConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_scope(self) -> "PowerConfig":
+        if self.rdp_endpoints is not None:
+            if not self.rdp_endpoints.keys() <= {target.instance_id for target in self.targets}:
+                raise ValueError("Unrecognized RDP target")
+            for host, _ in self.rdp_endpoints.values():
+                Target.validate_host(host)
         parsed = urlsplit(self.base_url)
         if (
             parsed.scheme != "https"
@@ -362,9 +370,14 @@ class PowerProvider:
         """Check the X.224 response and RDP security negotiation without logging in."""
         if self._targets.get(target.instance_id) != target:
             return False
+        endpoint = (target.rdp_host, target.rdp_port)
+        if self.config.rdp_endpoints is not None:
+            if target.instance_id not in self.config.rdp_endpoints:
+                return False
+            endpoint = self.config.rdp_endpoints[target.instance_id]
         request = bytes.fromhex("030000130ee00000000000010008000b000000")
         try:
-            with socket.create_connection((target.rdp_host, target.rdp_port), timeout=2) as sock:
+            with socket.create_connection(endpoint, timeout=2) as sock:
                 sock.sendall(request)
                 with sock.makefile("rb") as response:
                     header = response.read(4)

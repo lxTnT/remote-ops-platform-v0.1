@@ -719,8 +719,23 @@ export interface ResourceOnboardingCreateCredentials {
   domain: string | null
 }
 
+export interface AssetConnection {
+  instance_id: string
+  editable: boolean
+  reason_code: string | null
+  occupant_name: string | null
+  hostname: string | null
+  port: number | null
+  username: string | null
+  domain: string | null
+  revision: string | null
+}
+
 export interface ResourceOnboardingUpdateCredentials {
-  password: string
+  revision: string
+  hostname?: string
+  port?: number
+  password?: string
   username_action: ResourceOnboardingUsernameAction
   username?: string
   domain_action: ResourceOnboardingDomainAction
@@ -744,12 +759,6 @@ export interface ResourceOnboardingCreateInput {
 export interface ResourceOnboardingUpdateInput {
   operation_key: string
   mode: 'CREDENTIAL_UPDATE'
-  proxmox_node?: string
-  proxmox_vm_id?: number
-  pve_selection_marker?: string
-  pool_id?: string | null
-  dedicated_environment_id?: string | null
-  compatibility_key?: string | null
   instance_id: string
   retry_of?: string | null
   credentials: ResourceOnboardingUpdateCredentials
@@ -1398,6 +1407,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     vmId: number,
   ): Promise<RegistrationRdpOptions>
   getResourceOnboardingCapabilities?(): Promise<ResourceOnboardingCapabilities>
+  getAssetConnection?(instanceId: string): Promise<AssetConnection>
   listResourceOnboardingOperations?(query?: {
     offset?: number
     limit?: number
@@ -1807,6 +1817,11 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   getResourceOnboardingCapabilities: () =>
     request<ResourceOnboardingCapabilities>(
       '/api/v1/admin/resource-onboarding/capabilities',
+    ),
+  getAssetConnection: (instanceId) =>
+    request<AssetConnection>(
+      `/api/v1/admin/resource-onboarding/instances/${encodeURIComponent(instanceId)}/connection`,
+      { cache: 'no-store' },
     ),
   listResourceOnboardingOperations: (query = {}) =>
     request<ResourceOnboardingOperation[] | ResourceOnboardingOperationPage>(

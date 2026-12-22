@@ -348,6 +348,40 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it('reads only the selected connection from the row or detail, including the current occupant', async () => {
+    const asset = { ...instance, status: 'IN_USE' as const }
+    const getAssetConnection = vi.fn().mockResolvedValue({
+      instance_id: asset.id, editable: false, reason_code: 'WORKSPACE_IN_USE', occupant_name: '示例同事',
+    })
+    const api = apiWith({
+      getAssetConnection, getVmPowerAsset: vi.fn(),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    expect(getAssetConnection).not.toHaveBeenCalled()
+    const row = wrapper.get('[data-windows-asset-id]')
+    expect(row.text()).toContain('资产设置')
+    await row.get('[data-testid="edit-asset-connection"]').trigger('click')
+    await flushPromises()
+    expect(getAssetConnection).toHaveBeenCalledExactlyOnceWith(asset.id)
+    const dialog = wrapper.get('[aria-labelledby="resource-onboarding-title"]')
+    expect(dialog.text()).toContain('当前占用人：示例同事')
+    expect(dialog.find('input').exists()).toBe(false)
+    expect(dialog.find('[data-testid="review-onboarding"]').exists()).toBe(false)
+    await dialog.get('button[aria-label="关闭"]').trigger('click')
+    await row.get('[data-testid="asset-inventory-detail"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('dialog').text()).toContain('自动启停')
+    await wrapper.get('[data-testid="edit-detail-connection"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-labelledby="asset-detail-title"]').exists()).toBe(false)
+    expect(getAssetConnection).toHaveBeenCalledTimes(2)
+    expect(getAssetConnection).toHaveBeenLastCalledWith(asset.id)
+    expect(wrapper.get('[aria-labelledby="resource-onboarding-title"]').text()).toContain('当前占用人：示例同事')
+    wrapper.unmount()
+  })
+
   it('edits an unassigned Windows asset preference in one request before its power worker is ready', async () => {
     const asset = { ...instance, asset_is_unassigned: true, vm_power_enabled: true, vm_power_revision: 3 }
     const api = apiWith({

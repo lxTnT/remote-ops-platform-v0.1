@@ -653,7 +653,17 @@ def test_credential_update_persists_original_assignment_and_rejects_drift(onboar
         instance.compatibility_key = second_pool.compatibility_key
         update.credentials_received = True
         session.commit()
+        with pytest.raises(AppError) as early_drift:
+            begin_maintenance(session, operation_id=update.id)
+        assert early_drift.value.code == "TARGET_CHANGED"
+        session.rollback()
+        instance.pool_id = pool_id
+        instance.compatibility_key = "rdp-default"
+        session.commit()
         update, fence = begin_maintenance(session, operation_id=update.id)
+        instance.pool_id = second_pool.id
+        instance.compatibility_key = second_pool.compatibility_key
+        session.commit()
         with pytest.raises(AppError) as drifted:
             complete_registration(
                 session,

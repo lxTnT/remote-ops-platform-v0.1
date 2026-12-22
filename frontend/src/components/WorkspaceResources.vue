@@ -810,7 +810,7 @@ function closeAssetDetail(restoreFocus = true): void {
   })
 }
 
-async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history'): Promise<void> {
+async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history' | 'connection'): Promise<void> {
   const asset = inventoryAssetDetail.value
   if (!asset) return
   const scopeStillCurrent = currentResourceScope()
@@ -821,7 +821,9 @@ async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history'
   if (!scopeStillCurrent() || props.user.id !== userId || props.api !== api || assetDetailId.value) return
   const current = instances.value.find((item) => item.id === asset.id)
   if (!current) return
-  if (action === 'snapshots') {
+  if (action === 'connection') {
+    if (isAdmin.value && inventoryPage.value) void onboardingWizard.value?.openUpdateWizard(current)
+  } else if (action === 'snapshots') {
     if (props.api.getVmSnapshots && !requestInFlight.value) snapshotAsset.value = current
   } else if (action === 'history' || (!requestInFlight.value && !instanceSubmitting.value && !isUnassignedAsset(current))) {
     bindingDialog.value = { instance: current, tab: action }
@@ -3854,6 +3856,14 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-cell" data-label="操作">
                   <button
+                    v-if="isAdmin && inventoryPage && api.getAssetConnection"
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="edit-asset-connection"
+                    :disabled="requestInFlight || instanceSubmitting"
+                    @click="onboardingWizard?.openUpdateWizard(instance)"
+                  >编辑连接</button>
+                  <button
                     v-if="
                       !hospitalResourceAction &&
                       (!isUnassignedAsset(instance) || (inventoryPage && api.getVmPowerAsset))
@@ -3863,7 +3873,7 @@ onBeforeUnmount(() => {
                     :disabled="requestInFlight"
                     @click="openInstanceDialog(instance, $event)"
                   >
-                    编辑
+                    {{ inventoryPage && api.getAssetConnection ? '资产设置' : '编辑' }}
                   </button>
                   <details v-if="!inventoryPage && !hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
@@ -3997,6 +4007,14 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="asset-detail-actions">
+        <button
+          v-if="isAdmin && api.getAssetConnection"
+          type="button"
+          class="secondary-button compact-button"
+          data-testid="edit-detail-connection"
+          :disabled="requestInFlight || instanceSubmitting"
+          @click="openAssetDetailAction('connection')"
+        >编辑连接</button>
         <AssetPowerManagement
           v-if="api.getVmPowerAsset"
           :key="user.id + ':' + inventoryAssetDetail.id"

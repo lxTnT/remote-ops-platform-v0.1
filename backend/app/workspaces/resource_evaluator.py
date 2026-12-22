@@ -30,6 +30,8 @@ from app.db.models import (
     RemoteEnvironmentAsset,
     RemoteEnvironmentStatus,
     RemoteSession,
+    ResourceOnboardingOperation,
+    VmSnapshotOperation,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -455,7 +457,7 @@ def _active_instance_ids(
     for_update: bool = False,
     environment_id: UUID | None = None,
 ) -> set[UUID]:
-    """Read all active binding facts in four set-based queries at most."""
+    """Read binding facts in batches and include unlinked active leases on locked reads."""
 
     ids = tuple(instance_ids)
     if not ids:
@@ -785,10 +787,12 @@ def evaluate_remote_environments(
         raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment is not available", 404)
 
     hospital_ids = tuple({environment.hospital_id for environment in environments})
-    hospitals = {
-        hospital.id: hospital
-        for hospital in session.scalars(select(Hospital).where(Hospital.id.in_(hospital_ids))).all()
-    }
+    hospital_query = select(Hospital).where(Hospital.id.in_(hospital_ids))
+    if for_update:
+        hospital_query = hospital_query.with_for_update(read=True).execution_options(
+            populate_existing=True
+        )
+    hospitals = {hospital.id: hospital for hospital in session.scalars(hospital_query)}
     pool_ids = tuple(
         {
             environment.workspace_pool_id
@@ -796,16 +800,14 @@ def evaluate_remote_environments(
             if environment.workspace_pool_id is not None
         }
     )
-    pools = (
-        {
-            pool.id: pool
-            for pool in session.scalars(
-                select(WorkspacePool).where(WorkspacePool.id.in_(pool_ids))
-            ).all()
-        }
-        if pool_ids
-        else {}
-    )
+    pools = {}
+    if pool_ids:
+        pool_query = select(WorkspacePool).where(WorkspacePool.id.in_(pool_ids))
+        if for_update:
+            pool_query = pool_query.with_for_update(read=True).execution_options(
+                populate_existing=True
+            )
+        pools = {pool.id: pool for pool in session.scalars(pool_query)}
     modern_ids = tuple(item.id for item in environments if item.asset_list_enabled)
     legacy_ids = tuple(item.id for item in environments if not item.asset_list_enabled)
     membership_rows = []
@@ -832,24 +834,34 @@ def evaluate_remote_environments(
         member_filters.append(
             WorkspaceInstance.id.in_(tuple({instance_id for _, instance_id in membership_rows}))
         )
-    from app.db.models import VmSnapshotOperation
     instance_query = (
-        select(WorkspaceInstance, VmPowerControl, VmSnapshotOperation.id)
+        select(
+            WorkspaceInstance,
+            VmPowerControl,
+            VmSnapshotOperation.id,
+            ResourceOnboardingOperation.instance_id,
+        )
         .outerjoin(
             VmSnapshotOperation, VmSnapshotOperation.active_instance_id == WorkspaceInstance.id
         )
         .outerjoin(VmPowerControl, VmPowerControl.instance_id == WorkspaceInstance.id)
+        .outerjoin(
+            ResourceOnboardingOperation,
+            (ResourceOnboardingOperation.instance_id == WorkspaceInstance.id)
+            & ResourceOnboardingOperation.active_reservation.is_(True),
+        )
         .where(or_(*member_filters))
         .order_by(WorkspaceInstance.id)
     )
     if for_update:
         instance_query = instance_query.with_for_update().execution_options(populate_existing=True)
     rows = session.execute(instance_query).all()
-    instances = [instance for instance, _, _ in rows]
+    instances = [instance for instance, _, _, _ in rows]
     instances_by_id = {instance.id: instance for instance in instances}
-    controls = {instance.id: control for instance, control, _ in rows if control is not None}
-    active_instance_ids = _active_instance_ids(session, [instance.id for instance in instances])
-    snapshot_assets = {instance.id for instance, _, op_id in rows if op_id is not None}
+    controls = {instance.id: control for instance, control, _, _ in rows if control is not None}
+    active_instance_ids = _active_instance_ids(session, instances_by_id, for_update=for_update)
+    active_instance_ids.update(reserved for _, _, _, reserved in rows if reserved is not None)
+    snapshot_assets = {instance.id for instance, _, op_id, _ in rows if op_id is not None}
     modern_members: dict[UUID, list[WorkspaceInstance]] = {}
     for environment_id, instance_id in membership_rows:
         if instance := instances_by_id.get(instance_id):

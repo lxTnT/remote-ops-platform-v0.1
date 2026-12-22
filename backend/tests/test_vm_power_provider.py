@@ -214,3 +214,23 @@ def test_rdp_requires_negotiation_not_just_tcp(transport, monkeypatch, packet, a
         "app.proxmox.power.socket.create_connection", lambda *_args, **_kw: Socket()
     )
     assert provider.rdp_ready(target) is accepted
+
+
+def test_ready_uses_current_endpoint_and_never_falls_back_for_missing_binding(
+    transport, monkeypatch
+):
+    provider, target, *_ = transport
+    observed = []
+
+    def connect(endpoint, timeout):
+        observed.append(endpoint)
+        raise OSError("simulated")
+
+    monkeypatch.setattr("app.proxmox.power.socket.create_connection", connect)
+    provider.config = provider.config.model_copy(update={
+        "rdp_endpoints": {target.instance_id: ("changed.example.test", 3395)}
+    })
+    assert not provider.rdp_ready(target)
+    provider.config = provider.config.model_copy(update={"rdp_endpoints": {}})
+    assert not provider.rdp_ready(target)
+    assert observed == [("changed.example.test", 3395)]

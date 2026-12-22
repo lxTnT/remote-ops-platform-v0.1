@@ -12,18 +12,17 @@ import {
 
 import {
   ApiError,
+  type AssetConnection,
   type CurrentUser,
   type PlatformApi,
   type RegistrationRdpOption,
   type RegistrationVm,
   type ResourceOnboardingCapabilities,
   type ResourceOnboardingCreateInput,
-  type ResourceOnboardingDomainAction,
   type ResourceOnboardingOperation,
   type ResourceOnboardingOperationInput,
   type ResourceOnboardingStatus,
   type ResourceOnboardingUpdateInput,
-  type ResourceOnboardingUsernameAction,
   type RemoteEnvironmentOption,
   type WorkspaceInstanceAdmin,
   type WorkspacePool,
@@ -137,6 +136,9 @@ const fixedReasonLabels: Record<string, string> = {
   SOURCE_CHANGED: '受控来源已变化',
   CATALOG_OPTION_SOURCE_UNAVAILABLE: '当前无法核实已获准的连接来源，请返回并刷新来源。',
   TARGET_CHANGED: '目标状态已变化',
+  WORKSPACE_IN_USE: '资产正在使用中，请在租约释放后重新读取。',
+  INSTANCE_POWER_OPERATION: '资产正在执行启停操作，请稍后重新读取。',
+  SNAPSHOT_IN_PROGRESS: '资产正在处理快照，请稍后重新读取。',
   WAITING_FOR_IDLE: '等待当前会话结束',
   CONFIG_FAILED: '配置应用失败',
   CONFIG_EFFECT_UNKNOWN: '配置效果暂时无法确认',
@@ -177,9 +179,15 @@ const assetResolution = ref<AssetResolution | null>(null)
 const pendingApprovedRegistrations = reactive(
   new Map<string, ApprovedRegistration>(),
 )
-const completedOperations = ref<ResourceOnboardingOperation[]>([])
+type EditableConnection = Pick<AssetConnection, 'domain'> & {
+  revision: string
+  hostname: string
+  port: number
+  username: string
+}
+const connection = ref<EditableConnection | null>(null)
+const connectionBlocked = ref('')
 const reportedCompletions = new Set<string>()
-const selectedInstanceId = ref('')
 const dialog = ref<HTMLElement | null>(null)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let formOptionsRevision = 0
@@ -197,14 +205,10 @@ const form = reactive({
   username: '',
   password: '',
   domain: '',
-  usernameAction: 'KEEP' as ResourceOnboardingUsernameAction,
-  usernameValue: '',
-  domainAction: 'KEEP' as ResourceOnboardingDomainAction,
-  domainValue: '',
   poolReadyConfirmed: false,
 })
 
-const isAdmin = computed(() => props.user.role === 'ADMIN')
+const isAdmin = computed(() => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE')
 const effectiveCertificatePolicy = computed(() =>
   getEffectiveResourceOnboardingCertificatePolicy(capability.value),
 )
@@ -235,8 +239,10 @@ const unifiedRegistration = computed(
 )
 const showCredentialForm = computed(
   () =>
-    !unifiedRegistration.value ||
-    (assetResolution.value?.kind === 'NEW_CONNECTION' && supportsCreate.value),
+    wizardMode.value === 'CREDENTIAL_UPDATE'
+      ? Boolean(connection.value)
+      : !unifiedRegistration.value ||
+        (assetResolution.value?.kind === 'NEW_CONNECTION' && supportsCreate.value),
 )
 const selectedVm = computed(() =>
   registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
@@ -283,36 +289,8 @@ watch(
   },
   { flush: 'sync' },
 )
-const eligibleInstances = computed(() => {
-  const completedResultIds = new Set(
-    completedOperations.value
-      .filter(
-        (item) =>
-          item.mode === 'CREATE' &&
-          item.status === 'COMPLETED' &&
-          item.result_instance_id,
-      )
-      .map((item) => item.result_instance_id as string),
-  )
-  return props.instances.filter((instance) => {
-    const candidate = instance as WorkspaceInstanceAdmin & {
-      onboarding_origin?: string | null
-      credential_update_available?: boolean
-      active_facts?: boolean
-    }
-    const fromOperation = completedResultIds.has(instance.id)
-    const fromInstanceMarker =
-      candidate.onboarding_origin === 'RESOURCE_ONBOARDING' ||
-      candidate.credential_update_available === true
-    return (
-      instance.status === 'MAINTENANCE' &&
-      candidate.credential_update_available !== false &&
-      candidate.active_facts !== true &&
-      (fromOperation || fromInstanceMarker)
-    )
-  })
-})
 const selectedAssignmentLabel = computed(() => {
+  if (wizardMode.value === 'CREDENTIAL_UPDATE') return '保持原有分配关系'
   if (
     inventoryRegistration.value ||
     (props.inventoryPoolId &&
@@ -320,16 +298,25 @@ const selectedAssignmentLabel = computed(() => {
   ) {
     return '未分配'
   }
-  if (wizardMode.value === 'CREDENTIAL_UPDATE' && selectedInstance.value) {
-    return selectedInstance.value.pool_id
-      ? '原共享池归属（保持不变）'
-      : '原专属环境归属（保持不变）'
-  }
   return form.assignmentType === 'POOL' ? '共享池' : '专属环境'
 })
 const currentStatusLabel = computed(() => {
   const status = operation.value?.status
+  if (operation.value?.mode === 'CREDENTIAL_UPDATE') {
+    if (status === 'COMPLETED') return '连接配置已更新'
+    if (status === 'FAILED') return '连接配置更新失败'
+    if (status === 'REGISTERING') return '正在核对连接配置'
+  }
   return status ? statusLabels[status] : ''
+})
+const currentStageLabel = computed(() => {
+  const current = operation.value
+  if (!current) return ''
+  if (current.mode === 'CREDENTIAL_UPDATE') {
+    if (current.stage === 'REGISTERING') return '核对资产连接'
+    if (current.stage === 'REGISTERED') return '已核对资产连接'
+  }
+  return stageLabels[current.stage] ?? current.stage
 })
 const operationCanConfirm = computed(
   () => operation.value?.status === 'NEEDS_ATTENTION',
@@ -338,7 +325,7 @@ const operationCanResendCredentials = computed(
   () =>
     operation.value?.status === 'AWAITING_INPUT' &&
     operation.value.credentials_received === false &&
-    Boolean(form.password),
+    (wizardMode.value === 'CREDENTIAL_UPDATE' ? Boolean(connection.value) : Boolean(form.password)),
 )
 const operationIsTerminal = computed(() => {
   const status = operation.value?.status
@@ -349,8 +336,11 @@ function clearCredentialFields(): void {
   form.username = ''
   form.password = ''
   form.domain = ''
-  form.usernameValue = ''
-  form.domainValue = ''
+  if (wizardMode.value === 'CREDENTIAL_UPDATE') {
+    connection.value = null
+    form.hostname = ''
+    form.port = ''
+  }
 }
 
 function clearFormErrors(): void {
@@ -380,7 +370,7 @@ function closeWizard(): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = null
-  selectedInstanceId.value = ''
+  connectionBlocked.value = ''
   registrationVms.value = []
   nextVmPageOffset.value = null
   availablePools.value = []
@@ -404,7 +394,8 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = instance ?? null
-  selectedInstanceId.value = instance?.id ?? ''
+  connection.value = null
+  connectionBlocked.value = ''
   inventoryRegistration.value = false
   inventoryPool.value = null
   assetResolution.value = null
@@ -419,10 +410,6 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   form.username = ''
   form.password = ''
   form.domain = ''
-  form.usernameAction = 'KEEP'
-  form.usernameValue = ''
-  form.domainAction = 'KEEP'
-  form.domainValue = ''
   form.poolReadyConfirmed = false
 }
 
@@ -498,67 +485,81 @@ function validateForm(requireInventory = true): boolean {
       setFieldError('dedicatedEnvironmentId', '请选择专属环境。')
       valid = false
     }
-    const hostname = form.hostname.trim()
-    if (
-      !hostname ||
-      hasControlCharacters(hostname) ||
-      hostname.includes('://') ||
-      hostname.includes('/') ||
-      hostname.includes('\\')
-    ) {
-      setFieldError('hostname', '请输入主机地址，不要填写 URL、路径或换行。')
-      valid = false
-    }
-    const port = Number(form.port)
-    if (
-      !/^\d+$/.test(form.port) ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
-    ) {
-      setFieldError('port', '端口必须是 1 到 65535 的整数。')
-      valid = false
-    }
-    if (!form.username.trim() || hasControlCharacters(form.username)) {
-      setFieldError('username', '请输入 Windows 用户名。')
-      valid = false
-    }
-    if (!form.password || hasControlCharacters(form.password)) {
-      setFieldError('password', '请输入密码；密码不能包含换行或 NUL。')
-      valid = false
-    }
-    if (hasControlCharacters(form.domain)) {
-      setFieldError('domain', '域信息不能包含换行或 NUL。')
-      valid = false
-    }
-  } else {
-    if (!selectedInstance.value) {
-      setFieldError('instanceId', '请选择需要更正的向导实例。')
-      valid = false
-    }
-    if (!form.password || hasControlCharacters(form.password)) {
-      setFieldError('password', '请输入新密码；密码不能包含换行或 NUL。')
-      valid = false
-    }
-    if (form.usernameAction === 'SET') {
-      if (
-        !form.usernameValue.trim() ||
-        hasControlCharacters(form.usernameValue)
-      ) {
-        setFieldError('usernameValue', '请输入新的 Windows 用户名。')
-        valid = false
-      }
-    }
-    if (form.domainAction === 'SET') {
-      if (!form.domainValue.trim() || hasControlCharacters(form.domainValue)) {
-        setFieldError('domainValue', '请输入新的域信息。')
-        valid = false
-      }
+  }
+  const hostname = form.hostname.trim()
+  if (
+    !hostname ||
+    hasControlCharacters(hostname) ||
+    hostname.includes('/') ||
+    hostname.includes('\\') ||
+    (wizardMode.value === 'CREDENTIAL_UPDATE' && hostname !== connection.value?.hostname &&
+      !validConnectionHost(hostname))
+  ) {
+    setFieldError('hostname', '请输入主机地址（IP 或主机名），不要填写 URL、路径或端口。')
+    valid = false
+  }
+  const port = Number(form.port)
+  if (!/^\d+$/.test(form.port) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    setFieldError('port', '端口必须是 1 到 65535 的整数。')
+    valid = false
+  }
+  if (!form.username.trim() || hasControlCharacters(form.username)) {
+    setFieldError('username', '请输入 Windows 用户名。')
+    valid = false
+  }
+  if ((!form.password && wizardMode.value === 'CREATE') || hasControlCharacters(form.password)) {
+    setFieldError('password', '请输入有效密码，不能包含换行或 NUL。')
+    valid = false
+  }
+  if (hasControlCharacters(form.domain)) {
+    setFieldError('domain', '域信息不能包含换行或 NUL。')
+    valid = false
+  }
+  if (wizardMode.value === 'CREDENTIAL_UPDATE') {
+    if (!selectedInstance.value || !connection.value) return false
+    if (valid && !changedFields.value.length) {
+      formError.value = '请至少修改一项连接配置。'
+      return false
     }
   }
   if (!valid) formError.value = '请先修正标记的输入。'
   return valid
 }
+
+function validConnectionHost(value: string): boolean {
+  if (/^[0-9.]+$/.test(value)) {
+    const parts = value.split('.')
+    return parts.length === 4 && parts.every((part) =>
+      /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+  }
+  if (!value.includes(':')) {
+    return value.length <= 253 && value.split('.').every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+  }
+  try {
+    return /^[0-9a-f:.]+$/i.test(value) && new URL(`http://[${value}]/`).hostname.startsWith('[')
+  } catch {
+    return false
+  }
+}
+
+function editedIdentity(value: string, original: string): string {
+  return value === original ? original : value.trim()
+}
+
+const changedFields = computed(() => {
+  const current = connection.value
+  if (!current) return []
+  const fields = []
+  if (form.hostname.trim() !== current.hostname) fields.push('主机地址')
+  if (Number(form.port) !== current.port) fields.push('端口')
+  if (editedIdentity(form.username, current.username) !== current.username) fields.push('用户名')
+  if (editedIdentity(form.domain, current.domain ?? '') !== (current.domain ?? '')) {
+    fields.push(form.domain.trim() ? '域' : '清空域')
+  }
+  if (form.password) fields.push('密码')
+  return fields
+})
 
 function ensureOperationKey(): string {
   if (!operationKey.value) operationKey.value = createUuid()
@@ -597,35 +598,26 @@ function createPayload(): ResourceOnboardingCreateInput {
 
 function updatePayload(): ResourceOnboardingUpdateInput {
   const instance = selectedInstance.value
-  if (!instance) throw new Error('missing instance')
+  const current = connection.value
+  if (!instance || !current) throw new Error('missing connection')
+  const domain = editedIdentity(form.domain, current.domain ?? '')
+  const username = editedIdentity(form.username, current.username)
   const credentials: ResourceOnboardingUpdateInput['credentials'] = {
-    password: form.password,
-    username_action: form.usernameAction,
-    domain_action: form.domainAction,
+    revision: current.revision,
+    username_action: username === current.username ? 'KEEP' : 'SET',
+    domain_action: domain === (current.domain ?? '') ? 'KEEP' : domain ? 'SET' : 'CLEAR',
   }
-  if (form.usernameAction === 'SET') {
-    credentials.username = form.usernameValue.trim()
-  }
-  if (form.domainAction === 'SET') {
-    credentials.domain = form.domainValue.trim()
-  }
-  const payload: ResourceOnboardingUpdateInput = {
+  if (form.hostname.trim() !== current.hostname) credentials.hostname = form.hostname.trim()
+  if (Number(form.port) !== current.port) credentials.port = Number(form.port)
+  if (credentials.username_action === 'SET') credentials.username = username
+  if (credentials.domain_action === 'SET') credentials.domain = domain
+  if (form.password) credentials.password = form.password
+  return {
     operation_key: ensureOperationKey(),
     mode: 'CREDENTIAL_UPDATE',
     instance_id: instance.id,
     credentials,
   }
-  if (instance.proxmox_node) payload.proxmox_node = instance.proxmox_node
-  if (Number.isInteger(instance.proxmox_vm_id)) {
-    payload.proxmox_vm_id = instance.proxmox_vm_id
-  }
-  const marker = (
-    instance as WorkspaceInstanceAdmin & {
-      pve_selection_marker?: string | null
-    }
-  ).pve_selection_marker
-  if (marker) payload.pve_selection_marker = marker
-  return payload
 }
 
 function currentPayload(): ResourceOnboardingOperationInput {
@@ -665,26 +657,48 @@ async function openCreateWithContext(
   return true
 }
 
-defineExpose({ openCreateWithContext })
+defineExpose({ openCreateWithContext, openUpdateWizard })
 
-function openUpdateWizard(instance: WorkspaceInstanceAdmin): void {
-  if (!supportsUpdate.value || !isAdmin.value) return
+async function openUpdateWizard(instance: WorkspaceInstanceAdmin): Promise<void> {
+  if (!isAdmin.value || submitting.value || loadingFormOptions.value) return
   resetForm('CREDENTIAL_UPDATE', instance)
   wizardOpen.value = true
   focusDialog()
-}
-
-function selectUpdateInstance(id: string): void {
-  const next = eligibleInstances.value.find((item) => item.id === id)
-  if (!next) return
-  selectedInstance.value = next
-  selectedInstanceId.value = next.id
-  form.password = ''
-  form.usernameAction = 'KEEP'
-  form.usernameValue = ''
-  form.domainAction = 'KEEP'
-  form.domainValue = ''
-  clearFormErrors()
+  const isCurrent = currentOperationRequest()
+  loadingFormOptions.value = true
+  try {
+    if (!props.api.getAssetConnection) {
+      connectionBlocked.value = '连接配置服务暂不可用，请稍后重新读取。'
+      return
+    }
+    const result = await props.api.getAssetConnection(instance.id)
+    if (!isCurrent()) return
+    if (result.instance_id !== instance.id) throw new Error('Unexpected instance')
+    if (!result.editable) {
+      connectionBlocked.value = result.occupant_name
+        ? `当前占用人：${result.occupant_name}。请在租约释放后重新读取。`
+        : fixedReasonLabels[result.reason_code ?? ''] ?? '当前无法编辑该连接，请核对资产状态。'
+      return
+    }
+    if (!capabilityReady.value || !supportsUpdate.value) await loadCapabilities()
+    if (!isCurrent()) return
+    if (!capabilityReady.value || !supportsUpdate.value) {
+      connectionBlocked.value = '连接配置服务暂不可用，请稍后重新读取。'
+      return
+    }
+    const { hostname, port, username, domain, revision } = result
+    if (result.editable !== true || !revision || !/^[a-f0-9]{64}$/.test(revision) ||
+        typeof hostname !== 'string' || !hostname.trim() ||
+        typeof username !== 'string' || !username.trim() ||
+        typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
+        (domain !== null && typeof domain !== 'string')) throw new Error('Incomplete connection')
+    connection.value = { hostname, port, username, domain, revision }
+    Object.assign(form, { hostname, port: String(port), username, domain: domain ?? '' })
+  } catch {
+    if (isCurrent()) connectionBlocked.value = '连接配置读取失败，请核对当前资产并重新读取。'
+  } finally {
+    if (isCurrent()) loadingFormOptions.value = false
+  }
 }
 
 function focusDialog(): void {
@@ -1112,17 +1126,6 @@ async function registerApprovedAsset(): Promise<void> {
   }
 }
 
-async function loadCompletedOperations(): Promise<void> {
-  const listOperations = props.api.listResourceOnboardingOperations
-  if (!listOperations || !isAdmin.value) return
-  try {
-    const page = await listOperations({ limit: 100 })
-    completedOperations.value = page.items
-  } catch {
-    completedOperations.value = []
-  }
-}
-
 async function advanceToReview(): Promise<void> {
   if (submitting.value) return
   if (unifiedRegistration.value) {
@@ -1153,6 +1156,7 @@ async function advanceToReview(): Promise<void> {
 
 function backToForm(): void {
   if (submitting.value) return
+  if (wizardMode.value === 'CREDENTIAL_UPDATE') operationKey.value = null
   wizardStep.value = 'FORM'
   formError.value = ''
 }
@@ -1161,14 +1165,6 @@ function isUnknownSubmitError(error: unknown): boolean {
   return (
     !(error instanceof ApiError) || [408, 502, 503, 504].includes(error.status)
   )
-}
-
-function rememberCompletedOperation(next: ResourceOnboardingOperation): void {
-  if (next.status !== 'COMPLETED') return
-  completedOperations.value = [
-    next,
-    ...completedOperations.value.filter((item) => item.id !== next.id),
-  ]
 }
 
 function schedulePoll(next: ResourceOnboardingOperation): void {
@@ -1180,7 +1176,6 @@ function schedulePoll(next: ResourceOnboardingOperation): void {
   ) {
     if (next.status === 'COMPLETED' && !reportedCompletions.has(next.id)) {
       reportedCompletions.add(next.id)
-      rememberCompletedOperation(next)
       emit('completed', next)
     }
     return
@@ -1194,12 +1189,24 @@ function schedulePoll(next: ResourceOnboardingOperation): void {
 function currentOperationRequest(id?: string): () => boolean {
   const revision = operationRevision
   const userId = props.user.id
+  const api = props.api
   return () =>
     revision === operationRevision &&
     wizardOpen.value &&
     isAdmin.value &&
+    api === props.api &&
     props.user.id === userId &&
     (!id || operation.value?.id === id)
+}
+
+function checkOperationTarget(result: ResourceOnboardingOperation): void {
+  if (wizardMode.value !== 'CREDENTIAL_UPDATE') return
+  const instance = selectedInstance.value
+  if (!instance || result.mode !== 'CREDENTIAL_UPDATE' ||
+      result.instance_id !== instance.id || result.operation_key !== operationKey.value ||
+      (instance.proxmox_node && result.proxmox_node !== instance.proxmox_node) ||
+      (instance.proxmox_vm_id != null && result.proxmox_vm_id !== instance.proxmox_vm_id))
+    throw new Error('Unexpected connection update')
 }
 
 async function refreshOperation(): Promise<void> {
@@ -1210,8 +1217,10 @@ async function refreshOperation(): Promise<void> {
   try {
     const next = await getOperation(current.id)
     if (!isCurrent()) return
+    checkOperationTarget(next)
     if (next.id !== current.id) throw new Error('unexpected operation response')
     operation.value = next
+    if (next.credentials_received || terminalStatuses.has(next.status)) clearCredentialFields()
     operationError.value = ''
     schedulePoll(next)
   } catch (error) {
@@ -1242,15 +1251,25 @@ async function submitOperation(): Promise<void> {
   try {
     const result = await createOperation(currentPayload())
     if (!isCurrent()) return
+    checkOperationTarget(result)
     if (currentId && result.id !== currentId)
       throw new Error('unexpected operation response')
     operation.value = result
     unknownSubmitAvailable.value = false
     wizardStep.value = 'RESULT'
-    if (result.credentials_received) clearCredentialFields()
+    if (result.credentials_received || terminalStatuses.has(result.status)) clearCredentialFields()
     schedulePoll(result)
   } catch (error) {
     if (!isCurrent()) return
+    if (wizardMode.value === 'CREDENTIAL_UPDATE' && error instanceof ApiError &&
+        [403, 404, 409].includes(error.status) && !currentId) {
+      clearCredentialFields()
+      wizardStep.value = 'FORM'
+      connectionBlocked.value = error.code === 'SOURCE_CHANGED'
+        ? '连接配置已被更新。请重新读取后再修改。'
+        : fixedReasonLabels[error.code] ?? '资产绑定或占用状态已变化，请重新读取。'
+      return
+    }
     operationError.value = fixedErrorMessage(error)
     if (isUnknownSubmitError(error)) {
       unknownSubmitAvailable.value = true
@@ -1273,8 +1292,10 @@ async function confirmOperation(): Promise<void> {
   try {
     const next = await confirm(current.id)
     if (!isCurrent()) return
+    checkOperationTarget(next)
     if (next.id !== current.id) throw new Error('unexpected operation response')
     operation.value = next
+    if (next.credentials_received || terminalStatuses.has(next.status)) clearCredentialFields()
     schedulePoll(next)
   } catch (error) {
     if (!isCurrent()) return
@@ -1286,7 +1307,6 @@ async function confirmOperation(): Promise<void> {
 
 onMounted(() => {
   void loadCapabilities()
-  void loadCompletedOperations()
 })
 
 onBeforeUnmount(() => {
@@ -1297,8 +1317,10 @@ onBeforeUnmount(() => {
   clearCredentialFields()
 })
 
-watch([() => props.user.id, isAdmin], () => {
+watch([() => props.user.id, isAdmin, () => props.api], () => {
   if (wizardOpen.value) closeWizard()
+  capability.value = null
+  void loadCapabilities()
 })
 </script>
 
@@ -1321,16 +1343,6 @@ watch([() => props.user.id, isAdmin], () => {
       {{
         api.prepareWindowsAssetInventory ? '新增 Windows 资产' : '新增 RDP 连接'
       }}
-    </button>
-    <button
-      v-if="supportsUpdate && eligibleInstances.length"
-      class="secondary-button"
-      type="button"
-      data-testid="open-credential-update"
-      :disabled="!capabilityReady"
-      @click="openUpdateWizard(eligibleInstances[0])"
-    >
-      更正接入凭据（{{ eligibleInstances.length }}）
     </button>
     <span
       v-if="capabilityState === 'LOADING'"
@@ -1392,7 +1404,7 @@ watch([() => props.user.id, isAdmin], () => {
                 ? inventoryRegistration
                   ? '新增 Windows 资产'
                   : '准备新 RDP 连接并登记'
-                : '更正接入凭据'
+                : '编辑 RDP 连接'
             }}
           </h2>
         </div>
@@ -1412,7 +1424,7 @@ watch([() => props.user.id, isAdmin], () => {
         class="onboarding-progress"
         aria-label="接入向导步骤"
       >
-        <li :class="{ active: wizardStep === 'FORM' }">1. 填写业务字段</li>
+        <li :class="{ active: wizardStep === 'FORM' }">1. {{ wizardMode === 'CREATE' ? '填写业务字段' : '修改连接' }}</li>
         <li :class="{ active: wizardStep === 'REVIEW' }">2. 审阅</li>
         <li :class="{ active: wizardStep === 'RESULT' }">3. 查看操作状态</li>
       </ol>
@@ -1420,6 +1432,7 @@ watch([() => props.user.id, isAdmin], () => {
       <form
         v-if="wizardStep === 'FORM'"
         class="onboarding-form"
+        :class="{ 'edit-connection': wizardMode === 'CREDENTIAL_UPDATE' }"
         @submit.prevent="advanceToReview"
       >
         <template v-if="wizardMode === 'CREATE'">
@@ -1615,6 +1628,15 @@ watch([() => props.user.id, isAdmin], () => {
           >
             {{ fieldErrors.poolReadyConfirmed }}
           </p>
+        </template>
+        <template v-else>
+          <p class="notice">
+            {{ selectedInstance?.vm_name }} · VM {{ selectedInstance?.proxmox_vm_id }}
+          </p>
+          <p v-if="loadingFormOptions" role="status">正在核对当前连接和占用状态…</p>
+          <p v-else-if="connectionBlocked" class="form-error" role="alert">{{ connectionBlocked }}</p>
+          <p v-else class="muted">仅更新平台保存的连接信息，不会修改 Windows 账号。自动启停请在资产设置中调整。</p>
+        </template>
 
           <template v-if="showCredentialForm">
             <label for="onboarding-hostname"
@@ -1623,6 +1645,7 @@ watch([() => props.user.id, isAdmin], () => {
                 id="onboarding-hostname"
                 v-model="form.hostname"
                 data-testid="onboarding-hostname"
+                maxlength="255"
                 autocomplete="off"
                 placeholder="例如 192.0.2.10"
               />
@@ -1649,14 +1672,15 @@ watch([() => props.user.id, isAdmin], () => {
                 id="onboarding-username"
                 v-model="form.username"
                 data-testid="onboarding-username"
-                autocomplete="username"
+                maxlength="255"
+                :autocomplete="wizardMode === 'CREATE' ? 'username' : 'off'"
               />
               <span v-if="fieldErrors.username" class="field-error">{{
                 fieldErrors.username
               }}</span>
             </label>
             <label for="onboarding-password"
-              >Windows 密码
+              >{{ wizardMode === 'CREATE' ? 'Windows 密码' : 'Windows 密码（留空沿用原密码）' }}
               <input
                 id="onboarding-password"
                 v-model="form.password"
@@ -1669,11 +1693,12 @@ watch([() => props.user.id, isAdmin], () => {
               }}</span>
             </label>
             <label for="onboarding-domain"
-              >域（可选）
+              >{{ wizardMode === 'CREATE' ? '域（可选）' : '域（删除原内容可清空）' }}
               <input
                 id="onboarding-domain"
                 v-model="form.domain"
                 data-testid="onboarding-domain"
+                maxlength="255"
                 autocomplete="off"
               />
               <span v-if="fieldErrors.domain" class="field-error">{{
@@ -1681,104 +1706,11 @@ watch([() => props.user.id, isAdmin], () => {
               }}</span>
             </label>
           </template>
-        </template>
 
-        <template v-else>
-          <label for="onboarding-instance"
-            >向导实例
-            <select
-              id="onboarding-instance"
-              v-model="selectedInstanceId"
-              data-testid="onboarding-instance"
-              @change="selectUpdateInstance(selectedInstanceId)"
-            >
-              <option
-                v-for="candidate in eligibleInstances"
-                :key="candidate.id"
-                :value="candidate.id"
-              >
-                {{ candidate.vm_name }} · {{ candidate.proxmox_node }} /
-                {{ candidate.proxmox_vm_id }}
-              </option>
-            </select>
-            <span class="muted"
-              >仅允许更正本向导产生、仍处于维护且无活动事实的实例；提交时服务端会再次核对。</span
-            >
-            <span v-if="fieldErrors.instanceId" class="field-error">{{
-              fieldErrors.instanceId
-            }}</span>
-          </label>
-          <p class="notice">
-            VM、CID、主机地址、端口、归属、NLA 和证书政策保持不变；不会自动尝试
-            RDP 登录。
-          </p>
-          <label for="onboarding-update-password"
-            >新 Windows 密码
-            <input
-              id="onboarding-update-password"
-              v-model="form.password"
-              data-testid="onboarding-update-password"
-              type="password"
-              autocomplete="new-password"
-            />
-            <span v-if="fieldErrors.password" class="field-error">{{
-              fieldErrors.password
-            }}</span>
-          </label>
-          <label for="onboarding-username-action"
-            >用户名
-            <select
-              id="onboarding-username-action"
-              v-model="form.usernameAction"
-              data-testid="onboarding-username-action"
-            >
-              <option value="KEEP">保持原用户名</option>
-              <option value="SET">更改用户名</option>
-            </select>
-          </label>
-          <label
-            v-if="form.usernameAction === 'SET'"
-            for="onboarding-username-value"
-            >新用户名
-            <input
-              id="onboarding-username-value"
-              v-model="form.usernameValue"
-              data-testid="onboarding-username-value"
-              autocomplete="username"
-            />
-            <span v-if="fieldErrors.usernameValue" class="field-error">{{
-              fieldErrors.usernameValue
-            }}</span>
-          </label>
-          <label for="onboarding-domain-action"
-            >域信息
-            <select
-              id="onboarding-domain-action"
-              v-model="form.domainAction"
-              data-testid="onboarding-domain-action"
-            >
-              <option value="KEEP">保持原域信息</option>
-              <option value="SET">更改域信息</option>
-              <option value="CLEAR">明确清空域信息</option>
-            </select>
-          </label>
-          <label
-            v-if="form.domainAction === 'SET'"
-            for="onboarding-domain-value"
-            >新域信息
-            <input
-              id="onboarding-domain-value"
-              v-model="form.domainValue"
-              data-testid="onboarding-domain-value"
-              autocomplete="off"
-            />
-            <span v-if="fieldErrors.domainValue" class="field-error">{{
-              fieldErrors.domainValue
-            }}</span>
-          </label>
-        </template>
-
-        <p v-if="showCredentialForm" class="muted onboarding-security-note">
+        <p v-if="showCredentialForm && wizardMode === 'CREDENTIAL_UPDATE'" class="muted onboarding-security-note">
+          系统不会显示原密码，也不会自动尝试登录。请确认新地址仍指向这台 Windows 资产。
+        </p>
+        <p v-else-if="showCredentialForm" class="muted onboarding-security-note">
           密码只在本页内存中使用；接受后立即清除，不写入 URL、localStorage 或
           sessionStorage。配置完成不等于 Windows 登录验证。
         </p>
@@ -1791,6 +1723,15 @@ watch([() => props.user.id, isAdmin], () => {
             @click="closeWizard"
           >
             取消
+          </button>
+          <button
+            v-if="connectionBlocked && selectedInstance"
+            class="primary-button"
+            type="button"
+            data-testid="reload-asset-connection"
+            @click="openUpdateWizard(selectedInstance)"
+          >
+            重新读取
           </button>
           <button
             v-if="pendingApprovedRegistration"
@@ -1842,7 +1783,10 @@ watch([() => props.user.id, isAdmin], () => {
         class="onboarding-review"
         data-testid="onboarding-review"
       >
-        <p class="muted">
+        <p v-if="wizardMode === 'CREDENTIAL_UPDATE'" class="muted">
+          本次修改：{{ changedFields.join('、') }}。请核对目标资产和更新后的连接信息。
+        </p>
+        <p v-else class="muted">
           请确认以下业务字段。点击提交后后台只会创建一个受控操作，不能在此页面编辑内部
           CID、目录或命令。
         </p>
@@ -1866,8 +1810,7 @@ watch([() => props.user.id, isAdmin], () => {
             <dt>归属</dt>
             <dd>{{ selectedAssignmentLabel }}</dd>
           </div>
-          <template v-if="wizardMode === 'CREATE'">
-            <div v-if="api.getVmPowerAsset">
+            <div v-if="wizardMode === 'CREATE' && api.getVmPowerAsset">
               <dt>自动启停</dt>
               <dd>{{ form.powerEnabled ? '开启' : '关闭' }}</dd>
             </div>
@@ -1885,36 +1828,11 @@ watch([() => props.user.id, isAdmin], () => {
             </div>
             <div>
               <dt>域</dt>
-              <dd>{{ form.domain.trim() || '未填写' }}</dd>
+              <dd>{{ form.domain.trim() || (connection?.domain ? '明确清空' : '未填写') }}</dd>
             </div>
-          </template>
-          <template v-else>
-            <div>
-              <dt>用户名</dt>
-              <dd>
-                {{
-                  form.usernameAction === 'KEEP'
-                    ? '保持原用户名'
-                    : form.usernameValue.trim()
-                }}
-              </dd>
-            </div>
-            <div>
-              <dt>域</dt>
-              <dd>
-                {{
-                  form.domainAction === 'KEEP'
-                    ? '保持原域信息'
-                    : form.domainAction === 'CLEAR'
-                      ? '明确清空'
-                      : form.domainValue.trim()
-                }}
-              </dd>
-            </div>
-          </template>
           <div>
             <dt>密码</dt>
-            <dd>已填写（不会显示）</dd>
+            <dd>{{ form.password ? '已填写（不会显示）' : '沿用原密码' }}</dd>
           </div>
         </dl>
         <p class="notice">
@@ -1947,7 +1865,7 @@ watch([() => props.user.id, isAdmin], () => {
           <p class="eyebrow">操作状态</p>
           <h3>{{ currentStatusLabel }}</h3>
           <p class="muted">
-            阶段：{{ stageLabels[operation.stage] ?? operation.stage }}
+            阶段：{{ currentStageLabel }}
           </p>
           <p v-if="operation.reason_code !== 'NONE'" class="notice">
             {{ codeLabel(operation.reason_code) }}
@@ -1969,7 +1887,7 @@ watch([() => props.user.id, isAdmin], () => {
               </dd>
             </div>
             <div v-if="operation.result_instance_id">
-              <dt>登记实例</dt>
+              <dt>{{ operation.mode === 'CREATE' ? '登记实例' : '目标资产' }}</dt>
               <dd>{{ operation.result_instance_id }}</dd>
             </div>
           </dl>
@@ -2046,7 +1964,7 @@ watch([() => props.user.id, isAdmin], () => {
           <p class="form-error" role="alert">
             {{ operationError || '操作尚未返回状态。' }}
           </p>
-          <p v-if="unknownSubmitAvailable" class="muted">
+          <p v-if="unknownSubmitAvailable && wizardMode === 'CREATE'" class="muted">
             网络结果未知时保留原操作键；重试只会重送同一操作，不会创建第二个
             CID。
           </p>
@@ -2077,3 +1995,19 @@ watch([() => props.user.id, isAdmin], () => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.edit-connection > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 700px) {
+  .edit-connection {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .edit-connection > :not(label),
+  .edit-connection > label[for='onboarding-domain'] {
+    grid-column: 1 / -1;
+  }
+}
+</style>

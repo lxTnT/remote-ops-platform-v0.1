@@ -173,6 +173,18 @@ describe('administrator file transfer audit CSV', () => {
 })
 
 describe('administrator resource onboarding API', () => {
+  it('reads the connection for one exact encoded instance without browser caching', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => ({ editable: false, reason_code: 'WORKSPACE_IN_USE' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await platformApi.getAssetConnection!('synthetic/instance')
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/admin/resource-onboarding/instances/synthetic%2Finstance/connection',
+      expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
+    )
+  })
+
   const operation = {
     id: 'operation-redacted',
     operation_key: '11111111-1111-4111-8111-111111111111',

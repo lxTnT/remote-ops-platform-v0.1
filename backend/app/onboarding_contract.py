@@ -9,7 +9,7 @@ from enum import Enum
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 32 * 1024
 RPC_TIMEOUT_SECONDS = 5
-RPC_ACTIONS = frozenset({"submit", "status", "confirm"})
+RPC_ACTIONS = frozenset({"submit", "status", "confirm", "connection"})
 CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
 CERTIFICATE_POLICIES = frozenset(
     {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
@@ -87,16 +87,20 @@ REASON_CODES = frozenset(
     }
 )
 
-# A status probe without operation_id is only the peer-verified capability
-# probe. All other status calls and all submit/confirm calls identify a job.
 RPC_REQUEST_FIELDS = {
+    "connection": frozenset(
+        {"version", "action", "operation_id", "connection_id", "proxmox_node", "proxmox_vm_id"}
+    ),
     "submit": frozenset({"version", "action", "operation_id", "credentials"}),
     "status": frozenset({"version", "action", "operation_id"}),
     "confirm": frozenset({"version", "action", "operation_id"}),
 }
 CREATE_CREDENTIAL_FIELDS = frozenset({"hostname", "port", "username", "password", "domain"})
 UPDATE_CREDENTIAL_FIELDS = frozenset(
-    {"password", "username_action", "username", "domain_action", "domain"}
+    {
+        "password", "username_action", "username", "domain_action", "domain",
+        "hostname", "port", "revision",
+    }
 )
 USERNAME_ACTIONS = frozenset({"KEEP", "SET"})
 DOMAIN_ACTIONS = frozenset({"KEEP", "SET", "CLEAR"})

@@ -30,7 +30,6 @@ from app.db.models import (
     UserRole,
     UserStatus,
     WorkspaceInstance,
-    WorkspaceInstanceStatus,
 )
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
 from app.onboarding_contract import (
@@ -60,6 +59,7 @@ from app.workspaces.onboarding import (
     inspect_evidence_projection,
     inspect_operation,
     freeze_authorization,
+    lock_maintenance_fence,
     registration_result_projection,
     report_operation,
     safe_cli_result,
@@ -377,7 +377,11 @@ def _validate_onboarding_actor_target(
 ) -> str:
     """Recheck durable actor, target and reservation facts at the CLI seam."""
 
-    from app.workspaces.onboarding import _require_effect_actor
+    from app.workspaces.onboarding import (
+        _require_effect_actor,
+        lock_connection_update_target,
+        require_update_source,
+    )
 
     _require_effect_actor(session, operation)
     mode = _onboarding_mode(operation)
@@ -408,21 +412,13 @@ def _validate_onboarding_actor_target(
                 409,
             )
     else:
-        if operation.instance_id is None:
-            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
-        instance = session.scalar(
-            select(WorkspaceInstance)
-            .where(WorkspaceInstance.id == operation.instance_id)
-            .with_for_update()
-        )
-        if (
-            instance is None
-            or instance.status != WorkspaceInstanceStatus.MAINTENANCE
-            or instance.proxmox_node != operation.proxmox_node
-            or instance.proxmox_vm_id != operation.proxmox_vm_id
-            or instance.guacamole_connection_id != operation.connection_id
-        ):
-            raise AppError("TARGET_CHANGED", "The onboarding target changed", 409)
+        instance = lock_connection_update_target(session, operation)
+        if operation.status in {
+            ResourceOnboardingStatus.AWAITING_INPUT,
+            ResourceOnboardingStatus.QUEUED,
+            ResourceOnboardingStatus.WAITING_FOR_IDLE,
+        }:
+            require_update_source(session, operation, instance)
     return mode
 
 
@@ -431,6 +427,7 @@ def _onboarding_preflight(
 ) -> dict[str, Any]:
     """Return a read-only proof used before root stores credentials."""
 
+    lock_maintenance_fence(session)
     operation = session.get(ResourceOnboardingOperation, operation_id)
     if operation is None:
         raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
@@ -453,10 +450,12 @@ def _onboarding_preflight(
     # also checks the immutable selection marker against the fresh snapshot.
     fresh = _fresh_onboarding_pve_proof(session, operation_id, {})
     fresh_marker = fresh.get("pve_selection_marker")
+    lock_maintenance_fence(session)
     operation = session.scalar(
         select(ResourceOnboardingOperation)
         .where(ResourceOnboardingOperation.id == operation_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if operation is None:
         raise AppError("OPERATION_NOT_FOUND", "Onboarding operation was not found", 404)
@@ -478,6 +477,8 @@ def _onboarding_preflight(
     }:
         raise AppError("TARGET_CHANGED", "The onboarding operation is no longer active", 409)
     result = safe_cli_result(operation)
+    if mode == ResourceOnboardingMode.CREDENTIAL_UPDATE.value:
+        result["operation"]["connection_id"] = operation.connection_id
     result["preflight"] = {
         "operation_id": str(operation.id),
         "actor_active": True,
@@ -692,6 +693,17 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                             raise AppError(
                                 "TARGET_CHANGED", "Approved resource mapping changed", 409
                             )
+                        if mode == ResourceOnboardingMode.CREDENTIAL_UPDATE.value and (
+                            source is None
+                            or source.state != "ACTIVE"
+                            or source.marker != source_marker
+                            or operation.source_version_marker != source_marker
+                            or declaration is None
+                            or declaration["proxmox_node"] != operation.proxmox_node
+                            or declaration["proxmox_vm_id"] != operation.proxmox_vm_id
+                            or declaration["certificate_policy"] != policy
+                        ):
+                            raise AppError("SOURCE_CHANGED", "Approved mapping changed", 409)
                         if declaration is None:
                             declaration = {
                                 "provider": "primary",
