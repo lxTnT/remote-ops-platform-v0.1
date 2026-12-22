@@ -149,7 +149,7 @@ function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
 }
 
 describe('HospitalDetail', () => {
-  it('keeps request guidance and instructions visible while folding operator connection details', async () => {
+  it('opens the access section for instructions and keeps lease actions outside it', async () => {
     const environment = {
       ...operatorHospital.remote_environments[0],
       instructions: '先完成本院 VPN 验证。\n处理结束后释放工作空间。',
@@ -170,8 +170,8 @@ describe('HospitalDetail', () => {
 
     const card = wrapper.get('.environment-card')
     const connection = card.get('details')
-    expect(connection.attributes('open')).toBeUndefined()
-    expect(connection.get('summary').text()).toBe('连接配置状态')
+    expect(connection.attributes('open')).toBeDefined()
+    expect(connection.get('summary').text()).toBe('医院接入信息')
     expect(connection.text()).toContain('示例 VPN')
     expect(card.get('button.primary-button').element.closest('details')).toBeNull()
     expect(card.get('[data-testid="workspace-asset-capacity"]').element.closest('details')).toBeNull()
@@ -188,6 +188,49 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
+  it('hides an empty section even when the previous private flags are present', async () => {
+    const environment = {
+      ...operatorHospital.remote_environments[0],
+      vpn_vendor: ' ', vpn_auth_type: null, instructions: null,
+      vpn_entry_configured: true, bastion_configured: true,
+      vpn_entry: 'private-invalid', bastion_url: 'never-show',
+    }
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    expect(wrapper.get('.environment-card').text()).not.toMatch(/医院接入信息|private-invalid|never-show|认证凭据/)
+    wrapper.unmount()
+  })
+
+  it('copies only published addresses and offers manual copying on failure', async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const environment = {
+      ...operatorHospital.remote_environments[0],
+      vpn_vendor: null, vpn_auth_type: null, instructions: null,
+      access_vpn_entry: 'vpn.example.test:443', bastion_name: '示例入口',
+      access_bastion_url: 'https://portal.example.test/login',
+    }
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(vi.fn().mockResolvedValue(detailWith(environment))), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    const access = wrapper.get('.environment-connection-details')
+    expect(access.attributes('open')).toBeUndefined()
+    expect(access.text()).toContain('示例入口')
+    expect(access.text()).not.toMatch(/VPN 厂商|认证方式|未配置/)
+    await access.get('[aria-label="复制VPN 入口"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(environment.access_vpn_entry)
+    expect(access.text()).toContain('已复制')
+    await access.get('[aria-label="复制堡垒机地址"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(environment.access_bastion_url)
+    expect(access.text()).toContain('手动复制')
+    wrapper.unmount()
+  })
+
   beforeEach(mockDesktopTab)
   afterEach(() => {
     cancelPendingDesktopHandoffs()
@@ -199,7 +242,7 @@ describe('HospitalDetail', () => {
     })
   })
 
-  it('shows readonly master data, admin configuration, and only sensitive statuses', async () => {
+  it('shows only configured access metadata, never legacy statuses', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       id: 'hospital-redacted-1',
       external_hospital_id: 'external-redacted-1',
@@ -236,11 +279,10 @@ describe('HospitalDetail', () => {
 
     expect(wrapper.text()).toContain('脱敏医院-一')
     expect(wrapper.text()).toContain('时间格式异常')
-    expect(wrapper.text()).toContain('已配置')
-    expect(wrapper.text()).toContain('未配置')
-    expect(wrapper.text()).toContain('待确认')
-    expect(wrapper.text()).toContain('VPN 入口')
-    expect(wrapper.text()).toContain('堡垒机 URL（仅状态）')
+    const access = wrapper.get('.environment-connection-details').text()
+    expect(access).toContain('脱敏厂商')
+    expect(access).toContain('人工认证')
+    expect(access).not.toMatch(/已配置|未配置|待确认|VPN 入口|堡垒机|认证凭据/)
     expect(wrapper.get('[data-environment-type="PRODUCTION"]').text()).toBe('生产环境')
     const masterData = wrapper.get('section.master-data-panel')
     expect(masterData.text()).toContain('已启用')

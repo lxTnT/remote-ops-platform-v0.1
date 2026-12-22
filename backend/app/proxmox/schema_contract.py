@@ -20,6 +20,7 @@ BACKEND_SCHEMA_REVISIONS = frozenset(
         "20261127_0036",
         "20261204_0037",
         "20261208_0038",
+        "20261222_0039",
     }
 )
 _ONBOARDING_COLUMNS = {
@@ -84,6 +85,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
             "20261127_0036",
             "20261204_0037",
             "20261208_0038",
+            "20261222_0039",
         }:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
@@ -386,6 +388,7 @@ def require_backend_control_schema(
         ):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
     require_onboarding_schema(inspector, connection, revision)
+    from app.access_info_schema import require_access_info_schema
     from app.auth_schema import require_ldap_schema
     from app.hospital_grant_rule_schema import require_hospital_grant_rule_schema
     from app.lease_allocation_schema import require_lease_allocation_schema
@@ -400,3 +403,4 @@ def require_backend_control_schema(
     require_snapshot_scope_schema(inspector, revision)
     require_hospital_grant_rule_schema(inspector, revision)
     require_lease_allocation_schema(inspector, revision)
+    require_access_info_schema(inspector, revision)

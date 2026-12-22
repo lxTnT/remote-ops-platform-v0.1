@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261208_0038"
+_BACKEND_HEAD = "20261222_0039"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1939,9 +1939,9 @@ def test_lease_allocation_migration_preserves_history_and_resumes(tmp_path, monk
             conn.execute(
                 text("ALTER TABLE workspace_leases ADD COLUMN allocated_proxmox_vm_id INTEGER")
             )
-        command.upgrade(config, _BACKEND_HEAD)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
-        require_lease_allocation_schema(inspect(engine), _BACKEND_HEAD)
+        command.upgrade(config, "20261208_0038")
+        _assert_migration_revision(engine, "20261208_0038")
+        require_lease_allocation_schema(inspect(engine), "20261208_0038")
         with engine.begin() as conn:
             assert conn.execute(
                 text(
@@ -1957,11 +1957,54 @@ def test_lease_allocation_migration_preserves_history_and_resumes(tmp_path, monk
             )
         with pytest.raises(RuntimeError, match="Retain recorded lease allocations"):
             command.downgrade(config, previous_revision)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
+        _assert_migration_revision(engine, "20261208_0038")
         with engine.connect() as conn:
             assert conn.execute(
                 text("SELECT allocated_proxmox_vm_id, allocated_vm_name FROM workspace_leases")
             ).one() == (111, "fixture asset")
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_access_info_migration_keeps_private_addresses_and_rejects_loss(tmp_path, monkeypatch):
+    from app.access_info_schema import ACCESS_COLUMNS, require_access_info_schema
+
+    url = f"sqlite:///{(tmp_path / 'access-info.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    previous = "20261208_0038"
+    try:
+        command.upgrade(config, previous)
+        _seed_terminal_migration_evidence(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE remote_environments SET vpn_entry='private', bastion_url='old'")
+            )
+            conn.execute(
+                text("ALTER TABLE remote_environments ADD COLUMN bastion_name VARCHAR(128)")
+            )
+        command.upgrade(config, "head")
+        require_access_info_schema(inspect(engine), _BACKEND_HEAD)
+        with engine.connect() as conn:
+            assert conn.execute(
+                text(
+                    "SELECT vpn_entry,bastion_url,access_vpn_entry,bastion_name,"
+                    "access_bastion_url FROM remote_environments"
+                )
+            ).one() == ("private", "old", None, None, None)
+        command.downgrade(config, previous)
+        assert not set(ACCESS_COLUMNS).intersection(
+            c["name"] for c in inspect(engine).get_columns("remote_environments")
+        )
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE remote_environments SET bastion_name='example'"))
+        with pytest.raises(RuntimeError, match="Retain published"):
+            command.downgrade(config, previous)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
     finally:
         engine.dispose()
         get_settings.cache_clear()

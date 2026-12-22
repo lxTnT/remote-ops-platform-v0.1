@@ -2306,3 +2306,91 @@ def test_concurrent_same_name_api_writes_have_one_winner(tmp_path) -> None:
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_shared_access_info_explicit_grant_required_and_legacy_private(remote_context, monkeypatch):
+    factory, hospital, operator, admin = remote_context
+    route = "/api/v1/remote-environments"
+    detail = f"/api/v1/hospitals/{hospital.id}"
+    access = {
+        "access_vpn_entry": "vpn.example.test:444",
+        "bastion_name": "示例入口",
+        "access_bastion_url": "https://portal.example.test/entry",
+    }
+    with _client(factory, user=admin, admin=admin) as client:
+        result = client.post(route, json=_payload(hospital.id, **access))
+        assert result.headers["cache-control"] == "no-store"
+        assert result.status_code == 201, result.text
+        env_id = result.json()["id"]
+        assert all(result.json()[k] == v for k, v in access.items())
+        assert "redacted.invalid" not in result.text
+        assert "portal.example.test" not in client.get(route).text
+        patch = client.patch(f"{route}/{env_id}", json={"instructions": "测试说明"})
+        assert patch.headers["cache-control"] == "no-store"
+        assert all(patch.json()[k] == v for k, v in access.items())
+        response = client.get(detail)
+        assert "no-store" in response.headers["cache-control"]
+        assert "portal.example.test" in response.text and "redacted.invalid" not in response.text
+    with factory() as db:
+        env = db.get(RemoteEnvironment, uuid.UUID(env_id))
+        env.status = RemoteEnvironmentStatus.ENABLED
+        assert env.vpn_entry == "https://redacted.invalid/vpn"
+        for row in db.scalars(select(AuditLog).where(AuditLog.object_id == env.id)):
+            assert "example.test" not in str(row.change_summary)
+        db.commit()
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", False)
+    with _client(factory, user=operator) as client:
+        response = client.get(detail)
+        assert response.status_code == 200 and "example.test" not in response.text
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    with _client(factory, user=operator) as client:
+        assert client.get(detail).status_code == 404
+        with factory() as db:
+            grant = HospitalAccessGrant(user_id=operator.id, hospital_id=hospital.id)
+            db.add(grant)
+            db.commit()
+        result = client.get(detail)
+        assert result.status_code == 200 and all(
+            result.json()["remote_environments"][0][k] == v for k, v in access.items()
+        )
+        assert "redacted.invalid" not in result.text
+        assert "example.test" not in client.get(route).text
+        assert client.patch(f"{route}/{env_id}", json=access).status_code == 403
+        with factory() as db:
+            db.delete(db.get(HospitalAccessGrant, grant.id))
+            db.commit()
+        assert client.get(detail).status_code == 404
+    with _client(factory, user=admin, admin=admin) as client:
+        result = client.patch(
+            f"{route}/{env_id}", json={"access_bastion_url": "   ", "status": "MAINTENANCE"}
+        )
+        assert result.status_code == 200 and result.json()["access_bastion_url"] is None
+        assert result.json()["access_vpn_entry"] == access["access_vpn_entry"]
+        assert result.json()["bastion_configured"] is True
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("access_vpn_entry", "https://user:secret@example.test"),
+        ("access_vpn_entry", "bad host"),
+        ("access_vpn_entry", "https://vpn.example.test?token=secret"),
+        ("access_vpn_entry", "example.test:99999"),
+        ("access_vpn_entry", "[::1]unexpected"),
+        ("access_bastion_url", "javascript:alert(1)"),
+        ("access_bastion_url", "https://example.test/#secret"),
+        ("access_bastion_url", "https://invalid:bad"),
+        ("access_bastion_url", "https://example.test/%40secret"),
+    ],
+)
+def test_access_address_rejected_without_echo(remote_context, field, value):
+    factory, hospital, _, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.post(
+            "/api/v1/remote-environments", json=_payload(hospital.id, **{field: value})
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] in {"INVALID_VPN_ENTRY", "INVALID_BASTION_URL"}
+        assert value not in response.text
+    with factory() as db:
+        assert db.scalar(select(RemoteEnvironment)) is None

@@ -103,6 +103,9 @@ type EnvironmentForm = Omit<RemoteEnvironmentInput, 'hospital_id'>
 const emptyForm = (): EnvironmentForm => ({
   name: '',
   environment_type: 'PRODUCTION',
+  access_vpn_entry: null,
+  access_bastion_url: null,
+  bastion_name: null,
   vpn_vendor: null,
   vpn_auth_type: null,
   workspace_policy: 'DEDICATED',
@@ -224,6 +227,8 @@ const hospitalStatuses: Record<string, string> = {
   PAUSED: '已暂停',
 }
 const errorMessages: Record<string, string> = {
+  INVALID_VPN_ENTRY: 'VPN 入口请填写主机、主机和端口或 HTTP(S) 地址，不要包含账号、密码、查询参数或片段。',
+  INVALID_BASTION_URL: '堡垒机地址须以 http:// 或 https:// 开头，不要包含账号、密码、查询参数或片段。',
   REMOTE_ENVIRONMENT_CONFLICT:
     '远程环境保存发生冲突。请检查该医院是否已有同名环境。如有重名，请编辑已有环境或换一个名称。',
   REMOTE_ENVIRONMENT_NOT_READY: '环境还不能启用，请检查所选资产的运行状态和复用条件。',
@@ -374,6 +379,9 @@ function resetForm(environment?: RemoteEnvironment): void {
       ? {
           name: environment.name,
           environment_type: environment.environment_type,
+          access_vpn_entry: environment.access_vpn_entry ?? null,
+          access_bastion_url: environment.access_bastion_url ?? null,
+          bastion_name: environment.bastion_name ?? null,
           vpn_vendor: environment.vpn_vendor,
           vpn_auth_type: environment.vpn_auth_type,
           workspace_policy: environment.workspace_policy,
@@ -682,6 +690,12 @@ function focusInvalidField(field: NonNullable<typeof invalidField.value>): void 
 
 function focusRejection(error: ApiError): void {
   switch (error.code) {
+    case 'INVALID_VPN_ENTRY':
+    case 'INVALID_BASTION_URL':
+      void nextTick(() => formDialog.value?.querySelector<HTMLInputElement>(
+        error.code === 'INVALID_VPN_ENTRY' ? '#hospital-vpn-entry' : '#hospital-bastion-url',
+      )?.focus())
+      break
     case 'WINDOWS_ASSET_ASSIGNMENT_CONFLICT':
     case 'WINDOWS_ASSET_SELECTION_INVALID':
     case 'CATALOG_OPTION_SOURCE_UNAVAILABLE':
@@ -777,6 +791,12 @@ async function saveEnvironment(enable = false): Promise<void> {
       confirmAssetCleanup.value && selectedAssetsNeedCleanup.value
       ? { confirm_asset_cleanup: true }
       : {}),
+  }
+  for (const key of ['access_vpn_entry', 'access_bastion_url', 'bastion_name'] as const) {
+    const value = form[key]?.trim() || null
+    // Unchanged fields must not overwrite edits made since this dialog opened.
+    if (value === (editing.value?.[key] ?? null)) delete body[key]
+    else body[key] = value
   }
   saveError.value = ''
   try {
@@ -1265,9 +1285,9 @@ onBeforeUnmount(() => {
                   }}
                 </dd>
               </div>
-              <div>
+              <div v-if="environment.vpn_vendor?.trim()">
                 <dt>VPN 厂商</dt>
-                <dd>{{ environment.vpn_vendor || '未配置' }}</dd>
+                <dd>{{ environment.vpn_vendor }}</dd>
               </div>
               <div>
                 <dt>文件中转</dt>
@@ -1451,18 +1471,6 @@ onBeforeUnmount(() => {
                 {{ label }}
               </option>
             </select></label>
-            <label for="hospital-vpn-vendor">VPN 厂商<input
-              id="hospital-vpn-vendor"
-              v-model="form.vpn_vendor"
-              maxlength="128"
-              :disabled="saving || Boolean(pendingSave)"
-            ></label>
-            <label for="hospital-vpn-auth-type">认证方式<input
-              id="hospital-vpn-auth-type"
-              v-model="form.vpn_auth_type"
-              maxlength="128"
-              :disabled="saving || Boolean(pendingSave)"
-            ></label>
             <fieldset
               v-if="assetsEnabled"
               id="hospital-asset-selector"
@@ -1582,13 +1590,21 @@ onBeforeUnmount(() => {
                 type="checkbox"
               >允许下载</label>
             </fieldset>
-            <label class="full-width">使用说明<textarea
-              v-model="form.instructions"
-              rows="4"
-              maxlength="2000"
+            <fieldset
+              class="full-width access-fields"
               :disabled="saving || Boolean(pendingSave)"
-            />
-            </label>
+            >
+              <legend>医院接入信息（选填）</legend>
+              <p class="muted">已授权的运维人员可查看并复制地址。请填写固定入口，不要填写账号、密码、验证码或临时登录链接。</p>
+              <div class="access-grid">
+                <label>VPN 厂商<input id="hospital-vpn-vendor" v-model="form.vpn_vendor" maxlength="128"></label>
+                <label>VPN 认证方式<input id="hospital-vpn-auth-type" v-model="form.vpn_auth_type" maxlength="128" placeholder="例如：短信验证"></label>
+                <label class="wide">VPN 入口<input id="hospital-vpn-entry" v-model="form.access_vpn_entry" maxlength="512" placeholder="主机、主机:端口或 HTTP(S) 地址" autocomplete="off" spellcheck="false"></label>
+                <label>堡垒机名称<input id="hospital-bastion-name" v-model="form.bastion_name" maxlength="128"></label>
+                <label>堡垒机地址<input id="hospital-bastion-url" v-model="form.access_bastion_url" maxlength="2048" placeholder="https://…" autocomplete="off" spellcheck="false"></label>
+                <label class="wide">接入操作说明<textarea v-model="form.instructions" rows="4" maxlength="2000" placeholder="例如：先连接 VPN，再打开堡垒机完成认证。" /></label>
+              </div>
+            </fieldset>
             <div v-if="pendingSave" class="full-width form-actions">
               <p class="form-error" role="alert">
                 保存结果待确认。请核对当前记录，避免重复提交。
@@ -1645,6 +1661,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.access-fields {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--fe-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.access-fields legend { font-weight: 600; padding: 0 4px; }
+.access-fields p { margin: 0 0 12px; }
+.access-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 12px; }
+.access-grid .wide { grid-column: 1 / -1; }
+.access-grid label, .access-grid input, .access-grid textarea { min-width: 0; width: 100%; }
+
 .hospital-environment-dialog {
   display: flex;
   flex-direction: column;

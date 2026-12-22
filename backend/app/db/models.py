@@ -616,6 +616,10 @@ class RemoteEnvironment(TimestampMixin, Base):
     vpn_entry: Mapped[str | None] = mapped_column(String(512))
     vpn_auth_type: Mapped[str | None] = mapped_column(String(128))
     bastion_url: Mapped[str | None] = mapped_column(String(2048))
+    # Deliberately separate from the two legacy write-only fields above.
+    access_vpn_entry: Mapped[str | None] = mapped_column(String(512))
+    bastion_name: Mapped[str | None] = mapped_column(String(128))
+    access_bastion_url: Mapped[str | None] = mapped_column(String(2048))
     workspace_policy: Mapped[WorkspacePolicy] = mapped_column(
         SAEnum(WorkspacePolicy, name="workspace_policy", native_enum=True, create_constraint=True),
         nullable=False,

@@ -261,7 +261,10 @@ export interface RemoteEnvironment {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
-  /** Future backend contract fields; values are never rendered as raw URLs. */
+  access_vpn_entry?: string | null
+  bastion_name?: string | null
+  access_bastion_url?: string | null
+  /** Legacy private fields are never used as access instructions. */
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
@@ -275,7 +278,6 @@ export interface RemoteEnvironment {
   file_download_enabled?: boolean
   vpn_entry_configured?: boolean | null
   bastion_configured?: boolean | null
-  credential_configured?: boolean | null
   computed_state?: RemoteEnvironmentComputedState
   status_category?: RemoteEnvironmentStatusCategory
   requestable?: boolean
@@ -1119,7 +1121,10 @@ export interface RemoteEnvironmentInput {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
-  /** Accepted only after the backend remote-environment contract is available. */
+  access_vpn_entry?: string | null
+  bastion_name?: string | null
+  access_bastion_url?: string | null
+  /** Legacy private fields are never used as access instructions. */
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy

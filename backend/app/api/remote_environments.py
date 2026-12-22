@@ -1,22 +1,24 @@
 """Remote-environment read and administrator configuration APIs.
 
-The endpoint deliberately treats VPN and bastion values as write-only fields:
-they may be accepted by an administrator request, but response models expose
-only whether a value is configured.  Hospital master data remains owned by
-the Feishu sync module.
+Legacy vpn_entry and bastion_url remain write-only. Only explicitly published
+addresses are returned to administrators and authorized hospital viewers.
+Hospital master data remains owned by the Feishu sync module.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import Select, String, and_, case, cast, exists, func, or_, select
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
@@ -209,6 +211,12 @@ class RemoteEnvironmentResponse(BaseModel):
     activation_error_code: str | None = None
 
 
+class EnvironmentAccessResponse(RemoteEnvironmentResponse):
+    access_vpn_entry: str | None = None
+    bastion_name: str | None = None
+    access_bastion_url: str | None = None
+
+
 class AppliedSummaryQueryResponse(BaseModel):
     """Echo the validated server-side summary query applied to this page."""
 
@@ -256,7 +264,61 @@ class RemoteEnvironmentOptionListResponse(ApiModel):
     limit: int
 
 
-class RemoteEnvironmentCreate(BaseModel):
+def _validate_address(value: str, *, vpn: bool) -> str:
+    # Copy-only metadata. No requests, redirects, URL credentials or signed links.
+    if re.search(r"[\s\\?#@%\x00-\x1f\x7f]", value):
+        raise ValueError("Invalid access address")
+    bare = "://" not in value
+    parts = urlsplit("//" + value if bare else value)
+    if (bare and (not vpn or parts.path)) or (not bare and parts.scheme not in {"https", "http"}):
+        raise ValueError("Invalid access protocol")
+    if not parts.hostname or parts.netloc.endswith(":") or parts.port == 0:
+        raise ValueError("Invalid access host")
+    host = parts.hostname
+    if "[" in parts.netloc and not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parts.netloc):
+        raise ValueError("Invalid access host")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if (
+            len(host) > 253
+            or re.fullmatch(r"[0-9.]+", host)
+            or not all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                for part in host.split(".")
+            )
+        ):
+            raise ValueError("Invalid access host") from None
+    return value
+
+
+class AccessFields(BaseModel):
+    access_vpn_entry: str | None = Field(default=None, max_length=512)
+    bastion_name: str | None = Field(default=None, max_length=128)
+    access_bastion_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("access_vpn_entry", "access_bastion_url", "bastion_name", mode="before")
+    @classmethod
+    def trim_access(cls, value: object) -> object:
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @field_validator("access_vpn_entry", "access_bastion_url")
+    @classmethod
+    def validate_access(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        try:
+            return _validate_address(value, vpn=info.field_name == "access_vpn_entry")
+        except ValueError:
+            code = (
+                "INVALID_VPN_ENTRY"
+                if info.field_name == "access_vpn_entry"
+                else "INVALID_BASTION_URL"
+            )
+            raise AppError(code, "Invalid access address", 422) from None
+
+
+class RemoteEnvironmentCreate(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
     hospital_id: UUID
@@ -284,7 +346,7 @@ class RemoteEnvironmentCreate(BaseModel):
         return value
 
 
-class RemoteEnvironmentPatch(BaseModel):
+class RemoteEnvironmentPatch(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -871,6 +933,7 @@ def remote_environment_response(
     session: Session | None = None,
     *,
     include_evaluation: bool = False,
+    include_access: bool = False,
     evaluation: RemoteEnvironmentEvaluation | None = None,
     occupancy: WorkspaceOccupancyResponse | None = None,
     workspace_names: dict[UUID, str | None] | None = None,
@@ -948,7 +1011,10 @@ def remote_environment_response(
         status_category = "AVAILABLE"
     else:
         status_category = "UNKNOWN"
-    return RemoteEnvironmentResponse(
+    return EnvironmentAccessResponse(
+        access_vpn_entry=environment.access_vpn_entry if include_access else None,
+        bastion_name=environment.bastion_name if include_access else None,
+        access_bastion_url=environment.access_bastion_url if include_access else None,
         id=environment.id,
         hospital_id=environment.hospital_id,
         name=environment.name,
@@ -1369,7 +1435,8 @@ def _activate_saved_assets(
     if not evaluation.safe_instance_ids or plan.confirmations:
         candidates = sorted(
             (
-                item for item in evaluation.members
+                item
+                for item in evaluation.members
                 if "INSTANCE_ACTIVE_FACTS" not in item.reason_codes
                 and {
                     "INSTANCE_PROXMOX_STALE",
@@ -1479,16 +1546,18 @@ def _prepared_activation(
 
 @router.post(
     "/remote-environments",
-    response_model=RemoteEnvironmentResponse,
+    response_model=EnvironmentAccessResponse,
     status_code=201,
     summary="Create a remote environment",
 )
 def create_remote_environment(
     payload: RemoteEnvironmentCreate,
     request: Request,
+    response: Response,
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    response.headers["Cache-Control"] = "no-store"
     if payload.asset_ids is not None:
         assert_new_activity_allowed(session)
         if payload.workspace_pool_id is not None:
@@ -1558,22 +1627,28 @@ def create_remote_environment(
             request=request,
         )
     return remote_environment_response(
-        environment, session, include_evaluation=True, activation_error_code=activation_error
+        environment,
+        session,
+        include_evaluation=True,
+        include_access=True,
+        activation_error_code=activation_error,
     )
 
 
 @router.patch(
     "/remote-environments/{environment_id}",
-    response_model=RemoteEnvironmentResponse,
+    response_model=EnvironmentAccessResponse,
     summary="Update a remote environment",
 )
 def update_remote_environment(
     payload: RemoteEnvironmentPatch,
     request: Request,
+    response: Response,
     environment_id: Annotated[UUID, Path()],
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    response.headers["Cache-Control"] = "no-store"
     if payload.asset_ids is not None or payload.confirm_asset_cleanup:
         assert_new_activity_allowed(session)
     elif payload.model_fields_set & {
@@ -1745,7 +1820,11 @@ def update_remote_environment(
             request=request,
         )
     return remote_environment_response(
-        environment, session, include_evaluation=True, activation_error_code=activation_error
+        environment,
+        session,
+        include_evaluation=True,
+        include_access=True,
+        activation_error_code=activation_error,
     )
 
 
