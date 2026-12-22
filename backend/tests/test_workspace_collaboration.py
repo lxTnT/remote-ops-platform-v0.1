@@ -610,9 +610,24 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             }
             assert client.post(path, json=timeout).status_code == 401
             assert client.post(path, json=timeout, headers=auth).status_code == 409
-            observed = Snapshot(state="unknown", epoch=1, revision=15, owner_timed_out=True,
-                                runtime_generation=generation)
-            monkeypatch.setattr(gateway, "operation", lambda command: observed)
+            observed = Snapshot(
+                state="unknown", epoch=1, revision=15, owner_timed_out=True,
+                runtime_generation=generation,
+            )
+            prepare = next(item for item in gateway.operations if item.kind == "prepare")
+
+            def inspect_original(command):
+                assert command.kind == "inspect" and command.operation_id == prepare.operation_id
+                return observed
+
+            monkeypatch.setattr(gateway, "operation", inspect_original)
+            assert client.post(path, json=timeout, headers=auth).status_code == 409
+            with workspace_db() as session:
+                current = session.get(WorkspaceCollaboration, UUID(collaboration_id))
+                assert current.state == "active" and current.stop_generation is None
+                current.last_operation_id = uuid4()
+                session.commit()
+            observed.operation_observed = True
             for field in ("runtime_generation", "original_tunnel_id", "lease_id"):
                 wrong = timeout | {field: str(uuid4())}
                 assert client.post(path, json=wrong, headers=auth).status_code == 409

@@ -904,7 +904,7 @@ def apply_snapshot(
     *,
     observed_operation_id: UUID | None,
 ) -> WorkspaceCollaboration:
-    if snapshot.state == "active" or snapshot.owner_timed_out:
+    if snapshot.state == "active":
         lock_hospital_access(session)
     hint = session.get(WorkspaceCollaboration, collaboration_id)
     assert hint is not None
@@ -924,29 +924,17 @@ def apply_snapshot(
         and snapshot.revision >= row.gateway_revision
         and snapshot.state not in {"stopping", "closed"}
     ):
-        if snapshot.owner_timed_out:
-            from app.guacamole.service import cancel_guacamole_facts
-
-            if (
-                snapshot.state != "unknown"
-                or snapshot.runtime_generation is None
-                or snapshot.writer is not None
-                or row.owner_user_id != lease.user_id
-                or lease.workspace_instance_id != row.instance_id
-                or row.active_parent_id != row.remote_session_id
-            ):
-                raise reject("TIMEOUT_BINDING", "Invalid owner timeout")
-            _audit(session, row, None, "OWNER_ABSENT")
-            cancel_guacamole_facts(
-                session, lease_id=lease.id, reason="USER_DISCONNECT", cancel_connected=True
-            )
-        elif snapshot.state == "active":
+        if snapshot.state == "active":
             if snapshot.writer == "guest" and row.guest_left_at is not None:
                 row.state, row.writer = "switching", None
             else:
                 owner_ms, guest_ms = authorization(session, row, lease, scope_locked=True)
-                new_scoped_pair = hospital_access_enforced() and row.activated_at is None
-                if owner_ms and (guest_ms or (snapshot.writer != "guest" and not new_scoped_pair)):
+                owner_only = snapshot.writer != "guest" and (
+                    row.guest_left_at is not None
+                    or row.activated_at is not None
+                    or not hospital_access_enforced()
+                )
+                if owner_ms and (guest_ms or owner_only):
                     row.state, row.writer = "active", snapshot.writer
                     if row.activated_at is None:
                         row.activated_at = utcnow()
@@ -970,6 +958,8 @@ def confirm_owner_timeout(
     runtime_generation: UUID,
     epoch: int,
 ) -> None:
+    from app.guacamole.service import cancel_guacamole_facts
+
     row = session.get(WorkspaceCollaboration, collaboration_id)
     if (
         row is None
@@ -981,7 +971,13 @@ def confirm_owner_timeout(
         raise reject("TIMEOUT_BINDING", "Owner timeout does not match this desktop")
     if row.state in {"closed", "stopping"}:
         return
-    operation_id = row.last_operation_id
+    operation_id = session.execute(
+        select(CollaborationOperation.id).where(
+            CollaborationOperation.collaboration_id == row.id,
+            CollaborationOperation.kind == "accept",
+            CollaborationOperation.auth_session_id == row.guest_auth_session_id,
+        )
+    ).scalar_one_or_none()
     if operation_id is None or row.state == "invited" or row.active_parent_id is None:
         raise reject("TIMEOUT_BINDING", "No active collaboration")
     inspect = command(row, "inspect", operation_id=operation_id)
@@ -989,15 +985,37 @@ def confirm_owner_timeout(
     snapshot = gateway.operation(inspect)
     if (
         not snapshot.owner_timed_out
+        or not snapshot.operation_observed
+        or snapshot.state != "unknown"
+        or snapshot.writer is not None
         or snapshot.runtime_generation != runtime_generation
         or snapshot.epoch != epoch
     ):
         raise reject("TIMEOUT_BINDING", "Owner absence was not confirmed by Gateway")
-    current = apply_snapshot(
-        session, collaboration_id, snapshot, observed_operation_id=operation_id
+    lock_hospital_access(session)
+    lease = locked_lease(session, lease_id)
+    current = open_collaboration(session, lease_id, lock=True)
+    if (
+        current is None
+        or current.id != collaboration_id
+        or current.launch_reference != launch_reference
+        or current.original_tunnel_id != str(original_tunnel_id)
+        or current.owner_user_id != lease.user_id
+        or current.instance_id != lease.workspace_instance_id
+        or current.active_parent_id != current.remote_session_id
+        or current.epoch > epoch
+        or current.gateway_revision > snapshot.revision
+    ):
+        raise reject("TIMEOUT_BINDING", "Desktop changed while verifying owner absence")
+    if current.state == "stopping":
+        return
+    if current.state not in {"preparing", "active", "switching", "unknown"}:
+        raise reject("TIMEOUT_BINDING", "No active collaboration")
+    _audit(session, current, None, "OWNER_ABSENT")
+    cancel_guacamole_facts(
+        session, lease_id=lease.id, reason="USER_DISCONNECT", cancel_connected=True
     )
-    if current.state not in {"stopping", "closed"}:
-        raise reject("TIMEOUT_BINDING", "Owner timeout did not initiate closure")
+    session.commit()
 
 
 def request_stop(

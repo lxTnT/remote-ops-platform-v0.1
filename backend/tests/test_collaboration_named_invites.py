@@ -19,6 +19,7 @@ from app.api.collaboration import AuthorizationRequest, _gateway, gateway_author
 from app.api.dependencies import get_db
 from app.auth.hospital_access import access_group_name_key
 from app.collaboration import service
+from app.collaboration.gateway import Snapshot
 from app.core.config import get_settings
 from app.db.models import (
     AccessGroup,
@@ -690,3 +691,38 @@ def test_visitor_cannot_join_without_owner_or_after_account_invalidation(named_c
         assert session.get(WorkspaceCollaboration, UUID(invite_id)).guest_left_at is not None
     assert not _overview(case, "other")["collaborations"]
     assert _overview(case, "owner")["collaborations"][0]["capabilities"]["connect"]
+
+
+def test_admin_removal_before_activation_readback_keeps_owner_reconnect(named_case, monkeypatch):
+    case = named_case
+    _scope_collaboration(case, monkeypatch)
+    invite_id = _invite(case, case.ids["other"]).json()["collaboration"]["id"]
+    original_operation = case.gateway.operation
+
+    def delayed_activation(command):
+        if command.kind == "prepare":
+            return Snapshot(state="preparing", epoch=0, revision=1)
+        return original_operation(command)
+
+    monkeypatch.setattr(case.gateway, "operation", delayed_activation)
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{invite_id}/accept",
+        headers=_headers("other", key="delayed-prepare"),
+    )
+    assert accepted.json()["collaboration"]["state"] == "preparing"
+    removed = case.client.post(
+        f"/api/v1/admin/workspace-leases/{case.lease_id}/collaborations/{invite_id}/remove-guest",
+        headers=_headers("admin"),
+    )
+    assert removed.status_code == 200
+    assert _overview(case, "owner")["collaborations"][0]["capabilities"]["connect"]
+    assert not _overview(case, "other")["collaborations"]
+    path = f"/api/v1/collaborations/{invite_id}/connections"
+    denied = case.client.post(
+        path, json={"expected_epoch": 1}, headers=_headers("other", key="removed-guest")
+    )
+    assert denied.status_code == 409
+    owner = case.client.post(
+        path, json={"expected_epoch": 1}, headers=_headers("owner", key="owner-reconnect")
+    )
+    assert owner.json()["handoff_path"] == "/guacamole/"
