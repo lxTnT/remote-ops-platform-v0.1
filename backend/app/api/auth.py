@@ -442,7 +442,9 @@ def feishu_callback(
     return json_response
 
 
-def _current_user(session: Session, request: Request) -> tuple[AuthSession, User]:
+def _current_user(
+    session: Session, request: Request, *, invitation_access: bool = False
+) -> tuple[AuthSession, User]:
     raw_token = request.cookies.get(SESSION_COOKIE)
     if not raw_token:
         raise AppError("AUTHENTICATION_REQUIRED", "Authentication required", status_code=401)
@@ -473,6 +475,7 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
         if (
             (request.method, request.url.path) != ("GET", "/api/v1/auth/me")
             and domain_access_pending(session, user, get_settings())
+            and not (invitation_access and get_settings().hospital_access_enforced)
         ):
             raise AppError("ACCESS_PENDING", "Hospital access has not been granted", 403)
     return auth_session, user
@@ -481,7 +484,17 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
 def get_current_auth(request: Request, session: DBSession) -> tuple[AuthSession, User]:
     """Authenticate a protected route that also needs the exact session binding."""
 
-    auth_session, user = _current_user(session, request)
+    return _checked_auth(request, session, invitation_access=False)
+
+
+def get_invitation_auth(request: Request, session: DBSession) -> tuple[AuthSession, User]:
+    return _checked_auth(request, session, invitation_access=True)
+
+
+def _checked_auth(
+    request: Request, session: Session, *, invitation_access: bool
+) -> tuple[AuthSession, User]:
+    auth_session, user = _current_user(session, request, invitation_access=invitation_access)
     if (
         user.local_credentials is not None
         and user.local_credentials.password_must_change

@@ -14,7 +14,7 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.auth import get_current_auth, get_current_user, require_admin
+from app.api.auth import get_current_user, get_invitation_auth, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
@@ -93,7 +93,7 @@ from app.workspaces.service import (
 router = APIRouter(prefix="/api/v1", tags=["workspaces"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
-CurrentAuth = Annotated[tuple[AuthSession, User], Depends(get_current_auth)]
+DesktopAuth = Annotated[tuple[AuthSession, User], Depends(get_invitation_auth)]
 AdminUser = Annotated[User, Depends(require_admin)]
 
 
@@ -2668,7 +2668,7 @@ def desktop_exit_status(
     lease_id: Annotated[UUID, Path()],
     response: Response,
     session: DBSession,
-    actor: CurrentAuth,
+    actor: DesktopAuth,
     collaboration_id: Annotated[UUID | None, Query()] = None,
     include_expiry: Annotated[bool, Query()] = False,
 ) -> DesktopExitResponse:
@@ -2699,7 +2699,7 @@ def desktop_exit_status(
         return DesktopExitResponse(state=terminal)
     if guest_collaboration is not None and guest_collaboration.guest_left_at is not None:
         return DesktopExitResponse(state="collaboration_ended")
-    if not _lease_hospital_access_allowed(session, lease, user.id):
+    if not _lease_hospital_access_allowed(session, lease, lease.user_id):
         return DesktopExitResponse(state="ending")
     if lease.status == WorkspaceLeaseStatus.RELEASING or lease.disconnect_requested_at is not None:
         return DesktopExitResponse(state="ending")

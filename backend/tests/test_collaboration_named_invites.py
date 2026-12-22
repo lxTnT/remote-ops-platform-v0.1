@@ -437,6 +437,8 @@ def test_overview_caps_display_without_capping_pending_count(named_case, monkeyp
             yield (
                 SimpleNamespace(id=row_id, lease_id=uuid4(), invitation_expires_at=utcnow()),
                 "Synthetic sender",
+                "Synthetic hospital",
+                "Synthetic environment",
             )
 
     monkeypatch.setattr("app.api.collaboration._received_invitations", eligible_rows)
@@ -469,13 +471,12 @@ def _scope_collaboration(case, monkeypatch):
         return group.id
 
 
-def test_scoped_recipients_and_invitation_disappear_when_group_is_paused(named_case, monkeypatch):
+def test_guest_needs_no_grant_but_owner_loss_invalidates_pending_invite(named_case, monkeypatch):
     case = named_case
     group_id = _scope_collaboration(case, monkeypatch)
-    assert [row["user_id"] for row in _find(case, "Pilot Help").json()["recipients"]] == [
-        str(case.ids["guest"])
-    ]
-    assert _invite(case, case.ids["other"]).status_code == 409
+    assert {row["user_id"] for row in _find(case, "Pilot Help").json()["recipients"]} == {
+        str(case.ids[label]) for label in ("guest", "domain", "other")
+    }
     pairs = case.client.post("/api/v1/collaboration/pairing-codes", headers=_headers("other"))
     assert pairs.status_code == 200
     confirm = case.client.post(
@@ -483,9 +484,7 @@ def test_scoped_recipients_and_invitation_disappear_when_group_is_paused(named_c
         headers=_headers("owner"),
         json={"code": pairs.json()["code"]},
     )
-    assert confirm.status_code == 409
-    assert confirm.json()["error"]["code"] == "COLLABORATION_CODE_INVALID"
-    assert "Pilot Help Peer" not in confirm.text
+    assert confirm.status_code == 200
 
     invitation = _invite(case, case.ids["guest"])
     assert invitation.status_code == 200
@@ -495,6 +494,13 @@ def test_scoped_recipients_and_invitation_disappear_when_group_is_paused(named_c
         session.get(AccessGroup, group_id).enabled = False
         session.commit()
 
+    assert _pending(case, "guest").json() == {"pending_count": 1}
+    with case.workspace_db() as session:
+        grant = session.scalar(
+            select(HospitalAccessGrant).where(HospitalAccessGrant.user_id == case.ids["owner"])
+        )
+        session.delete(grant)
+        session.commit()
     assert _pending(case, "guest").json() == {"pending_count": 0}
     assert _overview(case, "guest")["invitations"] == []
     assert _overview(case, "owner")["collaborations"] == []
@@ -513,10 +519,10 @@ def test_scoped_recipients_and_invitation_disappear_when_group_is_paused(named_c
     )
     assert ended.status_code == 200
     assert ended.json()["collaboration"]["guest_display_name"] == ""
-    assert _find(case, "Pilot Help").json()["recipients"] == []
+    assert _find(case, "Pilot Help").status_code == 404
 
 
-def test_scoped_active_guest_revocation_blocks_transport_and_keeps_cleanup(named_case, monkeypatch):
+def test_only_owner_grant_controls_active_temporary_collaboration(named_case, monkeypatch):
     case = named_case
     group_id = _scope_collaboration(case, monkeypatch)
     invited = _invite(case, case.ids["guest"])
@@ -538,27 +544,27 @@ def test_scoped_active_guest_revocation_blocks_transport_and_keeps_cleanup(named
         row = session.get(WorkspaceCollaboration, UUID(collaboration_id))
         lease = session.get(WorkspaceLease, case.lease_id)
         owner_ms, guest_ms = service.authorization(session, row, lease)
-        assert owner_ms > 0 and guest_ms == 0
+        assert owner_ms > 0 and guest_ms > 0
 
     endpoint = f"/api/v1/collaborations/{collaboration_id}"
-    assert _overview(case, "guest")["collaborations"] == []
+    assert _overview(case, "guest")["collaborations"][0]["capabilities"]["connect"]
     (cleanup,) = _overview(case, "owner")["collaborations"]
     assert cleanup["id"] == collaboration_id
-    assert cleanup["guest_display_name"] == ""
-    assert cleanup["capabilities"]["end"] and not cleanup["capabilities"]["connect"]
+    assert cleanup["guest_display_name"] == "Pilot Help Peer"
+    assert cleanup["capabilities"]["end"] and cleanup["capabilities"]["connect"]
     reconnect = case.client.post(
         f"{endpoint}/connections",
         headers=_headers("guest", key="revoked-connection"),
         json={"expected_epoch": 1},
     )
-    assert reconnect.status_code == 404
-    assert [operation.kind for operation in case.gateway.operations] == ["prepare"]
+    assert reconnect.status_code == 200 and reconnect.json()["handoff_path"] == "/guacamole/"
     left = case.client.post(f"{endpoint}/leave", headers=_headers("guest", key="revoked-leave"))
     assert left.status_code == 200
     view = left.json()["collaboration"]
     assert not view["capabilities"]["connect"]
-    assert view["owner_display_name"] == view["guest_display_name"] == ""
-    assert [operation.kind for operation in case.gateway.operations] == ["prepare", "leave"]
+    assert [operation.kind for operation in case.gateway.operations] == [
+        "prepare", "inspect", "inspect", "grant", "leave"
+    ]
     with case.workspace_db() as session:
         owner_grant = session.scalars(
             select(HospitalAccessGrant).where(HospitalAccessGrant.user_id == case.ids["owner"])
@@ -584,3 +590,103 @@ def test_scoped_active_guest_revocation_blocks_transport_and_keeps_cleanup(named
             )
         ).one()
         assert revoke.status == "READY"
+
+
+def test_pending_domain_invitation_has_no_independent_hospital_access(named_case, monkeypatch):
+    case = named_case
+    _scope_collaboration(case, monkeypatch)
+    monkeypatch.setattr(get_settings(), "ldap_netbios_domain", "EXAMPLE")
+    monkeypatch.setattr(get_settings(), "ldap_recheck_seconds", 0)
+    with case.workspace_db() as session:
+        identity = session.get(LdapIdentityState, case.ids["domain"])
+        identity.self_enrolled_at = utcnow()
+        session.add(AuthSession(
+            user_id=identity.user_id, provider=UserIdentityProvider.LDAP,
+            token_hash=_hash_secret("named-fixture-domain"),
+            expires_at=utcnow() + timedelta(minutes=10), ldap_verified_at=utcnow(),
+            ldap_identity_key=f"{identity.directory_id}:{identity.object_guid}",
+        ))
+        session.commit()
+    headers = _headers("domain")
+    assert case.client.get("/api/v1/auth/me", headers=headers).json()["access_pending"]
+    invite_id = _invite(case, case.ids["domain"]).json()["collaboration"]["id"]
+    invitation = _overview(case, "domain")["invitations"][0]
+    assert invitation["hospital_name"] and invitation["environment_name"]
+    assert _pending(case, "domain").json() == {"pending_count": 1}
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{invite_id}/accept",
+        headers=_headers("domain", key="accept-domain"),
+    )
+    assert accepted.json()["collaboration"]["capabilities"]["connect"]
+    path = f"/api/v1/collaborations/{invite_id}"
+    result = case.client.post(
+        f"{path}/connections", json={"expected_epoch": 1},
+        headers=_headers("domain", key="join-domain"),
+    )
+    assert result.json()["handoff_path"] == "/guacamole/"
+    status = f"/api/v1/leases/{case.lease_id}/desktop-exit?collaboration_id={invite_id}"
+    assert case.client.get(status, headers=headers).json()["state"] == "active"
+    for url in ("/api/v1/hospitals", "/api/v1/leases/mine", f"{case.prefix}/recipients?q=test"):
+        assert case.client.get(url, headers=headers).status_code == 403
+    with case.workspace_db() as session:
+        assert not session.scalar(select(HospitalAccessGrant).where(
+            HospitalAccessGrant.user_id == case.ids["domain"]
+        ))
+    assert case.client.post(f"{path}/leave", headers=_headers("domain", key="leave")).is_success
+    assert case.client.get(status, headers=headers).json()["state"] == "collaboration_ended"
+    assert case.client.post(
+        f"{path}/connections", json={"expected_epoch": 1},
+        headers=_headers("domain", key="stale-join"),
+    ).status_code == 409
+    assert case.client.get("/api/v1/auth/me", headers=headers).json()["access_pending"]
+
+
+def test_only_recipient_can_decline_and_old_invite_cannot_be_reused(named_case):
+    case = named_case
+    invite_id = _invite(case, case.ids["guest"]).json()["collaboration"]["id"]
+    path = f"/api/v1/collaboration/invitations/{invite_id}"
+    wrong = case.client.post(f"{path}/decline", headers=_headers("other", key="no"))
+    assert wrong.status_code == 404
+    for _ in range(2):
+        assert case.client.post(
+            f"{path}/decline", headers=_headers("guest", key="decline")
+        ).json() == {"declined": True}
+    assert _pending(case, "guest").json() == {"pending_count": 0}
+    assert case.client.post(
+        f"{path}/accept", headers=_headers("guest", key="stale")
+    ).status_code == 409
+    assert _invite(case, case.ids["other"], key="new-invite").is_success
+    assert case.gateway.operations == []
+
+
+def test_visitor_cannot_join_without_owner_or_after_account_invalidation(named_case, monkeypatch):
+    case = named_case
+    _scope_collaboration(case, monkeypatch)
+    invite_id = _invite(case, case.ids["other"]).json()["collaboration"]["id"]
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{invite_id}/accept",
+        headers=_headers("other", key="accept"),
+    )
+    assert accepted.json()["collaboration"]["capabilities"]["connect"]
+    with case.workspace_db() as session:
+        row = session.get(WorkspaceCollaboration, UUID(invite_id))
+        row.writer = None
+        row.gateway_revision += 1
+        session.commit()
+    assert not _overview(case, "other")["collaborations"][0]["capabilities"]["connect"]
+    assert case.client.post(
+        f"/api/v1/collaborations/{invite_id}/connections", json={"expected_epoch": 1},
+        headers=_headers("other", key="no-owner"),
+    ).status_code == 409
+    with case.workspace_db() as session:
+        row = session.get(WorkspaceCollaboration, UUID(invite_id))
+        row.writer = "owner"
+        credential = session.get(LocalCredential, case.ids["other"])
+        credential.locked_until = utcnow() + timedelta(minutes=2)
+        session.commit()
+        service.reconcile_workspaces(session, limit=10)
+        credential.locked_until = None
+        session.commit()
+        assert session.get(WorkspaceCollaboration, UUID(invite_id)).guest_left_at is not None
+    assert not _overview(case, "other")["collaborations"]
+    assert _overview(case, "owner")["collaborations"][0]["capabilities"]["connect"]

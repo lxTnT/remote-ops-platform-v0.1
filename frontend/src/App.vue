@@ -682,7 +682,7 @@ onBeforeUnmount(() => {
           <StatePanel
             class="state-panel--standalone"
             title="已登录，等待授权"
-            message="当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。"
+            message="暂未获得医院访问权限，仍可接受同事的协作邀请。如需独立申请工作空间，请联系管理员授权。"
             action-label="刷新权限"
             @retry="loadSession"
           />
@@ -696,6 +696,12 @@ onBeforeUnmount(() => {
               查看登录与授权指南
             </a>
           </p>
+          <MySessions
+            v-if="user && user.role === 'OPERATOR' && user.status === 'ACTIVE'"
+            :key="`guest-${user.id}`"
+            :api="platformApi"
+            :user="user"
+          />
         </template>
         <HospitalDirectory
           v-else-if="user && route.name === 'directory'"

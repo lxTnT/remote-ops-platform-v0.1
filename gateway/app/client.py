@@ -15,7 +15,11 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from app.canonical import canonical_json_bytes
-from app.collaboration_schemas import CollaborationAuthorization, CollaborationClosed
+from app.collaboration_schemas import (
+    CollaborationAuthorization,
+    CollaborationClosed,
+    CollaborationOwnerTimeout,
+)
 from app.collaboration_transfer import START_PRESENT
 from app.config import Settings
 from app.errors import GatewayError
@@ -210,6 +214,17 @@ class ControlClient:
                 "HOSPITAL_ACCESS_POLICY_UNAVAILABLE", "Hospital access policy is unavailable", 503
             )
         return body["permitted"] is True
+
+    def collaboration_owner_timeout(self, payload: CollaborationOwnerTimeout) -> None:
+        body = self._json(
+            "/api/v1/guacamole/collaboration/owner-timeout",
+            payload.model_dump(mode="json"),
+            key="X-Guacamole-Control-Key",
+        )
+        if body.get("acknowledged") is not True:
+            raise GatewayError(
+                "COLLABORATION_CONTROL_INVALID", "Owner timeout was not acknowledged", 503
+            )
 
     def collaboration_closed(self, payload: CollaborationClosed) -> None:
         body = self._json(

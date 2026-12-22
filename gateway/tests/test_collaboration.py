@@ -13,6 +13,7 @@ from app.collaboration_schemas import (
     CollaborationClosed,
     CollaborationHandoff,
     CollaborationOperation,
+    CollaborationOwnerTimeout,
     CollaborationPoll,
     CollaborationReceipt,
     CollaborationRedeem,
@@ -45,6 +46,7 @@ class Control:
         self.guest_valid = True
         self.guest_max_age_ms = 10_000
         self.deliveries: list[CollaborationClosed] = []
+        self.timeouts: list[CollaborationOwnerTimeout] = []
         self.delivery_failed = False
         self.transfer_deliveries: list[dict[str, object]] = []
         self.transfer_error: GatewayError | None = None
@@ -70,6 +72,11 @@ class Control:
         if self.delivery_failed:
             raise GatewayError("CONTROL_UNREACHABLE", "Control API unavailable", 503)
         self.deliveries.append(payload)
+
+    def collaboration_owner_timeout(self, payload: CollaborationOwnerTimeout) -> None:
+        if self.delivery_failed:
+            raise GatewayError("CONTROL_UNREACHABLE", "Control API unavailable", 503)
+        self.timeouts.append(payload)
 
 
 class Scope:
@@ -344,6 +351,69 @@ def test_shared_input_preserves_owner_file_role_and_positive_close(scope: Scope)
     assert [item.witness_id for item in scope.control.deliveries] == [closed.witness_id]
 
 
+def test_guest_pauses_until_confirmed_owner_return(scope: Scope) -> None:
+    scope.promote()
+    guest, cookies = scope.admit("guest", 1)
+    scope.receipt(guest.reservation_id, "opened")
+    scope.receipt(scope.original, "closed", epoch=0)
+    assert not scope.poll().guest_valid
+    with pytest.raises(GatewayError):
+        scope.coordinator.transfer_event(
+            transfer_start(
+                scope, guest.reservation_id, cookies.browser_ticket, cookies.browser_session
+            )
+        )
+    scope.receipt(guest.reservation_id, "closed")
+    with pytest.raises(GatewayError):
+        scope.coordinator.operation(scope.command("grant", actor="guest", epoch=1))
+    owner, _ = scope.admit("owner", 1, scope.ordinary.browser_session)
+    with pytest.raises(GatewayError):
+        scope.receipt(scope.original, "owner_timeout")
+    assert not scope.poll().guest_valid
+    scope.receipt(owner.reservation_id, "opened")
+    assert scope.poll().guest_valid
+    assert scope.admit("guest", 1)[0].input_allowed
+    with pytest.raises(GatewayError):
+        scope.receipt(scope.original, "owner_timeout")
+    assert not scope.control.timeouts
+
+
+def test_owner_timeout_retries_without_fabricating_close(scope: Scope) -> None:
+    anchor = scope.promote()
+    with pytest.raises(GatewayError):
+        scope.receipt(scope.original, "owner_timeout")
+    scope.receipt(scope.original, "closed", epoch=0)
+    with pytest.raises(GatewayError):
+        scope.receipt(scope.original, "owner_timeout", epoch=2)
+    with pytest.raises(GatewayError):
+        scope.receipt(anchor, "owner_timeout")
+    scope.control.delivery_failed = True
+    with pytest.raises(GatewayError):
+        scope.receipt(scope.original, "owner_timeout")
+    pending = scope.read()
+    assert pending.state == "unknown" and not pending.witness_id
+    assert pending.owner_timed_out and pending.runtime_generation == scope.runtime
+    assert scope.poll().kind == "none"
+    scope.control.delivery_failed = False
+    restarted = CollaborationCoordinator(scope.coordinator.settings, scope.store, scope.control)
+    restarted.replay_owner_timeout()
+    assert scope.control.timeouts == [CollaborationOwnerTimeout(
+        collaboration_id=scope.id, runtime_generation=scope.runtime, epoch=1,
+        lease_id=scope.lease, launch_reference=scope.launch, original_tunnel_id=scope.original,
+    )]
+    assert not scope.poll().guest_valid
+    stop, receipt = stop_window(scope)
+    assert not scope.read().owner_timed_out
+    scope.receipt(scope.original, "owner_timeout")
+    restarted.replay_owner_timeout()
+    restarted.replay_owner_timeout()
+    assert len(scope.control.timeouts) == 1
+    scope.receipt(anchor, "closed", **receipt)
+    assert scope.read().state == "stopping"
+    scope.receipt(scope.original, "desktop_retired", **receipt)
+    assert scope.read().witness_id and scope.read().stop_operation_id == stop.operation_id
+
+
 def test_delayed_prepare_cannot_cross_earlier_stop(scope: Scope) -> None:
     stop = scope.command("stop", stop=uuid4())
     assert scope.coordinator.operation(stop).state == "stopping"
@@ -561,7 +631,8 @@ def test_member_file_events_use_exact_current_transport_and_settle_after_revocat
     actor: Actor,
 ) -> None:
     scope.promote()
-    scope.receipt(scope.original, "closed", epoch=0)
+    if actor == "owner":
+        scope.receipt(scope.original, "closed", epoch=0)
     member, cookies = scope.admit(
         actor, 1, scope.ordinary.browser_session if actor == "owner" else None
     )

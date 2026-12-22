@@ -119,7 +119,9 @@ describe('App', () => {
 
   it('opens the sign-in guide while the hospital grant is pending', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
-      String(input).endsWith('/auth/methods')
+      String(input).endsWith('/me/collaborations')
+        ? response({ enabled: true, invitations: [], collaborations: [] })
+        : String(input).endsWith('/auth/methods')
         ? response(domainMethods)
         : response({ ...testUser, auth_provider: 'LDAP', access_pending: true }),
     )
@@ -138,7 +140,7 @@ describe('App', () => {
       expect(wrapper.findComponent(UserManual).exists()).toBe(false)
       expect(wrapper.text()).toContain('已登录，等待授权')
       expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
-        '/api/v1/auth/methods', '/api/v1/auth/me',
+        '/api/v1/auth/methods', '/api/v1/auth/me', '/api/v1/me/collaborations', '/api/v1/me/collaborations',
       ])
     } finally {
       wrapper.unmount()
@@ -248,6 +250,9 @@ describe('App', () => {
         authenticated = false
         return response({ logged_out: true })
       }
+      if (url.endsWith('/me/collaborations')) {
+        return response({ enabled: true, invitations: [], collaborations: [] })
+      }
       if (accessPending) return authFailure('ACCESS_PENDING', 403)
       if (url.endsWith('/hospitals/hospital-redacted')) {
         return response({
@@ -271,13 +276,16 @@ describe('App', () => {
     try {
       await flushPromises()
       expect(wrapper.text()).toContain('测试运维')
-      expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
+      expect(wrapper.text()).toContain('暂未获得医院访问权限，仍可接受同事的协作邀请')
+      expect(wrapper.text()).toContain('我的协作')
+      expect(wrapper.text()).toContain('暂无待处理邀请')
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
       expect(wrapper.find('.breadcrumb').exists()).toBe(false)
       expect(document.title).toBe('等待授权 · 联影智能远程管理平台')
       expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
         '/api/v1/auth/methods',
         '/api/v1/auth/me',
+        '/api/v1/me/collaborations',
       ])
 
       accessPending = false
@@ -292,7 +300,7 @@ describe('App', () => {
       accessPending = true
       await wrapper.get('a.brand').trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('当前没有可访问的医院，请联系管理员。授权完成后可刷新权限。')
+      expect(wrapper.text()).toContain('暂未获得医院访问权限，仍可接受同事的协作邀请')
       expect(wrapper.text()).not.toContain('测试医院')
       expect(wrapper.find('[aria-label="任务导航"]').exists()).toBe(false)
 

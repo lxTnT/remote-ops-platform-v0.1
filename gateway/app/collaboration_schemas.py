@@ -13,8 +13,18 @@ OperationKind = Literal["prepare", "inspect", "grant", "control", "leave", "stop
 CommandKind = Literal["prepare", "control", "leave", "stop", "none", "finished"]
 CollaborationState = Literal["preparing", "active", "switching", "stopping", "closed", "unknown"]
 ReceiptKind = Literal[
-    "promoted", "original_closed", "opened", "closed", "never_opened", "desktop_retired"
+    "promoted", "original_closed", "opened", "closed", "never_opened", "desktop_retired",
+    "owner_timeout",
 ]
+
+
+class CollaborationOwnerTimeout(StrictModel):
+    collaboration_id: UUID
+    lease_id: UUID
+    launch_reference: str
+    original_tunnel_id: UUID
+    runtime_generation: UUID
+    epoch: int = Field(ge=1)
 
 
 class CollaborationOperation(StrictModel):
@@ -41,6 +51,7 @@ class CollaborationSnapshot(StrictModel):
     stop_operation_id: UUID | None = None
     runtime_generation: UUID | None = None
     witness_id: UUID | None = None
+    owner_timed_out: StrictBool = False
 
 
 class CollaborationAuthorization(StrictModel):

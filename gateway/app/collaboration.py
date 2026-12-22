@@ -19,6 +19,7 @@ from app.collaboration_schemas import (
     CollaborationCookies,
     CollaborationHandoff,
     CollaborationOperation,
+    CollaborationOwnerTimeout,
     CollaborationPoll,
     CollaborationReceipt,
     CollaborationRedeem,
@@ -68,6 +69,8 @@ class CollaborationControl(Protocol):
     ) -> CollaborationAuthorization: ...
 
     def collaboration_closed(self, payload: CollaborationClosed) -> None: ...
+
+    def collaboration_owner_timeout(self, payload: CollaborationOwnerTimeout) -> None: ...
 
 
 def _conflict(code: str = "COLLABORATION_CONFLICT") -> GatewayError:
@@ -123,6 +126,7 @@ def _transports(session: Session, launch_reference: str) -> list[CollaborationTr
 
 
 def _snapshot(row: CollaborationRow, grant_id: UUID | None = None) -> CollaborationSnapshot:
+    owner_timed_out = row.state == "unknown" and row.command_kind == "owner_timeout"
     return CollaborationSnapshot.model_validate(
         {
             "state": row.state,
@@ -132,8 +136,9 @@ def _snapshot(row: CollaborationRow, grant_id: UUID | None = None) -> Collaborat
             "grant_reference": grant_id,
             "stop_generation": row.stop_generation,
             "stop_operation_id": row.command_id if row.stop_generation is not None else None,
-            "runtime_generation": row.runtime_id if row.witness_id else None,
+            "runtime_generation": row.runtime_id if row.witness_id or owner_timed_out else None,
             "witness_id": row.witness_id,
+            "owner_timed_out": owner_timed_out,
         }
     )
 
@@ -179,6 +184,7 @@ class CollaborationCoordinator:
         self.settings = settings
         self.store = store
         self.control = control
+        self._timeout_cursor: UUID | None = None
 
     def _enabled(self) -> bool:
         return (
@@ -250,6 +256,7 @@ class CollaborationCoordinator:
                 or row is None
                 or row.state != "active"
                 or row.selected_writer != "owner"
+                or row.writer != "owner"
                 or row.guest_departed
                 or transport.source != "member"
                 or transport.writable
@@ -573,7 +580,7 @@ class CollaborationCoordinator:
         if (
             row.runtime_id is None
             or row.selected_writer != "owner"
-            or (actor == "guest" and row.guest_departed)
+            or (actor == "guest" and (row.guest_departed or row.writer != "owner"))
         ):
             raise _conflict()
         now = _now()
@@ -679,7 +686,7 @@ class CollaborationCoordinator:
             authorization = _NO_AUTH
         else:
             authorization = _discount_authorization(authorization, check_started_at)
-        if row.guest_departed:
+        if row.guest_departed or (row.state == "active" and row.writer != "owner"):
             authorization = authorization.model_copy(
                 update={"guest_valid": False, "guest_max_age_ms": 0}
             )
@@ -689,7 +696,11 @@ class CollaborationCoordinator:
                 "collaboration_id": row.id,
                 "command_id": row.command_id,
                 "epoch": row.epoch,
-                "kind": "finished" if row.state == "closed" else row.command_kind or "none",
+                "kind": (
+                    "finished" if row.state == "closed"
+                    else "none" if row.command_kind == "owner_timeout"
+                    else row.command_kind or "none"
+                ),
                 "stop_generation": row.stop_generation,
                 "close_transport_ids": row.close_transport_ids,
                 "anchor_id": row.anchor_id,
@@ -715,7 +726,81 @@ class CollaborationCoordinator:
         )
         return _discount_authorization(result, start)
 
+    def replay_owner_timeout(self) -> None:
+        candidate = select(CollaborationRow).where(
+            CollaborationRow.state == "unknown",
+            CollaborationRow.command_kind == "owner_timeout",
+            CollaborationRow.runtime_id.is_not(None),
+        )
+        if self._timeout_cursor is not None:
+            candidate = candidate.where(CollaborationRow.id > self._timeout_cursor)
+        with self.store.sessions() as session:
+            row = session.scalar(candidate.order_by(CollaborationRow.id).limit(1))
+            if row is None or row.runtime_id is None:
+                self._timeout_cursor = None
+                return
+            self._timeout_cursor = row.id
+            receipt = CollaborationReceipt(
+                collaboration_id=row.id,
+                runtime_id=row.runtime_id,
+                transport_id=row.original_tunnel_id,
+                kind="owner_timeout",
+                epoch=row.epoch,
+            )
+        self._owner_timeout(receipt)
+
+    def _owner_timeout(self, request: CollaborationReceipt) -> None:
+        with self.store.sessions.begin() as session:
+            row, launch = self._parent_for_id(session, request.collaboration_id)
+            if (
+                request.command_id is not None
+                or request.stop_generation is not None
+                or request.runtime_id != row.runtime_id
+                or request.transport_id != row.original_tunnel_id
+                or request.epoch != row.epoch
+                or row.lease_id != launch.lease_id
+            ):
+                raise _conflict()
+            if row.state in {"stopping", "closed"}:
+                return
+            owners = [
+                item for item in _transports(session, row.launch_reference)
+                if item.actor == "owner"
+            ]
+            if (
+                row.state not in {"active", "switching", "unknown"}
+                or row.writer is not None
+                or not any(
+                    item.id == row.original_tunnel_id and item.state == "closed"
+                    for item in owners
+                )
+                or any(
+                    item.state in _POSSIBLE or item.runtime_id != request.runtime_id
+                    or item.collaboration_id != row.id
+                    for item in owners
+                )
+            ):
+                raise _conflict()
+            if row.command_kind != "owner_timeout":
+                row.state = "unknown"
+                row.command_kind = "owner_timeout"
+                row.command_id = row.command_target = None
+                row.close_transport_ids = ""
+                row.revision += 1
+            payload = CollaborationOwnerTimeout(
+                collaboration_id=row.id,
+                lease_id=row.lease_id,
+                launch_reference=row.launch_reference,
+                original_tunnel_id=row.original_tunnel_id,
+                runtime_generation=request.runtime_id,
+                epoch=row.epoch,
+            )
+        self.control.collaboration_owner_timeout(payload)
+
     def receipt(self, request: CollaborationReceipt) -> None:
+        if request.kind == "owner_timeout":
+            self._owner_timeout(request)
+            return
         with self.store.sessions.begin() as session:
             row, _ = self._parent_for_id(session, request.collaboration_id)
             if row.runtime_id != request.runtime_id:
@@ -828,6 +913,7 @@ class CollaborationCoordinator:
         if (
             transport.source != "member"
             or (transport.actor == "guest" and transport.writable)
+            or (transport.actor == "guest" and (row.guest_departed or row.writer != "owner"))
             or request.epoch != transport.epoch
             or request.command_id is not None
             or request.stop_generation is not None
@@ -1096,7 +1182,7 @@ class CollaborationCoordinator:
             or reservation.expires_at <= _now()
             or launch.state != LaunchState.ISSUED.value
             or row.selected_writer != "owner"
-            or (reservation.actor == "guest" and row.guest_departed)
+            or (reservation.actor == "guest" and (row.guest_departed or row.writer != "owner"))
             or bool(reservation.writable) != (reservation.actor == "owner")
         ):
             raise _conflict("COLLABORATION_STALE_RESERVATION")

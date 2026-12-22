@@ -9,7 +9,7 @@ from json import dumps
 from typing import Literal, TypeVar
 from uuid import UUID
 
-from sqlalchemy import Nullable, Select, and_, or_, select
+from sqlalchemy import Nullable, Select, and_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
@@ -136,10 +136,7 @@ def _activity(
             env.hospital_id == hospital_id,
             collab.active_parent_id.is_not(None),
             collab.state.in_(("active", "switching")),
-            or_(
-                collab.owner_user_id.in_(affected),
-                and_(collab.guest_user_id.in_(affected), collab.guest_left_at.is_(None)),
-            ),
+            collab.owner_user_id.in_(affected),
         )
         .order_by(collab.id)
     )

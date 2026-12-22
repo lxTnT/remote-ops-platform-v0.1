@@ -94,6 +94,7 @@ export interface AdminWorkspaceLease {
   hospital_id: string
   user_id: string
   user_name: string
+  collaboration_guest?: { collaboration_id: string; display_name: string } | null
   hospital_name: string
   remote_environment_name: string
   vm_name: string | null
@@ -696,6 +697,7 @@ export interface AdminPlatformApi {
     input: { reason: string; confirmed: true },
   ): Promise<unknown>
   getReleaseRecovery?(leaseId: string): Promise<AdminReleaseRecovery>
+  removeCollaborationGuest?(leaseId: string, collaborationId: string): Promise<{ removed: true }>
   recheckReleaseRecovery?(leaseId: string): Promise<AdminReleaseRecovery>
   retryReleaseRecovery?(
     leaseId: string,

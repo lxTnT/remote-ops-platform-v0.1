@@ -364,6 +364,7 @@ def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access
         "expire",
         "expire-recheck",
         "owner-logout",
+        "owner-timeout",
         "guest-leave",
         "guest-leave-expire",
     ],
@@ -600,6 +601,30 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     transport.disconnect_reason = "unknown"
                     mark_disconnected(session, lease_id, actor_user_id=owner.id)
                 pending = WorkspaceLeaseStatus.DISCONNECTED
+        elif stop_reason == "owner-timeout":
+            path = "/api/v1/guacamole/collaboration/owner-timeout"
+            generation = uuid4()
+            timeout = {
+                **session_binding, "original_tunnel_id": str(original_tunnel),
+                "runtime_generation": str(generation), "epoch": 1,
+            }
+            assert client.post(path, json=timeout).status_code == 401
+            assert client.post(path, json=timeout, headers=auth).status_code == 409
+            observed = Snapshot(state="unknown", epoch=1, revision=15, owner_timed_out=True,
+                                runtime_generation=generation)
+            monkeypatch.setattr(gateway, "operation", lambda command: observed)
+            for field in ("runtime_generation", "original_tunnel_id", "lease_id"):
+                wrong = timeout | {field: str(uuid4())}
+                assert client.post(path, json=wrong, headers=auth).status_code == 409
+            for _ in range(2):
+                assert client.post(path, json=timeout, headers=auth).json() == {
+                    "acknowledged": True
+                }
+            with workspace_db() as session:
+                assert len(session.scalars(select(AuditLog).where(
+                    AuditLog.action == "COLLABORATION_OWNER_ABSENT"
+                )).all()) == 1
+            pending, terminal = WorkspaceLeaseStatus.IN_USE, WorkspaceLeaseStatus.DISCONNECTED
         elif stop_reason in {"disconnect", "owner-logout"}:
             if stop_reason == "disconnect":
                 closed = write(

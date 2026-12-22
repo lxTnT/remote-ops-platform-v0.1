@@ -12,6 +12,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.net.GuacamoleSocket;
 import org.apache.guacamole.net.SimpleGuacamoleTunnel;
@@ -31,7 +32,14 @@ final class CollaborationRuntime {
     private static final long RETIREMENT_ALERT_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long RETIREMENT_RECHECK_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long ANCHOR_SETUP_SECONDS = 30;
-    static final CollaborationRuntime INSTANCE = new CollaborationRuntime();
+    private static final long OWNER_GRACE_NANOS = TimeUnit.MINUTES.toNanos(2);
+    static final CollaborationRuntime INSTANCE = new CollaborationRuntime(System::nanoTime);
+
+    private final LongSupplier presenceClock;
+
+    CollaborationRuntime(LongSupplier presenceClock) {
+        this.presenceClock = presenceClock;
+    }
 
     private final UUID runtimeId = UUID.randomUUID();
     private final Map<UUID, Group> groups = new ConcurrentHashMap<>();
@@ -170,6 +178,7 @@ final class CollaborationRuntime {
         boolean beginClosing() {
             synchronized (group) {
                 closing = true;
+                group.checkOwnerPresence();
                 if (!group.promoted && group.anchor != null)
                     group.anchor.close();
                 return !group.promoted;
@@ -252,7 +261,10 @@ final class CollaborationRuntime {
 
         @Override
         public void close() throws GuacamoleException {
-            if (!transport.close())
+            boolean closed = transport.close();
+            if (!transport.guest)
+                group.checkOwnerPresence();
+            if (!closed)
                 throw new GuacamoleException("Participant transport close could not be confirmed");
         }
     }
@@ -421,6 +433,9 @@ final class CollaborationRuntime {
         private Transport anchor;
         private volatile boolean promoted;
         private boolean frozen;
+        private Long ownerAbsentSince;
+        private boolean ownerTimedOut;
+        private boolean timeoutAcknowledged;
         private long authObserved = Long.MIN_VALUE;
         private long ownerUntil;
         private long guestUntil;
@@ -476,12 +491,14 @@ final class CollaborationRuntime {
 
         private void poll() {
             try {
+                checkOwnerPresence();
                 reportClosed();
                 long started = System.nanoTime();
                 CollaborationWire.Command command = gateway.collaborationPoll(
                         original.transport.id, runtimeId);
                 if (command != null)
                     handle(command, started);
+                reportOwnerTimeout();
                 pollFailureLogged = false;
             }
             catch (Exception failure) {
@@ -723,11 +740,12 @@ final class CollaborationRuntime {
 
         synchronized boolean canAdmit(CollaborationWire.Grant grant, long now,
                 boolean alreadyReserved) {
-            return promoted && !frozen && anchor != null && anchor.isOpen()
+            boolean ownerPresent = checkOwnerPresence();
+            return promoted && !frozen && !ownerTimedOut && anchor != null && anchor.isOpen()
                     && grant.collaborationId.equals(collaborationId)
                     && (transfers == null || grant.leaseId.equals(transfers.leaseId))
                     && grant.epoch >= epoch && ownerUntil > now
-                    && (!grant.guest || guestUntil > now)
+                    && (!grant.guest || (ownerPresent && guestUntil > now))
                     && grant.expiresAt.isAfter(java.time.Instant.now())
                     && (alreadyReserved || !participants.containsKey(grant.reservationId));
         }
@@ -817,9 +835,13 @@ final class CollaborationRuntime {
                 if (!mayForward(transport))
                     throw new GuacamoleException("Collaboration authorization ended");
                 deliver(transport, null, "opened", transport.epoch, null);
-                if (!mayForward(transport))
-                    throw new GuacamoleException("Collaboration authorization ended");
-                transport.frameConfirmed = true;
+                synchronized (this) {
+                    if (!mayForward(transport))
+                        throw new GuacamoleException("Collaboration authorization ended");
+                    transport.frameConfirmed = true;
+                    if (!transport.guest)
+                        checkOwnerPresence();
+                }
             }
             catch (Exception failure) {
                 transport.close();
@@ -827,10 +849,52 @@ final class CollaborationRuntime {
             }
         }
 
+        private synchronized boolean checkOwnerPresence() {
+            if (!promoted || frozen || ownerTimedOut)
+                return false;
+            long now = presenceClock.getAsLong();
+            if (ownerAbsentSince != null && now - ownerAbsentSince >= OWNER_GRACE_NANOS) {
+                ownerTimedOut = true;
+                stopLocal();
+                return false;
+            }
+            if (original.connected && !original.closing && original.transport.isOpen()) {
+                ownerAbsentSince = null;
+                return true;
+            }
+            for (Transport participant : participants.values()) {
+                if (!participant.guest && participant.frameConfirmed && participant.isOpen()
+                        && participant.epoch == epoch) {
+                    ownerAbsentSince = null;
+                    return true;
+                }
+            }
+            if (ownerAbsentSince == null)
+                ownerAbsentSince = now;
+            for (Transport participant : participants.values()) {
+                if (participant.guest)
+                    participant.close();
+            }
+            return false;
+        }
+
+        private void reportOwnerTimeout() throws Exception {
+            long currentEpoch;
+            synchronized (this) {
+                if (!ownerTimedOut || timeoutAcknowledged || currentCommand == null
+                        || currentCommand.stopGeneration != null || "finished".equals(currentCommand.kind))
+                    return;
+                currentEpoch = epoch;
+            }
+            deliver(original.transport, null, "owner_timeout", currentEpoch, null);
+            timeoutAcknowledged = true;
+        }
+
         private synchronized boolean mayForward(Transport transport) {
             long now = System.nanoTime();
-            return !frozen && transport.isOpen() && ownerUntil > now
-                    && (!transport.guest || guestUntil > now);
+            boolean ownerPresent = checkOwnerPresence();
+            return !frozen && !ownerTimedOut && transport.isOpen() && ownerUntil > now
+                    && (!transport.guest || (ownerPresent && guestUntil > now));
         }
 
         private synchronized void refreshAuthorization(CollaborationWire.Authorization authorization,

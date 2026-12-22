@@ -62,8 +62,9 @@ const props = defineProps<{
   sectionNavigationId?: number
 }>()
 const emit = defineEmits<{ invitationsChanged: []; leasesChanged: [] }>()
+const guestOnly = computed(() => props.user.access_pending === true)
 const { policy: durationPolicy, error: durationError, reload: reloadDuration } = useWorkspaceDuration(
-  () => props.api, () => props.user.status === 'ACTIVE' && props.user.id,
+  () => props.api, () => !guestOnly.value && props.user.status === 'ACTIVE' && props.user.id,
 )
 const isActiveOperator = computed(
   () => props.user.role === 'OPERATOR' &&
@@ -175,6 +176,7 @@ const {
   confirmRecipient,
   invite,
   accept,
+  decline,
   connect: connectCollaboration,
   cancelDesktopConnect: cancelCollaborationDesktop,
   isDesktopPopupBlocked: isCollaborationPopupBlocked,
@@ -515,7 +517,7 @@ async function load(
   requestedSearch: HistorySearch | undefined = requestedScope === 'history'
     ? appliedHistorySearch.value : undefined,
 ): Promise<boolean> {
-  if (requestInFlight.value && !allowConcurrent) return false
+  if (guestOnly.value || (requestInFlight.value && !allowConcurrent)) return false
   void source
   const requestId = ++latestLoadSequence
   const requestRevision = mutationRevision
@@ -1128,6 +1130,7 @@ watch(
 onMounted(() => {
   mounted = true
   startCollaboration()
+  if (guestOnly.value) return
   resetSessionShortcut()
   setLinkedSection()
   void load().finally(() => {
@@ -1149,8 +1152,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="sessionSection" class="content-section" aria-labelledby="sessions-title">
-    <div class="section-heading sessions-heading">
+  <section ref="sessionSection" class="content-section" :class="{ 'guest-only': guestOnly }" aria-labelledby="sessions-title">
+    <h1 v-if="guestOnly" id="sessions-title">我的协作</h1>
+    <div v-else class="section-heading sessions-heading">
       <div class="sessions-heading-copy">
         <h1 id="sessions-title">我的会话</h1>
         <PageRefresh
@@ -1204,30 +1208,41 @@ onBeforeUnmount(() => {
     </div>
 
     <section
-      v-if="scope === 'current' && isActiveOperator && (collaborationStatus.enabled || initialSection === 'invitations')"
+      v-if="scope === 'current' && isActiveOperator && (guestOnly || collaborationStatus.enabled || initialSection === 'invitations')"
       class="session-card collaboration-panel"
       aria-labelledby="collaboration-invitations-title"
       data-testid="collaboration-invitations"
     >
       <h2 id="collaboration-invitations-title" ref="invitationHeading" tabindex="-1">协作邀请</h2>
       <div class="session-actions">
-        <button v-if="collaborationStatus.enabled" class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
+        <button v-if="collaborationStatus.enabled && !guestOnly" class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
           生成配对码
         </button>
         <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="refreshCollaboration">
           刷新协作状态
         </button>
       </div>
-      <p v-if="!collaborationStatus.enabled" class="muted" role="status">协作邀请暂不可用，请刷新协作状态。</p>
-      <p v-else-if="initialSection === 'invitations' && !collaborationStatus.invitations.length && !collaborationStale" class="muted" role="status">暂无待处理邀请。</p>
+      <p v-if="!collaborationStatus.enabled && !collaborationStale" class="muted" role="status">协作邀请暂不可用，请刷新协作状态。</p>
+      <p v-else-if="(guestOnly || initialSection === 'invitations') && !collaborationStatus.invitations.length && !collaborationStale" class="muted" role="status">暂无待处理邀请。</p>
       <p v-if="pairing" role="status">
         配对码 <strong>{{ pairing.code }}</strong>，有效至 {{ formatDate(pairing.expires_at) }}。请发给当前桌面的持有人。
       </p>
       <div v-for="invitation in collaborationStatus.invitations" :key="invitation.id" class="collaboration-row">
-        <p>{{ invitation.owner_display_name }} 邀请你共同操作远程桌面</p>
-        <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="accept(invitation)">
-          接受邀请
-        </button>
+        <div class="invitation-copy">
+          <strong>{{ invitation.owner_display_name }} 邀请你共同操作远程桌面</strong>
+          <p v-if="invitation.hospital_name || invitation.environment_name">
+            {{ [invitation.hospital_name, invitation.environment_name].filter(Boolean).join(' · ') }}
+          </p>
+          <p class="muted">邀请有效至 {{ formatDate(invitation.expires_at) }}。仅限本次协作，不会新增医院访问权限。</p>
+        </div>
+        <div class="session-actions">
+          <button class="primary-button" type="button" :disabled="collaborationWorking || collaborationStale" @click="accept(invitation)">
+            接受邀请
+          </button>
+          <button class="secondary-button" type="button" :disabled="collaborationWorking || collaborationStale" @click="decline(invitation)">
+            拒绝
+          </button>
+        </div>
       </div>
     </section>
     <p v-if="scope === 'current' && (collaborationError || collaborationStale)" class="notice error-notice" role="alert">
@@ -1239,6 +1254,7 @@ onBeforeUnmount(() => {
       aria-labelledby="active-collaboration-title"
     >
       <h2 id="active-collaboration-title">协作中</h2>
+      <p class="muted">发起人需保持桌面连接。退出后需重新受邀才能加入。文件上传和下载遵循本次租约的设置。</p>
       <div v-for="session in guestCollaborations" :key="session.id" class="collaboration-row">
         <p role="status">
           {{ session.owner_display_name }} 的桌面 · {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
@@ -1279,20 +1295,21 @@ onBeforeUnmount(() => {
     </section>
 
 
-    <p v-if="durationError && leases.some(canRenew)" class="notice" role="status">
+    <p v-if="!guestOnly && durationError && leases.some(canRenew)" class="notice" role="status">
       {{ durationError }} <button class="secondary-button" type="button" @click="reloadDuration">重新读取续用时长</button>
     </p>
     <SessionActionFeedback
+      v-if="!guestOnly"
       :notice="showPageNotice ? actionNotice?.message : undefined"
       :error="showPageError ? actionError : undefined"
       :report="showPageError && user.role === 'OPERATOR' ? failedAction?.report : undefined"
       @dismiss="clearActionError"
     />
-    <p v-if="shortcutMissing" class="notice" role="status">
+    <p v-if="!guestOnly && shortcutMissing" class="notice" role="status">
       未在当前会话中读到该租约。请刷新状态或查看历史记录。
     </p>
     <form
-      v-if="scope === 'history'"
+      v-if="!guestOnly && scope === 'history'"
       class="session-history-filters control-grid"
       data-testid="history-filters"
       @submit.prevent="applyHistoryFilters"
@@ -1360,14 +1377,14 @@ onBeforeUnmount(() => {
       </p>
     </form>
 
-    <div v-if="scope === 'current' && state === 'ready' && wakeRequests.length" role="status">
+    <div v-if="!guestOnly && scope === 'current' && state === 'ready' && wakeRequests.length" role="status">
       <p v-for="item in wakeRequests" :key="item.request_id" class="notice">
         <strong>{{ item.environment_name }}</strong>
         {{ wakeStatusLabels[item.state] }}
       </p>
     </div>
     <StatePanel
-      v-if="state === 'loading'"
+      v-if="!guestOnly && state === 'loading'"
       :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"
       variant="loading"
       :message="
@@ -1377,7 +1394,7 @@ onBeforeUnmount(() => {
       "
     />
     <StatePanel
-      v-else-if="state === 'error'"
+      v-else-if="!guestOnly && state === 'error'"
       title="我的会话加载失败"
       variant="error"
       severity="error"
@@ -1386,7 +1403,7 @@ onBeforeUnmount(() => {
       @retry="load"
     />
     <StatePanel
-      v-else-if="leases.length === 0 && !(scope === 'current' && wakeRequests.length)"
+      v-else-if="!guestOnly && leases.length === 0 && !(scope === 'current' && wakeRequests.length)"
       :title="
         scope === 'current'
           ? '暂无当前会话'
@@ -1405,7 +1422,7 @@ onBeforeUnmount(() => {
       @retry="navigate({ name: 'directory' })"
     />
     <div
-      v-else-if="scope === 'history'"
+      v-else-if="!guestOnly && scope === 'history'"
       class="session-history-table-wrap"
       data-testid="history-table-wrap"
     >
@@ -1454,7 +1471,7 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
     </div>
-    <div v-else class="session-list">
+    <div v-else-if="!guestOnly" class="session-list">
       <article
         v-for="lease in leases"
         :key="lease.id"
@@ -1689,6 +1706,7 @@ onBeforeUnmount(() => {
               发起协作
             </button>
             <template v-else-if="!pairingMode">
+              <p class="muted">可邀请没有该医院权限的同事共同操作本次桌面。协作结束后，临时权限自动失效。</p>
               <form class="session-actions" @submit.prevent="searchRecipients(lease.id)">
                 <label>
                   姓名或账号
@@ -1796,7 +1814,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
     <dialog
-      v-if="historyLease"
+      v-if="!guestOnly && historyLease"
       ref="historyDialog"
       class="modal-card history-dialog"
       aria-labelledby="history-detail-title"
@@ -1860,7 +1878,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </dialog>
-    <div v-if="releasePending" class="modal-backdrop" role="presentation">
+    <div v-if="!guestOnly && releasePending" class="modal-backdrop" role="presentation">
       <section
         ref="releaseDialog"
         class="modal-card confirmation-dialog"
@@ -1898,7 +1916,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
-    <div v-if="disconnectPending" class="modal-backdrop" role="presentation">
+    <div v-if="!guestOnly && disconnectPending" class="modal-backdrop" role="presentation">
       <section
         ref="disconnectDialog"
         class="modal-card confirmation-dialog"
@@ -1935,7 +1953,7 @@ onBeforeUnmount(() => {
       </section>
     </div>
     <AccessPagination
-      v-if="showPagination"
+      v-if="!guestOnly && showPagination"
       always
       label="分页"
       :offset="offset"
@@ -1950,6 +1968,21 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.guest-only {
+  width: min(100%, 720px);
+  margin: var(--space-6) auto;
+}
+.guest-only h1 {
+  font-size: 1.25rem;
+}
+.invitation-copy {
+  flex: 1 1 18rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.invitation-copy p {
+  margin: 0.3rem 0 0;
+}
 .sessions-heading {
   flex-wrap: wrap;
   gap: var(--space-4) var(--space-6);

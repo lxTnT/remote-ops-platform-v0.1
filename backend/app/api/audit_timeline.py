@@ -91,6 +91,11 @@ _RDP_INTENT_AUDIT_ACTIONS = {
 }
 _COLLABORATION_AUDIT_ACTIONS = {
     "COLLABORATION_ACCEPT",
+    "COLLABORATION_GUEST_REMOVED",
+    "COLLABORATION_DECLINED",
+    "COLLABORATION_OWNER_ABSENT",
+    "COLLABORATION_GUEST_INVALIDATED",
+    "COLLABORATION_LEAVE",
     "COLLABORATION_GRANT",
     "COLLABORATION_ENDED",
     "COLLABORATION_STOP_REQUESTED",
@@ -307,6 +312,19 @@ def _collaboration_scope(lease: WorkspaceLease) -> SQLColumnExpression[bool]:
 
 def _collaboration_events(lease: WorkspaceLease) -> list[Select[Any]]:
     scope = _collaboration_scope(lease)
+    recorded_departure = exists().where(
+        AuditLog.object_type == "WORKSPACE_COLLABORATION",
+        AuditLog.object_id == WorkspaceCollaboration.id,
+        AuditLog.action.in_(
+            (
+                "COLLABORATION_GUEST_REMOVED",
+                "COLLABORATION_GUEST_INVALIDATED",
+                "COLLABORATION_DECLINED",
+                "COLLABORATION_LEAVE",
+            )
+        ),
+        AuditLog.result == "SUCCESS",
+    )
     return [
         _event(
             WorkspaceCollaboration.id,
@@ -333,8 +351,8 @@ def _collaboration_events(lease: WorkspaceLease) -> list[Select[Any]]:
             category="COLLABORATION",
             action="COLLABORATION_LEAVE",
             outcome="RECORDED",
-            actor=WorkspaceCollaboration.guest_user_id,
-        ).where(scope),
+            subject=WorkspaceCollaboration.guest_user_id,
+        ).where(scope, ~recorded_departure),
     ]
 
 

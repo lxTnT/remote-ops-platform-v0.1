@@ -817,6 +817,8 @@ export interface CollaborationInvitation {
   id: string
   lease_id: string
   owner_display_name: string
+  hospital_name?: string | null
+  environment_name?: string | null
   expires_at: string
 }
 
@@ -851,6 +853,7 @@ export interface CollaborationApi {
   invite(leaseId: string, confirmationId: string, key: string): Promise<CollaborationOperation>
   inviteRecipient(leaseId: string, userId: string, key: string): Promise<CollaborationOperation>
   accept(invitationId: string, key: string): Promise<CollaborationOperation>
+  decline(invitationId: string, key: string): Promise<{ declined: true }>
   connect(id: string, epoch: number, key: string): Promise<CollaborationOperation>
   leave(id: string, key: string): Promise<CollaborationOperation>
   end(id: string, release: boolean, key: string): Promise<CollaborationOperation>
@@ -1506,7 +1509,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   collaboration: {
     pendingInvitationCount: (signal) =>
       request('/api/v1/me/collaborations/pending-count', { signal, cache: 'no-store' }),
-    status: () => request('/api/v1/me/collaborations'),
+    status: () => request('/api/v1/me/collaborations', { cache: 'no-store' }),
     pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
     searchRecipients: (leaseId, query) =>
       request(`${collaborationLeasePath(leaseId)}/recipients?${new URLSearchParams({ q: query })}`),
@@ -1522,6 +1525,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       }, key),
     accept: (invitationId, key) =>
       collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/accept`, {}, key),
+    decline: (invitationId, key) =>
+      collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/decline`, {}, key),
     connect: (id, epoch, key) =>
       collaborationPost(`${collaborationPath(id)}/connections`, { expected_epoch: epoch }, key),
     leave: (id, key) => collaborationPost(`${collaborationPath(id)}/leave`, {}, key),
@@ -2187,6 +2192,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request<WorkspaceLease>(
       `/api/v1/leases/${encodeURIComponent(leaseId)}/force-release`,
       { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  removeCollaborationGuest: (leaseId, collaborationId) =>
+    request<{ removed: true }>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/collaborations/${encodeURIComponent(collaborationId)}/remove-guest`,
+      { method: 'POST' },
     ),
 
   getReleaseRecovery: (leaseId) =>

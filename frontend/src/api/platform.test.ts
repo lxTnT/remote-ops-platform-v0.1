@@ -18,6 +18,21 @@ afterEach(() => {
 })
 
 describe('collaboration invitation count API', () => {
+  it('declines an invitation with a scoped operation key and no lease details', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => ({ declined: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(platformApi.collaboration?.decline('test/invite', 'test-op')).resolves.toEqual({ declined: true })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/collaboration/invitations/test%2Finvite/decline',
+      expect.objectContaining({
+        credentials: 'include', method: 'POST', body: '{}',
+        headers: expect.objectContaining({ 'Idempotency-Key': 'test-op' }),
+      }),
+    )
+  })
+
   it('uses only the pending count and ignores an obsolete unauthorized response', async () => {
     const expired = vi.fn()
     const controller = new AbortController()

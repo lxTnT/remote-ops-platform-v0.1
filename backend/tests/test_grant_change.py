@@ -159,7 +159,7 @@ def test_reschedule_keeps_grant_id_audits_windows_and_invalidates_batch_expected
     assert session.scalars(select(HospitalAccessGrant)).all() == [row]
 
 
-def test_activity_counts_open_lease_and_active_guest_only(local_context, frozen_clock):
+def test_activity_counts_owner_grants_but_excludes_temporary_guests(local_context, frozen_clock):
     client, session, _admin = local_context
     _login(client)
     owner, guest, host = (
@@ -176,7 +176,7 @@ def test_activity_counts_open_lease_and_active_guest_only(local_context, frozen_
     for operator in (owner, guest):
         client.put(_member(team, str(operator))).raise_for_status()
     rule = _grant(client, str(hospital), group_id=team)
-    _grant(client, str(hospital), user_id=str(host))
+    host_rule = _grant(client, str(hospital), user_id=str(host))
     for index, holder in enumerate((owner, host, host), start=1):
         instance = WorkspaceInstance(
             dedicated_environment_id=environment,
@@ -224,7 +224,9 @@ def test_activity_counts_open_lease_and_active_guest_only(local_context, frozen_
     preview = _change_preview(client, rule["id"], operation)
     assert _people(preview, "lost") == {str(owner), str(guest)}
     assert preview["affected_active_leases"] == 1
-    assert preview["affected_active_collaborations"] == 1
+    assert preview["affected_active_collaborations"] == 0
+    host_preview = _change_preview(client, host_rule["id"], operation)
+    assert host_preview["affected_active_collaborations"] == 2
 
 
 def test_change_validation_distinguishes_revoke_from_explicit_unlimited_window(local_context):

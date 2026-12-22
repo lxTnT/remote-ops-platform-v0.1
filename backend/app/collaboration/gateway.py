@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from app.api.errors import AppError
 from app.guacamole.provider import (
@@ -48,6 +48,7 @@ class Snapshot(BaseModel):
     stop_operation_id: UUID | None = None
     runtime_generation: UUID | None = None
     witness_id: UUID | None = None
+    owner_timed_out: StrictBool = False
 
 
 class Handoff(BaseModel):

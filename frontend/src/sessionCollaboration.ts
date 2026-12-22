@@ -23,6 +23,7 @@ export function collaborationStateLabel(session: CollaborationSession): string {
   if (session.state === 'stopping') return '结束中，工作空间仍占用'
   if (session.state === 'closed') return '协作已结束'
   if (session.state !== 'active') return '协作状态待确认'
+  if (session.role === 'guest' && !session.capabilities.connect) return '暂时无法加入，请确认发起人已连接桌面'
   return session.input_mode === 'shared' ? '可共同操作' : '协作已就绪'
 }
 
@@ -85,7 +86,7 @@ export function useSessionCollaboration(
 
   function schedule() {
     if (timer !== undefined) window.clearTimeout(timer)
-    if (!active || !status.value.enabled) return
+    if (!active || (!status.value.enabled && !stale.value)) return
     const hasAction =
       status.value.invitations.length > 0 ||
       status.value.collaborations.length > 0
@@ -115,7 +116,10 @@ export function useSessionCollaboration(
         }
       }
     } catch {
-      if (snapshot === revision && status.value.enabled) stale.value = true
+      if (snapshot === revision) {
+        stale.value = true
+        status.value = { ...status.value, invitations: [] }
+      }
     } finally {
       refreshing = false
       if (snapshot !== revision && active && !working.value) {
@@ -281,6 +285,28 @@ export function useSessionCollaboration(
     )
   }
 
+  function dismissInvitation(id: string) {
+    status.value.invitations = status.value.invitations.filter((item) => item.id !== id)
+    reportInvitationIds(reportedInvitationIds.filter((item) => item !== id))
+  }
+
+  function decline(invitation: CollaborationInvitation) {
+    const identity = `decline:${invitation.id}`
+    return action(
+      (api) => {
+        const key = keys.get(identity) ?? createUuid()
+        keys.set(identity, key)
+        return api.decline(invitation.id, key)
+      },
+      (result) => {
+        if (result.declined) {
+          keys.delete(identity)
+          dismissInvitation(invitation.id)
+        }
+      },
+    )
+  }
+
   function accept(invitation: CollaborationInvitation) {
     return operation(
       `accept:${invitation.id}`,
@@ -289,7 +315,7 @@ export function useSessionCollaboration(
         if (collaboration.id === invitation.id && collaboration.lease_id === invitation.lease_id &&
             collaboration.role === 'guest' &&
             ['preparing', 'active', 'stopping', 'closed'].includes(collaboration.state)) {
-          reportInvitationIds(reportedInvitationIds.filter((id) => id !== invitation.id))
+          dismissInvitation(invitation.id)
         }
       },
     )
@@ -361,8 +387,12 @@ export function useSessionCollaboration(
   }
 
   function leave(session: CollaborationSession) {
-    return operation(`leave:${session.id}`, (api, key) =>
-      api.leave(session.id, key),
+    return operation(
+      `leave:${session.id}`,
+      (api, key) => api.leave(session.id, key),
+      () => {
+        status.value.collaborations = status.value.collaborations.filter((item) => item.id !== session.id)
+      },
     )
   }
 
@@ -401,6 +431,7 @@ export function useSessionCollaboration(
     confirmRecipient,
     invite,
     accept,
+    decline,
     connect,
     cancelDesktopConnect,
     isDesktopPopupBlocked,

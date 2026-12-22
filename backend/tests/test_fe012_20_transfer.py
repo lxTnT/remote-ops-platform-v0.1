@@ -266,6 +266,9 @@ def test_shared_collaboration_files_preserve_actual_actor_and_historical_audit(
     service = _service(session, tmp_path)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     guest = User(name="transfer-guest", role=UserRole.OPERATOR, status=UserStatus.ACTIVE)
+    monkeypatch.setattr(settings, "hospital_access_enforced", True)
+    environment = session.get(RemoteEnvironment, fixture.lease.remote_environment_id)
+    session.add(HospitalAccessGrant(hospital_id=environment.hospital_id, user_id=fixture.user.id))
     session.add(guest)
     session.flush()
     owner_auth = AuthSession(

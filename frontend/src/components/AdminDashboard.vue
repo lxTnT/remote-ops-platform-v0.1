@@ -113,6 +113,7 @@ const activeLeasePanel = ref<HTMLElement | null>(null)
 const leaseLookupHeading = ref<HTMLElement | null>(null)
 const transferSettingsHeading = ref<HTMLElement | null>(null)
 const transferConfirm = ref<InstanceType<typeof DangerConfirmDialog> | null>(null)
+const removeGuestConfirm = ref<InstanceType<typeof DangerConfirmDialog> | null>(null)
 const transferPanelOpen = ref(props.showTransferSettings === true)
 const transferNotice = ref('')
 let transferWriteGeneration = 0
@@ -721,6 +722,48 @@ function clearFilters(): void {
   void load(0)
 }
 
+async function removeGuest(lease: AdminWorkspaceLease) {
+  const guest = lease.collaboration_guest
+  if (!guest || !props.api.removeCollaborationGuest || forceReleaseInFlight.value) return
+  const actor = props.user.id
+  const api = props.api
+  const stillAdmin = () => mounted && props.user.id === actor && props.user.role === 'ADMIN'
+    && props.user.status === 'ACTIVE' && props.api === api
+  const confirmed = await removeGuestConfirm.value?.confirm({
+    title: '移除协作者',
+    target: `${lease.hospital_name} · ${lease.remote_environment_name}`,
+    message: `将撤销「${guest.display_name}」的本次协作权限，并中断其文件传输。「${lease.user_name}」的租约将保留。`,
+    confirmLabel: '确认移除',
+  })
+  if (!confirmed || !stillAdmin() || forceReleaseInFlight.value) return
+  const leaseId = lease.lease_id
+  const current = leases.value.find(item => item.lease_id === leaseId)
+  if (current?.collaboration_guest?.collaboration_id !== guest.collaboration_id) {
+    leaseActionNotice.value = { leaseId, message: '协作对象已变化，请核对最新状态。' }
+    return
+  }
+  forceReleaseInFlight.value = true
+  markMutationStarted()
+  leaseActionNotice.value = null
+  try {
+    await props.api.removeCollaborationGuest(leaseId, guest.collaboration_id)
+    if (!stillAdmin()) return
+    current.collaboration_guest = null
+    leaseActionNotice.value = { leaseId, message: '已撤销本次协作权限，发起人的租约保留。' }
+  } catch (error) {
+    if (!stillAdmin()) return
+    leaseActionNotice.value = { leaseId, message: safeErrorMessage(error, '无法确认移除结果，请刷新核对。') }
+  } finally {
+    if (stillAdmin() && await load(offset.value, true)) polling.markFresh()
+    forceReleaseInFlight.value = false
+    if (stillAdmin()) {
+      polling.reschedule()
+      await nextTick()
+      activeLeasePanel.value?.querySelector<HTMLElement>('[data-testid="lease-action-feedback"]')?.focus()
+    }
+  }
+}
+
 async function beginForceRelease(lease: AdminWorkspaceLease) {
   if (lease.status === 'RELEASING' || forceReleaseInFlight.value) return
   returnFocus = document.activeElement as HTMLElement | null
@@ -941,6 +984,7 @@ watch(
   [() => props.api, () => props.user.id, () => props.user.role, () => props.user.status],
   () => {
     transferConfirm.value?.cancel()
+    removeGuestConfirm.value?.cancel()
     transferWriteGeneration += 1
     transferReadGeneration += 1
     transferSettings.value = null
@@ -1046,6 +1090,7 @@ onBeforeUnmount(() => {
     />
     <template v-else>
     <DangerConfirmDialog ref="transferConfirm" />
+    <DangerConfirmDialog ref="removeGuestConfirm" />
     <section
       v-if="api.getFileTransferSettings || showTransferSettings"
       v-show="transferPanelOpen"
@@ -1307,6 +1352,9 @@ onBeforeUnmount(() => {
               <td class="lease-user" headers="active-lease-user" role="cell">
                 <span class="lease-mobile-label" aria-hidden="true">占用人</span>
                 {{ lease.user_name }}
+                <small v-if="lease.collaboration_guest">
+                  临时协作 · {{ lease.collaboration_guest.display_name }}
+                </small>
               </td>
               <td class="lease-state" headers="active-lease-status" role="cell">
                 <span
@@ -1364,6 +1412,16 @@ onBeforeUnmount(() => {
                   @click="openLeaseTimeline(lease.lease_id)"
                 >
                   查看租约详情
+                </button>
+                <button
+                  v-if="lease.collaboration_guest && api.removeCollaborationGuest && lease.status === 'IN_USE'"
+                  type="button"
+                  class="ghost-button compact-button"
+                  :disabled="forceReleaseInFlight"
+                  data-testid="remove-collaboration-guest"
+                  @click="removeGuest(lease)"
+                >
+                  移除协作者
                 </button>
                 <button
                   class="secondary-button danger-button compact-button"
