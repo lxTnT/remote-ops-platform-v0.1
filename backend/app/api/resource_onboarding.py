@@ -27,7 +27,6 @@ from app.db.models import (
     ResourceOnboardingOperation,
     User,
     WorkspaceInstance,
-    WorkspaceInstanceStatus,
     WorkspaceLease,
 )
 from app.onboarding_contract import (
@@ -676,16 +675,6 @@ def create_onboarding_operation(
                     )
                 if current.revision != payload.credentials.revision:
                     raise AppError("SOURCE_CHANGED", "Reload connection settings", 409)
-            elif instance.status != WorkspaceInstanceStatus.MAINTENANCE or not session.scalar(
-                select(ResourceOnboardingOperation.id)
-                .where(
-                    ResourceOnboardingOperation.result_instance_id == instance.id,
-                    ResourceOnboardingOperation.mode == OnboardingMode.CREATE.value,
-                    ResourceOnboardingOperation.status == "COMPLETED",
-                )
-                .limit(1)
-            ):
-                raise AppError("SOURCE_CHANGED", "Reload connection settings", 409)
             session.rollback()
             try:
                 snapshot = provider.get_vm_status(node, vm_id)
@@ -717,6 +706,10 @@ def create_onboarding_operation(
         instance_id=payload.instance_id,
         retry_of=payload.retry_of,
         vm_power_enabled=payload.vm_power_enabled,
+        connection_revision=(
+            payload.credentials.revision if isinstance(payload.credentials, UpdateCredentials)
+            else None
+        ),
     )
     rpc = OnboardingRpcClient(settings)
     operation = submit_credentials(

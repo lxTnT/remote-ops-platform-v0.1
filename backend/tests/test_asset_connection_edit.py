@@ -244,12 +244,19 @@ def test_rejected_input_and_unknown_submission_have_distinct_reservations(
         return _validate_response("submit", operation_id, reply)
 
     monkeypatch.setattr(asset.host, "submit", submit)
-    result = asset.client.post(f"{BASE}/operations", json=_payload(asset, port=3391))
+    original = _payload(asset, port=3391)
+    result = asset.client.post(f"{BASE}/operations", json=original)
     assert result.status_code == 202
     operation_id = UUID(result.json()["id"])
     if lost_response:
         assert result.json()["status"] == "AWAITING_INPUT"
         assert not asset.client.get(asset.path).json()["editable"]
+        for revision in (None, "b" * 64):
+            retry = _payload(asset, password="synthetic", revision=revision)
+            retry["operation_key"] = original["operation_key"]
+            conflict = asset.client.post(f"{BASE}/operations", json=retry)
+            assert conflict.status_code == 409
+            assert conflict.json()["error"]["code"] == "CREDENTIAL_INPUT_CONFLICT"
         monkeypatch.setattr(
             asset.host, "status",
             lambda self, identity: dict(

@@ -46,6 +46,7 @@ def _reserve(session, admin, instance, key=None):
         proxmox_node=None,
         proxmox_vm_id=None,
         pve_selection_marker="a" * 64,
+        connection_revision="b" * 64,
         pool_id=None,
         dedicated_environment_id=None,
         compatibility_key=None,
@@ -139,7 +140,12 @@ def test_imported_asset_edit_preserves_inventory_history_and_recovery(
         with pytest.raises(AppError, match="already in progress"):
             _reserve(session, admin, asset)
         session.rollback()
-    preflight = invoke(operation.id, "authorize", {"preflight": True})
+    for wrong in ({"preflight": True}, {"preflight": True, "connection_revision": "c" * 64}):
+        refused = invoke(operation.id, "authorize", wrong, success=False)
+        assert refused["reason_code"] == "CREDENTIAL_INPUT_CONFLICT"
+    preflight = invoke(
+        operation.id, "authorize", {"preflight": True, "connection_revision": "b" * 64}
+    )
     assert preflight["operation"]["connection_id"] == asset.guacamole_connection_id
     accepted = invoke(operation.id, "authorize", {})
     assert accepted["operation"]["declarations"] == list(source.declared)

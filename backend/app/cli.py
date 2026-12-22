@@ -63,6 +63,7 @@ from app.workspaces.onboarding import (
     registration_result_projection,
     report_operation,
     safe_cli_result,
+    verify_update_revision,
 )
 
 _ACCEPTANCE_FIELDS = frozenset(
@@ -423,7 +424,7 @@ def _validate_onboarding_actor_target(
 
 
 def _onboarding_preflight(
-    session: Session, operation_id: UUID
+    session: Session, operation_id: UUID, connection_revision: str | None = None
 ) -> dict[str, Any]:
     """Return a read-only proof used before root stores credentials."""
 
@@ -478,7 +479,10 @@ def _onboarding_preflight(
         raise AppError("TARGET_CHANGED", "The onboarding operation is no longer active", 409)
     result = safe_cli_result(operation)
     if mode == ResourceOnboardingMode.CREDENTIAL_UPDATE.value:
+        verify_update_revision(session, operation, connection_revision)
         result["operation"]["connection_id"] = operation.connection_id
+    elif connection_revision is not None:
+        raise ValueError("PROTOCOL_INVALID")
     result["preflight"] = {
         "operation_id": str(operation.id),
         "actor_active": True,
@@ -538,9 +542,13 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                 return _onboarding_output(result)
             if action == "authorize":
                 if payload.get("preflight") is True:
-                    if set(payload) != {"preflight"}:
+                    if set(payload) - {"preflight", "connection_revision"}:
                         raise ValueError("PROTOCOL_INVALID")
-                    return _onboarding_output(_onboarding_preflight(session, operation_id))
+                    return _onboarding_output(
+                        _onboarding_preflight(
+                            session, operation_id, payload.get("connection_revision")
+                        )
+                    )
                 allowed = {"sequence", "acceptance"}
                 if set(payload) - allowed:
                     raise ValueError("PROTOCOL_INVALID")

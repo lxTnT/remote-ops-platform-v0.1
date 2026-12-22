@@ -79,6 +79,8 @@ def test_current_catalog_updates_readiness_without_rebinding_snapshot(
     updated = PowerConfig.model_validate(raw | {"rdp_endpoints": endpoints})
     assert updated.target_digest(target) == config.target_digest(target)
     assert updated.targets == config.targets
+    disabled = values | {"APP_REGISTRATION_ENABLED": "false"}
+    assert host.current_rdp_endpoints(disabled, raw, tmp_path, None) == {}
     raw["targets"][0]["vm_id"] += 1
     assert host.current_rdp_endpoints(values, raw, tmp_path, peer) == {}
     peer.loaded_catalog = lambda: ("0" * 64, {"id": 1})

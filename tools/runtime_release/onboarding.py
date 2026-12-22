@@ -1987,7 +1987,10 @@ class ProductionOnboardingAdapter:
             validated = validate_credentials(dict(credentials))
         except (ReleaseError, TypeError, ValueError):
             raise OnboardingEffectUnknown("INVALID_INPUT") from None
-        response = self.cli.invoke("authorize", operation_id, {"preflight": True})
+        preflight_input: dict[str, Any] = {"preflight": True}
+        if "revision" in validated:
+            preflight_input["connection_revision"] = validated["revision"]
+        response = self.cli.invoke("authorize", operation_id, preflight_input)
         try:
             self._check_reply(response, operation_id)
         except OnboardingEffectUnknown:

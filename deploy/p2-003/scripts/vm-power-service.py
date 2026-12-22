@@ -86,6 +86,8 @@ def registered_snapshot_targets(values, api, targets):
 
 
 def current_rdp_endpoints(values, targets, root, reader):
+    if values.get("APP_REGISTRATION_ENABLED") != "true":
+        return {}
     from runtime_release.c2_shared import source
     from runtime_release.core import ReleaseError, read_ordinary
     from runtime_release.onboarding import _connection_values
@@ -259,18 +261,16 @@ def main(environment):
     # stale worker container from inheriting an earlier socket connection.
     with tempfile.TemporaryDirectory(prefix=".snap-", dir=target_path.parent) as socket_dir:
         admission_socket = Path(socket_dir) / "admit.sock"
-        worker_config = target_path
-        if env.get("APP_REGISTRATION_ENABLED") == "true":
-            from runtime_release.c2_producer import DockerSourceReader
+        from runtime_release.c2_producer import DockerSourceReader
 
-            reader = DockerSourceReader(root, project, docker="/usr/bin/docker")
-            endpoints = current_rdp_endpoints(env, targets, root, reader)
-            require(read_private(current_path) == current and read_private(target_path) == targets,
-                    "WORKER_CONFIG_CHANGED")
-            worker_config = Path(socket_dir) / "power.json"
-            with worker_config.open("x", encoding="utf-8") as output:
-                os.fchmod(output.fileno(), 0o600)
-                json.dump({**targets, "rdp_endpoints": endpoints}, output)
+        reader = DockerSourceReader(root, project, docker="/usr/bin/docker")
+        endpoints = current_rdp_endpoints(env, targets, root, reader)
+        require(read_private(current_path) == current and read_private(target_path) == targets,
+                "WORKER_CONFIG_CHANGED")
+        worker_config = Path(socket_dir) / "power.json"
+        with worker_config.open("x", encoding="utf-8") as output:
+            os.fchmod(output.fileno(), 0o600)
+            json.dump({**targets, "rdp_endpoints": endpoints}, output)
         with SnapshotAdmissionServer(admission_socket, admission, lock=configuration_read_lock):
             return supervise(root, project, api, refresh, env, url, address, worker_config, token,
                              template, pointers, initial, admission_socket)

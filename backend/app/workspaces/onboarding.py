@@ -803,6 +803,7 @@ def _metadata_fingerprint(
     retry_of: UUID | None,
     pool_config_version: str | None = None,
     vm_power_enabled: bool = True,
+    connection_revision: str | None = None,
 ) -> str:
     value = {
         "mode": mode.value,
@@ -819,11 +820,50 @@ def _metadata_fingerprint(
     }
     if pool_config_version is not None:
         value["pool_config_version"] = pool_config_version
+    if connection_revision is not None:
+        if mode != OnboardingMode.CREDENTIAL_UPDATE:
+            raise _app_error("INVALID_INPUT", 422)
+        value["connection_revision"] = _require_marker(connection_revision)
     # Preserve the existing replay key for older requests using the default.
     if not vm_power_enabled:
         value["vm_power_enabled"] = False
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _require_legacy_correction(session: Session, instance: WorkspaceInstance) -> None:
+    if instance.status != WorkspaceInstanceStatus.MAINTENANCE or not session.scalar(
+        select(ResourceOnboardingOperation.id)
+        .where(
+            ResourceOnboardingOperation.result_instance_id == instance.id,
+            ResourceOnboardingOperation.mode == ResourceOnboardingMode.CREATE,
+            ResourceOnboardingOperation.status == ResourceOnboardingStatus.COMPLETED,
+        )
+        .limit(1)
+        .with_for_update(read=True)
+    ):
+        raise _app_error("SOURCE_CHANGED")
+
+
+def verify_update_revision(
+    session: Session, operation: ResourceOnboardingOperation, revision: str | None
+) -> None:
+    expected = _metadata_fingerprint(
+        mode=OnboardingMode.CREDENTIAL_UPDATE,
+        proxmox_node=operation.proxmox_node,
+        proxmox_vm_id=operation.proxmox_vm_id,
+        pve_selection_marker=operation.pve_selection_marker,
+        pool_id=None,
+        dedicated_environment_id=None,
+        compatibility_key=None,
+        instance_id=operation.instance_id,
+        retry_of=operation.retry_of,
+        connection_revision=revision,
+    )
+    if expected != operation.metadata_fingerprint:
+        raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+    if revision is None:
+        _require_legacy_correction(session, lock_connection_update_target(session, operation))
 
 
 def create_operation(
@@ -842,6 +882,7 @@ def create_operation(
     retry_of: UUID | None,
     pool_config_version: str | None = None,
     vm_power_enabled: bool = True,
+    connection_revision: str | None = None,
 ) -> ResourceOnboardingOperation:
     """Reserve one target and create/replay its secret-free operation row."""
 
@@ -904,6 +945,7 @@ def create_operation(
         retry_of=retry_of,
         pool_config_version=pool_config_version,
         vm_power_enabled=vm_power_enabled,
+        connection_revision=connection_revision,
     )
     operation_filter = (
         ResourceOnboardingOperation.actor_user_id == actor_user_id,
@@ -924,6 +966,12 @@ def create_operation(
     if existing is not None:
         if existing.metadata_fingerprint != fingerprint:
             raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+        if (
+            instance is not None
+            and connection_revision is None
+            and existing.status == ResourceOnboardingStatus.AWAITING_INPUT
+        ):
+            _require_legacy_correction(session, instance)
         # A same-key replay must not leave the FOR UPDATE row lock open for
         # the caller's subsequent root RPC.  The caller re-locks the newest
         # row after the reply; this commit only ends this read/replay scope.
@@ -952,6 +1000,8 @@ def create_operation(
     source_version_marker = None
     connection_id = None
     if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
+        if connection_revision is None:
+            _require_legacy_correction(session, instance)
         require_connection_update_target(session, instance)
         source, _policy = connection_update_source(session, instance)
         source_version_marker = source.marker
