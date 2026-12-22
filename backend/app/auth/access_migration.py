@@ -14,6 +14,7 @@ from sqlalchemy import insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.access_info_schema import ACCESS_INFO_REVISION
 from app.api.sync import hospital_detail_visibility
 from app.auth.admin_guard import lock_admin_guard
 from app.core.config import get_settings
@@ -46,6 +47,7 @@ GRANT_SCHEMA_HEADS = frozenset(
         "20261127_0036",
         NAMED_RULES_HEAD,
         LEASE_ALLOCATION_REVISION,
+        ACCESS_INFO_REVISION,
     }
 )
 GROUP_NAME = "迁移前运维访问范围"
@@ -195,7 +197,7 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
         grants = [
             {"group_id": GROUP_ID, "hospital_id": hospital} for hospital in snapshot.hospital_ids
         ]
-        if head in {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION}:
+        if head in {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION, ACCESS_INFO_REVISION}:
             owner = default_rule_id(session, None, GROUP_ID, None, None)
             for grant in grants:
                 grant["rule_id"] = owner

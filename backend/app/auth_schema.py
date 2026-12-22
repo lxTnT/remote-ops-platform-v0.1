@@ -32,6 +32,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         "20261127_0036",
         "20261204_0037",
         "20261208_0038",
+        "20261222_0039",
     }:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)

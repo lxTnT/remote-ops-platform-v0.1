@@ -12,6 +12,7 @@ def require_settings_schema(inspector: Inspector, revision: str) -> None:
         "20261127_0036",
         "20261204_0037",
         "20261208_0038",
+        "20261222_0039",
     }:
         return
     from sqlalchemy import types

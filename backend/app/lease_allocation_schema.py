@@ -6,7 +6,7 @@ LEASE_ALLOCATION_REVISION = "20261208_0038"
 
 
 def require_lease_allocation_schema(inspector: Inspector, revision: str) -> None:
-    if revision != LEASE_ALLOCATION_REVISION:
+    if revision not in {LEASE_ALLOCATION_REVISION, "20261222_0039"}:
         return
     columns = {column["name"]: column for column in inspector.get_columns("workspace_leases")}
     for name, column_types in (

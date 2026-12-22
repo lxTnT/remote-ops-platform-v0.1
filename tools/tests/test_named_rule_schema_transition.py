@@ -25,6 +25,7 @@ from runtime_release.schema_versions import (
     BACKEND_0036,
     BACKEND_0037,
     BACKEND_0038,
+    BACKEND_0039,
     GATEWAY_0003,
     GATEWAY_0004,
     require_schema_source_commit,
@@ -76,12 +77,31 @@ def test_release_supports_only_qualified_named_rule_upgrade_and_same_head():
 
 def test_release_material_derives_current_migration_graph():
     actual = {c["service"]: c for c in material._derive_db_schema_contract(ROOT)}
-    assert actual["backend"]["heads"] == [BACKEND_0038]
+    assert actual["backend"]["heads"] == [BACKEND_0039]
     assert actual["gateway"]["heads"] == [GATEWAY_0004]
     assert actual["backend"]["revisions"][BACKEND_0037] == BACKEND_0036
     assert _migration_graph(actual["backend"], BACKEND_0036, BACKEND_0037)
     assert actual["backend"]["revisions"][BACKEND_0038] == BACKEND_0037
     assert _migration_graph(actual["backend"], BACKEND_0037, BACKEND_0038)
+    assert actual["backend"]["revisions"][BACKEND_0039] == BACKEND_0038
+    assert _migration_graph(actual["backend"], BACKEND_0038, BACKEND_0039)
+
+
+def test_access_info_requires_approved_source_and_preserves_gateway():
+    source, target = heads(BACKEND_0038), heads(BACKEND_0039)
+    assert fe010_schema_mode(source, target, ["api"]) == "app_upgrade"
+    assert fe010_schema_mode(target, target, ["api"]) == "retained_rollback"
+    assert spec_schema_pair(specification(BACKEND_0038, BACKEND_0039, "app_upgrade")) == (
+        BACKEND_0038, BACKEND_0039,
+    )
+    require_schema_source_commit(BACKEND_0038, BACKEND_0039, "e7bb874e1688962d20360afa53db33745d4e58fb")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0038, BACKEND_0039, "1" * 40)
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        fe010_schema_mode(target, source, ["api"])
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        fe010_schema_mode(heads(BACKEND_0037), target, ["api"])
+
 
 
 def test_lease_allocation_upgrade_preserves_gateway_head_and_source_scope():
@@ -256,8 +276,9 @@ class NamedRuleInspector(Inspector):
 @pytest.mark.parametrize(("revision", "drift"), [
     *[(BACKEND_0037, drift) for drift in (None, "named_rule", "legacy_snapshot")],
     *[(BACKEND_0038, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation")],
+    *[(BACKEND_0039, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation", "access_info")],
 ])
-def test_complete_0037_and_0038_preflight_preserves_prior_checks(
+def test_complete_preflight_preserves_prior_checks(
     mode, revision, drift, tmp_path, monkeypatch
 ):
     # Register the same independently declared models used by earlier full consumers.
@@ -282,6 +303,10 @@ def test_complete_0037_and_0038_preflight_preserves_prior_checks(
         ]
     if drift == "legacy_snapshot":
         del inspector.columns["vm_snapshot_scope_bindings"]
+    if drift == "access_info":
+        inspector.columns["remote_environments"] = [
+            c for c in inspector.columns["remote_environments"] if c["name"] != "bastion_name"
+        ]
     if drift == "allocation":
         inspector.columns["workspace_leases"] = [
             c for c in inspector.columns["workspace_leases"] if c["name"] != "allocated_vm_name"
@@ -302,6 +327,7 @@ def test_complete_0037_and_0038_preflight_preserves_prior_checks(
             "named_rule": "HOSPITAL_GRANT_RULE_SCHEMA_INVALID",
             "legacy_snapshot": "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID",
             "allocation": "LEASE_ALLOCATION_SCHEMA_INVALID",
+            "access_info": "ACCESS_INFO_SCHEMA_INVALID",
         }[drift]
         assert code == 1 and reason in stderr and not marker.exists(), (stdout, stderr)
     else:

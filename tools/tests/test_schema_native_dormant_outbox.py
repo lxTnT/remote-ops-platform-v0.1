@@ -418,6 +418,14 @@ def test_retained_guard_requires_every_cross_database_and_physical_check(monkeyp
             verify()
         flags["app"][i] ^= 1
     g.parent.retained_rollback = False
+    from runtime_release.schema_native import BACKEND_0039
+
+    g.parent.source_head = BACKEND_0038
+    g.parent.target_head = BACKEND_0039
+    g.parent.spec = {"mode": "app_upgrade"}
+    g.parent.retains_gateway_schema = True
+    verify()
+    g.parent.retains_gateway_schema = False
     with pytest.raises(ReleaseError):
         verify()
 
