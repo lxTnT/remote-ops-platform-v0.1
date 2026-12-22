@@ -168,6 +168,8 @@ export type AdminReleaseBlocker =
   | 'REVOKE_PENDING'
   | 'REVOKE_NOT_QUEUED'
   | 'ACTIVE_SESSION'
+  | 'COLLABORATION_CLOSE_PENDING'
+  | 'COLLABORATION_FINALIZING'
   | 'EXTERNAL_SESSION_FACT'
 
 export interface AdminReleaseRecovery {
@@ -694,6 +696,7 @@ export interface AdminPlatformApi {
     input: { reason: string; confirmed: true },
   ): Promise<unknown>
   getReleaseRecovery?(leaseId: string): Promise<AdminReleaseRecovery>
+  recheckReleaseRecovery?(leaseId: string): Promise<AdminReleaseRecovery>
   retryReleaseRecovery?(
     leaseId: string,
     input: { idempotency_key: string },

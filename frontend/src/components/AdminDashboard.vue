@@ -56,6 +56,7 @@ const recovery = ref<AdminReleaseRecovery | null>(null)
 const recoveryLoading = ref(false)
 const recoverySubmitting = ref(false)
 const recoveryError = ref('')
+const recheckNotice = ref('')
 type LeaseLookup =
   | { kind: 'idle' | 'loading' | 'empty' }
   | { kind: 'error'; message: string }
@@ -248,7 +249,9 @@ function recoveryBlockerLabel(
     REVOKE_DEAD_LETTER: '需要管理员重试撤销',
     REVOKE_PENDING: '等待系统处理撤销任务',
     REVOKE_NOT_QUEUED: '等待服务端建立撤销任务',
-    ACTIVE_SESSION: '仍有活动远程会话',
+    ACTIVE_SESSION: '尚未确认远程会话已断开',
+    COLLABORATION_CLOSE_PENDING: '等待协作桌面关闭确认',
+    COLLABORATION_FINALIZING: '已收到协作关闭确认，等待系统完成释放',
     EXTERNAL_SESSION_FACT: '仍有外部会话事实',
   }
   return labels[blocker ?? ''] ?? '无阻断原因'
@@ -741,6 +744,7 @@ async function openReleaseRecovery(lease: AdminWorkspaceLease): Promise<void> {
   if (!props.api.getReleaseRecovery || recoveryLoading.value) return
   recoveryReturnFocus = document.activeElement as HTMLElement | null
   recoveryLease.value = lease
+  recheckNotice.value = ''
   recovery.value = null
   recoveryError.value = ''
   recoveryLoading.value = true
@@ -765,6 +769,26 @@ function closeReleaseRecovery(): void {
     recoveryReturnFocus?.focus()
     recoveryReturnFocus = null
   })
+}
+
+async function recheckReleaseRecovery(): Promise<void> {
+  const lease = recoveryLease.value
+  if (!lease || recoverySubmitting.value || !props.api.recheckReleaseRecovery ||
+      recovery.value?.blocker_reason !== 'COLLABORATION_CLOSE_PENDING') return
+  recoverySubmitting.value = true
+  recheckNotice.value = ''
+  try {
+    recovery.value = await props.api.recheckReleaseRecovery(lease.lease_id)
+    if (recovery.value.blocker_reason === 'COLLABORATION_CLOSE_PENDING') {
+      recheckNotice.value = '尚未收到关闭确认，资产仍保留。请稍后查看，持续未恢复时联系平台维护人员。'
+    }
+  } catch (error) {
+    recheckNotice.value = safeErrorMessage(error, '复核未完成，请重新查看释放状态。')
+  } finally {
+    recoverySubmitting.value = false
+    await nextTick()
+    recoveryDialog.value?.querySelector<HTMLElement>('button')?.focus()
+  }
 }
 
 async function retryReleaseRecovery(): Promise<void> {
@@ -1613,6 +1637,10 @@ onBeforeUnmount(() => {
           <p v-if="recovery.rearmed_count" class="notice" role="status">
             已重新排队 {{ recovery.rearmed_count }} 项撤销任务。
           </p>
+          <p v-if="recovery.blocker_reason === 'COLLABORATION_CLOSE_PENDING'" class="muted">
+            系统会自动核对关闭记录。手动复核只查询已有记录，不会中断连接或强制分配资产。
+          </p>
+          <p v-if="recheckNotice" class="notice" role="status">{{ recheckNotice }}</p>
         </template>
         <div class="form-actions">
           <button
@@ -1622,6 +1650,16 @@ onBeforeUnmount(() => {
             @click="closeReleaseRecovery"
           >
             关闭
+          </button>
+          <button
+            v-if="recovery?.blocker_reason === 'COLLABORATION_CLOSE_PENDING' && api.recheckReleaseRecovery"
+            type="button"
+            class="primary-button"
+            :disabled="recoverySubmitting || recoveryLoading"
+            data-testid="release-recovery-recheck"
+            @click="recheckReleaseRecovery"
+          >
+            {{ recoverySubmitting ? '复核中…' : '复核协作关闭状态' }}
           </button>
           <button
             v-if="

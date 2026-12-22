@@ -1009,32 +1009,71 @@ def recover_close_witness(session: Session, gateway: CollaborationGateway) -> No
     if row is None or row.stop_operation_id is None or row.stop_generation is None:
         session.commit()
         return
-    payload = command(row, "inspect", operation_id=row.stop_operation_id)
-    expected_stop_generation = row.stop_generation
-    row.updated_at = utcnow()  # Rotate unresolved rows between bounded worker iterations.
-    session.commit()
+    row.updated_at = utcnow()
     try:
-        snapshot = gateway.operation(payload)
-        if (
-            snapshot.state == "closed"
-            and snapshot.stop_operation_id == payload.operation_id
-            and snapshot.stop_generation == expected_stop_generation
-            and snapshot.runtime_generation is not None
-            and snapshot.witness_id is not None
-        ):
-            closure_seen(
-                session,
-                collaboration_id=payload.collaboration_id,
-                lease_id=payload.lease_id,
-                launch_reference=payload.launch_reference,
-                original_tunnel_id=payload.original_tunnel_id,
-                operation_id=payload.operation_id,
-                stop_generation=expected_stop_generation,
-                runtime_generation=snapshot.runtime_generation,
-                witness_id=snapshot.witness_id,
-            )
+        _inspect_closure(session, row, gateway)
     except AppError:
         session.rollback()
+
+
+def recheck_release_closure(
+    session: Session, lease_id: UUID, actor: UUID, gateway: CollaborationGateway
+) -> None:
+    lease = locked_lease(session, lease_id)
+    row = open_collaboration(session, lease.id, lock=True)
+    if (
+        lease.status != WorkspaceLeaseStatus.RELEASING
+        or lease.release_generation is None
+        or row is None
+        or row.state != "stopping"
+        or not row.stop_operation_id
+        or not row.stop_generation
+        or row.close_witness_id is not None
+        or not session.scalar(
+            select(GuacamoleRevokeOutbox.id).where(
+                GuacamoleRevokeOutbox.lease_id == lease.id,
+                GuacamoleRevokeOutbox.launch_reference == row.launch_reference,
+                GuacamoleRevokeOutbox.required_for_release.is_(True),
+                GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+                GuacamoleRevokeOutbox.status == "SUCCEEDED",
+            )
+        )
+    ):
+        raise reject("RECHECK_CONFLICT", "Refresh release status before rechecking")
+    _audit(session, row, actor, "CLOSE_RECHECK_REQUESTED")
+    _inspect_closure(session, row, gateway)
+
+
+def _inspect_closure(
+    session: Session, row: WorkspaceCollaboration, gateway: CollaborationGateway
+) -> None:
+    if not row.stop_operation_id or not row.stop_generation:
+        raise reject("CLOSE_BINDING", "Missing stop operation")
+    payload = command(row, "inspect", operation_id=row.stop_operation_id)
+    expected_stop_generation = row.stop_generation
+    session.commit()
+    snapshot = gateway.operation(payload)
+    if snapshot.state != "closed":
+        return
+    if (
+        snapshot.stop_operation_id != payload.operation_id
+        or snapshot.stop_generation != expected_stop_generation
+        or snapshot.runtime_generation is None
+        or snapshot.witness_id is None
+    ):
+        raise reject("CLOSE_BINDING", "Closure evidence did not match the current stop")
+    closure_seen(
+        session,
+        collaboration_id=payload.collaboration_id,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
+        original_tunnel_id=payload.original_tunnel_id,
+        operation_id=payload.operation_id,
+        stop_generation=expected_stop_generation,
+        runtime_generation=snapshot.runtime_generation,
+        witness_id=snapshot.witness_id,
+    )
+    session.expire_all()
 
 
 def finish_closure(session: Session, lease: WorkspaceLease, row: WorkspaceCollaboration) -> bool:

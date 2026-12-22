@@ -1172,5 +1172,10 @@ describe('platform API session handling', () => {
     expect(
       JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
     ).toEqual({ idempotency_key: 'recovery-key-redacted' })
+    await platformApi.recheckReleaseRecovery?.('lease-redacted')
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery/recheck',
+    )
+    expect((fetchMock.mock.calls[2]?.[1] as RequestInit).method).toBe('POST')
   })
 })

@@ -59,6 +59,15 @@ public class CollaborationRuntimeTest {
 
     @Test(timeout = 20000)
     public void existingDesktopRemainsAnchoredAcrossTransferAndExactStop() throws Exception {
+        exerciseExactStop(false);
+    }
+
+    @Test(timeout = 90000)
+    public void delayedRetirementRequiresPositiveEvidenceAfterAlert() throws Exception {
+        exerciseExactStop(true);
+    }
+
+    private void exerciseExactStop(boolean delayed) throws Exception {
         TestGateway gateway = new TestGateway();
         CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
         CollaborationRuntime.Original original = runtime.reserveOriginal(
@@ -142,12 +151,21 @@ public class CollaborationRuntimeTest {
             assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
             assertFalse(gateway.receipts.stream().anyMatch(receipt ->
                     "desktop_retired".equals(receipt.kind)));
+            if (delayed) {
+                guacd.retirementReply = new GuacamoleInstruction("error", "Unknown", "512");
+                long alert = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (System.nanoTime() < alert) {
+                    assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(36, TimeUnit.SECONDS));
+                    assertFalse(gateway.receipts.stream().anyMatch(receipt ->
+                            "desktop_retired".equals(receipt.kind)));
+                }
+            }
             guacd.retirementReply = new GuacamoleInstruction("error", "Not found",
                     Integer.toString(GuacamoleStatus.RESOURCE_NOT_FOUND.getGuacamoleStatusCode()));
+            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(delayed ? 36 : 5, TimeUnit.SECONDS));
             CollaborationWire.Receipt retired = gateway.witness("desktop_retired", gateway.original,
                     commandId);
             assertEquals(stop, retired.stopGeneration);
-            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
             assertTrue(guacd.observationUnexpectedInstructions.isEmpty());
             listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedObserver));
             listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedWriter));

@@ -2194,6 +2194,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery`,
     ),
 
+  recheckReleaseRecovery: (leaseId) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery/recheck`,
+      { method: 'POST' },
+    ),
+
   retryReleaseRecovery: (leaseId, input) =>
     request<AdminReleaseRecovery>(
       `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery/retry`,

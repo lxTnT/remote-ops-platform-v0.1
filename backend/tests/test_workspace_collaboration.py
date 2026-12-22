@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +17,7 @@ from app.collaboration import service
 from app.collaboration.gateway import Handoff, Snapshot
 from app.core.config import Settings, get_settings
 from app.db.models import (
+    AuditLog,
     AuthSession,
     CollaborationOperation,
     GuacamoleLaunchIntent,
@@ -361,6 +362,7 @@ def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access
         "disconnect",
         "force",
         "expire",
+        "expire-recheck",
         "owner-logout",
         "guest-leave",
     ],
@@ -383,6 +385,7 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         session.flush()
         actors = (
             (owner, "owner"),
+            (admin, "admin"),
             (guest, "guest"),
             (guest, "guest-other"),
             (stranger, "stranger"),
@@ -666,6 +669,45 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         auth = {"X-Guacamole-Control-Key": "test-key"}
         wrong = evidence | {"operation_id": str(uuid4())}
         assert client.post(closure_url, json=wrong, headers=auth).status_code == 409
+        if stop_reason == "expire-recheck":
+            path = f"admin/workspace-leases/{lease_id}/release-recovery/recheck"
+            assert write(path, "owner").status_code == 403
+            assert write(path, "admin").status_code == 409
+            with workspace_db() as session:
+                revoke = session.scalar(
+                    select(GuacamoleRevokeOutbox).where(
+                        GuacamoleRevokeOutbox.launch_reference == launch_reference
+                    )
+                )
+                revoke.status = "SUCCEEDED"
+                session.commit()
+                service.reconcile_workspaces(session, limit=10)
+                assert session.get(RemoteSession, parent_id).disconnected_at is None
+                assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+            pending_result = write(path, "admin")
+            assert pending_result.json()["blocker_reason"] == "COLLABORATION_CLOSE_PENDING"
+            assert gateway.operations[-1].kind == "inspect"
+            snapshot = Snapshot(
+                state="closed", epoch=1, revision=4,
+                stop_operation_id=UUID(evidence["operation_id"]),
+                stop_generation=uuid4(),
+                runtime_generation=UUID(evidence["runtime_generation"]),
+                witness_id=UUID(evidence["witness_id"]),
+            )
+            monkeypatch.setattr(gateway, "operation", lambda command: snapshot)
+            assert write(path, "admin").status_code == 409
+            snapshot.stop_generation = UUID(evidence["stop_generation"])
+            assert write(path, "admin").json()["blocker_reason"] == "COLLABORATION_FINALIZING"
+            with workspace_db() as session:
+                assert session.scalar(select(AuditLog).where(
+                    AuditLog.actor_user_id == admin.id,
+                    AuditLog.action == "COLLABORATION_CLOSE_RECHECK_REQUESTED",
+                ))
+                service.reconcile_workspaces(session, limit=10)
+                complete_release(session, lease_id)
+                assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.EXPIRED
+                assert session.get(WorkspaceLeaseSlot, instance.id) is None
+            return
         assert client.post(closure_url, json=evidence, headers=auth).json() == {
             "acknowledged": True
         }

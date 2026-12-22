@@ -28,7 +28,8 @@ import org.slf4j.LoggerFactory;
 final class CollaborationRuntime {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CollaborationRuntime.class);
-    private static final long RETIREMENT_OBSERVATION_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final long RETIREMENT_ALERT_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final long RETIREMENT_RECHECK_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long ANCHOR_SETUP_SECONDS = 30;
     static final CollaborationRuntime INSTANCE = new CollaborationRuntime();
 
@@ -925,13 +926,17 @@ final class CollaborationRuntime {
                 retirement = new Retirement(command);
             Retirement observation = retirement;
             if (observation.matches(command) && !observation.inFlight && !observation.acknowledged) {
-                // A proven result remains available for exact receipt replay.
-                // Expired observation attempts cannot manufacture a witness.
-                if (!observation.proven && System.nanoTime() >= observation.deadline) {
-                    if (!observation.expiredLogged)
-                        LOGGER.warn("REMOTE_OPS_COLLABORATION phase=RETIREMENT_UNKNOWN");
-                    observation.expiredLogged = true;
-                    return;
+                if (!observation.proven) {
+                    long now = System.nanoTime();
+                    if (now - observation.alertAt >= 0 && !observation.alerted) {
+                        LOGGER.warn("REMOTE_OPS_COLLABORATION phase=RETIREMENT_UNKNOWN last_state={}",
+                                observation.lastState);
+                        observation.alerted = true;
+                    }
+                    if (now - observation.nextCheck < 0)
+                        return;
+                    observation.nextCheck = now + observation.interval;
+                    observation.interval = Math.min(RETIREMENT_RECHECK_NANOS, observation.interval * 2);
                 }
                 observation.inFlight = true;
                 retirements.execute(() -> observeRetirement(observation));
@@ -940,16 +945,21 @@ final class CollaborationRuntime {
 
         private void observeRetirement(Retirement observation) {
             try {
-                if (!observation.proven && System.nanoTime() < observation.deadline) {
+                if (!observation.proven) {
                     CollaborationGuacdSocket.Endpoint.DesktopState desktop =
                             original.peer.observe(original.guacdConnectionId);
-                    if (desktop == CollaborationGuacdSocket.Endpoint.DesktopState.MAPPED)
-                        desktopWasMapped = true;
-                    // An ordinary READY may precede insertion in the guacd
-                    // map. Absence before positive map visibility is unknown.
-                    if (desktopWasMapped && System.nanoTime() < observation.deadline
-                            && desktop == CollaborationGuacdSocket.Endpoint.DesktopState.NOT_FOUND)
-                        observation.proven = true;
+                    synchronized (this) {
+                        observation.lastState = desktop;
+                        if (desktop == CollaborationGuacdSocket.Endpoint.DesktopState.MAPPED)
+                            desktopWasMapped = true;
+                        if (desktopWasMapped && desktop == CollaborationGuacdSocket.Endpoint.DesktopState.NOT_FOUND)
+                            observation.proven = true;
+                    }
+                }
+                synchronized (this) {
+                    if (currentCommand == null || !"stop".equals(currentCommand.kind)
+                            || !observation.matches(currentCommand) || groups.get(original.transport.id) != this)
+                        return;
                 }
                 if (observation.proven) {
                     deliver(original.transport, observation.command.commandId, "desktop_retired",
@@ -1063,18 +1073,24 @@ final class CollaborationRuntime {
 
     private static final class Retirement {
         final CollaborationWire.Command command;
-        final long deadline = System.nanoTime() + RETIREMENT_OBSERVATION_NANOS;
+        long nextCheck = System.nanoTime();
+        final long alertAt = nextCheck + RETIREMENT_ALERT_NANOS;
+        long interval = TimeUnit.SECONDS.toNanos(2);
+        CollaborationGuacdSocket.Endpoint.DesktopState lastState =
+                CollaborationGuacdSocket.Endpoint.DesktopState.UNKNOWN;
         boolean inFlight;
         boolean proven;
         boolean acknowledged;
-        boolean expiredLogged;
+        boolean alerted;
 
         Retirement(CollaborationWire.Command command) {
             this.command = command;
         }
 
         boolean matches(CollaborationWire.Command incoming) {
-            return command.commandId.equals(incoming.commandId)
+            return command.collaborationId.equals(incoming.collaborationId)
+                    && command.originalTunnelId.equals(incoming.originalTunnelId)
+                    && command.commandId.equals(incoming.commandId)
                     && command.stopGeneration.equals(incoming.stopGeneration)
                     && command.epoch == incoming.epoch
                     && command.closeTransports.equals(incoming.closeTransports);

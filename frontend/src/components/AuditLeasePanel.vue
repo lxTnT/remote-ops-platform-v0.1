@@ -99,6 +99,7 @@ const eventActions: Record<string, string> = {
   COLLABORATION_STOP_REQUESTED: '请求结束协作',
   COLLABORATION_ENDED: '协作已结束',
   COLLABORATION_CLOSE_WITNESSED: '确认协作断开',
+  COLLABORATION_CLOSE_RECHECK_REQUESTED: '管理员请求复核协作关闭状态',
   COLLABORATION_CLOSED: '协作已关闭',
   FILE_TRANSFER_START: '开始文件中转',
   FILE_TRANSFER_COMPLETED: '文件中转完成',

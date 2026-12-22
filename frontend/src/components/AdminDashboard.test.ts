@@ -1124,6 +1124,40 @@ describe('AdminDashboard', () => {
     expect(wrapper.text()).toContain('重试已提交')
   })
 
+  it('rechecks a pending collaboration without resending revoke or claiming release', async () => {
+    const pending = {
+      lease_status: 'RELEASING',
+      release_delivery_status: 'WAITING_FOR_DISCONNECT',
+      blocker_reason: 'COLLABORATION_CLOSE_PENDING',
+      required_count: 1, succeeded_count: 1, failed_count: 0, pending_count: 0,
+      rearmed_count: 0, idempotent_replay: false,
+    }
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [{ ...lease, status: 'RELEASING' }], total: 1, offset: 0, limit: 20,
+      }),
+      getReleaseRecovery: vi.fn().mockResolvedValue(pending),
+      recheckReleaseRecovery: vi.fn().mockResolvedValueOnce(pending)
+        .mockResolvedValueOnce({ ...pending, blocker_reason: 'COLLABORATION_FINALIZING' }),
+      retryReleaseRecovery: vi.fn(),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-testid="release-recovery-open"]').trigger('click')
+    await flushPromises()
+    const button = '[data-testid="release-recovery-recheck"]'
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(api.recheckReleaseRecovery).toHaveBeenCalledWith('lease-redacted')
+    expect(wrapper.text()).toContain('资产仍保留')
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已收到协作关闭确认')
+    expect(wrapper.find(button).exists()).toBe(false)
+    expect(api.retryReleaseRecovery).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('traps recovery dialog focus, restores the trigger, and locks Escape while retrying', async () => {
     const releasing = {
       ...lease,

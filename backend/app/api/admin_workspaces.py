@@ -21,9 +21,11 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.api import lease_search
 from app.api.auth import require_admin
+from app.api.collaboration import Gateway
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.collaboration.service import recheck_release_closure
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
@@ -309,6 +311,8 @@ class AdminReleaseRecoveryResponse(ApiModel):
             "REVOKE_PENDING",
             "REVOKE_NOT_QUEUED",
             "ACTIVE_SESSION",
+            "COLLABORATION_CLOSE_PENDING",
+            "COLLABORATION_FINALIZING",
             "EXTERNAL_SESSION_FACT",
         ]
         | None
@@ -939,6 +943,17 @@ def get_release_recovery(
 ) -> AdminReleaseRecoveryResponse:
     """Return fixed release-fence counters without internal identifiers."""
 
+    return AdminReleaseRecoveryResponse(**release_recovery_diagnostics(session, lease_id))
+
+
+@router.post(
+    "/workspace-leases/{lease_id}/release-recovery/recheck",
+    response_model=AdminReleaseRecoveryResponse,
+)
+def recheck_release_recovery(
+    lease_id: UUID, session: DBSession, admin: AdminUser, gateway: Gateway
+) -> AdminReleaseRecoveryResponse:
+    recheck_release_closure(session, lease_id, admin.id, gateway)
     return AdminReleaseRecoveryResponse(**release_recovery_diagnostics(session, lease_id))
 
 
