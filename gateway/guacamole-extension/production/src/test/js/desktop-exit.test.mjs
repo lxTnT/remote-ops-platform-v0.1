@@ -197,6 +197,32 @@ test('close policy distinguishes retained manual stop, recovery, unknown, and pl
     }
 });
 
+test('a delayed release survives the fast retry limit and temporary network loss', async () => {
+    for (const context of [{ leaseId }, { leaseId, collaborationId }]) {
+        const view = launch({ ...context, openedByPlatform: true },
+            [...Array(30).fill('ending'), new Error('offline'), 'expired']);
+        view.state('DISCONNECTED');
+        await setImmediate();
+        for (let attempt = 1; attempt < 30; attempt++) await view.nextRead();
+        await view.nextRead(30000);
+        assert.equal(view.closeCalls, 0);
+        assert.equal(view.dialog.dataset.remoteOpsDesktopState, 'unknown');
+        view.visibility(false);
+        await setImmediate();
+        assert.equal(view.closeCalls, 1);
+        assert.equal(view.timerCount, 0);
+    }
+});
+
+test('unconfirmed outages stay bounded without release evidence', async () => {
+    const view = launch({ leaseId, openedByPlatform: true }, Array(30).fill('unknown'));
+    view.state('DISCONNECTED');
+    await setImmediate();
+    for (let attempt = 1; attempt < 30; attempt++) await view.nextRead();
+    assert.equal(view.closeCalls, 0);
+    assert.equal(view.timerCount, 0);
+});
+
 test('a stale response cannot close a recovered connection', async () => {
     let complete;
     const response = new Promise((resolve) => { complete = resolve; });

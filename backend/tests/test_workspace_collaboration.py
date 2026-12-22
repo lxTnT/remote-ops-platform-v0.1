@@ -365,6 +365,7 @@ def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access
         "expire-recheck",
         "owner-logout",
         "guest-leave",
+        "guest-leave-expire",
     ],
 )
 def test_collaboration_uses_bound_identities_and_both_closure_receipts(
@@ -555,7 +556,7 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             guest_session.expires_at = utcnow() + timedelta(minutes=10)
             session.commit()
 
-        if stop_reason == "guest-leave":
+        if stop_reason in {"guest-leave", "guest-leave-expire"}:
             renewed = write(
                 f"leases/{lease_id}/renew",
                 "owner",
@@ -578,7 +579,8 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                 "state": "collaboration_ended"
             }
             assert desktop("owner").json() == {"state": "active"}
-            return
+            if stop_reason == "guest-leave":
+                return
         if stop_reason in {"owner-release", "owner-keep", "owner-keep-disconnect-first"}:
             release = stop_reason == "owner-release"
             closed = write(
@@ -642,11 +644,17 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     # A scheduled deadline is not the durable release result.
                     assert desktop("owner", include_expiry=True).json() == {"state": "active"}
                     due_guest = desktop("guest", invite=collaboration_id, include_expiry=True)
-                    assert due_guest.json() == {"state": "active"}
+                    assert due_guest.json() == {
+                        "state": (
+                            "collaboration_ended"
+                            if stop_reason == "guest-leave-expire"
+                            else "active"
+                        )
+                    }
                     expire_due_leases(session, now=utcnow())
                     terminal = WorkspaceLeaseStatus.EXPIRED
         assert desktop("guest", invite=collaboration_id, include_expiry=True).json() == {
-            "state": "ending"
+            "state": "collaboration_ended" if stop_reason == "guest-leave-expire" else "ending"
         }
         if stop_reason != "owner-logout":
             assert desktop("owner").json() == {"state": "ending"}

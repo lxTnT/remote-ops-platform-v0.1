@@ -83,6 +83,7 @@
         let failed = false;
         let stopped = false;
         let retryTimer;
+        let awaitingRelease = false;
         let probe;
         let attempts = 0;
         let connected = false;
@@ -254,6 +255,7 @@
         function restore() {
             if (!failed || stopped) return;
             failed = false;
+            awaitingRelease = false;
             window.clearTimeout(retryTimer);
             if (probe) probe.abort();
             probe = null;
@@ -263,6 +265,7 @@
 
         async function readState() {
             if (!failed || stopped || probe) return;
+            window.clearTimeout(retryTimer);
             const controller = new AbortController();
             probe = controller;
             const { state } = await fetchStatus(endpoint, controller);
@@ -270,13 +273,15 @@
             if (probe !== controller) return;
             probe = null;
             show(state);
+            if (state !== 'unknown') awaitingRelease = state === 'ending';
             if (terminalStates.has(state)) {
                 stopped = true;
                 if (context.openedByPlatform) window.close();
-            } else if (state !== 'signed_out' && state !== 'inaccessible' && ++attempts < 30) {
-                // The socket may close before the backend records the final
-                // release. Read again for a bounded period after the failure.
-                retryTimer = window.setTimeout(readState, 2000);
+            } else if (state !== 'signed_out' && state !== 'inaccessible') {
+                attempts += 1;
+                if (attempts < 30 || awaitingRelease) {
+                    retryTimer = window.setTimeout(readState, attempts < 30 ? 2000 : 30000);
+                }
             }
         }
 
@@ -326,6 +331,7 @@
         window.addEventListener('pageshow', () => { void readExpiry(); });
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) pauseExpiry();
+            else if (failed && awaitingRelease) void readState();
             else void readExpiry();
         });
     }]);
