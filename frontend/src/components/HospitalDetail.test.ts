@@ -231,6 +231,24 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
+  it('hides published information when the post-acquisition read loses authorization', async () => {
+    const getHospital = vi.fn().mockResolvedValueOnce(detailWith({
+      ...operatorHospital.remote_environments[0]!,
+      access_vpn_entry: 'vpn.example.test:443',
+    })).mockRejectedValueOnce(new ApiError(404, 'HOSPITAL_NOT_FOUND', 'missing'))
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(getHospital), user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('vpn.example.test')
+    await wrapper.get('.environment-card button.primary-button').trigger('click')
+    wrapper.getComponent({ name: 'WorkspaceRequestModal' }).vm.$emit('acquired')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('vpn.example.test')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   beforeEach(mockDesktopTab)
   afterEach(() => {
     cancelPendingDesktopHandoffs()
