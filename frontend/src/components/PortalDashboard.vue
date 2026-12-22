@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import type {
+  AdminAttention,
   AdminPlatformApi,
   AdminWorkspaceSummary,
   OpsHealthSummary,
@@ -24,6 +25,7 @@ const props = defineProps<{
       AdminPlatformApi,
       | 'getAdminWorkspaceSummary'
       | 'getOpsHealth'
+      | 'getAdminAttention'
       | 'getAdminWorkspaceOccupancyTrend'
       | 'listAdminWorkspaceLeases'
     >
@@ -37,6 +39,7 @@ const canView = computed(
 const hospitalTotal = ref<number | null>(null)
 const workspace = ref<AdminWorkspaceSummary | null>(null)
 const health = ref<OpsHealthSummary | null>(null)
+const attention = ref<AdminAttention | null>(null)
 const loading = ref(false)
 const problem = ref('')
 const refreshId = ref(0)
@@ -96,13 +99,27 @@ const metrics = computed<Metric[]>(() => {
   }
   if (health.value) {
     cards.push({
-      title: '需关注的释放任务',
+      title: '释放处理中',
       value: health.value.releases.total,
       action: '系统健康总览',
-      route: { name: 'admin-ops-health' },
+      route: { name: 'admin-ops-health', showLeaseReleases: true },
     })
   }
   return cards
+})
+
+const issues = computed(() => {
+  const counts = attention.value
+  const capacity = health.value?.transfer.capacity_status
+  const items: { label: string; count: number | undefined; route: Route }[] = [
+    { label: '释放超时', count: counts?.release_timeouts, route: { name: 'admin-ops-health', showLeaseReleases: true } },
+    { label: '资产不可用', count: counts?.unavailable, route: { name: 'admin-resources', initialAssetSection: 'unavailable' } },
+    { label: '连接任务异常', count: counts?.operations, route: { name: 'admin-resources', initialAssetSection: 'operations' } },
+    { label: '自动启停异常', count: counts?.power, route: { name: 'admin-resources', initialAssetSection: 'power' } },
+    { label: '中转容量保护', count: capacity === 'BLOCKED' ? 1 : capacity === 'OK' || capacity === 'DISABLED' ? 0 : undefined,
+      route: { name: 'admin-dashboard', showTransferSettings: true } },
+  ]
+  return items.filter(item => item.count !== 0)
 })
 
 const services = computed<(Metric & { tone: string })[]>(() => {
@@ -142,6 +159,7 @@ async function refresh(): Promise<void> {
   hospitalTotal.value = null
   workspace.value = null
   health.value = null
+  attention.value = null
   loading.value = canView.value
   if (!canView.value) return
   const request = new AbortController()
@@ -156,14 +174,16 @@ async function refresh(): Promise<void> {
       if (!request.signal.aborted) hospitalTotal.value = page.total
       return
     }
-    const [workspaces, system] = await Promise.allSettled([
+    const [workspaces, system, alerts] = await Promise.allSettled([
       api.getAdminWorkspaceSummary(),
       api.getOpsHealth?.(),
+      api.getAdminAttention?.(request.signal),
     ])
     if (request.signal.aborted) return
     if (workspaces.status === 'fulfilled') workspace.value = workspaces.value
     if (system.status === 'fulfilled') health.value = system.value ?? null
-    if (!workspace.value || !health.value)
+    if (alerts.status === 'fulfilled') attention.value = alerts.value ?? null
+    if (!workspace.value || !health.value || (api.getAdminAttention && !attention.value))
       problem.value = '有数据暂时无法读取，请刷新重试。'
   } catch (error) {
     if (!request.signal.aborted)
@@ -222,6 +242,20 @@ onBeforeUnmount(() => currentRequest?.abort())
           <span class="card-action">{{ card.action }} <span aria-hidden="true">→</span></span>
         </a>
       </div>
+
+      <section v-if="!loading && api.getAdminAttention" class="attention-panel panel" aria-label="待处理异常">
+        <h2>待处理异常</h2>
+        <span v-if="!issues.length" class="muted">当前没有待处理异常</span>
+        <a
+          v-for="issue in issues"
+          :key="issue.label"
+          :href="routePath(issue.route)"
+          :class="{ uncertain: issue.count == null }"
+          @click.left.exact.prevent="navigate(issue.route)"
+        >
+          {{ issue.label }} <strong>{{ issue.count ?? '待确认' }}</strong><span aria-hidden="true">→</span>
+        </a>
+      </section>
 
       <WorkspaceOccupancyTrend
         v-if="api.getAdminWorkspaceOccupancyTrend"
@@ -290,6 +324,32 @@ onBeforeUnmount(() => currentRequest?.abort())
 </template>
 
 <style scoped>
+.attention-panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 14px 18px;
+}
+.attention-panel h2 {
+  margin: 0 6px 0 0;
+  font-size: 1rem;
+}
+.attention-panel a {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  color: var(--tone-warning-fg);
+  background: var(--tone-warning-bg);
+  border-radius: 7px;
+  text-decoration: none;
+}
+.attention-panel a:hover { text-decoration: underline; }
+.attention-panel a.uncertain {
+  color: var(--fe-muted);
+  background: var(--fe-surface-soft);
+}
 .portal-dashboard {
   display: grid;
   gap: 18px;

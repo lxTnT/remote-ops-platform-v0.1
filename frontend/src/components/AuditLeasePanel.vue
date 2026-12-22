@@ -14,6 +14,7 @@ import type {
 import { safeErrorMessage } from '@/api/platform'
 import type { CurrentUser, WorkspaceLeaseStatus } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { transferBytes, transferReason } from '@/fileTransferAudit'
 import LeaseSearchPicker from './LeaseSearchPicker.vue'
 import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
@@ -93,6 +94,12 @@ const eventActions: Record<string, string> = {
   COLLABORATION_INVITED: '发出临时协作邀请',
   COLLABORATION_DECLINED: '受邀人拒绝协作',
   COLLABORATION_GUEST_REMOVED: '管理员移除协作者',
+  COLLABORATION_GUEST_JOINED: '协作者首次接入确认',
+  COLLABORATION_INVITATION_EXPIRED: '协作邀请过期',
+  COLLABORATION_LEASE_EXPIRED: '租约到期，结束协作',
+  COLLABORATION_LEASE_FORCE_RELEASED: '管理员回收租约，结束协作',
+  COLLABORATION_LEASE_RELEASE_REQUESTED: '租约释放，结束协作',
+  COLLABORATION_ACCESS_REVOKED: '医院授权失效，结束协作',
   COLLABORATION_GUEST_INVALIDATED: '协作者身份失效',
   COLLABORATION_OWNER_ABSENT: '发起人离线超时',
   COLLABORATION_ACCEPT: '接受协作邀请',
@@ -681,7 +688,11 @@ onBeforeUnmount(() => {
             <span v-if="event.direction">{{
               event.direction === 'UPLOAD' ? '上传' : '下载'
             }}</span>
-            <span v-if="event.byte_count !== null">{{ event.byte_count.toLocaleString('zh-CN') }} 字节</span>
+            <template v-if="event.category === 'FILE_TRANSFER' && event.action !== 'FILE_TRANSFER_START'">
+              <span>{{ transferBytes(event.byte_count, event.reason_code) }}</span>
+              <span v-if="transferReason(event.reason_code)">{{ transferReason(event.reason_code) }}</span>
+              <span v-if="event.action === 'FILE_TRANSFER_COMPLETED'">协议已结束，文件保存情况需另行确认</span>
+            </template>
           </p>
           <details>
             <summary>技术详情</summary>

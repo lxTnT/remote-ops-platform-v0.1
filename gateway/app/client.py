@@ -215,6 +215,24 @@ class ControlClient:
             )
         return body["permitted"] is True
 
+    def collaboration_guest_joined(
+        self, *, collaboration_id: UUID, lease_id: UUID, launch_reference: str,
+        original_tunnel_id: UUID, epoch: int,
+    ) -> None:
+        body = self._json(
+            "/api/v1/guacamole/collaboration/guest-joined",
+            {
+                "collaboration_id": str(collaboration_id),
+                "lease_id": str(lease_id),
+                "launch_reference": launch_reference,
+                "original_tunnel_id": str(original_tunnel_id),
+                "epoch": epoch,
+            },
+            key="X-Guacamole-Control-Key",
+        )
+        if body.get("acknowledged") is not True:
+            raise GatewayError("COLLABORATION_CONTROL_INVALID", "Join not acknowledged", 503)
+
     def collaboration_owner_timeout(self, payload: CollaborationOwnerTimeout) -> None:
         body = self._json(
             "/api/v1/guacamole/collaboration/owner-timeout",

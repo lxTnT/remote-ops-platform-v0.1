@@ -199,11 +199,12 @@ test('close policy distinguishes retained manual stop, recovery, unknown, and pl
 
 test('a delayed release survives the fast retry limit and temporary network loss', async () => {
     for (const context of [{ leaseId }, { leaseId, collaborationId }]) {
+        const limit = context.collaborationId ? 70 : 30;
         const view = launch({ ...context, openedByPlatform: true },
-            [...Array(30).fill('ending'), new Error('offline'), 'expired']);
+            [...Array(limit).fill('ending'), new Error('offline'), 'expired']);
         view.state('DISCONNECTED');
         await setImmediate();
-        for (let attempt = 1; attempt < 30; attempt++) await view.nextRead();
+        for (let attempt = 1; attempt < limit; attempt++) await view.nextRead();
         await view.nextRead(30000);
         assert.equal(view.closeCalls, 0);
         assert.equal(view.dialog.dataset.remoteOpsDesktopState, 'unknown');

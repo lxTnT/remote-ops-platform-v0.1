@@ -14,6 +14,7 @@ import { navigateToDashboardPreservingSearch, type AuditView } from '@/router'
 import { auditViewGroups } from '@/routeMetadata'
 import AccessPagination from './AccessPagination.vue'
 import AuditLeasePanel from './AuditLeasePanel.vue'
+import CollaborationAuditPanel from './CollaborationAuditPanel.vue'
 import FileTransferAuditPanel from './FileTransferAuditPanel.vue'
 import StatePanel from './StatePanel.vue'
 import TaskAuditPanel from './TaskAuditPanel.vue'
@@ -59,7 +60,10 @@ const showLeasePanel = computed(
 )
 const showFilePanel = computed(() => auditView.value === 'files' && !showLeasePanel.value)
 const showTaskPanel = computed(() => auditView.value === 'tasks' && !showLeasePanel.value)
-const showLogPanel = computed(() => !showLeasePanel.value && !showFilePanel.value && !showTaskPanel.value)
+const showCollaborationPanel = computed(() => auditView.value === 'collaborations' && !showLeasePanel.value)
+const showLogPanel = computed(() =>
+  !showLeasePanel.value && !showFilePanel.value && !showTaskPanel.value && !showCollaborationPanel.value,
+)
 const canViewAudit = computed(
   () => props.user.role === 'ADMIN' && props.user.status === 'ACTIVE' && !props.user.password_change_required,
 )
@@ -159,6 +163,17 @@ const resultLabels: Record<string, string> = {
 }
 const authLabels = { LOCAL: '本地账号', LDAP: '域账号', FEISHU: '飞书' }
 const directoryReasons: Record<string, string> = {
+  AMBIGUOUS: '匹配到多个域账号，请核对完整域登录名及目录范围',
+  ACCOUNT_DISABLED: '域账号已禁用',
+  ACCOUNT_LOCKED: '域账号已锁定',
+  ACCOUNT_EXPIRED: '域账号已到期',
+  PASSWORD_EXPIRED: '域账号密码已过期',
+  PASSWORD_MUST_CHANGE: '域账号需要先更新密码',
+  INVALID_CREDENTIALS: '域账号或密码校验未通过',
+  IDENTITY_CHANGED: '当前域身份与原登记身份不一致',
+  NOT_FOUND: '在配置范围内未找到对应的域账号',
+  UNAVAILABLE: '目录服务暂不可用，具体阶段未确认',
+  LIMITED: '平台已限制本次登录，请稍后再试',
   DIRECTORY_CONNECT_FAILED: '无法连接域控，请检查网络和传输配置',
   DIRECTORY_BIND_FAILED: '域控未完成认证请求',
   DIRECTORY_IDENTITY_FAILED: '无法核对域或登录身份',
@@ -560,9 +575,17 @@ onBeforeUnmount(() => {
       :scope="sessionScope ?? 'history'"
       :query-string="auditSearch"
       :lease-id="timelineLeaseId"
-      :return-label="auditView === 'files' ? '返回文件传输' : auditView === 'tasks' ? '返回后台任务记录' : sessionScope ? '返回会话记录' : '返回上一页'"
+      :return-label="auditView === 'collaborations' ? '返回协作记录' : auditView === 'files' ? '返回文件传输' : auditView === 'tasks' ? '返回后台任务记录' : sessionScope ? '返回会话记录' : '返回上一页'"
       @open="openLeaseTimeline"
       @back="closeLeaseTimeline"
+      @search="applySearch"
+    />
+    <CollaborationAuditPanel
+      v-else-if="showCollaborationPanel"
+      :api="api"
+      :user="user"
+      :query-string="auditSearch"
+      @open="openLeaseTimeline"
       @search="applySearch"
     />
     <FileTransferAuditPanel
@@ -805,7 +828,13 @@ onBeforeUnmount(() => {
                     </div>
                     <div v-if="auditView === 'login' || log.reason_code">
                       <dt>原因</dt>
-                      <dd>{{ log.reason_code ? (directoryReasons[log.reason_code] ?? log.reason_code) : '未记录' }}</dd>
+                      <dd>
+                        <template v-if="log.auth_method === 'LDAP' && log.reason_code && directoryReasons[log.reason_code]">
+                          {{ directoryReasons[log.reason_code] }}
+                          <small class="status-code">{{ log.reason_code }}</small>
+                        </template>
+                        <template v-else>{{ log.reason_code ?? '未记录' }}</template>
+                      </dd>
                     </div>
                     <div
                       v-if="

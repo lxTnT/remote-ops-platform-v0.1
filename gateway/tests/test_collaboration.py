@@ -47,6 +47,7 @@ class Control:
         self.guest_max_age_ms = 10_000
         self.deliveries: list[CollaborationClosed] = []
         self.timeouts: list[CollaborationOwnerTimeout] = []
+        self.joins: list[dict[str, object]] = []
         self.delivery_failed = False
         self.transfer_deliveries: list[dict[str, object]] = []
         self.transfer_error: GatewayError | None = None
@@ -72,6 +73,11 @@ class Control:
         if self.delivery_failed:
             raise GatewayError("CONTROL_UNREACHABLE", "Control API unavailable", 503)
         self.deliveries.append(payload)
+
+    def collaboration_guest_joined(self, **payload) -> None:
+        if self.delivery_failed:
+            raise GatewayError("CONTROL_UNREACHABLE", "Control API unavailable", 503)
+        self.joins.append(payload)
 
     def collaboration_owner_timeout(self, payload: CollaborationOwnerTimeout) -> None:
         if self.delivery_failed:
@@ -283,9 +289,18 @@ def scope(tmp_path) -> Scope:
 def test_shared_input_preserves_owner_file_role_and_positive_close(scope: Scope) -> None:
     anchor = scope.promote()
     guest, guest_cookies = scope.admit("guest", 1)
+    assert not scope.control.joins
     assert guest.input_allowed and not guest.writable
     assert guest.original_tunnel_id == scope.original
     scope.receipt(guest.reservation_id, "opened")
+    scope.receipt(guest.reservation_id, "opened")
+    assert scope.control.joins == [{
+        "collaboration_id": scope.id,
+        "lease_id": scope.lease,
+        "launch_reference": scope.launch,
+        "original_tunnel_id": scope.original,
+        "epoch": 1,
+    }]
     assert scope.read().writer == "owner"
     with pytest.raises(GatewayError, match="context conflicts"):
         scope.coordinator.guard_legacy_browser(guest_cookies.browser_session)
@@ -305,6 +320,7 @@ def test_shared_input_preserves_owner_file_role_and_positive_close(scope: Scope)
     assert owner.input_allowed and owner.writable
     assert owner.original_tunnel_id == guest.original_tunnel_id
     scope.receipt(owner.reservation_id, "opened")
+    assert len(scope.control.joins) == 1
     assert scope.read().writer == "owner"
 
     with pytest.raises(GatewayError) as revoke:
@@ -349,6 +365,45 @@ def test_shared_input_preserves_owner_file_role_and_positive_close(scope: Scope)
     assert scope.read().witness_id == closed.witness_id
     assert scope.poll().kind == "finished"
     assert [item.witness_id for item in scope.control.deliveries] == [closed.witness_id]
+
+
+def test_unconfirmed_join_audit_preserves_connection_and_logs_no_credentials(scope, caplog):
+    scope.promote()
+    guest, cookies = scope.admit("guest", 1)
+    scope.control.delivery_failed = True
+    scope.receipt(guest.reservation_id, "opened")
+    assert not scope.control.joins
+    assert scope.read().state == "active"
+    assert "COLLABORATION_JOIN_AUDIT_UNCONFIRMED" in caplog.text
+    assert cookies.browser_ticket not in caplog.text
+    assert cookies.browser_session not in caplog.text
+
+
+def test_presence_is_bound_to_desktop_and_recent_observation(scope: Scope, monkeypatch):
+    scope.promote()
+    guest, _ = scope.admit("guest", 1)
+    scope.receipt(guest.reservation_id, "opened")
+    assert scope.read().presence is None
+    clock = [10.0]
+    monkeypatch.setattr("app.collaboration.monotonic", lambda: clock[0])
+    poll = CollaborationPoll.model_validate({
+        "original_tunnel_id": str(scope.original), "runtime_id": str(scope.runtime),
+        "presence_epoch": "1", "presence": "both", "owner_remaining_ms": "0",
+    })
+    scope.coordinator.poll(poll.model_copy(update={"runtime_id": uuid4()}))
+    scope.coordinator.poll(poll.model_copy(update={"presence_epoch": 2}))
+    assert scope.read().presence is None
+    scope.coordinator.poll(poll)
+    assert scope.read().presence == "both"
+    clock[0] += 9
+    assert scope.read().presence is None
+    scope.receipt(scope.original, "closed", epoch=0)
+    assert not scope.coordinator.poll(poll.model_copy(update={
+        "presence": "away", "owner_remaining_ms": 96400
+    })).guest_valid
+    clock[0] += 2
+    current = scope.read()
+    assert current.presence == "away" and current.owner_remaining_ms == 94400
 
 
 def test_guest_pauses_until_confirmed_owner_return(scope: Scope) -> None:
@@ -556,6 +611,39 @@ def transfer_start(
         reason_code="TRANSFER_STARTED",
         file_name_digest="a" * 64,
     )
+
+
+@pytest.mark.parametrize("direction", ["UPLOAD", "DOWNLOAD"])
+def test_guest_byte_evidence_survives_delivery_and_close(scope: Scope, direction: str) -> None:
+    scope.promote()
+    guest, cookies = scope.admit("guest", 1)
+    scope.receipt(guest.reservation_id, "opened")
+    payload = transfer_start(
+        scope, guest.reservation_id, cookies.browser_ticket, cookies.browser_session
+    ).model_copy(update={"direction": direction})
+    worker = EventWorker(scope.coordinator.settings, scope.store, scope.control)
+    started = scope.coordinator.transfer_event(payload)
+    assert worker.run_once().event_id == started.event_id
+    terminal = ExtensionTransferEventRequest.model_validate({
+        **payload.model_dump(), "status": "COMPLETED", "byte_count": "16387",
+        "reason_code": "TRANSFER_COMPLETED",
+    })
+    event = scope.coordinator.transfer_event(terminal)
+    with pytest.raises(GatewayError) as pending:
+        scope.receipt(guest.reservation_id, "closed")
+    assert pending.value.code == "COLLABORATION_TRANSFER_DRAIN_PENDING"
+    assert worker.run_once().event_id == event.event_id
+    scope.receipt(guest.reservation_id, "closed")
+    delivered = scope.control.transfer_deliveries[-1]
+    assert delivered["byte_count"] == 16387 and delivered["direction"] == direction
+    assert delivered["collaboration"]["actor"] == "guest"
+    assert delivered["lease_id"] == str(scope.lease)
+    with pytest.raises(GatewayError, match="conflicts"):
+        scope.coordinator.transfer_event(terminal.model_copy(update={"byte_count": 0}))
+    with pytest.raises(ValueError):
+        ExtensionTransferEventRequest.model_validate({
+            **terminal.model_dump(exclude={"byte_count"}), "reason_code": "TRANSFER_ZERO_BYTES",
+        })
 
 
 @pytest.mark.parametrize("direction", ["UPLOAD", "DOWNLOAD"])

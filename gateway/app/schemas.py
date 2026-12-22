@@ -282,6 +282,15 @@ class ExtensionTransferEventRequest(StrictModel):
     # boundary. Raw filenames are never accepted by or persisted in Gateway.
     file_name_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @model_validator(mode="after")
+    def validate_zero_evidence(self) -> ExtensionTransferEventRequest:
+        if self.reason_code in {"TRANSFER_ZERO_BYTES", "TRANSFER_NO_BLOB"} and (
+            self.status != "COMPLETED" or "byte_count" not in self.model_fields_set
+            or self.byte_count != 0
+        ):
+            raise ValueError("Inconsistent transfer byte evidence")
+        return self
+
 
 class ExtensionSessionStatusRequest(StrictModel):
     browser_ticket: str = Field(min_length=1, max_length=512)

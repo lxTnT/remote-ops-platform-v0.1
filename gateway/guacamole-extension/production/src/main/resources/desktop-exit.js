@@ -38,7 +38,7 @@
         ['expired', ['租约已到期', '工作空间已释放，可返回平台重新申请。']],
         ['released', ['租约已释放', '可返回平台查看会话记录。']],
         ['force_released', ['管理员已回收工作空间', '可返回平台查看会话记录。']],
-        ['collaboration_ended', ['协作已结束', '当前协作桌面已断开。']],
+        ['collaboration_ended', ['协作已结束', '本次临时访问权限已收回。如需再次加入，请联系发起人重新邀请。']],
         ['collaboration_ended_reconnectable', ['协作已结束', '租约已保留，可在「我的会话」重新连接。']],
         ['reconnectable', ['远程桌面已断开', '租约仍然保留，可在「我的会话」重新连接。']],
         ['signed_out', ['平台登录状态已失效', '请返回 RemoteOps 重新登录。']],
@@ -279,8 +279,9 @@
                 if (context.openedByPlatform) window.close();
             } else if (state !== 'signed_out' && state !== 'inaccessible') {
                 attempts += 1;
-                if (attempts < 30 || awaitingRelease) {
-                    retryTimer = window.setTimeout(readState, attempts < 30 ? 2000 : 30000);
+                const fastLimit = context.collaborationId ? 70 : 30;
+                if (attempts < fastLimit || awaitingRelease) {
+                    retryTimer = window.setTimeout(readState, attempts < fastLimit ? 2000 : 30000);
                 }
             }
         }

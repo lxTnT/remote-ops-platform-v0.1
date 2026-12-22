@@ -3,6 +3,7 @@ import type { SnapshotApi } from './snapshots'
 import type {
   AccessManagementApi,
   AdminAuditLogPage,
+  CollaborationAuditPage,
   AdminFileTransferAuditFilters,
   AdminFileTransferAuditPage,
   AdminTaskAuditPage,
@@ -13,6 +14,7 @@ import type {
   AdminWorkspaceLeasePage,
   AdminWorkspaceOccupancyTrend,
   AdminWorkspaceSummary,
+  AdminAttention,
   OpsHealthSummary,
 } from './admin'
 import { createUuid } from '@/uuid'
@@ -404,7 +406,24 @@ export interface WorkspaceInstance {
 export type WorkspaceInstanceCompatibilityMarker =
   'MATCHED' | 'MISMATCHED' | 'UNCONFIGURED'
 
+export interface AssetActivity {
+  observed_at: string
+  hospital_count: number
+  occupied: boolean
+  occupant_name: string | null
+  expected_release_at: string | null
+  last_used_at: string | null
+  idle_since: string | null
+  idle_due_at: string | null
+  wakeable: boolean
+  unavailable: boolean
+  unavailable_reason: string | null
+  power_issue: string | null
+  power_phase: string | null
+}
+
 export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  activity?: AssetActivity
   vm_power_enabled?: boolean
   vm_power_revision?: number
   asset_is_unassigned?: boolean
@@ -684,6 +703,7 @@ export interface ResourceOnboardingAssignment {
 }
 
 export interface ResourceOnboardingOperation {
+  backend_reachable?: boolean | null
   id: string
   operation_key: string
   mode: ResourceOnboardingMode
@@ -709,6 +729,27 @@ export interface ResourceOnboardingOperationPage {
   total: number
   offset: number
   limit: number
+}
+
+export interface AssetOperation {
+  id: string
+  instance_id: string | null
+  kind: ResourceOnboardingMode | 'REBIND' | 'IMPORT'
+  occurred_at: string
+  actor_name: string | null
+  vm_id: number | null
+  previous_vm_id: number | null
+  status: ResourceOnboardingStatus
+  reason_code: string | null
+}
+
+export type AssetOperationStatus = ResourceOnboardingStatus | 'ISSUES'
+
+export interface AssetOperationPage {
+  items: AssetOperation[]
+  offset: number
+  limit: number
+  total: number
 }
 
 export interface ResourceOnboardingCreateCredentials {
@@ -803,6 +844,8 @@ export interface WorkspaceLease {
 export type CollaborationRole = 'owner' | 'guest'
 
 export interface CollaborationSession {
+  presence?: 'owner' | 'both' | 'away' | 'left' | null
+  owner_remaining_ms?: number | null
   id: string
   lease_id: string
   role: CollaborationRole
@@ -1380,6 +1423,12 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     limit?: number
   }): Promise<ApiCollection<WorkspacePool>>
   listWindowsAssets?(): Promise<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>
+  listAssetOperations?(query: {
+    status?: AssetOperationStatus
+    instanceId?: string
+    offset: number
+    limit: number
+  }): Promise<AssetOperationPage>
   prepareWindowsAssetInventory?(): Promise<WorkspacePool>
   createWorkspacePool?(input: WorkspacePoolCreateInput): Promise<WorkspacePool>
   updateWorkspacePool?(
@@ -1746,6 +1795,17 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   listWindowsAssets: () =>
     request<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>(
       '/api/v1/admin/windows-assets',
+      { cache: 'no-store' },
+    ),
+  listAssetOperations: (query) =>
+    request<AssetOperationPage>(
+      pathWithQuery('/api/v1/admin/windows-assets/operations', {
+        status: query.status,
+        instance_id: query.instanceId,
+        offset: query.offset,
+        limit: query.limit,
+      }),
+      { cache: 'no-store' },
     ),
 
   prepareWindowsAssetInventory: () =>
@@ -2082,6 +2142,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     ),
 
   getOpsHealth: () => request<OpsHealthSummary>('/api/v1/admin/ops-health'),
+  getAdminAttention: (signal) =>
+    request<AdminAttention>('/api/v1/admin/ops-health/attention', { signal, cache: 'no-store' }),
 
   getAdminWorkspaceSummary: () =>
     request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),
@@ -2181,6 +2243,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     }
     return response.blob()
   },
+
+  listCollaborationAudit: (query) =>
+    request<CollaborationAuditPage>(
+      pathWithQuery('/api/v1/admin/collaboration-audit', { ...query }),
+      { cache: 'no-store' },
+    ),
 
   listAdminTaskAudit: (query) =>
     request<AdminTaskAuditPage>(

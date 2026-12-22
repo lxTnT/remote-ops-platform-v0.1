@@ -660,6 +660,43 @@ def test_only_recipient_can_decline_and_old_invite_cannot_be_reused(named_case):
     assert case.gateway.operations == []
 
 
+def test_desktop_presence_requires_bound_participant_and_current_observation(
+    named_case, monkeypatch
+):
+    case = named_case
+    _scope_collaboration(case, monkeypatch)
+    invite_id = _invite(case, case.ids["other"]).json()["collaboration"]["id"]
+    base = f"{case.prefix}/presence"
+    guest_url = f"{base}?collaboration_id={invite_id}"
+    assert case.client.get(guest_url, headers=_headers("other")).json()["state"] == "none"
+    accepted = case.client.post(
+        f"/api/v1/collaboration/invitations/{invite_id}/accept",
+        headers=_headers("other", key="presence"),
+    )
+    assert accepted.status_code == 200
+    observed = Snapshot(state="active", epoch=1, revision=3, writer="owner", presence="both")
+    monkeypatch.setattr(case.gateway, "operation", lambda command: observed)
+    assert case.client.get(guest_url, headers=_headers("guest")).json()["peer"] is None
+    assert case.client.get(base, headers=_headers("other")).json()["state"] == "none"
+    response = case.client.get(guest_url, headers=_headers("other"))
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["peer"] == "Pilot Help Owner"
+    assert case.client.get(base, headers=_headers("owner")).json()["state"] == "both"
+    observed.epoch = 2
+    assert case.client.get(guest_url, headers=_headers("other")).json()["state"] == "unknown"
+    observed.epoch = 1
+    observed.writer, observed.presence, observed.owner_remaining_ms = None, "away", 18000
+    remaining = case.client.get(guest_url, headers=_headers("other")).json()["owner_remaining_ms"]
+    assert remaining == 18000
+    assert _overview(case, "other")["collaborations"][0]["presence"] == "away"
+    with case.workspace_db() as session:
+        session.delete(session.scalar(select(HospitalAccessGrant).where(
+            HospitalAccessGrant.user_id == case.ids["owner"]
+        )))
+        session.commit()
+    assert case.client.get(guest_url, headers=_headers("other")).json()["peer"] is None
+
+
 def test_visitor_cannot_join_without_owner_or_after_account_invalidation(named_case, monkeypatch):
     case = named_case
     _scope_collaboration(case, monkeypatch)

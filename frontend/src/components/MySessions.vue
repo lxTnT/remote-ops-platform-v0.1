@@ -155,6 +155,9 @@ let latestLoadSequence = 0
 
 const {
   status: collaborationStatus,
+  notice: collaborationNotice,
+  entering: enteringInvitation,
+  observedAt: collaborationObservedAt,
   error: collaborationError,
   stale: collaborationStale,
   working: collaborationWorking,
@@ -440,7 +443,18 @@ const remainingByLeaseId = computed(() => {
   }
   return result
 })
-watch(() => scope.value === 'current' && leases.value.some(canRenew), (showRemaining, _, cleanup) => {
+function presenceLabel(session: CollaborationSession) {
+  if (collaborationStale.value) return '协作状态待确认'
+  if (session.presence !== 'away' || session.owner_remaining_ms == null) return collaborationStateLabel(session)
+  const age = Math.max(0, clockNow.value - collaborationObservedAt.value)
+  const seconds = Math.ceil((session.owner_remaining_ms - age) / 1000)
+  return age < 8000 && seconds > 0
+    ? `发起人已断线，等待恢复 · 约剩 ${seconds} 秒`
+    : '发起人已断线，正在核对协作状态'
+}
+
+watch(() => scope.value === 'current' && (leases.value.some(canRenew) ||
+  collaborationStatus.value.collaborations.some(item => item.presence === 'away')), (showRemaining, _, cleanup) => {
   if (!showRemaining) return
   clockNow.value = Date.now()
   const timer = window.setInterval(() => { clockNow.value = Date.now() }, 1_000)
@@ -1215,12 +1229,15 @@ onBeforeUnmount(() => {
     >
       <h2 id="collaboration-invitations-title" ref="invitationHeading" tabindex="-1">协作邀请</h2>
       <div class="session-actions">
-        <button v-if="collaborationStatus.enabled && !guestOnly" class="secondary-button" type="button" :disabled="collaborationWorking" @click="generateCode">
-          生成配对码
-        </button>
         <button class="secondary-button" type="button" :disabled="collaborationWorking" @click="refreshCollaboration">
           刷新协作状态
         </button>
+        <details v-if="collaborationStatus.enabled && !guestOnly">
+          <summary>其他邀请方式</summary>
+          <button class="ghost-button" type="button" :disabled="collaborationWorking" @click="generateCode">
+            生成配对码
+          </button>
+        </details>
       </div>
       <p v-if="!collaborationStatus.enabled && !collaborationStale" class="muted" role="status">协作邀请暂不可用，请刷新协作状态。</p>
       <p v-else-if="(guestOnly || initialSection === 'invitations') && !collaborationStatus.invitations.length && !collaborationStale" class="muted" role="status">暂无待处理邀请。</p>
@@ -1236,8 +1253,8 @@ onBeforeUnmount(() => {
           <p class="muted">邀请有效至 {{ formatDate(invitation.expires_at) }}。仅限本次协作，不会新增医院访问权限。</p>
         </div>
         <div class="session-actions">
-          <button class="primary-button" type="button" :disabled="collaborationWorking || collaborationStale" @click="accept(invitation)">
-            接受邀请
+          <button class="primary-button" type="button" :disabled="collaborationWorking || collaborationStale || !!enteringInvitation" @click="accept(invitation)">
+            接受并进入
           </button>
           <button class="secondary-button" type="button" :disabled="collaborationWorking || collaborationStale" @click="decline(invitation)">
             拒绝
@@ -1245,6 +1262,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </section>
+    <p v-if="scope === 'current' && (enteringInvitation || collaborationNotice)" class="notice" role="status">
+      {{ enteringInvitation ? '正在准备协作桌面，请保留新标签页。' : collaborationNotice }}
+    </p>
     <p v-if="scope === 'current' && (collaborationError || collaborationStale)" class="notice error-notice" role="alert">
       {{ collaborationError || '协作状态暂时无法刷新。' }}
     </p>
@@ -1257,11 +1277,11 @@ onBeforeUnmount(() => {
       <p class="muted">发起人需保持桌面连接。退出后需重新受邀才能加入。文件上传和下载遵循本次租约的设置。</p>
       <div v-for="session in guestCollaborations" :key="session.id" class="collaboration-row">
         <p role="status">
-          {{ session.owner_display_name }} 的桌面 · {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
+          {{ session.owner_display_name }} 的桌面 · {{ presenceLabel(session) }}
         </p>
         <div class="session-actions">
           <button
-            v-if="session.capabilities.connect"
+            v-if="session.capabilities.connect && enteringInvitation !== session.id"
             class="primary-button"
             type="button"
             :disabled="collaborationWorking || collaborationStale || openingLeaseDesktop"
@@ -1618,7 +1638,7 @@ onBeforeUnmount(() => {
             <template v-for="session in [ownedCollaborations.get(lease.id)!]" :key="session.id">
               <h3>桌面协作<span v-if="!lease.hospital_access_revoked"> · {{ session.guest_display_name }}</span></h3>
               <p role="status">
-                {{ collaborationStale ? '协作状态待确认' : collaborationStateLabel(session) }}
+                {{ presenceLabel(session) }}
                 <span v-if="session.state === 'invited' && session.invitation_expires_at">
                   · 有效至 {{ formatDate(session.invitation_expires_at) }}
                 </span>
@@ -1727,7 +1747,7 @@ onBeforeUnmount(() => {
                   搜索
                 </button>
                 <button
-                  class="secondary-button"
+                  class="ghost-button"
                   type="button"
                   :disabled="collaborationWorking"
                   @click="setPairingMode(true)"

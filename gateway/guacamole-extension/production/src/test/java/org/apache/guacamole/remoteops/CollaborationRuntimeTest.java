@@ -198,11 +198,13 @@ public class CollaborationRuntimeTest {
                     gateway.grant(1, false, true), COOKIES, new GuacamoleClientInformation());
             Connected guestPeer = guacd.nextConnection();
             assertDisplayOnly(guest);
+            assertTrue(gateway.bothPresent.await(4, TimeUnit.SECONDS));
             original.close();
             assertTrue(guestPeer.closed.await(2, TimeUnit.SECONDS));
             assertFalse(runtime.owns(gateway.grant(1, false, true)));
             assertEquals(1, anchor.closed.getCount());
             clock.addAndGet(TimeUnit.SECONDS.toNanos(119));
+            assertTrue(gateway.ownerGrace.await(4, TimeUnit.SECONDS));
             CollaborationRuntime.ParticipantTunnel owner = runtime.openParticipant(
                     gateway.grant(1, true), COOKIES, new GuacamoleClientInformation());
             guacd.nextConnection();
@@ -841,6 +843,8 @@ public class CollaborationRuntimeTest {
         private final BlockingQueue<CollaborationWire.Receipt> receipts = new LinkedBlockingQueue<>();
         private final AtomicInteger polls = new AtomicInteger();
         private final CountDownLatch ownerTimeout = new CountDownLatch(1);
+        private final CountDownLatch bothPresent = new CountDownLatch(1);
+        private final CountDownLatch ownerGrace = new CountDownLatch(1);
         private final BlockingQueue<String> promotionOrder = new LinkedBlockingQueue<>();
         private volatile boolean losePromotionAcknowledgement;
         private CountDownLatch resumeAfterFirstPoll;
@@ -866,6 +870,16 @@ public class CollaborationRuntimeTest {
             if (failOrdinaryEnd)
                 throw new java.io.IOException("synthetic ordinary-end outage");
             terminalOrder.add("ordinary-end");
+        }
+
+        @Override
+        public CollaborationWire.Command collaborationPoll(UUID transport, UUID runtime,
+                String presence, long epoch, long remainingMillis) throws Exception {
+            if (epoch == 1 && "both".equals(presence))
+                bothPresent.countDown();
+            if (epoch == 1 && "away".equals(presence) && remainingMillis == 1000)
+                ownerGrace.countDown();
+            return collaborationPoll(transport, runtime);
         }
 
         @Override

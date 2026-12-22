@@ -124,6 +124,7 @@ AUDIT_LOGIN_REASONS = frozenset(
         "ACCOUNT_DISABLED",
         "ACCOUNT_EXPIRED",
         "ACCOUNT_LOCKED",
+        "AMBIGUOUS",
         "ADAPTER_ERROR",
         "AUTH_IDENTITY_INVALID",
         "AUTH_TENANT_MISMATCH",

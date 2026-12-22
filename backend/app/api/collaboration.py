@@ -112,6 +112,8 @@ class CollaborationResponse(Body):
     owner_display_name: str
     guest_display_name: str
     capabilities: CapabilityResponse
+    presence: Literal["owner", "both", "away", "left"] | None = None
+    owner_remaining_ms: int | None = Field(default=None, ge=0, le=120000)
 
 
 class OperationResponse(Body):
@@ -509,6 +511,7 @@ def my_collaborations(
     ).all()
     for row in rows:
         confirmed = True
+        snapshot = None
         member: Member = "owner" if row.owner_user_id == user.id else "guest"
         if row.state == "invited":
             if member == "guest" or row.invitation_expires_at <= utcnow() or not result.enabled:
@@ -526,12 +529,92 @@ def my_collaborations(
                 )
                 confirmed = snapshot is not None
         if row.state != "closed":
-            result.collaborations.append(
-                CollaborationResponse.model_validate(
-                    service.view(session, row, user.id, confirmed=confirmed)
-                )
+            view = CollaborationResponse.model_validate(
+                service.view(session, row, user.id, confirmed=confirmed)
             )
+            if row.guest_left_at is not None and member == "owner":
+                view.presence = "left"
+            elif snapshot and snapshot.epoch == row.epoch and row.state == "active":
+                view.presence = snapshot.presence
+                view.owner_remaining_ms = snapshot.owner_remaining_ms
+            result.collaborations.append(view)
     return result
+
+
+class DesktopPresence(Body):
+    state: Literal["none", "unknown", "owner", "both", "away", "left", "ending"]
+    peer: str | None = None
+    owner_remaining_ms: int | None = None
+
+
+@router.get("/leases/{lease_id}/collaboration/presence", response_model=DesktopPresence)
+def desktop_presence(
+    lease_id: UUID,
+    session: DBSession,
+    actor: Participant,
+    gateway: Gateway,
+    response: Response,
+    collaboration_id: UUID | None = None,
+) -> DesktopPresence:
+    _private(response)
+    token, user = actor
+    member: Member = "guest" if collaboration_id else "owner"
+    binding = (
+        (
+            WorkspaceCollaboration.id == collaboration_id,
+            WorkspaceCollaboration.guest_user_id == user.id,
+            WorkspaceCollaboration.guest_auth_session_id == token.id,
+        )
+        if collaboration_id else (
+            WorkspaceCollaboration.owner_user_id == user.id,
+            WorkspaceCollaboration.owner_auth_session_id == token.id,
+        )
+    )
+    query = (
+        select(WorkspaceCollaboration)
+        .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+        .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
+        .where(
+            WorkspaceCollaboration.lease_id == lease_id,
+            WorkspaceCollaboration.active_parent_id.is_not(None),
+            WorkspaceCollaboration.state != "invited",
+            _owner_scope(),
+            *binding,
+        )
+        .execution_options(populate_existing=True)
+    )
+    row = session.scalar(query)
+    if row is None or (member == "guest" and row.guest_left_at):
+        return DesktopPresence(state="none")
+    if row.state == "stopping":
+        return DesktopPresence(state="ending")
+    if row.guest_left_at:
+        return DesktopPresence(state="left")
+    if row.last_operation_id is None or row.state != "active":
+        return DesktopPresence(state="unknown")
+    command = service.command(row, "inspect", operation_id=row.last_operation_id, actor=member)
+    session.rollback()
+    try:
+        snapshot = gateway.operation(command)
+    except AppError:
+        return DesktopPresence(state="unknown")
+    row = session.scalar(query)
+    if (
+        row is None or row.id != command.collaboration_id
+        or row.guest_left_at is not None or row.state != "active"
+        or row.epoch != snapshot.epoch or snapshot.state != "active"
+        or snapshot.revision < row.gateway_revision or not snapshot.presence
+    ):
+        return DesktopPresence(state="unknown")
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None or not all(service.authorization(session, row, lease)):
+        return DesktopPresence(state="unknown")
+    peer_id = row.guest_user_id if member == "owner" else row.owner_user_id
+    return DesktopPresence(
+        state=snapshot.presence,
+        peer=session.scalar(select(User.name).where(User.id == peer_id)),
+        owner_remaining_ms=snapshot.owner_remaining_ms,
+    )
 
 
 @router.post("/collaborations/{collaboration_id}/connections")

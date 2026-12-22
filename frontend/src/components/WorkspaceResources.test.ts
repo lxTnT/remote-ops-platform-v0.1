@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ApiCollection,
+  AssetOperation,
   AvailabilitySummaryState,
   CurrentUser,
   HospitalDetailsResponse,
@@ -298,6 +299,107 @@ describe('WorkspaceResources', () => {
       value: false,
     })
     window.history.replaceState({}, '', '/')
+  })
+
+  it('filters dashboard issues against live activity without mislabeling occupied or wakeable assets', async () => {
+    const activity = {
+      observed_at: '2026-12-21T06:00:00Z', hospital_count: 2, occupied: false,
+      occupant_name: null, expected_release_at: null, last_used_at: '2026-12-21T04:00:00Z',
+      idle_since: '2026-12-21T05:52:00Z', idle_due_at: null, wakeable: false,
+      unavailable: false, unavailable_reason: null, power_issue: null, power_phase: null,
+    }
+    const items = [
+      { ...instance, activity: { ...activity, unavailable: true, unavailable_reason: 'INSTANCE_OFFLINE' } },
+      { ...secondInstance, activity: { ...activity, power_issue: 'REVIEW' } },
+      { ...instance, id: 'idle', activity: { ...activity, idle_due_at: '2026-12-21T06:22:00Z' } },
+      { ...instance, id: 'cold', linked_environment_ids: ['one', 'two', 'three'], activity: { ...activity, wakeable: true } },
+      { ...instance, id: 'busy', activity: {
+        ...activity, occupied: true, occupant_name: '示例同事', expected_release_at: '2026-12-21T07:00:00Z',
+      } },
+    ]
+    const api = apiWith({ listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: pool.id }) })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin, initialAssetSection: 'unavailable' } })
+    await flushPromises()
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('工作空间处于离线状态')
+    await wrapper.setProps({ initialAssetSection: 'power' })
+    expect(wrapper.text()).toContain('自动启停待检查')
+    const filter = wrapper.get('[data-testid="asset-activity-filter"]')
+    await filter.setValue('shutdown')
+    expect(wrapper.text()).toContain('22 分钟后关机')
+    expect(wrapper.text()).toContain('闲置 8 分钟')
+    await filter.setValue('occupied')
+    expect(wrapper.text()).toContain('示例同事')
+    expect(wrapper.text()).toContain('预计释放')
+    await filter.setValue('wakeable')
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(1)
+    expect(wrapper.get('[data-windows-asset-id="cold"]').text()).toContain('可唤醒')
+    expect(wrapper.text()).toContain('2 家医院 · 3 个环境')
+    await wrapper.get('[data-testid="asset-inventory-clear"]').trigger('click')
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(5)
+    wrapper.unmount()
+  })
+
+  it('filters operation history and reconciles only the matching original task', async () => {
+    const task: AssetOperation = {
+      id: 'original-operation', instance_id: instance.id, actor_name: '测试操作人',
+      occurred_at: '2026-12-21T03:00:00Z', vm_id: 879, previous_vm_id: null,
+      kind: 'CREDENTIAL_UPDATE', status: 'NEEDS_ATTENTION', reason_code: 'CONFIG_EFFECT_UNKNOWN',
+    }
+    const rebound: AssetOperation = {
+      ...task, id: 'binding', kind: 'REBIND', previous_vm_id: 879,
+      vm_id: 889, status: 'COMPLETED', reason_code: null,
+    }
+    const listAssetOperations = vi.fn(async ({ status }) => ({
+      items: status === 'COMPLETED' ? [rebound] : [task], total: 1, limit: 20, offset: 0,
+    }))
+    const confirmResourceOnboardingOperation = vi.fn().mockResolvedValue({
+      id: task.id, instance_id: instance.id, mode: task.kind, proxmox_vm_id: 879, status: 'COMPLETED',
+    })
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [instance], inventory_pool_id: pool.id }),
+      listAssetOperations, confirmResourceOnboardingOperation,
+      getResourceOnboardingOperation: vi.fn().mockResolvedValue({ id: 'unrelated', status: 'COMPLETED' }),
+      createResourceOnboardingOperation: vi.fn(),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin, initialAssetSection: 'operations' } })
+    const button = (text: string) => wrapper.findAll('button').find((candidate) => candidate.text() === text)!
+    try {
+      await flushPromises()
+      expect(listAssetOperations).toHaveBeenCalledWith(expect.objectContaining({ status: 'ISSUES' }))
+      expect(wrapper.text()).toContain('测试操作人')
+      expect(wrapper.text()).toContain('VM 879')
+      expect(wrapper.text()).toContain('配置生效情况待核对')
+      await button('核对原操作').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('暂时无法核实')
+      expect(confirmResourceOnboardingOperation).not.toHaveBeenCalled()
+      await button('继续原任务').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('dialog').text()).toContain('VM 879')
+      await button('确认继续').trigger('click')
+      await flushPromises()
+      expect(confirmResourceOnboardingOperation).toHaveBeenCalledWith(task.id)
+      expect(wrapper.text()).toContain('任务状态再次发生变化')
+      expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="operation-status"]').setValue('COMPLETED')
+      await flushPromises()
+      expect(wrapper.text()).toMatch(/VM 879 →\s+VM 889/)
+      expect(wrapper.text()).not.toContain('核对原操作')
+      await wrapper.setProps({ initialAssetSection: undefined })
+      await flushPromises()
+      await wrapper.get('[data-testid="asset-inventory-detail"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="detail-asset-operations"]').trigger('click')
+      await flushPromises()
+      expect(listAssetOperations).toHaveBeenLastCalledWith(expect.objectContaining({ instanceId: instance.id }))
+      await button('查看当前资产').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-windows-asset-id]').text()).toContain('VM 1001')
+      expect(wrapper.text()).toContain('已定位现有 Windows 资产')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('shows inventory assets as unassigned and keeps the stock pool out of maintenance', async () => {

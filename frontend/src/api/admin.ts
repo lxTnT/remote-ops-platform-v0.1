@@ -34,6 +34,13 @@ export interface AdminWorkspaceOccupancyTrend {
   days: { date: string; peak_occupied: number }[]
 }
 
+export interface AdminAttention {
+  unavailable: number
+  operations: number
+  power: number
+  release_timeouts: number
+}
+
 export interface OpsHealthSummary {
   server_time: string
   sync: {
@@ -185,6 +192,46 @@ export interface AdminReleaseRecovery {
   idempotent_replay: boolean
 }
 
+export type CollaborationAuditStatus =
+  | 'invited' | 'expired' | 'declined' | 'preparing' | 'active' | 'switching'
+  | 'left' | 'stopping' | 'closed' | 'unknown'
+
+export interface CollaborationAuditQuery {
+  owner?: string
+  guest?: string
+  hospital_name?: string
+  environment_name?: string
+  asset?: string
+  invited_from?: string
+  invited_to?: string
+  status?: CollaborationAuditStatus
+  offset: number
+  limit: number
+}
+
+export interface CollaborationAuditPage {
+  items: {
+    id: string
+    lease_id: string
+    owner_name: string | null
+    guest_name: string | null
+    hospital_name: string | null
+    environment_name: string | null
+    vm_id: number | null
+    vm_name: string | null
+    invited_at: string
+    accepted_at: string | null
+    activated_at: string | null
+    joined_at: string | null
+    ended_at: string | null
+    status: CollaborationAuditStatus
+    reason: string | null
+  }[]
+  offset: number
+  limit: number
+  total: number
+}
+
 export interface AdminAuditLog {
   id: string
   actor_user_id: string | null
@@ -286,7 +333,7 @@ export interface AdminFileTransferAuditPage {
     operator_name: string | null
     direction: AdminFileTransferDirection
     status: AdminFileTransferStatus
-    byte_count: number
+    byte_count: number | null
     started_at: string
     finished_at: string | null
     reason_code: string | null
@@ -670,6 +717,7 @@ export interface HospitalAccessDiagnostics extends AccessPage<{
 export interface AdminPlatformApi {
   getAdminWorkspaceSummary(): Promise<AdminWorkspaceSummary>
   getOpsHealth?(): Promise<OpsHealthSummary>
+  getAdminAttention?(signal: AbortSignal): Promise<AdminAttention>
   getAdminWorkspaceOccupancyTrend?(
     days: 7 | 30,
     signal?: AbortSignal,
@@ -680,6 +728,7 @@ export interface AdminPlatformApi {
     signal?: AbortSignal,
   ): Promise<AdminWorkspaceLeasePage>
   listAdminAuditLogs(query?: AdminAuditLogQuery): Promise<AdminAuditLogPage>
+  listCollaborationAudit?(query: CollaborationAuditQuery): Promise<CollaborationAuditPage>
   listAdminFileTransferAudit?(
     query?: AdminFileTransferAuditQuery,
   ): Promise<AdminFileTransferAuditPage>

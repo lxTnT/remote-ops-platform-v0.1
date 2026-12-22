@@ -614,6 +614,7 @@ def invite(
     if previous is not None:
         if previous.state == "invited" and previous.invitation_expires_at <= utcnow():
             previous.state, previous.active_parent_id = "closed", None
+            _audit(session, previous, None, "INVITATION_EXPIRED")
             session.flush()
         else:
             raise reject("MEMBER_EXISTS", "This remote desktop already has a collaboration")
@@ -1027,6 +1028,15 @@ def request_stop(
     row = open_collaboration(session, lease.id, lock=True)
     if row is None:
         return None
+    if row.stop_generation is None and lease.status == WorkspaceLeaseStatus.RELEASING:
+        if lease.force_release_requested:
+            _audit(session, row, None, "LEASE_FORCE_RELEASED")
+        elif lease.release_reason == "lease_expired":
+            _audit(session, row, None, "LEASE_EXPIRED")
+        elif lease.release_reason == "hospital_access_revoked":
+            _audit(session, row, None, "ACCESS_REVOKED")
+        else:
+            _audit(session, row, None, "LEASE_RELEASE_REQUESTED")
     if row.state == "invited":
         # Neither prepare nor a participant reservation can have reached Gateway.
         row.state, row.active_parent_id = "closed", None
@@ -1376,11 +1386,11 @@ def reconcile_workspaces(
                 session.rollback()
                 continue
             if row.state == "invited":
-                if not (
-                    row.invitation_expires_at > utcnow()
-                    and collaboration_available_for_invite(session, lease, row)
-                ):
+                expired = row.invitation_expires_at <= utcnow()
+                if expired or not collaboration_available_for_invite(session, lease, row):
                     row.state, row.active_parent_id = "closed", None
+                    if expired:
+                        _audit(session, row, None, "INVITATION_EXPIRED")
             elif row.state == "stopping":
                 finish_closure(session, lease, row)
             elif (

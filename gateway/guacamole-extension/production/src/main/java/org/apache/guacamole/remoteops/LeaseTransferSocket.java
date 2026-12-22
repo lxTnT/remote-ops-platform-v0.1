@@ -309,11 +309,12 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
                         return;
                     }
                     GuacamoleInstruction allowed = socket.filterClient(instruction);
-                    if (allowed != null && socket.owner.observeClient(socket, allowed)) {
-                        char[] data = allowed == instruction ? encoded.toCharArray()
-                                : allowed.toString().toCharArray();
-                        delegate.write(data, 0, data.length);
-                    }
+                    if (allowed != null)
+                        socket.owner.forwardClient(socket, allowed, () -> {
+                            char[] data = allowed == instruction ? encoded.toCharArray()
+                                    : allowed.toString().toCharArray();
+                            delegate.write(data, 0, data.length);
+                        });
                 });
             }
             catch (GuacamoleException failure) {
@@ -336,8 +337,8 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
                     return;
                 }
                 GuacamoleInstruction allowed = socket.filterClient(instruction);
-                if (allowed != null && socket.owner.observeClient(socket, allowed))
-                    delegate.writeInstruction(allowed);
+                if (allowed != null)
+                    socket.owner.forwardClient(socket, allowed, () -> delegate.writeInstruction(allowed));
             }
             catch (GuacamoleException failure) {
                 socket.owner.recordDisconnect(socket, "WRITER_ERROR");
@@ -398,6 +399,10 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
                 if (instruction == null)
                     throw new GuacamoleException("Invalid complete instruction");
                 consumer.accept(encoded, instruction);
+                if ("disconnect".equals(instruction.getOpcode())) {
+                    pending.setLength(0);
+                    return;
+                }
             }
         }
 

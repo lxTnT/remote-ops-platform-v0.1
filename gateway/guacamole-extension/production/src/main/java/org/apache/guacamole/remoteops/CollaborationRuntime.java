@@ -494,8 +494,7 @@ final class CollaborationRuntime {
                 checkOwnerPresence();
                 reportClosed();
                 long started = System.nanoTime();
-                CollaborationWire.Command command = gateway.collaborationPoll(
-                        original.transport.id, runtimeId);
+                CollaborationWire.Command command = pollWithPresence();
                 if (command != null)
                     handle(command, started);
                 reportOwnerTimeout();
@@ -510,6 +509,31 @@ final class CollaborationRuntime {
                     pollFailureLogged = true;
                 }
             }
+        }
+
+        private CollaborationWire.Command pollWithPresence() throws Exception {
+            String presence = null;
+            long currentEpoch;
+            long remaining = 0;
+            synchronized (this) {
+                currentEpoch = epoch;
+                if (promoted && !frozen && !ownerTimedOut && currentEpoch > 0) {
+                    if (checkOwnerPresence()) {
+                        presence = participants.values().stream().anyMatch(item ->
+                                item.guest && item.frameConfirmed && item.isOpen()
+                                        && item.epoch == currentEpoch) ? "both" : "owner";
+                    }
+                    else if (!ownerTimedOut && ownerAbsentSince != null) {
+                        presence = "away";
+                        remaining = TimeUnit.NANOSECONDS.toMillis(Math.max(0,
+                                OWNER_GRACE_NANOS - (presenceClock.getAsLong() - ownerAbsentSince)));
+                    }
+                }
+            }
+            if (presence == null)
+                return gateway.collaborationPoll(original.transport.id, runtimeId);
+            return gateway.collaborationPoll(original.transport.id, runtimeId,
+                    presence, currentEpoch, remaining);
         }
 
         private void handle(CollaborationWire.Command command, long observed) throws Exception {

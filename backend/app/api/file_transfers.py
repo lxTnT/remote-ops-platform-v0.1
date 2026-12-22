@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, Response
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -116,6 +116,15 @@ class FileTransferEventRequest(ApiModel):
     reason_code: str = Field(min_length=1, max_length=64)
     file_name_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     collaboration: CollaborationTransferContext | None = None
+
+    @model_validator(mode="after")
+    def validate_zero_evidence(self) -> FileTransferEventRequest:
+        if self.reason_code in {"TRANSFER_ZERO_BYTES", "TRANSFER_NO_BLOB"} and (
+            self.status != "COMPLETED" or "byte_count" not in self.model_fields_set
+            or self.byte_count != 0
+        ):
+            raise ValueError("Inconsistent transfer byte evidence")
+        return self
 
 
 def _no_store(response: Response) -> None:

@@ -9,7 +9,8 @@
         "org.apache.guacamole.remoteops.ProductionTunnelEventListener"
     ],
     "js"               : [
-        "desktop-exit.js"
+        "desktop-exit.js",
+        "desktop-presence.js"
     ],
     "css"              : [
         "desktop-exit.css"

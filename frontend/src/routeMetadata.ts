@@ -117,6 +117,7 @@ export const auditViewGroups = [
     items: [
       { id: 'current', label: '在线工作空间' },
       { id: 'history', label: '历史租约' },
+      { id: 'collaborations', label: '协作记录' },
       { id: 'files', label: '文件传输' },
     ],
   },

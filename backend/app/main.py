@@ -13,6 +13,7 @@ from app.api.audit_timeline import router as audit_timeline_router
 from app.api.auth import router as auth_router
 from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
 from app.api.collaboration import router as collaboration_router
+from app.api.collaboration_audit import router as collaboration_audit_router
 from app.api.domain_auth import router as domain_auth_router
 from app.api.errors import error_response, register_error_handlers
 from app.api.feishu_sync_settings import router as feishu_sync_settings_router
@@ -114,6 +115,7 @@ def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> Fa
     application.include_router(vm_snapshots_router)
     application.include_router(hospital_access_control_router)
     application.include_router(collaboration_router)
+    application.include_router(collaboration_audit_router)
     application.include_router(admin_access_router)
     application.include_router(grant_scope_router)
     application.include_router(grant_rules_router)

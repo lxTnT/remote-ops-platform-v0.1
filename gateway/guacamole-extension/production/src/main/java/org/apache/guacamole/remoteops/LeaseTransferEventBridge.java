@@ -54,11 +54,20 @@ public final class LeaseTransferEventBridge {
     }
 
     public void complete(EventContext context, long byteCount) throws Exception {
-        emit(context, EventKind.COMPLETE, byteCount, "TRANSFER_COMPLETED");
+        complete(context, byteCount, false);
+    }
+
+    void complete(EventContext context, long byteCount, boolean sawBlob) throws Exception {
+        emit(context, EventKind.COMPLETE, byteCount, byteCount > 0 ? "TRANSFER_COMPLETED"
+                : sawBlob ? "TRANSFER_ZERO_BYTES" : "TRANSFER_NO_BLOB");
     }
 
     public void fail(EventContext context, String reasonCode) throws Exception {
-        emit(context, EventKind.FAIL, 0L, requiredReason(reasonCode));
+        fail(context, reasonCode, 0L);
+    }
+
+    void fail(EventContext context, String reasonCode, long byteCount) throws Exception {
+        emit(context, EventKind.FAIL, byteCount, requiredReason(reasonCode));
     }
 
     public void cancel(EventContext context) throws Exception {
@@ -66,7 +75,11 @@ public final class LeaseTransferEventBridge {
     }
 
     public void cancel(EventContext context, String reasonCode) throws Exception {
-        emit(context, EventKind.CANCEL, 0L, requiredReason(reasonCode));
+        cancel(context, reasonCode, 0L);
+    }
+
+    void cancel(EventContext context, String reasonCode, long byteCount) throws Exception {
+        emit(context, EventKind.CANCEL, byteCount, requiredReason(reasonCode));
     }
 
     private void emit(EventContext context, EventKind kind, long byteCount, String reason)

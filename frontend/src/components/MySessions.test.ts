@@ -227,11 +227,10 @@ describe('MySessions', () => {
       expect(wrapper.text()).toContain('示例医院 · 示例环境')
       expect(wrapper.text()).toContain('仅限本次协作')
       expect(wrapper.text()).not.toMatch(/生成配对码|历史记录|申请工作空间|发起协作|我的会话/)
-      await button('接受邀请').trigger('click')
+      await button('接受并进入').trigger('click')
       await flushPromises()
       expect(collaboration.accept).toHaveBeenCalledWith(invitation.id, expect.any(String))
-      await button('打开协作桌面').trigger('click')
-      await flushPromises()
+      expect(collaboration.connect).toHaveBeenCalledOnce()
       expect(collaboration.connect).toHaveBeenCalledWith(guestSession.id, guestSession.epoch, expect.any(String))
       expect(tab.location.replace).toHaveBeenCalledWith('/guacamole/')
       expect(tab.sessionStorage.setItem).toHaveBeenCalledWith(
@@ -240,10 +239,53 @@ describe('MySessions', () => {
       await button('退出协作').trigger('click')
       await flushPromises()
       expect(collaboration.leave).toHaveBeenCalledWith(guestSession.id, expect.any(String))
-      expect(wrapper.text()).not.toMatch(/打开协作桌面|退出协作|示例医院/)
+      expect(wrapper.text()).toContain('临时权限已收回')
+      expect(wrapper.text()).not.toMatch(/打开协作桌面|示例医院/)
       for (const request of [api.listMyLeases, api.getWorkspaceDurationPolicy, api.acquireLease, api.getHospital, api.listHospitals, api.launchLease]) {
         expect(request).not.toHaveBeenCalled()
       }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('waits for the accepted invitation and handles a blocked desktop without a second accept', async () => {
+    const guest: CollaborationSession = {
+      ...ownerSession, role: 'guest', presence: 'owner',
+      capabilities: { ...ownerSession.capabilities, end: false, leave: true },
+    }
+    const invitation = {
+      id: guest.id, lease_id: guest.lease_id, owner_display_name: guest.owner_display_name,
+      expires_at: '2026-12-23T02:00:00Z',
+    }
+    const preparing = { ...guest, state: 'preparing' }
+    const api = collaborationApi({
+      status: vi.fn()
+        .mockResolvedValueOnce({ enabled: true, invitations: [invitation], collaborations: [] })
+        .mockResolvedValueOnce({ enabled: true, invitations: [], collaborations: [preparing] })
+        .mockResolvedValue({ enabled: true, invitations: [], collaborations: [guest] }),
+      accept: vi.fn().mockResolvedValue({ operation_id: 'first', collaboration: preparing }),
+      connect: vi.fn().mockResolvedValue({ operation_id: 'second', collaboration: guest, handoff_path: '/guacamole/' }),
+    })
+    const tab = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn().mockReturnValueOnce(null).mockReturnValue(tab))
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ collaboration: api }), user: { ...operator, access_pending: true } },
+    })
+    const button = (text: string) => wrapper.findAll('button').find(item => item.text() === text)!
+    try {
+      await flushPromises()
+      await button('接受并进入').trigger('click')
+      await flushPromises()
+      expect(api.connect).not.toHaveBeenCalled()
+      await button('刷新协作状态').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('在本页打开')
+      await button('重试打开新标签页').trigger('click')
+      await flushPromises()
+      expect(api.accept).toHaveBeenCalledOnce()
+      expect(api.connect).toHaveBeenCalledOnce()
+      expect(tab.location.replace).toHaveBeenCalledWith('/guacamole/')
     } finally {
       wrapper.unmount()
     }
@@ -347,12 +389,12 @@ describe('MySessions', () => {
     expect(document.activeElement).toBe(heading())
 
     const panel = wrapper.get('[data-testid="collaboration-invitations"]')
-    const accept = panel.findAll('button').find((button) => button.text() === '接受邀请')
+    const accept = panel.findAll('button').find((button) => button.text() === '接受并进入')
     expect(accept).toBeDefined()
     await accept!.trigger('click')
     await flushPromises()
     expect(wrapper.emitted('invitationsChanged')).toHaveLength(2)
-    expect(panel.text()).not.toContain('接受邀请')
+    expect(panel.text()).not.toContain('接受并进入')
     settleOverview({ enabled: true, invitations: [], collaborations: [] })
     await flushPromises()
     expect(panel.text()).toContain('暂无待处理邀请')

@@ -33,6 +33,7 @@ from app.api.admin_workspaces import (
     _release_delivery,
 )
 from app.api.errors import AppError
+from app.api.file_transfer_audit import observed_bytes, safe_transfer_reason
 from app.api.schema import ApiModel
 from app.core.config import Settings
 from app.db.models import (
@@ -92,6 +93,12 @@ _RDP_INTENT_AUDIT_ACTIONS = {
 _COLLABORATION_AUDIT_ACTIONS = {
     "COLLABORATION_ACCEPT",
     "COLLABORATION_GUEST_REMOVED",
+    "COLLABORATION_GUEST_JOINED",
+    "COLLABORATION_INVITATION_EXPIRED",
+    "COLLABORATION_LEASE_EXPIRED",
+    "COLLABORATION_LEASE_FORCE_RELEASED",
+    "COLLABORATION_LEASE_RELEASE_REQUESTED",
+    "COLLABORATION_ACCESS_REVOKED",
     "COLLABORATION_DECLINED",
     "COLLABORATION_OWNER_ABSENT",
     "COLLABORATION_GUEST_INVALIDATED",
@@ -384,7 +391,7 @@ def _transfer_events(lease_id: UUID) -> list[Select[Any]]:
             action=case(terminal_actions, value=FileTransferRecord.status),
             outcome=case(
                 {
-                    TransferStatus.COMPLETED: "SUCCESS",
+                    TransferStatus.COMPLETED: "RECORDED",
                     TransferStatus.FAILED: "FAILURE",
                     TransferStatus.CANCELLED: "CANCELLED",
                 },
@@ -564,8 +571,18 @@ def get_audit_timeline(
             actor_name=names.get(row.actor_id),
             subject_name=names.get(row.subject_id),
             direction=row.direction,
-            byte_count=row.byte_count,
-            reason_code=_safe_reason(row.reason_code),
+            byte_count=(
+                observed_bytes(
+                    row.byte_count,
+                    TransferStatus(row.action.removeprefix("FILE_TRANSFER_")),
+                    row.reason_code,
+                )
+                if row.stream == "transfer-end" else row.byte_count
+            ),
+            reason_code=(
+                safe_transfer_reason(row.reason_code)
+                if row.stream == "transfer-end" else _safe_reason(row.reason_code)
+            ),
         )
         for row in rows
     ]

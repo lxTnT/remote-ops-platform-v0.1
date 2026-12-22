@@ -540,7 +540,11 @@ def register_workspace_instance_in_transaction(
             object_id=instance.id,
             result="SUCCESS",
             source_ip=source_ip,
-            change_summary={"fields": sorted(fields), "registration_sources": markers},
+            change_summary={
+                "fields": sorted(fields),
+                "registration_sources": markers,
+                "proxmox_vm_id": instance.proxmox_vm_id,
+            },
         )
     )
     if onboarding_operation is not None:

@@ -49,6 +49,8 @@ class Snapshot(BaseModel):
     runtime_generation: UUID | None = None
     witness_id: UUID | None = None
     owner_timed_out: StrictBool = False
+    presence: Literal["owner", "both", "away"] | None = None
+    owner_remaining_ms: int | None = Field(default=None, ge=0, le=120000)
 
 
 class Handoff(BaseModel):

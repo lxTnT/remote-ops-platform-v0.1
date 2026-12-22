@@ -196,6 +196,50 @@ def test_admin_file_transfer_audit_across_leases_is_redacted_and_select_only(
         assert private not in response.text
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [("TRANSFER_COMPLETED", None), ("TRANSFER_NO_BLOB", None), ("TRANSFER_ZERO_BYTES", 0)],
+)
+def test_zero_byte_evidence_is_projected_consistently_without_rewriting_history(
+    transfer_audit_context, reason, expected
+) -> None:
+    factory, admin, _, lease_id, _ = transfer_audit_context
+    with factory() as session:
+        transfer = session.get(FileTransferRecord, UUID(int=1))
+        transfer.byte_count = 0
+        transfer.reason_code = reason
+        session.commit()
+    with _client(factory, admin=admin) as client:
+        query = {**CSV_WINDOW, "lease_id": str(lease_id), "status": "COMPLETED"}
+        item = client.get(ROUTE, params=query).json()["items"][0]
+        assert item["byte_count"] == expected and item["reason_code"] == reason
+        assert item["operator_name"] == "Transfer Actor %_\\甲"
+        rows = _quoted_rows(client.post(EXPORT_ROUTE, params=query))
+        assert rows[1][3] == ("未确认" if expected is None else "0")
+        path = f"/api/v1/admin/workspace-leases/{lease_id}/audit-timeline"
+        events = client.get(path).json()["items"]
+        event = next(
+            event for event in events if event["action"] == "FILE_TRANSFER_COMPLETED"
+            and event["occurred_at"] == item["finished_at"]
+        )
+        assert event["byte_count"] == expected and event["outcome"] == "RECORDED"
+        assert event["actor_name"] == item["operator_name"]
+    with factory() as session:
+        persisted = session.get(FileTransferRecord, UUID(int=1))
+        assert persisted.byte_count == 0 and persisted.reason_code == reason
+
+
+def test_file_transfer_failure_reasons_are_bounded(transfer_audit_context) -> None:
+    factory, admin, _, _, _ = transfer_audit_context
+    with factory() as session:
+        transfer = session.get(FileTransferRecord, UUID(int=3))
+        transfer.reason_code = "GUAC_ACK_517"
+        session.commit()
+    with _client(factory, admin=admin) as client:
+        result = client.get(ROUTE, params={"status": "FAILED"}).json()
+        assert result["items"][0]["reason_code"] == "GUAC_ACK_FAILED"
+
+
 def test_admin_file_transfer_audit_intersects_literal_filters_with_utc_range(
     transfer_audit_context,
 ) -> None:

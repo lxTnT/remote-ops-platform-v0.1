@@ -22,6 +22,11 @@ export function collaborationStateLabel(session: CollaborationSession): string {
   if (session.state === 'preparing') return '正在接入当前桌面'
   if (session.state === 'stopping') return '结束中，工作空间仍占用'
   if (session.state === 'closed') return '协作已结束'
+  if (session.presence === 'left') return '协作者已退出，临时权限已收回'
+  if (session.presence === 'both') return '2 人在线 · 可共同操作'
+  if (session.presence === 'owner') return session.role === 'owner'
+    ? '发起人在线 · 协作者尚未连接' : '发起人在线，可进入桌面'
+  if (session.presence === 'away') return '发起人已断线，等待恢复'
   if (session.state !== 'active') return '协作状态待确认'
   if (session.role === 'guest' && !session.capabilities.connect) return '暂时无法加入，请确认发起人已连接桌面'
   return session.input_mode === 'shared' ? '可共同操作' : '协作已就绪'
@@ -76,6 +81,10 @@ export function useSessionCollaboration(
   let reportedInvitationIds: string[] = []
   let pendingDesktop: DesktopHandoff | null = null
   const blockedDesktop = ref<string | null>(null)
+  const notice = ref('')
+  const observedAt = ref(0)
+  const entering = ref<string | null>(null)
+  let automatic: { id: string; lease: string; handoff: DesktopHandoff | null; timer: number } | null = null
 
   function reportInvitationIds(ids: string[]) {
     const changed = ids.length !== reportedInvitationIds.length ||
@@ -104,9 +113,14 @@ export function useSessionCollaboration(
     try {
       const next = await api.status()
       if (snapshot === revision && active) {
+        observedAt.value = Date.now()
+        if (status.value.collaborations.some(previous =>
+          previous.role === 'guest' && !next.collaborations.some(item => item.id === previous.id),
+        )) notice.value = '本次协作已结束，临时访问权限已收回。'
         status.value = next
         stale.value = false
         reportInvitationIds(next.invitations.map((invitation) => invitation.id))
+        openAcceptedDesktop(next.collaborations)
         if (inviteLease.value && next.collaborations.some((session) =>
           session.lease_id === inviteLease.value &&
           session.role === 'owner' &&
@@ -140,6 +154,7 @@ export function useSessionCollaboration(
     status.value = { enabled: false, invitations: [], collaborations: [] }
     working.value = false
     pairing.value = null
+    notice.value = ''
     error.value = ''
     stale.value = false
     endSession.value = null
@@ -307,21 +322,69 @@ export function useSessionCollaboration(
     )
   }
 
-  function accept(invitation: CollaborationInvitation) {
-    return operation(
+  function clearAutomatic() {
+    if (!automatic) return
+    window.clearTimeout(automatic.timer)
+    automatic.handoff?.cancel()
+    automatic = null
+    entering.value = null
+  }
+
+  function openAcceptedDesktop(sessions: CollaborationSession[]) {
+    const pending = automatic
+    if (!pending) return
+    const session = sessions.find(item => item.id === pending.id &&
+      item.lease_id === pending.lease && item.role === 'guest')
+    if (!session || !canOpenDesktop() || ['stopping', 'closed'].includes(session.state)) {
+      clearAutomatic()
+      return
+    }
+    if (session.state !== 'active' || !session.capabilities.connect) return
+    const handoff = pending.handoff
+    pending.handoff = null
+    clearAutomatic()
+    if (!handoff?.isAvailable()) {
+      handoff?.cancel()
+      blockedDesktop.value = `connect:${session.id}:${session.epoch}`
+      return
+    }
+    void connect(session, 'new-tab', handoff)
+  }
+
+  async function accept(invitation: CollaborationInvitation) {
+    if (!active || working.value || stale.value || !canOpenDesktop() || automatic) return
+    if (isDesktopOperationBusy()) {
+      error.value = desktopOperationBusyGuidance
+      return
+    }
+    notice.value = ''
+    entering.value = invitation.id
+    automatic = {
+      id: invitation.id, lease: invitation.lease_id, handoff: prepareDesktopHandoff('new-tab'),
+      timer: window.setTimeout(() => {
+        clearAutomatic()
+        notice.value = '协作桌面尚未就绪，请刷新状态后手动打开。'
+      }, 30000),
+    }
+    const pending = automatic
+    let accepted = false
+    await operation(
       `accept:${invitation.id}`,
       (api, key) => api.accept(invitation.id, key),
       ({ collaboration }) => {
         if (collaboration.id === invitation.id && collaboration.lease_id === invitation.lease_id &&
             collaboration.role === 'guest' &&
-            ['preparing', 'active', 'stopping', 'closed'].includes(collaboration.state)) {
+            ['preparing', 'active', 'switching', 'unknown', 'stopping', 'closed'].includes(collaboration.state)) {
+          accepted = true
           dismissInvitation(invitation.id)
         }
       },
     )
+    if (!accepted && automatic === pending) clearAutomatic()
   }
 
   function cancelDesktopConnect() {
+    clearAutomatic()
     blockedDesktop.value = null
     pendingDesktop?.cancel()
     pendingDesktop = null
@@ -331,21 +394,25 @@ export function useSessionCollaboration(
     return blockedDesktop.value === `connect:${session.id}:${session.epoch}`
   }
 
-  async function connect(session: CollaborationSession, mode: DesktopOpenMode = 'new-tab') {
+  async function connect(session: CollaborationSession, mode: DesktopOpenMode = 'new-tab', reserved?: DesktopHandoff) {
     if (!active || !getApi() || working.value || stale.value || !canOpenDesktop() ||
         !status.value.collaborations.some((current) => current.id === session.id &&
           current.lease_id === session.lease_id && current.role === session.role &&
           current.epoch === session.epoch && current.state === 'active' && current.capabilities.connect) ||
-        (mode === 'current-page' && !isDesktopPopupBlocked(session))) return
+        (mode === 'current-page' && !isDesktopPopupBlocked(session))) {
+      reserved?.cancel()
+      return
+    }
 
     if (isDesktopOperationBusy()) {
+      reserved?.cancel()
       blockedDesktop.value = null
       error.value = desktopOperationBusyGuidance
       return
     }
     error.value = ''
     const identity = `connect:${session.id}:${session.epoch}`
-    const handoff = prepareDesktopHandoff(mode)
+    const handoff = reserved ?? prepareDesktopHandoff(mode)
     if (!handoff) {
       blockedDesktop.value = identity
       return
@@ -387,10 +454,12 @@ export function useSessionCollaboration(
   }
 
   function leave(session: CollaborationSession) {
+    clearAutomatic()
     return operation(
       `leave:${session.id}`,
       (api, key) => api.leave(session.id, key),
       () => {
+        notice.value = '已退出协作，本次临时权限已收回。'
         status.value.collaborations = status.value.collaborations.filter((item) => item.id !== session.id)
       },
     )
@@ -409,6 +478,9 @@ export function useSessionCollaboration(
   onBeforeUnmount(stop)
   return {
     status,
+    notice,
+    entering,
+    observedAt,
     error,
     stale,
     working,

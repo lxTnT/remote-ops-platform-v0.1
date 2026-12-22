@@ -10,6 +10,7 @@ import type {
   AdminWorkspaceLease,
 } from '@/api/admin'
 import type { PlatformApi } from '@/api/platform'
+import { parseRoute, routePath } from '@/router'
 
 import AdminAudit from './AdminAudit.vue'
 
@@ -52,6 +53,76 @@ function apiWith(
 describe('AdminAudit', () => {
   beforeEach(() => {
     window.history.replaceState({}, '', '/admin/audit')
+  })
+
+  it('shows collaboration facts and restores the exact query after visiting its lease', async () => {
+    const leaseId = '10000000-0000-4000-8000-000000000010'
+    const route = '/admin/audit?view=collaborations'
+    expect(routePath(parseRoute(route))).toBe(route)
+    window.history.replaceState({}, '', route)
+    const listCollaborationAudit = vi.fn().mockResolvedValue({
+      items: [{
+        id: 'synthetic-collaboration',
+        lease_id: leaseId,
+        owner_name: '发起甲',
+        guest_name: '协作乙',
+        hospital_name: '示例医院',
+        environment_name: '测试环境',
+        vm_id: null,
+        vm_name: null,
+        invited_at: '2026-12-22T01:00:00Z',
+        accepted_at: '2026-12-22T01:00:02Z',
+        activated_at: '2026-12-22T01:00:03Z',
+        joined_at: null,
+        ended_at: null,
+        reason: null,
+        status: 'closed',
+      }],
+      offset: 0, limit: 20, total: 1,
+    })
+    const getAdminLeaseAuditTimeline = vi.fn().mockRejectedValue(new Error('offline'))
+    const listLogs = vi.fn()
+    const api = { ...apiWith(listLogs), listCollaborationAudit, getAdminLeaseAuditTimeline }
+    const wrapper = mount(AdminAudit, { props: { api, user: admin } })
+    await flushPromises()
+    const panel = wrapper.get('[data-testid="collaboration-audit"]')
+    expect(panel.text()).toContain('首次接入 未记录')
+    expect(panel.text()).toContain('结束原因未记录')
+    expect(panel.text()).toContain('原目标未记录')
+    await panel.get('[name="owner"]').setValue(' 甲 ')
+    await panel.get('[name="guest"]').setValue('乙')
+    await panel.get('[name="asset"]').setValue('VM 1234')
+    await panel.get('[name="status"]').setValue('closed')
+    await panel.get('[name="invited_from"]').setValue('2026-12-22')
+    await panel.get('[name="invited_to"]').setValue('2026-12-21')
+    await panel.get('form').trigger('submit')
+    expect(panel.text()).toContain('结束日期不能早于开始日期')
+    expect(listCollaborationAudit).toHaveBeenCalledTimes(1)
+    await panel.get('[name="invited_to"]').setValue('2026-12-22')
+    await panel.get('form').trigger('submit')
+    await flushPromises()
+    expect(listCollaborationAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+      owner: '甲', guest: '乙', status: 'closed', asset: 'VM 1234',
+      invited_from: new Date(2026, 11, 22).toISOString(),
+      invited_to: new Date(2026, 11, 23).toISOString(),
+    }))
+    const applied = window.location.search
+    await panel.get('[data-testid="collaboration-lease"]').trigger('click')
+    await flushPromises()
+    expect(getAdminLeaseAuditTimeline).toHaveBeenCalledExactlyOnceWith(leaseId, { offset: 0, limit: 20 })
+    const back = wrapper.get('[data-testid="lease-audit-return"]')
+    expect(back.text()).toBe('返回协作记录')
+    await back.trigger('click')
+    await flushPromises()
+    expect(window.location.search).toBe(applied)
+    expect(wrapper.get<HTMLInputElement>('[name="guest"]').element.value).toBe('乙')
+    expect(listLogs).not.toHaveBeenCalled()
+    const calls = listCollaborationAudit.mock.calls.length
+    await wrapper.setProps({ user: operator })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('协作乙')
+    expect(listCollaborationAudit).toHaveBeenCalledTimes(calls)
+    wrapper.unmount()
   })
 
   it.each(['current', 'history'])('routes hospital keywords and IDs separately for %s leases', async (view) => {
@@ -489,6 +560,25 @@ describe('AdminAudit', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('无权查看审计记录')
     expect(listAdminAuditLogs).not.toHaveBeenCalled()
+  })
+
+  it('explains ambiguous domain results in administrator login details', async () => {
+    const list = vi.fn().mockResolvedValue({
+      items: [{
+        id: 'directory-login', action: 'AUTH_LOGIN', result: 'FAILURE', object_type: 'AUTHENTICATION',
+        actor_user_id: null, actor_name: null, object_id: null, object_name: null, auth_method: 'LDAP',
+        reason_code: 'AMBIGUOUS', occurred_at: '2026-12-22T00:00:01Z',
+      }], total: 1, offset: 0, limit: 20,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(list), user: admin },
+    })
+    await wrapper.get('[data-testid="audit-view-login"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('.audit-detail-button').trigger('click')
+    expect(wrapper.text()).toContain('匹配到多个域账号')
+    expect(wrapper.text()).toContain('AMBIGUOUS')
+    wrapper.unmount()
   })
 
   it('switches log categories while a previous request is pending and applies date shortcuts', async () => {

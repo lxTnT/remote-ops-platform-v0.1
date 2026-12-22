@@ -782,6 +782,7 @@ onBeforeUnmount(() => {
           :initial-hospital-id="route.initialHospitalId"
           :initial-environment-id="route.initialEnvironmentId"
           :initial-asset-id="route.initialAssetId"
+          :initial-asset-section="route.initialAssetSection"
         />
       </main>
     </div>

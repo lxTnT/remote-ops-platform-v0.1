@@ -11,6 +11,7 @@ import type {
 } from '@/api/admin'
 import { ApiError, safeErrorMessage, type CurrentUser } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { transferBytes, transferReason } from '@/fileTransferAudit'
 
 import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
@@ -39,7 +40,7 @@ const directions: Record<AdminFileTransferDirection, string> = {
 }
 const statuses: Record<AdminFileTransferStatus, string> = {
   STARTED: '进行中',
-  COMPLETED: '已完成',
+  COMPLETED: '协议已结束',
   FAILED: '失败',
   CANCELLED: '已取消',
 }
@@ -67,7 +68,6 @@ const canView = computed(
     props.user.status === 'ACTIVE' &&
     !props.user.password_change_required,
 )
-const byteFormat = new Intl.NumberFormat('zh-CN')
 let generation = 0
 let exportController: AbortController | null = null
 
@@ -356,6 +356,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    <p class="muted">
+      字节数为传输通道观察到的数据量。协议结束不代表文件已保存到目标位置，缺少可靠计数时显示「字节数未确认」。
+    </p>
     <form class="toolbar dashboard-filters" @submit.prevent="submitFilters">
       <label class="control-field">医院<input
         v-model="filters.hospital_name"
@@ -472,7 +475,7 @@ onBeforeUnmount(() => {
             <tr>
               <th scope="col" class="table-numeric">时间</th>
               <th scope="col">医院 / 环境（当前名称）</th>
-              <th scope="col">发起人</th>
+              <th scope="col">实际操作人</th>
               <th scope="col" class="table-numeric">方向 / 字节数</th>
               <th scope="col">状态 / 原因</th>
               <th scope="col">租约</th>
@@ -485,10 +488,10 @@ onBeforeUnmount(() => {
                 <small v-if="item.finished_at" class="status-code">结束 {{ formatApiDateTime(item.finished_at) }}</small>
               </td>
               <td data-label="医院 / 环境">{{ item.hospital_name }} / {{ item.environment_name }}</td>
-              <td data-label="发起人">{{ item.operator_name || '未记录' }}</td>
+              <td data-label="实际操作人">{{ item.operator_name || '未记录' }}</td>
               <td class="table-numeric" data-label="方向 / 字节数">
                 <span>{{ directions[item.direction] }}</span>
-                <small class="status-code">{{ byteFormat.format(item.byte_count) }} 字节</small>
+                <small class="status-code">{{ transferBytes(item.byte_count, item.reason_code) }}</small>
               </td>
               <td data-label="状态 / 原因">
                 <span
@@ -496,20 +499,22 @@ onBeforeUnmount(() => {
                     'status-pill',
                     item.status === 'FAILED'
                       ? 'audit-failure'
-                      : item.status === 'COMPLETED'
-                        ? 'audit-success'
-                        : '',
+                      : '',
                   ]"
                 >{{ statuses[item.status] }}</span>
-                <small v-if="item.reason_code" class="status-code">{{
-                  item.reason_code
-                }}</small>
+                <small v-if="transferReason(item.reason_code)" class="status-code">
+                  {{ transferReason(item.reason_code) }}
+                </small>
                 <small
                   v-else-if="
                     item.status === 'FAILED' || item.status === 'CANCELLED'
                   "
                   class="status-code"
                 >原因未记录</small>
+                <details v-if="item.reason_code && (item.status === 'FAILED' || item.status === 'CANCELLED')">
+                  <summary>技术码</summary>
+                  <code>{{ item.reason_code }}</code>
+                </details>
               </td>
               <td data-label="租约">
                 <button
