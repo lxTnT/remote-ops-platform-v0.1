@@ -7,7 +7,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -30,7 +33,10 @@ import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
 import org.apache.guacamole.net.GuacamoleSocket;
 import org.apache.guacamole.net.GuacamoleTunnel;
+import org.apache.guacamole.net.InetGuacamoleSocket;
 import org.apache.guacamole.net.RequestDetails;
+import org.apache.guacamole.net.SimpleGuacamoleTunnel;
+import org.apache.guacamole.net.DelegatingGuacamoleTunnel;
 import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.Credentials;
 import org.apache.guacamole.net.event.TunnelCloseEvent;
@@ -49,6 +55,79 @@ import sun.security.x509.X509CertInfo;
 
 /** Exercises the production listener boundary, including its real scheduler. */
 public final class ProductionTunnelEventListenerTest {
+
+    @Test
+    public void failedConnectDeliveryClosesPhysicalPeerWithoutInventingDisconnect() throws Exception {
+        RecordingGateway gateway = new RecordingGateway() {
+            @Override
+            public void sendEvent(String ticket, String session, String type, UUID id, String reason)
+                    throws Exception {
+                events.add(type);
+                throw new IOException("synthetic delivery failure");
+            }
+        };
+        ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                gateway, "remote_ops_guacamole_ticket", "remote_ops_browser_session");
+        InetAddress local = InetAddress.getLoopbackAddress();
+        try (ServerSocket server = new ServerSocket(0, 1, local)) {
+            GuacamoleTunnel tunnel = new SimpleGuacamoleTunnel(
+                    new InetGuacamoleSocket(local.getHostAddress(), server.getLocalPort()));
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(1500);
+                Assert.assertThrows(GuacamoleException.class, () -> listener.handleEvent(
+                        new TunnelConnectEvent(null, credentials(), tunnel)));
+                Assert.assertEquals(-1, peer.getInputStream().read());
+                Assert.assertEquals(java.util.Collections.singletonList("connect"), gateway.events);
+                Assert.assertEquals(0, gateway.statusChecks);
+            }
+            finally {
+                tunnel.close();
+            }
+        }
+    }
+
+    @Test
+    public void missingContextClosesOnlyRejectedConnectAndPreservesRejection() throws Exception {
+        RecordingGateway gateway = new RecordingGateway();
+        ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                gateway, "remote_ops_guacamole_ticket", "remote_ops_browser_session");
+        RecordingTunnel rejected = new RecordingTunnel();
+        Assert.assertThrows(GuacamoleException.class, () -> listener.handleEvent(
+                new TunnelConnectEvent(null, null, rejected)));
+        Assert.assertFalse(rejected.isOpen());
+        RecordingTunnel closing = new RecordingTunnel();
+        Assert.assertThrows(GuacamoleException.class, () -> listener.handleEvent(
+                new TunnelCloseEvent(null, null, closing)));
+        Assert.assertTrue(closing.isOpen());
+        Assert.assertTrue(gateway.events.isEmpty());
+    }
+
+    @Test
+    public void cleanupErrorDoesNotReplaceRejectionOrCloseAnAcceptedTunnel() throws Exception {
+        RecordingGateway gateway = new RecordingGateway("ACTIVE");
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway, "remote_ops_guacamole_ticket", "remote_ops_browser_session", executor, 60000L);
+            RecordingTunnel accepted = new RecordingTunnel();
+            listener.handleEvent(new TunnelConnectEvent(null, credentials(), accepted));
+            GuacamoleTunnel failing = new DelegatingGuacamoleTunnel(new RecordingTunnel()) {
+                @Override
+                public void close() throws GuacamoleException {
+                    throw new GuacamoleException("synthetic cleanup failure");
+                }
+            };
+            GuacamoleException rejected = Assert.assertThrows(GuacamoleException.class,
+                    () -> listener.handleEvent(new TunnelConnectEvent(null, null, failing)));
+            Assert.assertEquals("Tunnel event browser cookies are missing", rejected.getMessage());
+            Assert.assertTrue(accepted.isOpen());
+            Assert.assertEquals(java.util.Collections.singletonList("connect"), gateway.events);
+            listener.handleEvent(new TunnelCloseEvent(null, credentials(), accepted));
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
 
     @Test
     public void connectStartsRevocationPollingAndCloseSendsDisconnect() throws Exception {

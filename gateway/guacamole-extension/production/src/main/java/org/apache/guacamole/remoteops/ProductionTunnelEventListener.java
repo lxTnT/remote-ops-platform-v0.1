@@ -127,6 +127,29 @@ public final class ProductionTunnelEventListener implements Listener {
     public void handleEvent(Object event) throws GuacamoleException {
         if (!(event instanceof TunnelConnectEvent) && !(event instanceof TunnelCloseEvent))
             return;
+        try {
+            handleTunnelEvent(event);
+        }
+        catch (GuacamoleException | RuntimeException rejected) {
+            if (event instanceof TunnelConnectEvent)
+                closeRejectedTunnel(((TunnelConnectEvent) event).getTunnel());
+            throw rejected;
+        }
+    }
+
+    private static void closeRejectedTunnel(GuacamoleTunnel tunnel) {
+        if (tunnel == null)
+            return;
+        try {
+            tunnel.close();
+            LOGGER.info("REMOTE_OPS_CONNECT_CLEANUP result=CLOSED");
+        }
+        catch (GuacamoleException | RuntimeException failure) {
+            LOGGER.warn("REMOTE_OPS_CONNECT_CLEANUP result=UNCONFIRMED");
+        }
+    }
+
+    private void handleTunnelEvent(Object event) throws GuacamoleException {
         boolean disconnect = event instanceof TunnelCloseEvent;
         LOGGER.info("REMOTE_OPS_EVENT_RECEIVED type={}", disconnect ? "disconnect" : "connect");
         if (gateway == null) {
