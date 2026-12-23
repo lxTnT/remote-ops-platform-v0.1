@@ -1802,6 +1802,34 @@ def test_windows_asset_inventory_is_protected(remote_context) -> None:
         assert client.get("/api/v1/workspace-instances").json() == []
 
 
+@pytest.mark.parametrize("legacy_key", [None, "previous-pool"])
+def test_unassigned_inventory_settings_preserve_legacy_key(remote_context, legacy_key) -> None:
+    factory, _, _, admin = remote_context
+    asset_id = _seed_inventory_asset(factory, 901)
+    with factory() as session:
+        asset = session.get(WorkspaceInstance, asset_id)
+        asset.compatibility_key = legacy_key
+        asset.status = WorkspaceInstanceStatus.OFFLINE
+        session.commit()
+
+    path = f"/api/v1/workspace-instances/{asset_id}"
+    with _client(factory, user=admin, admin=admin) as client:
+        saved = client.patch(path, json={"vm_name": "库存资产", "status": "MAINTENANCE"})
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["compatibility_key"] == legacy_key
+        assert saved.json()["asset_is_unassigned"] is True
+        invalid = client.patch(path, json={"compatibility_key": "wrong-pool"})
+        assert invalid.json()["error"]["code"] == "WORKSPACE_COMPATIBILITY_INVALID"
+        blocked = client.patch(path, json={"status": "AVAILABLE"})
+        assert blocked.json()["error"]["code"] == "WINDOWS_ASSET_NOT_ASSIGNED"
+    with factory() as session:
+        asset = session.get(WorkspaceInstance, asset_id)
+        assert asset.status == WorkspaceInstanceStatus.MAINTENANCE
+        assert asset.reuse_status == WorkspaceReuseStatus.CLEANUP_REQUIRED
+        assert asset.compatibility_key == legacy_key
+        assert asset.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID
+
+
 def test_windows_asset_assignment_rolls_back_invalid_source(remote_context, monkeypatch) -> None:
     factory, hospital, _operator, admin = remote_context
     approved_id = _seed_inventory_asset(factory, 901)

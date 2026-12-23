@@ -2104,6 +2104,8 @@ def update_workspace_instance(
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
     compatibility_key = updates.get("compatibility_key", instance.compatibility_key)
     if not modern_environments or "compatibility_key" in updates:
+        if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID and "compatibility_key" not in updates:
+            compatibility_key = WINDOWS_ASSET_INVENTORY_KEY
         _validate_assignment(
             session,
             pool_id=pool_id,

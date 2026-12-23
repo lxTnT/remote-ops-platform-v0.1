@@ -484,6 +484,35 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it('restores an offline inventory asset without legacy pool fields or premature availability', async () => {
+    const asset = {
+      ...instance, status: 'OFFLINE' as const, asset_is_unassigned: true,
+      compatibility_key: null, compatibility_configured: false,
+    }
+    const api = apiWith({
+      getAssetConnection: vi.fn(),
+      getVmPowerAsset: vi.fn(),
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(asset),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-windows-asset-id]').findAll('button')
+      .find((button) => button.text() === '资产设置')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    expect(dialog.text()).toContain('资产尚未分配')
+    expect(dialog.find('#instance-compatibility').exists()).toBe(false)
+    expect(dialog.get('#instance-status option[value="AVAILABLE"]').attributes('disabled')).toBeDefined()
+    await dialog.get('#instance-status').setValue('MAINTENANCE')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.updateWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(asset.id, {
+      vm_name: asset.vm_name, status: 'MAINTENANCE',
+    })
+    wrapper.unmount()
+  })
+
   it('edits an unassigned Windows asset preference in one request before its power worker is ready', async () => {
     const asset = { ...instance, asset_is_unassigned: true, vm_power_enabled: true, vm_power_revision: 3 }
     const api = apiWith({

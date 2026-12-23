@@ -1253,6 +1253,13 @@ const manageableInstanceStatuses: WorkspaceInstanceStatus[] = [
   'OFFLINE',
   'ERROR',
 ]
+const editingInventoryAsset = computed(() =>
+  instanceMode.value === 'edit' && Boolean(inventoryPoolId.value) &&
+  selectedInstance.value?.pool_id === inventoryPoolId.value,
+)
+const unassignedInventoryAsset = computed(() =>
+  editingInventoryAsset.value && selectedInstance.value?.asset_is_unassigned === true,
+)
 const instanceStatusesForForm = computed<WorkspaceInstanceStatus[]>(() => {
   const current = selectedInstance.value?.status
   if (current && !manageableInstanceStatuses.includes(current)) {
@@ -1459,6 +1466,7 @@ function errorText(error: unknown, fallback: string): string {
       WORKSPACE_CONFIGURATION_INCOMPLETE:
         '工作空间配置不完整，不能标记可复用。',
       WORKSPACE_COMPATIBILITY_INVALID: '兼容性配置与共享池不一致。',
+      WINDOWS_ASSET_NOT_ASSIGNED: '请先在医院的远程环境中选择该资产，再保存并启用。',
       WORKSPACE_COMPATIBILITY_UNAVAILABLE:
         '共享池还没有兼容性配置，请先补填后再登记。',
       WORKSPACE_POOL_CONFIGURATION_CHANGED:
@@ -2605,6 +2613,7 @@ function instancePayload(): Record<string, unknown> {
         instanceForm.guacamole_connection_id.trim()
     }
   }
+  if (editingInventoryAsset.value) return payload
   if (instanceForm.pool_id) {
     payload.pool_id = instanceForm.pool_id
     payload.dedicated_environment_id = null
@@ -4475,10 +4484,14 @@ onBeforeUnmount(() => {
                 v-for="status in instanceStatusesForForm"
                 :key="status"
                 :value="status"
+                :disabled="unassignedInventoryAsset && status === 'AVAILABLE'"
               >
                 {{ instanceStatusLabels[status] }}
               </option>
             </select>
+            <span v-if="unassignedInventoryAsset" class="muted">
+              资产尚未分配。请在医院的远程环境中选择该资产，保存并启用后才能申请。
+            </span>
             <span
               v-if="instanceMode === 'edit' && !statusCanBeEdited()"
               class="muted"
@@ -4771,7 +4784,7 @@ onBeforeUnmount(() => {
                   {{ selectedInstance.guacamole_connection_id || '未登记' }}
                 </dd>
               </div>
-              <div v-if="selectedInstance.assignment_type === 'POOL'">
+              <div v-if="selectedInstance.assignment_type === 'POOL' && !editingInventoryAsset">
                 <dt>兼容性标识</dt>
                 <dd>
                   {{ selectedInstance.compatibility_key || '未配置' }} ·
@@ -4784,7 +4797,7 @@ onBeforeUnmount(() => {
               连接标识只指向受控映射。
             </p>
           </section>
-          <label v-if="instanceForm.pool_id" for="instance-compatibility"
+          <label v-if="instanceForm.pool_id && !editingInventoryAsset" for="instance-compatibility"
             >兼容性标识（可选，留空保持不变）<input
               id="instance-compatibility"
               v-model="instanceForm.compatibility_key"
