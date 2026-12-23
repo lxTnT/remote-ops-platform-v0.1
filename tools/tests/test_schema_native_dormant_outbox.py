@@ -1,6 +1,8 @@
 """The paired drain may recognize only a fully retired, denied v1 event pair."""
 
 import json
+import re
+import sqlite3
 import sys
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -339,7 +341,8 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
     first, second = committed_rows()
     g = object.__new__(NativeGatewaySchemaTransition)
     expected = [1, 1] + [0] * 6 + [1, 2, 0, 1]
-    flags = {"physical": True, "auth": [1, 0], "app": expected}
+    flags = {"physical": True, "auth": [1, 0], "app": expected,
+             "claim": b"0" * 32 + b"\t" + b"1" * 32}
 
     def app_sql(query):
         if query.startswith("SELECT version_num"):
@@ -350,6 +353,10 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
         return "\n".join(map(str, flags["app"])).encode()
 
     def gw_sql(query):
+        if "gateway_claims a" in query:
+            assert "t.authorization_id=a.authorization_id" in query
+            assert "g.collaboration_id IS NULL" in query and "NOT EXISTS" in query
+            return flags["claim"]
         assert "BINARY g.state='closed'" in query and "b.expires_at<=UTC_TIMESTAMP" in query
         assert "BINARY l.state='REVOKED'" in query and "BINARY g.source='ordinary'" in query
         return "\n".join(map(str, flags["auth"])).encode()
@@ -368,6 +375,8 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
     assert not verify(pre=b"")
     assert not verify(pre=encoded([first, first]))
     assert not verify(post=b"")
+    for bad in (b"", b"0\t1", flags["claim"] + b"\n" + flags["claim"]):
+        assert not verify_with_bad_claim(verify, flags, bad)
     for i in range(len(expected)):
         flags["app"] = expected.copy()
         flags["app"][i] += 1
@@ -385,6 +394,78 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
     g.parent.retains_gateway_schema = True
     g.parent.spec = {"mode": "app_upgrade"}
     assert not verify()
+
+
+def verify_with_bad_claim(verify, flags, bad):
+    old, flags["claim"] = flags["claim"], bad
+    try:
+        return verify()
+    finally:
+        flags["claim"] = old
+
+
+def test_committed_session_sql_rejects_binding_and_authorization_conflicts():
+    # Exercise the actual joins and predicates using in-memory synthetic tables.
+    # Translate MySQL binary literals to text under SQLite's default binary collation.
+    db = sqlite3.connect(":memory:")
+    db.create_function("CHAR_LENGTH", 1, len)
+    db.create_function("UNHEX", 1, lambda value: value)
+    first, second = committed_rows()
+    auth, attempt = UUID(int=80).hex, UUID(int=81).hex
+    query = NativeGatewaySchemaTransition._committed_session_query(
+        json.loads(first["body"]), json.loads(second["body"]), auth, attempt
+    )
+    query = re.sub(r"X'([0-9a-f]+)'", lambda match: "'" + bytes.fromhex(
+        match[1]).decode().replace("'", "''") + "'", query.replace("BINARY ", ""))
+    query = query.replace("UTC_TIMESTAMP(6)", "10")
+    common = dict(lease_id=first["lease_id"], launch_reference=first["launch_reference"])
+    browser = dict(common, browser_session_digest=first["browser_digest"])
+    binding = dict(browser, guacamole_session_id=first["session_id"],
+                   connection_id="fixture-connection", ticket_digest=first["ticket_digest"])
+    generation = dict(release_generation=3, release_binding_fingerprint="f" * 64)
+
+    def insert(table, **row):
+        columns = ",".join(row)
+        db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")
+        db.execute(f"INSERT INTO {table} VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
+
+    insert("workspace_leases", **generation, id=first["lease_id"], released_at=6)
+    insert("remote_sessions", **generation, **binding, id=11, connected_at=2, disconnected_at=5,
+           connect_event_id=first["event_id"], disconnect_event_id=second["event_id"],
+           disconnect_reason="fixture-closed")
+    insert("guacamole_launch_intents", **common, connection_id="fixture-connection",
+           status="EXPIRED", expires_at=4)
+    insert("guacamole_launch_claims", **browser, id=auth, redeem_attempt_id=attempt,
+           operation="INITIAL_REDEEM", state="CANCELLED", claim_expires_at=4)
+    insert("guacamole_revoke_outbox", **common, release_generation=3, delivered_at=6,
+           status="SUCCEEDED", required_for_release=1, lease_owner=None, lease_expires_at=None)
+    for item in (first, second):
+        kind = item["event_type"].upper()
+        insert("guacamole_event_receipts", **binding, event_id=item["event_id"], remote_session_id=11,
+               event_type=kind, payload_sha256=item["body_sha256"], canonicalization_version="v1",
+               status="COMMITTED", result_http_status=200, committed_at=5,
+               result_code=f"GUACAMOLE_{kind}_RECORDED", accepted_release_generation=3, witness_recorded_at=5)
+    assert db.execute(query).fetchone() == (1,)
+    for mutation in (
+        "DELETE FROM guacamole_launch_claims",
+        "UPDATE guacamole_launch_claims SET id='other'",
+        "UPDATE guacamole_launch_claims SET redeem_attempt_id='other'",
+        "UPDATE guacamole_launch_claims SET browser_session_digest='other'",
+        "UPDATE guacamole_launch_claims SET operation='RECONNECT'",
+        "UPDATE guacamole_launch_intents SET connection_id='other'",
+        "UPDATE guacamole_event_receipts SET witness_recorded_at=4",
+        "UPDATE guacamole_event_receipts SET payload_sha256='other'",
+        "UPDATE guacamole_event_receipts SET accepted_release_generation=4",
+        "UPDATE remote_sessions SET release_binding_fingerprint=NULL",
+        "UPDATE remote_sessions SET release_binding_fingerprint='other'",
+        "UPDATE guacamole_revoke_outbox SET required_for_release=0",
+    ):
+        db.execute("SAVEPOINT fixture")
+        db.execute(mutation)
+        assert db.execute(query).fetchone() == (0,), mutation
+        db.execute("ROLLBACK TO fixture")
+        db.execute("RELEASE fixture")
+    db.close()
 
 
 @pytest.mark.parametrize(

@@ -3091,6 +3091,23 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         if committed_disconnect is not None:
             # A missing acknowledgement is not a rejection. Require the exact
             # committed CONNECT and DISCONNECT and their durable release witness.
+            claim = self.sql(
+                "SELECT LOWER(HEX(a.authorization_id)),LOWER(HEX(a.attempt_id)) "
+                "FROM gateway_claims a JOIN gateway_browser_tickets t "
+                "ON t.authorization_id=a.authorization_id AND t.attempt_id=a.attempt_id "
+                "AND BINARY t.operation=BINARY a.operation AND BINARY t.launch_reference=BINARY a.launch_reference "
+                "JOIN gateway_collaboration_transports g ON BINARY g.browser_ticket_digest=BINARY t.ticket_digest "
+                f"WHERE a.lease_id={lease} AND BINARY a.launch_reference={launch} "
+                f"AND BINARY t.ticket_digest={ticket} AND BINARY a.browser_session_digest={browser} "
+                "AND BINARY a.operation='INITIAL_REDEEM' AND BINARY a.state='COMMITTED' "
+                "AND a.expires_at<=UTC_TIMESTAMP(6) "
+                f"AND g.id={transport} AND g.collaboration_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_collaborations "
+                f"WHERE lease_id={lease} OR BINARY launch_reference={launch} OR original_tunnel_id={transport});"
+            ).splitlines()
+            if len(claim) != 1 or not re.fullmatch(rb"[0-9a-f]{32}\t[0-9a-f]{32}", claim[0]):
+                return False
+            authorization, attempt = claim[0].decode("ascii").split("\t")
             checks.extend([
                 f"SELECT COUNT(*) FROM remote_sessions WHERE BINARY guacamole_session_id={sid} "
                 f"OR connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
@@ -3098,7 +3115,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
                 f"OR event_id IN ({events})",
                 f"SELECT COUNT(*) FROM workspace_collaborations WHERE lease_id={lease} "
                 f"OR BINARY launch_reference={launch} OR BINARY original_tunnel_id={sid}",
-                self._committed_session_query(body, committed_disconnect),
+                self._committed_session_query(body, committed_disconnect, authorization, attempt),
             ])
             expected = [b"1", b"1"] + [b"0"] * (len(checks)-6) + [b"1", b"2", b"0", b"1"]
             return self.parent.sql(";".join(checks) + ";").splitlines() == expected
@@ -3123,13 +3140,21 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         return self.parent.sql(";".join(checks) + ";").splitlines() == expected
 
     @staticmethod
-    def _committed_session_query(connect, disconnect):
+    def _committed_session_query(connect, disconnect, authorization, attempt):
         lit = _utf8_sql_literal
         where = [
             "s.lease_id=UNHEX(" + lit(uuid.UUID(connect["lease_id"]).hex) + ")",
             "s.disconnected_at>=s.connected_at", "l.released_at>=s.disconnected_at",
             "s.release_generation=l.release_generation", "l.release_generation>0",
-            "d.accepted_release_generation=l.release_generation", "d.witness_recorded_at IS NOT NULL",
+            "d.accepted_release_generation=l.release_generation", "d.witness_recorded_at=s.disconnected_at",
+            "CHAR_LENGTH(l.release_binding_fingerprint)=64",
+            "BINARY s.release_binding_fingerprint=BINARY l.release_binding_fingerprint",
+            "BINARY i.connection_id=BINARY s.connection_id", "BINARY i.status='EXPIRED'",
+            "i.expires_at<=UTC_TIMESTAMP(6)", "a.id=UNHEX(" + lit(authorization) + ")",
+            "a.redeem_attempt_id=UNHEX(" + lit(attempt) + ")",
+            "BINARY a.browser_session_digest=BINARY s.browser_session_digest",
+            "BINARY a.state='CANCELLED'", "BINARY a.operation='INITIAL_REDEEM'",
+            "a.claim_expires_at<=UTC_TIMESTAMP(6)",
             "v.required_for_release=1", "BINARY v.status='SUCCEEDED'", "v.delivered_at IS NOT NULL",
             "v.lease_owner IS NULL", "v.lease_expires_at IS NULL",
             "s.disconnect_reason IS NULL" if disconnect["disconnect_reason"] is None
@@ -3155,6 +3180,10 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
                 where.append(f"BINARY {alias}.{field}=BINARY s.{field}")
         return (
             "SELECT COUNT(*) FROM remote_sessions s JOIN workspace_leases l ON l.id=s.lease_id "
+            "JOIN guacamole_launch_claims a ON a.lease_id=s.lease_id "
+            "AND BINARY a.launch_reference=BINARY s.launch_reference "
+            "JOIN guacamole_launch_intents i ON i.lease_id=s.lease_id "
+            "AND BINARY i.launch_reference=BINARY s.launch_reference "
             "JOIN guacamole_event_receipts c ON c.event_id=s.connect_event_id "
             "JOIN guacamole_event_receipts d ON d.event_id=s.disconnect_event_id "
             "JOIN guacamole_revoke_outbox v ON v.lease_id=l.id AND v.release_generation=l.release_generation "
