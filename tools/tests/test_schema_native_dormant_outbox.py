@@ -290,13 +290,101 @@ def test_all_history_must_be_proven_without_rewriting_rows():
 
     items = [rows()[1], rejected_start(), rows()[0]]
     raw = encoded(items)
-    pairs, transfers = _historical_groups(raw, 3)
+    pairs, transfers, disconnects = _historical_groups(raw, 3)
+    assert not disconnects
     assert len(pairs) == 1 and transfers == [items[1]]
     assert _historical_groups(raw, 4) is None
     assert _historical_groups(encoded(items[:2]), 2) is None
     assert _historical_groups(encoded(items + [items[1]]), 4) is None
     assert _historical_groups(raw, 65) is None
     assert _historical_groups(b"invalid", 1) is None
+
+
+def committed_rows():
+    first, second = rows()
+    first.update(status="DELIVERED", error_class=None, error_code=None,
+                 no_delivery_or_worker=0, delivered_idle=1)
+    second.update(status="DEAD_LETTER", attempts=1, error_class="CONTROL_API_UNAVAILABLE",
+                  error_code="CONTROL_API_UNAVAILABLE")
+    for item in (first, second):
+        item["session_id"] = str(UUID(int=13))
+        for field in ("body", "event_key"):
+            item[field] = item[field].replace("fixture-tunnel", item["session_id"])
+        item["body_sha256"] = sha256(item["body"].encode())
+    second["predecessor"] = first["event_key"]
+    return first, second
+
+
+@pytest.mark.parametrize(("index", "field", "value"), [
+    (0, "status", "CANCELLED"), (0, "delivered_idle", 0), (0, "attempts", 2),
+    (0, "error_code", "CONTROL_API_UNAVAILABLE"), (0, "body_sha256", "a" * 64),
+    (1, "no_delivery_or_worker", 0), (1, "predecessor", "unknown"),
+    (1, "attempts", 0), (1, "status", "READY"), (1, "http_status", 409),
+    (1, "error_class", "REMOTE_EVENT_UNAUTHORIZED"), (1, "error_code", "UNKNOWN"),
+    (1, "ticket_digest", "d" * 64), (1, "body_sha256", "d" * 64),
+])
+def test_disconnect_requires_exact_delivery_and_canonical_payloads(index, field, value):
+    from runtime_release.schema_native import _v1_pair
+
+    pair = committed_rows()
+    assert _v1_pair(encoded(pair), committed=True)
+    assert _dormant_v1_pair(encoded(pair)) is None
+    pair[index][field] = value
+    assert _v1_pair(encoded(pair), committed=True) is None
+
+
+def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatch):
+    from runtime_release.schema_native import BACKEND_0038, BACKEND_0039
+
+    first, second = committed_rows()
+    g = object.__new__(NativeGatewaySchemaTransition)
+    expected = [1, 1] + [0] * 6 + [1, 2, 0, 1]
+    flags = {"physical": True, "auth": [1, 0], "app": expected}
+
+    def app_sql(query):
+        if query.startswith("SELECT version_num"):
+            return g.parent.source_head.encode()
+        assert "d.accepted_release_generation=l.release_generation" in query
+        assert "s.disconnect_event_id" in query and "v.required_for_release=1" in query
+        assert all(part.startswith("SELECT ") for part in query.split(";") if part)
+        return "\n".join(map(str, flags["app"])).encode()
+
+    def gw_sql(query):
+        assert "BINARY g.state='closed'" in query and "b.expires_at<=UTC_TIMESTAMP" in query
+        assert "BINARY l.state='REVOKED'" in query and "BINARY g.source='ordinary'" in query
+        return "\n".join(map(str, flags["auth"])).encode()
+
+    g.parent = SimpleNamespace(retained_rollback=True, sql=app_sql, source_head=BACKEND_0039)
+    monkeypatch.setattr(g, "sql", gw_sql)
+    monkeypatch.setattr(g, "_dormant_outbox_rows", lambda: encoded([second]))
+    monkeypatch.setattr(g, "_dormant_tunnel_retired", lambda _: flags["physical"])
+
+    def verify(pre=encoded([first]), post=encoded([first])):
+        answers = iter([pre, post])
+        monkeypatch.setattr(g, "_delivered_predecessor", lambda key: next(answers))
+        return g._prove_retained_history(1)
+
+    assert verify()
+    assert not verify(pre=b"")
+    assert not verify(pre=encoded([first, first]))
+    assert not verify(post=b"")
+    for i in range(len(expected)):
+        flags["app"] = expected.copy()
+        flags["app"][i] += 1
+        assert not verify()
+    flags["app"] = expected
+    for name, bad in (("physical", False), ("auth", [0, 0]), ("auth", [1, 1])):
+        original = flags[name]
+        flags[name] = bad
+        assert not verify()
+        flags[name] = original
+    g.parent.source_head = BACKEND_0038
+    assert not verify()
+    g.parent.retained_rollback = False
+    g.parent.target_head = BACKEND_0039
+    g.parent.retains_gateway_schema = True
+    g.parent.spec = {"mode": "app_upgrade"}
+    assert not verify()
 
 
 @pytest.mark.parametrize(

@@ -206,13 +206,30 @@ def _v1_event_text(value, maximum):
 
 def _dormant_v1_pair(raw):
     """Recognize one immutable rejected CONNECT and its unattempted dependent."""
+    return _v1_pair(raw, committed=False)
+
+
+def _v1_pair(raw, *, committed):
+    """Validate both canonical payloads, including the actual predecessor key."""
     try:
         rows = [json.loads(bytes.fromhex(line.decode("ascii"))) for line in raw.splitlines()]
         if len(rows) != 2 or not all(isinstance(row, dict) for row in rows):
             return None
         by_type = {row["event_type"]: row for row in rows}
         first, second = by_type["connect"], by_type["disconnect"]
-        if (
+        if committed:
+            if (
+                first["status"] != "DELIVERED" or first["attempts"] != 1
+                or first["predecessor"] is not None or first["delivered_idle"] != 1
+                or any(first[k] is not None for k in ("error_class", "error_code", "http_status"))
+                or second["status"] != "DEAD_LETTER" or second["attempts"] != 1
+                or second["error_class"] != "CONTROL_API_UNAVAILABLE"
+                or second["error_code"] != "CONTROL_API_UNAVAILABLE"
+                or second["http_status"] is not None or second["no_delivery_or_worker"] != 1
+                or second["predecessor"] != first["event_key"]
+            ):
+                return None
+        elif (
             first["status"] != "DEAD_LETTER" or first["attempts"] != 1
             or first["error_class"] != "REMOTE_EVENT_UNAUTHORIZED"
             or first["error_code"] != "REMOTE_EVENT_UNAUTHORIZED"
@@ -336,10 +353,23 @@ def _historical_groups(raw, count):
                 pairs.setdefault(row["session_id"], []).append(line)
             else:
                 return None
-        proofs = [_dormant_v1_pair(b"\n".join(group)) for group in pairs.values()]
+        proofs, disconnects = [], []
+        for group in pairs.values():
+            if len(group) == 1:
+                item = json.loads(bytes.fromhex(group[0].decode("ascii")))
+                if (
+                    item["event_type"] != "disconnect" or item["status"] != "DEAD_LETTER"
+                    or item["error_code"] != "CONTROL_API_UNAVAILABLE"
+                    or not _v1_event_text(item["predecessor"], 1024)
+                    or item["predecessor"] in keys
+                ):
+                    return None
+                disconnects.append((item["predecessor"], group[0]))
+            else:
+                proofs.append(_dormant_v1_pair(b"\n".join(group)))
         if any(p is None for p in proofs) or any(r["session_id"] in pairs for r in transfers):
             return None
-        return proofs, transfers
+        return proofs, transfers, disconnects
     except (KeyError, TypeError, ValueError, AttributeError, UnicodeError):
         return None
 
@@ -2857,6 +2887,23 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         )
 
     def _dormant_outbox_rows(self):
+        return self._history_rows(
+            "status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED')", 65
+        )
+
+    def _delivered_predecessor(self, key):
+        return self._history_rows(
+            "BINARY event_key=" + _utf8_sql_literal(key) + " AND BINARY event_type='connect' "
+            "AND BINARY status='DELIVERED'", 2, delivered=True,
+        )
+
+    def _history_rows(self, predicate, limit, *, delivered=False):
+        # Keep the existing projection byte-for-byte stable for retained records.
+        delivery = (
+            "'delivered_idle',IF(delivered_at IS NOT NULL AND delivered_at>=created_at "
+            "AND delivered_at<=UTC_TIMESTAMP(6) AND lease_owner IS NULL AND lease_expires_at IS NULL,1,0),"
+            if delivered else ""
+        )
         return self.sql(
             "SELECT HEX(JSON_OBJECT("
             "'event_id',LOWER(HEX(event_id)),'event_type',event_type,'event_key',event_key,"
@@ -2866,9 +2913,9 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "'status',status,'attempts',attempts,'error_class',last_error_class,"
             "'error_code',last_error_code,'http_status',last_error_http_status,"
             "'predecessor',predecessor_key,'created_at',DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
-            "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
+            + delivery + "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
             "AND lease_expires_at IS NULL,1,0))) FROM gateway_event_outbox "
-            "WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED') ORDER BY event_id LIMIT 65;"
+            f"WHERE {predicate} ORDER BY event_id LIMIT {limit};"
         )
 
     def _dormant_authorizations_closed(self, first, second):
@@ -2980,7 +3027,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             return False
         return True
 
-    def _closed_history(self, body, event_ids, *, transfer=False):
+    def _closed_history(self, body, event_ids, *, transfer=False, committed_disconnect=None):
         # Only a positively closed ordinary transport with the same credentials,
         # a terminal lease and a matching expired launch can replace the old
         # process-restart proof. Physical TCP quiescence is still mandatory.
@@ -3034,8 +3081,6 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             f"SELECT COUNT(*) FROM workspace_lease_slots WHERE lease_id={lease}",
             f"SELECT COUNT(*) FROM remote_sessions WHERE (lease_id={lease} OR BINARY launch_reference={launch} "
             f"OR BINARY guacamole_session_id={sid}) AND disconnected_at IS NULL",
-            f"SELECT COUNT(*) FROM remote_sessions WHERE connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
-            f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id IN ({events})",
             f"SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
             "AND (status IS NULL OR BINARY status<>'SUCCEEDED')",
             f"SELECT COUNT(*) FROM workspace_collaborations WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
@@ -3043,6 +3088,24 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             f"SELECT COUNT(*) FROM file_transfer_records WHERE lease_id={lease} AND "
             "(status IS NULL OR BINARY status NOT IN ('COMPLETED','FAILED','CANCELLED'))",
         ]
+        if committed_disconnect is not None:
+            # A missing acknowledgement is not a rejection. Require the exact
+            # committed CONNECT and DISCONNECT and their durable release witness.
+            checks.extend([
+                f"SELECT COUNT(*) FROM remote_sessions WHERE BINARY guacamole_session_id={sid} "
+                f"OR connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
+                f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE BINARY guacamole_session_id={sid} "
+                f"OR event_id IN ({events})",
+                f"SELECT COUNT(*) FROM workspace_collaborations WHERE lease_id={lease} "
+                f"OR BINARY launch_reference={launch} OR BINARY original_tunnel_id={sid}",
+                self._committed_session_query(body, committed_disconnect),
+            ])
+            expected = [b"1", b"1"] + [b"0"] * (len(checks)-6) + [b"1", b"2", b"0", b"1"]
+            return self.parent.sql(";".join(checks) + ";").splitlines() == expected
+        checks.extend([
+            f"SELECT COUNT(*) FROM remote_sessions WHERE connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
+            f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id IN ({events})",
+        ])
         if transfer:
             checks.extend([
                 f"SELECT COUNT(*) FROM file_transfer_records WHERE transfer_id={tid}",
@@ -3058,6 +3121,45 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         if transfer:
             expected[-1] = b"1"
         return self.parent.sql(";".join(checks) + ";").splitlines() == expected
+
+    @staticmethod
+    def _committed_session_query(connect, disconnect):
+        lit = _utf8_sql_literal
+        where = [
+            "s.lease_id=UNHEX(" + lit(uuid.UUID(connect["lease_id"]).hex) + ")",
+            "s.disconnected_at>=s.connected_at", "l.released_at>=s.disconnected_at",
+            "s.release_generation=l.release_generation", "l.release_generation>0",
+            "d.accepted_release_generation=l.release_generation", "d.witness_recorded_at IS NOT NULL",
+            "v.required_for_release=1", "BINARY v.status='SUCCEEDED'", "v.delivered_at IS NOT NULL",
+            "v.lease_owner IS NULL", "v.lease_expires_at IS NULL",
+            "s.disconnect_reason IS NULL" if disconnect["disconnect_reason"] is None
+            else "BINARY s.disconnect_reason=" + lit(disconnect["disconnect_reason"]),
+        ]
+        for field in ("connection_id", "launch_reference", "guacamole_session_id",
+                      "ticket_digest", "browser_session_digest"):
+            where.append(f"BINARY s.{field}=" + lit(connect[field]))
+        for alias, body in (("c", connect), ("d", disconnect)):
+            payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            kind = body["event_type"]
+            where.extend([
+                f"{alias}.event_id=UNHEX(" + lit(uuid.UUID(body["event_id"]).hex) + ")",
+                f"{alias}.lease_id=s.lease_id", f"{alias}.remote_session_id=s.id",
+                f"BINARY {alias}.event_type=" + lit(kind),
+                f"BINARY {alias}.result_code=" + lit("GUACAMOLE_" + kind + "_RECORDED"),
+                f"BINARY {alias}.payload_sha256=" + lit(sha256(payload.encode())),
+                f"BINARY {alias}.canonicalization_version='v1'", f"BINARY {alias}.status='COMMITTED'",
+                f"{alias}.result_http_status=200", f"{alias}.committed_at IS NOT NULL",
+            ])
+            for field in ("connection_id", "launch_reference", "guacamole_session_id",
+                          "ticket_digest", "browser_session_digest"):
+                where.append(f"BINARY {alias}.{field}=BINARY s.{field}")
+        return (
+            "SELECT COUNT(*) FROM remote_sessions s JOIN workspace_leases l ON l.id=s.lease_id "
+            "JOIN guacamole_event_receipts c ON c.event_id=s.connect_event_id "
+            "JOIN guacamole_event_receipts d ON d.event_id=s.disconnect_event_id "
+            "JOIN guacamole_revoke_outbox v ON v.lease_id=l.id AND v.release_generation=l.release_generation "
+            "AND BINARY v.launch_reference=BINARY s.launch_reference WHERE " + " AND ".join(where)
+        )
 
     def _prove_retained_history(self, count):
         parent = getattr(self, "parent", None)
@@ -3080,7 +3182,23 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         groups = _historical_groups(raw, count)
         if groups is None:
             return False
-        pairs, transfers = groups
+        pairs, transfers, disconnects = groups
+        predecessors = {}
+        if disconnects and (not retained or source != BACKEND_0039):
+            return False
+        for key, line in disconnects:
+            previous = self._delivered_predecessor(key)
+            if len(previous.splitlines()) != 1 or key in predecessors:
+                return False
+            pair = _v1_pair(previous.rstrip(b"\n") + b"\n" + line, committed=True)
+            if pair is None:
+                return False
+            first, second, _ = pair
+            if not self._closed_history(
+                first, [first["event_id"], second["event_id"]], committed_disconnect=second
+            ):
+                return False
+            predecessors[key] = previous
         restart_after = None
         for first, second, latest in pairs:
             if self._dormant_authorizations_closed(first, second):
@@ -3094,6 +3212,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
                 return False
         return (
             self._dormant_tunnel_retired(restart_after)
+            and all(self._delivered_predecessor(key) == prev for key, prev in predecessors.items())
             and sorted(raw.splitlines()) == sorted(self._dormant_outbox_rows().splitlines())
         )
 
