@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -206,13 +206,30 @@ def _v1_event_text(value, maximum):
 
 def _dormant_v1_pair(raw):
     """Recognize one immutable rejected CONNECT and its unattempted dependent."""
+    return _v1_pair(raw, committed=False)
+
+
+def _v1_pair(raw, *, committed):
+    """Validate both canonical payloads, including the actual predecessor key."""
     try:
         rows = [json.loads(bytes.fromhex(line.decode("ascii"))) for line in raw.splitlines()]
         if len(rows) != 2 or not all(isinstance(row, dict) for row in rows):
             return None
         by_type = {row["event_type"]: row for row in rows}
         first, second = by_type["connect"], by_type["disconnect"]
-        if (
+        if committed:
+            if (
+                first["status"] != "DELIVERED" or first["attempts"] != 1
+                or first["predecessor"] is not None or first["delivered_idle"] != 1
+                or any(first[k] is not None for k in ("error_class", "error_code", "http_status"))
+                or second["status"] != "DEAD_LETTER" or second["attempts"] != 1
+                or second["error_class"] != "CONTROL_API_UNAVAILABLE"
+                or second["error_code"] != "CONTROL_API_UNAVAILABLE"
+                or second["http_status"] is not None or second["no_delivery_or_worker"] != 1
+                or second["predecessor"] != first["event_key"]
+            ):
+                return None
+        elif (
             first["status"] != "DEAD_LETTER" or first["attempts"] != 1
             or first["error_class"] != "REMOTE_EVENT_UNAUTHORIZED"
             or first["error_code"] != "REMOTE_EVENT_UNAUTHORIZED"
@@ -336,10 +353,23 @@ def _historical_groups(raw, count):
                 pairs.setdefault(row["session_id"], []).append(line)
             else:
                 return None
-        proofs = [_dormant_v1_pair(b"\n".join(group)) for group in pairs.values()]
+        proofs, disconnects = [], []
+        for group in pairs.values():
+            if len(group) == 1:
+                item = json.loads(bytes.fromhex(group[0].decode("ascii")))
+                if (
+                    item["event_type"] != "disconnect" or item["status"] != "DEAD_LETTER"
+                    or item["error_code"] != "CONTROL_API_UNAVAILABLE"
+                    or not _v1_event_text(item["predecessor"], 1024)
+                    or item["predecessor"] in keys
+                ):
+                    return None
+                disconnects.append((item["predecessor"], group[0]))
+            else:
+                proofs.append(_dormant_v1_pair(b"\n".join(group)))
         if any(p is None for p in proofs) or any(r["session_id"] in pairs for r in transfers):
             return None
-        return proofs, transfers
+        return proofs, transfers, disconnects
     except (KeyError, TypeError, ValueError, AttributeError, UnicodeError):
         return None
 
@@ -760,23 +790,23 @@ class NativeSchemaTransition:
             return {"head": BACKEND_0024, "marker": None}
         if rows[0] in {
             BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
-            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039,
         } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema(rows[0])
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_ldap_schema(revision=rows[0])
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_asset_lists_layout()
-            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
-                self._validate_hospital_access_layout(named_rules=rows[0] in {BACKEND_0037, BACKEND_0038})
+            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+                self._validate_hospital_access_layout(named_rules=rows[0] in {BACKEND_0037, BACKEND_0038, BACKEND_0039})
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
                     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
@@ -784,18 +814,20 @@ class NativeSchemaTransition:
                 ).strip()
                 if existing != b"0":
                     fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
-            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_settings_layout()
-            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_power_layout()
-            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_power_preferences()
-            if rows[0] in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_snapshot_layout()
-            if rows[0] in {BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+            if rows[0] in {BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
                 self._validate_snapshot_scope()
-            if rows[0] == BACKEND_0038:
+            if rows[0] in {BACKEND_0038, BACKEND_0039}:
                 self._validate_lease_allocations()
+            if rows[0] == BACKEND_0039:
+                self._validate_access_info()
             if rows[0] == BACKEND_0036 and getattr(self, "target_head", None) == BACKEND_0037:
                 partial = self.sql(
                     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
@@ -834,6 +866,21 @@ class NativeSchemaTransition:
             "allocated_vm_name\tvarchar(255)\tYES\t<NULL>\t-",
         ]:
             fail("SCHEMA_LEASE_ALLOCATION_LAYOUT_INVALID")
+
+    def _validate_access_info(self):
+        rows = self.sql(
+            "SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'<NULL>'),IF(EXTRA='', '-', EXTRA) "
+            "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_NAME='remote_environments' "
+            "AND COLUMN_NAME IN ('access_bastion_url','access_vpn_entry','bastion_name') "
+            "ORDER BY COLUMN_NAME;"
+        ).decode().splitlines()
+        if rows != [
+            "access_bastion_url\tvarchar(2048)\tYES\t<NULL>\t-",
+            "access_vpn_entry\tvarchar(512)\tYES\t<NULL>\t-",
+            "bastion_name\tvarchar(128)\tYES\t<NULL>\t-",
+        ]:
+            fail("SCHEMA_ACCESS_INFO_LAYOUT_INVALID")
 
     def _validate_power_layout(self):
         columns, indexed, parents = power_schema_definition()
@@ -1167,7 +1214,7 @@ class NativeSchemaTransition:
             "('resource_onboarding_operations','guacamole_maintenance_fence') "
             "ORDER BY TABLE_NAME,ORDINAL_POSITION;"
         ).decode().splitlines()
-        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
             names["resource_onboarding_operations"].add("vm_power_enabled")
         columns = {table: {} for table in names}
         for line in raw:
@@ -1266,7 +1313,7 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
-        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}:
+        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
             expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
@@ -1363,7 +1410,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         if getattr(self, "source_head", SOURCE_HEAD) in {
-            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038,
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039,
         }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
@@ -1378,9 +1425,9 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038} or (
-            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode()}
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039} or (
+            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode()}
         ):
             # A release may keep a known parked VM, but cannot overtake a dispatched
             # command or a reservation still waiting for its original lease.
@@ -1393,9 +1440,9 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM workspace_lease_acquisitions WHERE lease_id IS NULL "
                 "AND BINARY result_error_code='WORKSPACE_STARTING'",
             ])
-        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038} or (
-            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode()}
+        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039} or (
+            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode()}
         ):
             queries.append(
                 "SELECT COUNT(*) FROM vm_snapshot_operations WHERE active_instance_id IS NOT NULL "
@@ -1440,6 +1487,9 @@ class NativeSchemaTransition:
             )
         if source_head == BACKEND_0029 and self.target_head == BACKEND_0030:
             return " AND TABLE_NAME NOT IN (" + _HOSPITAL_ACCESS_TABLE_SQL + ")"
+        if (source_head, self.target_head) == (BACKEND_0038, BACKEND_0039):
+            return (" AND NOT (TABLE_NAME='remote_environments' "
+                    "AND COLUMN_NAME IN ('access_bastion_url','access_vpn_entry','bastion_name'))")
         if (source_head, self.target_head) == (BACKEND_0037, BACKEND_0038):
             return (" AND NOT (TABLE_NAME='workspace_leases' "
                     "AND COLUMN_NAME IN ('allocated_proxmox_vm_id','allocated_vm_name'))")
@@ -2837,6 +2887,23 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
         )
 
     def _dormant_outbox_rows(self):
+        return self._history_rows(
+            "status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED')", 65
+        )
+
+    def _delivered_predecessor(self, key):
+        return self._history_rows(
+            "BINARY event_key=" + _utf8_sql_literal(key) + " AND BINARY event_type='connect' "
+            "AND BINARY status='DELIVERED'", 2, delivered=True,
+        )
+
+    def _history_rows(self, predicate, limit, *, delivered=False):
+        # Keep the existing projection byte-for-byte stable for retained records.
+        delivery = (
+            "'delivered_idle',IF(delivered_at IS NOT NULL AND delivered_at>=created_at "
+            "AND delivered_at<=UTC_TIMESTAMP(6) AND lease_owner IS NULL AND lease_expires_at IS NULL,1,0),"
+            if delivered else ""
+        )
         return self.sql(
             "SELECT HEX(JSON_OBJECT("
             "'event_id',LOWER(HEX(event_id)),'event_type',event_type,'event_key',event_key,"
@@ -2846,9 +2913,9 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "'status',status,'attempts',attempts,'error_class',last_error_class,"
             "'error_code',last_error_code,'http_status',last_error_http_status,"
             "'predecessor',predecessor_key,'created_at',DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
-            "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
+            + delivery + "'no_delivery_or_worker',IF(delivered_at IS NULL AND lease_owner IS NULL "
             "AND lease_expires_at IS NULL,1,0))) FROM gateway_event_outbox "
-            "WHERE status IS NULL OR BINARY status NOT IN ('DELIVERED','CANCELLED') ORDER BY event_id LIMIT 65;"
+            f"WHERE {predicate} ORDER BY event_id LIMIT {limit};"
         )
 
     def _dormant_authorizations_closed(self, first, second):
@@ -2892,7 +2959,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036], [BACKEND_0037], [BACKEND_0038]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036], [BACKEND_0037], [BACKEND_0038], [BACKEND_0039]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session
@@ -2960,7 +3027,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             return False
         return True
 
-    def _closed_history(self, body, event_ids, *, transfer=False):
+    def _closed_history(self, body, event_ids, *, transfer=False, committed_disconnect=None):
         # Only a positively closed ordinary transport with the same credentials,
         # a terminal lease and a matching expired launch can replace the old
         # process-restart proof. Physical TCP quiescence is still mandatory.
@@ -2992,8 +3059,26 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "AND BINARY g.actor='owner' AND BINARY l.state='REVOKED' AND l.expires_at<=UTC_TIMESTAMP(6) "
             "AND BINARY t.state='REVOKED' AND t.expires_at<=UTC_TIMESTAMP(6) "
             "AND (t.handoff_claim_expires_at IS NULL OR t.handoff_claim_expires_at<=UTC_TIMESTAMP(6)) "
-            "AND b.active=0 AND b.expires_at<=UTC_TIMESTAMP(6)"
+            "AND b.active=0 "
         )
+        if committed_disconnect is None:
+            match += "AND b.expires_at<=UTC_TIMESTAMP(6) "
+        else:
+            # revoke_launch atomically disables the browser and revokes tickets.
+            # Its original browser expiry is unchanged. Only an acknowledged
+            # closed session with no other grant paths may use this proof.
+            match += (
+                "AND b.expires_at IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_browser_sessions other_b "
+                "WHERE (other_b.lease_id=l.lease_id OR BINARY other_b.launch_reference=BINARY l.launch_reference) "
+                "AND other_b.id<>b.id) "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_browser_tickets other_t "
+                "WHERE (other_t.session_id=b.id OR BINARY other_t.launch_reference=BINARY l.launch_reference) "
+                "AND other_t.id<>t.id) "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_claims other_a "
+                "WHERE (other_a.lease_id=l.lease_id OR BINARY other_a.launch_reference=BINARY l.launch_reference) "
+                "AND other_a.authorization_id<>t.authorization_id) "
+            )
         if transfer:
             tid = lit(body["transfer_id"])
             other = "SELECT COUNT(*) FROM gateway_event_outbox WHERE event_id NOT IN (" + events + (
@@ -3014,8 +3099,6 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             f"SELECT COUNT(*) FROM workspace_lease_slots WHERE lease_id={lease}",
             f"SELECT COUNT(*) FROM remote_sessions WHERE (lease_id={lease} OR BINARY launch_reference={launch} "
             f"OR BINARY guacamole_session_id={sid}) AND disconnected_at IS NULL",
-            f"SELECT COUNT(*) FROM remote_sessions WHERE connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
-            f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id IN ({events})",
             f"SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
             "AND (status IS NULL OR BINARY status<>'SUCCEEDED')",
             f"SELECT COUNT(*) FROM workspace_collaborations WHERE (lease_id={lease} OR BINARY launch_reference={launch}) "
@@ -3023,6 +3106,41 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             f"SELECT COUNT(*) FROM file_transfer_records WHERE lease_id={lease} AND "
             "(status IS NULL OR BINARY status NOT IN ('COMPLETED','FAILED','CANCELLED'))",
         ]
+        if committed_disconnect is not None:
+            # A missing acknowledgement is not a rejection. Require the exact
+            # committed CONNECT and DISCONNECT and their durable release witness.
+            claim = self.sql(
+                "SELECT LOWER(HEX(a.authorization_id)),LOWER(HEX(a.attempt_id)) "
+                "FROM gateway_claims a JOIN gateway_browser_tickets t "
+                "ON t.authorization_id=a.authorization_id AND t.attempt_id=a.attempt_id "
+                "AND BINARY t.operation=BINARY a.operation AND BINARY t.launch_reference=BINARY a.launch_reference "
+                "JOIN gateway_collaboration_transports g ON BINARY g.browser_ticket_digest=BINARY t.ticket_digest "
+                f"WHERE a.lease_id={lease} AND BINARY a.launch_reference={launch} "
+                f"AND BINARY t.ticket_digest={ticket} AND BINARY a.browser_session_digest={browser} "
+                "AND BINARY a.operation='INITIAL_REDEEM' AND BINARY a.state='COMMITTED' "
+                "AND a.expires_at<=UTC_TIMESTAMP(6) "
+                f"AND g.id={transport} AND g.collaboration_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_collaborations "
+                f"WHERE lease_id={lease} OR BINARY launch_reference={launch} OR original_tunnel_id={transport});"
+            ).splitlines()
+            if len(claim) != 1 or not re.fullmatch(rb"[0-9a-f]{32}\t[0-9a-f]{32}", claim[0]):
+                return False
+            authorization, attempt = claim[0].decode("ascii").split("\t")
+            checks.extend([
+                f"SELECT COUNT(*) FROM remote_sessions WHERE BINARY guacamole_session_id={sid} "
+                f"OR connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
+                f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE BINARY guacamole_session_id={sid} "
+                f"OR event_id IN ({events})",
+                f"SELECT COUNT(*) FROM workspace_collaborations WHERE lease_id={lease} "
+                f"OR BINARY launch_reference={launch} OR BINARY original_tunnel_id={sid}",
+                self._committed_session_query(body, committed_disconnect, authorization, attempt),
+            ])
+            expected = [b"1", b"1"] + [b"0"] * (len(checks)-6) + [b"1", b"2", b"0", b"1"]
+            return self.parent.sql(";".join(checks) + ";").splitlines() == expected
+        checks.extend([
+            f"SELECT COUNT(*) FROM remote_sessions WHERE connect_event_id IN ({events}) OR disconnect_event_id IN ({events})",
+            f"SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id IN ({events})",
+        ])
         if transfer:
             checks.extend([
                 f"SELECT COUNT(*) FROM file_transfer_records WHERE transfer_id={tid}",
@@ -3039,17 +3157,95 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             expected[-1] = b"1"
         return self.parent.sql(";".join(checks) + ";").splitlines() == expected
 
+    @staticmethod
+    def _committed_session_query(connect, disconnect, authorization, attempt):
+        lit = _utf8_sql_literal
+        where = [
+            "s.lease_id=UNHEX(" + lit(uuid.UUID(connect["lease_id"]).hex) + ")",
+            "s.disconnected_at>=s.connected_at", "l.released_at>=s.disconnected_at",
+            "s.release_generation=l.release_generation", "l.release_generation>0",
+            "d.accepted_release_generation=l.release_generation", "d.witness_recorded_at=s.disconnected_at",
+            "CHAR_LENGTH(l.release_binding_fingerprint)=64",
+            "BINARY s.release_binding_fingerprint=BINARY l.release_binding_fingerprint",
+            "BINARY i.connection_id=BINARY s.connection_id", "BINARY i.status='EXPIRED'",
+            "i.expires_at<=UTC_TIMESTAMP(6)", "a.id=UNHEX(" + lit(authorization) + ")",
+            "a.redeem_attempt_id=UNHEX(" + lit(attempt) + ")",
+            "BINARY a.browser_session_digest=BINARY s.browser_session_digest",
+            "BINARY a.state='CANCELLED'", "BINARY a.operation='INITIAL_REDEEM'",
+            "a.claim_expires_at<=UTC_TIMESTAMP(6)",
+            "v.required_for_release=1", "BINARY v.status='SUCCEEDED'", "v.delivered_at IS NOT NULL",
+            "v.lease_owner IS NULL", "v.lease_expires_at IS NULL",
+            "s.disconnect_reason IS NULL" if disconnect["disconnect_reason"] is None
+            else "BINARY s.disconnect_reason=" + lit(disconnect["disconnect_reason"]),
+        ]
+        for field in ("connection_id", "launch_reference", "guacamole_session_id",
+                      "ticket_digest", "browser_session_digest"):
+            where.append(f"BINARY s.{field}=" + lit(connect[field]))
+        for alias, body in (("c", connect), ("d", disconnect)):
+            payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            kind = body["event_type"]
+            where.extend([
+                f"{alias}.event_id=UNHEX(" + lit(uuid.UUID(body["event_id"]).hex) + ")",
+                f"{alias}.lease_id=s.lease_id", f"{alias}.remote_session_id=s.id",
+                f"BINARY {alias}.event_type=" + lit(kind),
+                f"BINARY {alias}.result_code=" + lit("GUACAMOLE_" + kind + "_RECORDED"),
+                f"BINARY {alias}.payload_sha256=" + lit(sha256(payload.encode())),
+                f"BINARY {alias}.canonicalization_version='v1'", f"BINARY {alias}.status='COMMITTED'",
+                f"{alias}.result_http_status=200", f"{alias}.committed_at IS NOT NULL",
+            ])
+            for field in ("connection_id", "launch_reference", "guacamole_session_id",
+                          "ticket_digest", "browser_session_digest"):
+                where.append(f"BINARY {alias}.{field}=BINARY s.{field}")
+        return (
+            "SELECT COUNT(*) FROM remote_sessions s JOIN workspace_leases l ON l.id=s.lease_id "
+            "JOIN guacamole_launch_claims a ON a.lease_id=s.lease_id "
+            "AND BINARY a.launch_reference=BINARY s.launch_reference "
+            "JOIN guacamole_launch_intents i ON i.lease_id=s.lease_id "
+            "AND BINARY i.launch_reference=BINARY s.launch_reference "
+            "JOIN guacamole_event_receipts c ON c.event_id=s.connect_event_id "
+            "JOIN guacamole_event_receipts d ON d.event_id=s.disconnect_event_id "
+            "JOIN guacamole_revoke_outbox v ON v.lease_id=l.id AND v.release_generation=l.release_generation "
+            "AND BINARY v.launch_reference=BINARY s.launch_reference WHERE " + " AND ".join(where)
+        )
+
     def _prove_retained_history(self, count):
         parent = getattr(self, "parent", None)
-        if not getattr(parent, "retained_rollback", False) or count > 64:
+        # 0039 adds only nullable environment metadata. Both heads retain the
+        # exact 0004 Gateway and the same receipt/lease/transfer contracts.
+        source = getattr(parent, "source_head", BACKEND_0038)
+        target = getattr(parent, "target_head", source)
+        retained = getattr(parent, "retained_rollback", False) and source == target
+        additive = (
+            (source, target) == (BACKEND_0038, BACKEND_0039)
+            and getattr(parent, "spec", {}).get("mode") == "app_upgrade"
+            and getattr(parent, "retains_gateway_schema", False)
+        )
+        if count > 64 or source not in {BACKEND_0038, BACKEND_0039} or not (retained or additive):
             return False
-        if parent.sql("SELECT version_num FROM alembic_version;").splitlines() != [BACKEND_0038.encode()]:
+        actual = parent.sql("SELECT version_num FROM alembic_version;").splitlines()
+        if actual not in ([source.encode()], [target.encode()]):
             return False
         raw = self._dormant_outbox_rows()
         groups = _historical_groups(raw, count)
         if groups is None:
             return False
-        pairs, transfers = groups
+        pairs, transfers, disconnects = groups
+        predecessors = {}
+        if disconnects and (not retained or source != BACKEND_0039):
+            return False
+        for key, line in disconnects:
+            previous = self._delivered_predecessor(key)
+            if len(previous.splitlines()) != 1 or key in predecessors:
+                return False
+            pair = _v1_pair(previous.rstrip(b"\n") + b"\n" + line, committed=True)
+            if pair is None:
+                return False
+            first, second, _ = pair
+            if not self._closed_history(
+                first, [first["event_id"], second["event_id"]], committed_disconnect=second
+            ):
+                return False
+            predecessors[key] = previous
         restart_after = None
         for first, second, latest in pairs:
             if self._dormant_authorizations_closed(first, second):
@@ -3063,6 +3259,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
                 return False
         return (
             self._dormant_tunnel_retired(restart_after)
+            and all(self._delivered_predecessor(key) == prev for key, prev in predecessors.items())
             and sorted(raw.splitlines()) == sorted(self._dormant_outbox_rows().splitlines())
         )
 

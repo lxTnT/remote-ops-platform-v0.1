@@ -9,7 +9,7 @@ from enum import Enum
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 32 * 1024
 RPC_TIMEOUT_SECONDS = 5
-RPC_ACTIONS = frozenset({"submit", "status", "confirm"})
+RPC_ACTIONS = frozenset({"submit", "status", "confirm", "connection", "resolve-input"})
 CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
 CERTIFICATE_POLICIES = frozenset(
     {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
@@ -20,8 +20,16 @@ OPERATION_TABLE = "resource_onboarding_operations"
 FENCE_TABLE = "guacamole_maintenance_fence"
 FENCE_SCOPE = "GLOBAL"
 DOMAIN_CLI_ACTIONS = frozenset(
-    {"authorize", "begin-maintenance", "report", "complete", "end-maintenance", "inspect"}
+    {"authorize", "begin-maintenance", "report", "complete", "end-maintenance", "inspect",
+     "begin-asset-update", "finish-asset-update"}
 )
+ASSET_UPDATE_BEGIN_FIELDS = frozenset({"connection_revision"})
+ASSET_UPDATE_PROJECTION_KEY = "asset_update"
+ASSET_UPDATE_PROJECTION_FIELDS = frozenset({"connection_revision", "outcome", "applied_revision"})
+ASSET_UPDATE_FINISH_FIELDS = {
+    "APPLIED": frozenset({"connection_revision", "outcome", "applied_revision"}),
+    "NOT_APPLIED": frozenset({"connection_revision", "outcome"}),
+}
 
 
 class OnboardingMode(str, Enum):
@@ -63,6 +71,7 @@ REASON_CODES = frozenset(
     {
         "NONE",
         "INPUT_REQUIRED",
+        "INPUT_NOT_RECEIVED",
         "INVALID_INPUT",
         "HOST_UNAVAILABLE",
         "HOST_IDENTITY_UNAVAILABLE",
@@ -87,16 +96,21 @@ REASON_CODES = frozenset(
     }
 )
 
-# A status probe without operation_id is only the peer-verified capability
-# probe. All other status calls and all submit/confirm calls identify a job.
 RPC_REQUEST_FIELDS = {
+    "connection": frozenset(
+        {"version", "action", "operation_id", "connection_id", "proxmox_node", "proxmox_vm_id"}
+    ),
     "submit": frozenset({"version", "action", "operation_id", "credentials"}),
     "status": frozenset({"version", "action", "operation_id"}),
     "confirm": frozenset({"version", "action", "operation_id"}),
+    "resolve-input": frozenset({"version", "action", "operation_id"}),
 }
 CREATE_CREDENTIAL_FIELDS = frozenset({"hostname", "port", "username", "password", "domain"})
 UPDATE_CREDENTIAL_FIELDS = frozenset(
-    {"password", "username_action", "username", "domain_action", "domain"}
+    {
+        "password", "username_action", "username", "domain_action", "domain",
+        "hostname", "port", "revision",
+    }
 )
 USERNAME_ACTIONS = frozenset({"KEEP", "SET"})
 DOMAIN_ACTIONS = frozenset({"KEEP", "SET", "CLEAR"})

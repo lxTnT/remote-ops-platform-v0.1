@@ -25,6 +25,7 @@ import { durationLabel, useWorkspaceDuration } from '@/workspaceRequestDuration'
 
 import StatePanel from './StatePanel.vue'
 import PageRefresh from './PageRefresh.vue'
+import HospitalAccessInfo from './HospitalAccessInfo.vue'
 import EnvironmentTypeBadge from './EnvironmentTypeBadge.vue'
 import WorkspaceAssetCapacity from './WorkspaceAssetCapacity.vue'
 import WorkspaceOccupancySummary from './WorkspaceOccupancySummary.vue'
@@ -60,6 +61,7 @@ const errorMessage = ref('')
 const refreshing = ref(false)
 const contractAvailable = ref(false)
 const poolDetailsCurrent = ref(false)
+const accessRevoked = ref(false)
 const requestEnvironment = ref<RemoteEnvironment | null>(null)
 const busyReadbackStatus = ref<WorkspaceOccupancyReadback['status'] | null>(null)
 const requestNotice = ref<{ environmentId: string; message: string } | null>(null)
@@ -153,12 +155,6 @@ function applyFreshness(value: ApiFreshness | null | undefined): void {
   freshnessReceivedAt.value = freshness.value ? Date.now() : null
 }
 
-function configuredLabel(value: boolean | null | undefined): string {
-  if (value === true) return '已配置'
-  if (value === false) return '未配置'
-  return '待确认'
-}
-
 function transferPolicyLabel(
   upload: boolean | undefined,
   download: boolean | undefined,
@@ -218,6 +214,7 @@ function isEnvironmentList(value: unknown, hospitalId: string): value is RemoteE
 }
 
 function applyHospitalReadback(result: HospitalDetailsResponse): void {
+  accessRevoked.value = false
   const remoteEnvironments: unknown = result.remote_environments
   if (isEnvironmentList(remoteEnvironments, result.id)) {
     contractAvailable.value = true
@@ -399,9 +396,11 @@ async function refreshAfterAcquired() {
       return
     }
     applyHospitalReadback(result)
-  } catch {
-    // The handoff owns the primary user action. Keep the loaded detail page
-    // and let its normal retry affordance handle a failed background refresh.
+  } catch (error) {
+    if (mounted && requestId === requestSequence && props.id === hospitalId &&
+        (isPermissionError(error) || (error instanceof ApiError && [401, 404].includes(error.status)))) {
+      accessRevoked.value = true
+    }
   }
 }
 
@@ -479,7 +478,7 @@ async function load(preserveView = false, requestScope?: number) {
   } catch (error) {
     if (!isCurrent()) return false
     if (busyReadbackStatus.value !== null) busyReadbackStatus.value = 'unknown'
-    const forbidden = isPermissionError(error)
+    const forbidden = isPermissionError(error) || (error instanceof ApiError && error.status === 401)
     const missing = error instanceof ApiError && error.status === 404
     if (forbidden || missing) {
       hospital.value = null
@@ -807,38 +806,11 @@ onBeforeUnmount(() => {
                 :environment="environment"
                 :pool-details-current="poolDetailsCurrent"
               />
-              <div v-if="environment.instructions" class="environment-instructions">
-                <h4>使用须知</h4>
-                <p class="instructions">{{ environment.instructions }}</p>
-              </div>
-              <details
-                class="environment-connection-details"
-                :open="user.role === 'ADMIN' ? true : undefined"
-              >
-                <summary>连接配置状态</summary>
-                <dl class="compact-details">
-                  <div>
-                    <dt>VPN 厂商</dt>
-                    <dd>{{ environment.vpn_vendor || '未配置' }}</dd>
-                  </div>
-                  <div>
-                    <dt>认证方式</dt>
-                    <dd>{{ environment.vpn_auth_type || '未配置' }}</dd>
-                  </div>
-                  <div>
-                    <dt>VPN 入口</dt>
-                    <dd>{{ configuredLabel(environment.vpn_entry_configured) }}</dd>
-                  </div>
-                  <div>
-                    <dt>堡垒机 URL（仅状态）</dt>
-                    <dd>{{ configuredLabel(environment.bastion_configured) }}</dd>
-                  </div>
-                  <div>
-                    <dt>认证凭据</dt>
-                    <dd>{{ configuredLabel(environment.credential_configured) }}</dd>
-                  </div>
-                </dl>
-              </details>
+              <HospitalAccessInfo
+                v-if="!accessRevoked"
+                :environment="environment"
+                :admin="user.role === 'ADMIN'"
+              />
               <button
                 v-if="user.role === 'ADMIN'"
                 class="ghost-button"
@@ -1070,30 +1042,4 @@ onBeforeUnmount(() => {
   white-space: normal;
 }
 
-.environment-instructions {
-  margin: 0.75rem 0;
-}
-
-.environment-instructions h4 {
-  margin: 0 0 0.25rem;
-}
-
-.environment-instructions .instructions {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.environment-connection-details {
-  margin-top: 0.75rem;
-  border-top: 1px solid var(--fe-border);
-  padding-top: 0.5rem;
-}
-
-.environment-connection-details summary {
-  width: fit-content;
-  padding: 0.25rem 0;
-  color: var(--fe-muted);
-  cursor: pointer;
-}
 </style>

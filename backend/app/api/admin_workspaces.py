@@ -21,9 +21,11 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.api import lease_search
 from app.api.auth import require_admin
+from app.api.collaboration import Gateway
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.collaboration.service import recheck_release_closure, remove_guest_by_admin
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
@@ -33,6 +35,7 @@ from app.db.models import (
     RemoteEnvironment,
     RemoteSession,
     User,
+    WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -100,10 +103,12 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
         "WORKSPACE_INSTANCE_REBOUND",
         "WORKSPACE_REUSE_VERIFIED",
         "RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED",
+        "RESOURCE_ONBOARDING_UPDATE_FAILED",
         "LEASE_ACQUIRE_FAILED",
         "LEASE_FORCE_RELEASE_REQUESTED",
         "LEASE_FORCE_RELEASED",
         "LEASE_RELEASE_RETRY_REQUESTED",
+        "COLLABORATION_GUEST_REMOVED",
         "FILE_TRANSFER_KILL_SWITCH_UPDATED",
         "FILE_TRANSFER_AUDIT_EXPORTED",
     ),
@@ -119,6 +124,7 @@ AUDIT_LOGIN_REASONS = frozenset(
         "ACCOUNT_DISABLED",
         "ACCOUNT_EXPIRED",
         "ACCOUNT_LOCKED",
+        "AMBIGUOUS",
         "ADAPTER_ERROR",
         "AUTH_IDENTITY_INVALID",
         "AUTH_TENANT_MISMATCH",
@@ -234,6 +240,11 @@ class AllocatedAssetResponse(ApiModel):
     vm_name: str
 
 
+class AdminCollaborationGuest(ApiModel):
+    collaboration_id: UUID
+    display_name: str
+
+
 class AdminWorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -243,6 +254,7 @@ class AdminWorkspaceLeaseResponse(ApiModel):
     hospital_id: UUID
     user_id: UUID
     user_name: str
+    collaboration_guest: AdminCollaborationGuest | None = None
     hospital_name: str
     remote_environment_name: str
     vm_name: str | None
@@ -309,6 +321,8 @@ class AdminReleaseRecoveryResponse(ApiModel):
             "REVOKE_PENDING",
             "REVOKE_NOT_QUEUED",
             "ACTIVE_SESSION",
+            "COLLABORATION_CLOSE_PENDING",
+            "COLLABORATION_FINALIZING",
             "EXTERNAL_SESSION_FACT",
         ]
         | None
@@ -809,6 +823,35 @@ def lease_options(
     )
 
 
+def _current_guests(session: Session, lease_ids: list[UUID]) -> dict[UUID, AdminCollaborationGuest]:
+    if not lease_ids:
+        return {}
+    collab = WorkspaceCollaboration
+    rows = session.execute(
+        select(collab.lease_id, collab.id, User.name)
+        .join(User, User.id == collab.guest_user_id)
+        .join(WorkspaceLease, WorkspaceLease.id == collab.lease_id)
+        .join(RemoteSession, RemoteSession.id == collab.remote_session_id)
+        .where(
+            collab.lease_id.in_(lease_ids),
+            collab.instance_id == WorkspaceLease.workspace_instance_id,
+            collab.owner_user_id == WorkspaceLease.user_id,
+            collab.active_parent_id == RemoteSession.id,
+            RemoteSession.lease_id == collab.lease_id,
+            RemoteSession.launch_reference == collab.launch_reference,
+            RemoteSession.guacamole_session_id == collab.original_tunnel_id,
+            RemoteSession.disconnected_at.is_(None),
+            collab.guest_auth_session_id.is_not(None),
+            collab.guest_left_at.is_(None),
+            collab.state.in_(("preparing", "active", "switching", "unknown")),
+        )
+    )
+    return {
+        lease_id: AdminCollaborationGuest(collaboration_id=collaboration_id, display_name=name)
+        for lease_id, collaboration_id, name in rows
+    }
+
+
 @router.get("/workspace-leases", response_model=AdminWorkspaceLeaseListResponse)
 def list_workspace_leases(
     session: DBSession,
@@ -917,6 +960,11 @@ def list_workspace_leases(
             revoke_error_code,
         ) in rows
     ]
+    guests = _current_guests(
+        session, [item.lease_id for item in items if item.status == WorkspaceLeaseStatus.IN_USE]
+    )
+    for item in items:
+        item.collaboration_guest = guests.get(item.lease_id)
     return AdminWorkspaceLeaseListResponse(
         items=items,
         offset=offset,
@@ -926,6 +974,20 @@ def list_workspace_leases(
             *(timestamp for row in rows for timestamp in (row[0].updated_at, row[1].updated_at))
         ),
     )
+
+
+@router.post("/workspace-leases/{lease_id}/collaborations/{collaboration_id}/remove-guest")
+def remove_collaboration_guest(
+    lease_id: UUID,
+    collaboration_id: UUID,
+    session: DBSession,
+    admin: AdminUser,
+    gateway: Gateway,
+    response: Response,
+) -> dict[str, bool]:
+    response.headers["Cache-Control"] = "no-store"
+    remove_guest_by_admin(session, lease_id, collaboration_id, admin.id, gateway)
+    return {"removed": True}
 
 
 @router.get(
@@ -939,6 +1001,17 @@ def get_release_recovery(
 ) -> AdminReleaseRecoveryResponse:
     """Return fixed release-fence counters without internal identifiers."""
 
+    return AdminReleaseRecoveryResponse(**release_recovery_diagnostics(session, lease_id))
+
+
+@router.post(
+    "/workspace-leases/{lease_id}/release-recovery/recheck",
+    response_model=AdminReleaseRecoveryResponse,
+)
+def recheck_release_recovery(
+    lease_id: UUID, session: DBSession, admin: AdminUser, gateway: Gateway
+) -> AdminReleaseRecoveryResponse:
+    recheck_release_closure(session, lease_id, admin.id, gateway)
     return AdminReleaseRecoveryResponse(**release_recovery_diagnostics(session, lease_id))
 
 

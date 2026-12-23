@@ -251,6 +251,11 @@ catalog_mode="$(stat -c '%a' "$catalog_path")"
 [[ "$catalog_mode" == 600 || "$catalog_mode" == 640 || "$catalog_mode" == 400 ]] \
   || fail "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH permissions are too broad ($catalog_mode)"
 
+asset_project="$(env_value COMPOSE_PROJECT_NAME)"
+[[ "$asset_project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || fail "ASSET_PROJECT_INVALID"
+bash "$ROOT_DIR/scripts/remoteops" asset-store verify --project "$asset_project" \
+  --catalog "$catalog_path" >/dev/null || fail "ASSET_STORE_UNVERIFIED"
+
 jar_sha="$(env_value GUACAMOLE_EXTENSION_JAR_SHA256)"
 [[ -n "$jar_sha" && "$jar_sha" != REPLACE_WITH_CONTROLLED_SHA256 ]] || fail "GUACAMOLE_EXTENSION_JAR_SHA256 is not pinned"
 bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
@@ -498,13 +503,27 @@ network_config="$("${COMPOSE[@]}" config --format json 2>/dev/null | python3 -c 
 import json, sys
 try:
     c = json.load(sys.stdin)
+    base = "/var/lib/remote-ops/asset-configs/"
+    root = base + sys.argv[1]
+    expected = {"/run/remote-ops/assets": root + "/records",
+                "/run/secrets/remote_ops_asset_key": root + "/key"}
+    fixed_targets = set(expected)
+    for role, service in c["services"].items():
+        for mount in service.get("volumes", []):
+            target, source = mount.get("target"), mount.get("source", "")
+            if target in fixed_targets or source.startswith(base) or source == base.rstrip("/"):
+                if (role != "guacamole" or mount.get("type") != "bind"
+                        or mount.get("read_only") is not True or expected.pop(target, None) != source):
+                    raise ValueError("ASSET_MOUNTS_INVALID")
+    if expected:
+        raise ValueError("ASSET_MOUNTS_MISSING")
     p = {"networks": c["networks"], "services": {
         n: {"networks": s.get("networks", {})} for n, s in c["services"].items()}}
     print(json.dumps(p, separators=(",", ":")))
 except Exception:
     print("NETWORK_PREFLIGHT=FAIL REASON=NETWORK_COMPOSE_INVALID", file=sys.stderr)
     sys.exit(1)
-')" || fail "NETWORK_COMPOSE_INVALID"
+' "$asset_project")" || fail "NETWORK_COMPOSE_INVALID"
 printf '%s' "$network_config" | python3 "$ROOT_DIR/scripts/validate-network-policy.py" "$frontend_enabled" \
   || fail "NETWORK_POLICY_REJECTED"
 if grep -nE '^[[:space:]]+-[[:space:]]*[^" ]*:3306:|^[[:space:]]+-[[:space:]]*[^" ]*:4822:' docker-compose.yml >/dev/null; then

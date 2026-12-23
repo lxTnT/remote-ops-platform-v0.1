@@ -1,6 +1,8 @@
 """The paired drain may recognize only a fully retired, denied v1 event pair."""
 
 import json
+import re
+import sqlite3
 import sys
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -290,13 +292,232 @@ def test_all_history_must_be_proven_without_rewriting_rows():
 
     items = [rows()[1], rejected_start(), rows()[0]]
     raw = encoded(items)
-    pairs, transfers = _historical_groups(raw, 3)
+    pairs, transfers, disconnects = _historical_groups(raw, 3)
+    assert not disconnects
     assert len(pairs) == 1 and transfers == [items[1]]
     assert _historical_groups(raw, 4) is None
     assert _historical_groups(encoded(items[:2]), 2) is None
     assert _historical_groups(encoded(items + [items[1]]), 4) is None
     assert _historical_groups(raw, 65) is None
     assert _historical_groups(b"invalid", 1) is None
+
+
+def committed_rows():
+    first, second = rows()
+    first.update(status="DELIVERED", error_class=None, error_code=None,
+                 no_delivery_or_worker=0, delivered_idle=1)
+    second.update(status="DEAD_LETTER", attempts=1, error_class="CONTROL_API_UNAVAILABLE",
+                  error_code="CONTROL_API_UNAVAILABLE")
+    for item in (first, second):
+        item["session_id"] = str(UUID(int=13))
+        for field in ("body", "event_key"):
+            item[field] = item[field].replace("fixture-tunnel", item["session_id"])
+        item["body_sha256"] = sha256(item["body"].encode())
+    second["predecessor"] = first["event_key"]
+    return first, second
+
+
+@pytest.mark.parametrize(("index", "field", "value"), [
+    (0, "status", "CANCELLED"), (0, "delivered_idle", 0), (0, "attempts", 2),
+    (0, "error_code", "CONTROL_API_UNAVAILABLE"), (0, "body_sha256", "a" * 64),
+    (1, "no_delivery_or_worker", 0), (1, "predecessor", "unknown"),
+    (1, "attempts", 0), (1, "status", "READY"), (1, "http_status", 409),
+    (1, "error_class", "REMOTE_EVENT_UNAUTHORIZED"), (1, "error_code", "UNKNOWN"),
+    (1, "ticket_digest", "d" * 64), (1, "body_sha256", "d" * 64),
+])
+def test_disconnect_requires_exact_delivery_and_canonical_payloads(index, field, value):
+    from runtime_release.schema_native import _v1_pair
+
+    pair = committed_rows()
+    assert _v1_pair(encoded(pair), committed=True)
+    assert _dormant_v1_pair(encoded(pair)) is None
+    pair[index][field] = value
+    assert _v1_pair(encoded(pair), committed=True) is None
+
+
+def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatch):
+    from runtime_release.schema_native import BACKEND_0038, BACKEND_0039
+
+    first, second = committed_rows()
+    g = object.__new__(NativeGatewaySchemaTransition)
+    expected = [1, 1] + [0] * 6 + [1, 2, 0, 1]
+    flags = {"physical": True, "auth": [1, 0], "app": expected,
+             "claim": b"0" * 32 + b"\t" + b"1" * 32}
+
+    def app_sql(query):
+        if query.startswith("SELECT version_num"):
+            return g.parent.source_head.encode()
+        assert "d.accepted_release_generation=l.release_generation" in query
+        assert "s.disconnect_event_id" in query and "v.required_for_release=1" in query
+        assert all(part.startswith("SELECT ") for part in query.split(";") if part)
+        return "\n".join(map(str, flags["app"])).encode()
+
+    def gw_sql(query):
+        if "gateway_claims a" in query:
+            assert "t.authorization_id=a.authorization_id" in query
+            assert "g.collaboration_id IS NULL" in query and "NOT EXISTS" in query
+            return flags["claim"]
+        assert "BINARY g.state='closed'" in query and "b.active=0" in query
+        assert "BINARY l.state='REVOKED'" in query and "BINARY g.source='ordinary'" in query
+        return "\n".join(map(str, flags["auth"])).encode()
+
+    g.parent = SimpleNamespace(retained_rollback=True, sql=app_sql, source_head=BACKEND_0039)
+    monkeypatch.setattr(g, "sql", gw_sql)
+    monkeypatch.setattr(g, "_dormant_outbox_rows", lambda: encoded([second]))
+    monkeypatch.setattr(g, "_dormant_tunnel_retired", lambda _: flags["physical"])
+
+    def verify(pre=encoded([first]), post=encoded([first])):
+        answers = iter([pre, post])
+        monkeypatch.setattr(g, "_delivered_predecessor", lambda key: next(answers))
+        return g._prove_retained_history(1)
+
+    assert verify()
+    assert not verify(pre=b"")
+    assert not verify(pre=encoded([first, first]))
+    assert not verify(post=b"")
+    for bad in (b"", b"0\t1", flags["claim"] + b"\n" + flags["claim"]):
+        assert not verify_with_bad_claim(verify, flags, bad)
+    for i in range(len(expected)):
+        flags["app"] = expected.copy()
+        flags["app"][i] += 1
+        assert not verify()
+    flags["app"] = expected
+    for name, bad in (("physical", False), ("auth", [0, 0]), ("auth", [1, 1])):
+        original = flags[name]
+        flags[name] = bad
+        assert not verify()
+        flags[name] = original
+    g.parent.source_head = BACKEND_0038
+    assert not verify()
+    g.parent.retained_rollback = False
+    g.parent.target_head = BACKEND_0039
+    g.parent.retains_gateway_schema = True
+    g.parent.spec = {"mode": "app_upgrade"}
+    assert not verify()
+
+
+def verify_with_bad_claim(verify, flags, bad):
+    old, flags["claim"] = flags["claim"], bad
+    try:
+        return verify()
+    finally:
+        flags["claim"] = old
+
+
+def test_inactive_browser_requires_exclusive_revoked_grants_for_committed_disconnect(monkeypatch):
+    first, second = [json.loads(item["body"]) for item in committed_rows()]
+    g = object.__new__(NativeGatewaySchemaTransition)
+    statements = []
+    monkeypatch.setattr(g, "sql", lambda query: statements.append(query) or b"0\n0\n")
+    ids = [first["event_id"], second["event_id"]]
+    assert not g._closed_history(first, ids)
+    assert not g._closed_history(first, ids, committed_disconnect=second)
+    db = sqlite3.connect(":memory:")
+    db.create_function("UNHEX", 1, lambda value: value)
+    db.executescript("""
+        CREATE TABLE gateway_launches(lease_id, launch_reference, connection_id, state, expires_at);
+        CREATE TABLE gateway_browser_sessions(id, lease_id, launch_reference, session_digest, active, expires_at);
+        CREATE TABLE gateway_browser_tickets(id, session_id, launch_reference, ticket_digest, state,
+            expires_at, handoff_claim_expires_at, authorization_id);
+        CREATE TABLE gateway_claims(authorization_id, lease_id, launch_reference);
+        CREATE TABLE gateway_collaboration_transports(id, launch_reference, browser_ticket_digest,
+            browser_session_digest, state, source, actor);
+    """)
+    lease, ref = UUID(first["lease_id"]).hex, first["launch_reference"]
+    ticket, browser = first["ticket_digest"], first["browser_session_digest"]
+    db.execute("INSERT INTO gateway_launches VALUES(?,?,?,'REVOKED',4)", (lease, ref, first["connection_id"]))
+    db.execute("INSERT INTO gateway_browser_sessions VALUES(1,?,?,?,0,20)", (lease, ref, browser))
+    db.execute("INSERT INTO gateway_browser_tickets VALUES(1,1,?,?,'REVOKED',5,NULL,1)", (ref, ticket))
+    db.execute("INSERT INTO gateway_claims VALUES(1,?,?)", (lease, ref))
+    db.execute("INSERT INTO gateway_collaboration_transports VALUES(?,?,?,?,'closed','ordinary','owner')",
+               (UUID(first["guacamole_session_id"]).hex, ref, ticket, browser))
+
+    def count(query):
+        sql = query.split(";")[0].replace("BINARY ", "").replace("UTC_TIMESTAMP(6)", "10")
+        sql = re.sub(r"X'([0-9a-f]+)'", lambda m: "'" + bytes.fromhex(m[1]).decode().replace("'", "''") + "'", sql)
+        return db.execute(sql).fetchone()[0]
+
+    assert [count(sql) for sql in statements] == [0, 1]
+    for mutation in (
+        "UPDATE gateway_browser_sessions SET active=1",
+        "UPDATE gateway_launches SET state='ISSUED'",
+        "UPDATE gateway_browser_tickets SET state='CONSUMED'",
+        "UPDATE gateway_browser_tickets SET expires_at=20",
+        "UPDATE gateway_browser_tickets SET handoff_claim_expires_at=20",
+        "INSERT INTO gateway_browser_sessions SELECT 2,lease_id,launch_reference,'other',1,20 FROM gateway_browser_sessions",
+        "INSERT INTO gateway_browser_tickets SELECT 2,1,launch_reference,'other','READY',20,NULL,1 FROM gateway_browser_tickets",
+        "INSERT INTO gateway_claims SELECT 2,lease_id,launch_reference FROM gateway_claims",
+    ):
+        db.execute("SAVEPOINT prior")
+        db.execute(mutation)
+        assert count(statements[1]) == 0, mutation
+        db.execute("ROLLBACK TO prior")
+        db.execute("RELEASE prior")
+    db.close()
+
+
+def test_committed_session_sql_rejects_binding_and_authorization_conflicts():
+    # Exercise the actual joins and predicates using in-memory synthetic tables.
+    # Translate MySQL binary literals to text under SQLite's default binary collation.
+    db = sqlite3.connect(":memory:")
+    db.create_function("CHAR_LENGTH", 1, len)
+    db.create_function("UNHEX", 1, lambda value: value)
+    first, second = committed_rows()
+    auth, attempt = UUID(int=80).hex, UUID(int=81).hex
+    query = NativeGatewaySchemaTransition._committed_session_query(
+        json.loads(first["body"]), json.loads(second["body"]), auth, attempt
+    )
+    query = re.sub(r"X'([0-9a-f]+)'", lambda match: "'" + bytes.fromhex(
+        match[1]).decode().replace("'", "''") + "'", query.replace("BINARY ", ""))
+    query = query.replace("UTC_TIMESTAMP(6)", "10")
+    common = dict(lease_id=first["lease_id"], launch_reference=first["launch_reference"])
+    browser = dict(common, browser_session_digest=first["browser_digest"])
+    binding = dict(browser, guacamole_session_id=first["session_id"],
+                   connection_id="fixture-connection", ticket_digest=first["ticket_digest"])
+    generation = dict(release_generation=3, release_binding_fingerprint="f" * 64)
+
+    def insert(table, **row):
+        columns = ",".join(row)
+        db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")
+        db.execute(f"INSERT INTO {table} VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
+
+    insert("workspace_leases", **generation, id=first["lease_id"], released_at=6)
+    insert("remote_sessions", **generation, **binding, id=11, connected_at=2, disconnected_at=5,
+           connect_event_id=first["event_id"], disconnect_event_id=second["event_id"],
+           disconnect_reason="fixture-closed")
+    insert("guacamole_launch_intents", **common, connection_id="fixture-connection",
+           status="EXPIRED", expires_at=4)
+    insert("guacamole_launch_claims", **browser, id=auth, redeem_attempt_id=attempt,
+           operation="INITIAL_REDEEM", state="CANCELLED", claim_expires_at=4)
+    insert("guacamole_revoke_outbox", **common, release_generation=3, delivered_at=6,
+           status="SUCCEEDED", required_for_release=1, lease_owner=None, lease_expires_at=None)
+    for item in (first, second):
+        kind = item["event_type"].upper()
+        insert("guacamole_event_receipts", **binding, event_id=item["event_id"], remote_session_id=11,
+               event_type=kind, payload_sha256=item["body_sha256"], canonicalization_version="v1",
+               status="COMMITTED", result_http_status=200, committed_at=5,
+               result_code=f"GUACAMOLE_{kind}_RECORDED", accepted_release_generation=3, witness_recorded_at=5)
+    assert db.execute(query).fetchone() == (1,)
+    for mutation in (
+        "DELETE FROM guacamole_launch_claims",
+        "UPDATE guacamole_launch_claims SET id='other'",
+        "UPDATE guacamole_launch_claims SET redeem_attempt_id='other'",
+        "UPDATE guacamole_launch_claims SET browser_session_digest='other'",
+        "UPDATE guacamole_launch_claims SET operation='RECONNECT'",
+        "UPDATE guacamole_launch_intents SET connection_id='other'",
+        "UPDATE guacamole_event_receipts SET witness_recorded_at=4",
+        "UPDATE guacamole_event_receipts SET payload_sha256='other'",
+        "UPDATE guacamole_event_receipts SET accepted_release_generation=4",
+        "UPDATE remote_sessions SET release_binding_fingerprint=NULL",
+        "UPDATE remote_sessions SET release_binding_fingerprint='other'",
+        "UPDATE guacamole_revoke_outbox SET required_for_release=0",
+    ):
+        db.execute("SAVEPOINT fixture")
+        db.execute(mutation)
+        assert db.execute(query).fetchone() == (0,), mutation
+        db.execute("ROLLBACK TO fixture")
+        db.execute("RELEASE fixture")
+    db.close()
 
 
 @pytest.mark.parametrize(
@@ -418,6 +639,14 @@ def test_retained_guard_requires_every_cross_database_and_physical_check(monkeyp
             verify()
         flags["app"][i] ^= 1
     g.parent.retained_rollback = False
+    from runtime_release.schema_native import BACKEND_0039
+
+    g.parent.source_head = BACKEND_0038
+    g.parent.target_head = BACKEND_0039
+    g.parent.spec = {"mode": "app_upgrade"}
+    g.parent.retains_gateway_schema = True
+    verify()
+    g.parent.retains_gateway_schema = False
     with pytest.raises(ReleaseError):
         verify()
 

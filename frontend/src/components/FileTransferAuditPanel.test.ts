@@ -45,6 +45,32 @@ const boundedFilters = new URLSearchParams({
 const exportButton = '[data-testid="file-transfer-audit-export"]'
 
 describe('FileTransferAuditPanel', () => {
+  it('distinguishes observed bytes, empty data and uncertain legacy counts', async () => {
+    const items = [
+      { byte_count: 16387, reason_code: 'TRANSFER_COMPLETED' },
+      { byte_count: 0, reason_code: 'TRANSFER_ZERO_BYTES' },
+      { byte_count: null, reason_code: 'TRANSFER_NO_BLOB' },
+      { byte_count: 0, reason_code: 'TRANSFER_COMPLETED' },
+    ].map((evidence, index) => ({
+      ...result.items[0], id: `example-${index}`, status: 'COMPLETED', ...evidence,
+    }))
+    const wrapper = mount(FileTransferAuditPanel, {
+      props: {
+        api: { listAdminFileTransferAudit: vi.fn().mockResolvedValue({ ...result, items, total: 4 }) },
+        queryString: '', user: admin,
+      },
+    })
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0]!.text()).toContain('16,387 字节')
+    expect(rows[1]!.text()).toContain('0 字节')
+    expect(rows[2]!.text()).toContain('未观察到文件数据块')
+    expect(rows[3]!.text()).toContain('字节数未确认')
+    expect(wrapper.text()).toContain('协议结束不代表文件已保存')
+    expect(wrapper.find('.audit-success').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps query failures distinct from an empty result and retries with the same query', async () => {
     const listAdminFileTransferAudit = vi
       .fn()
@@ -103,6 +129,7 @@ describe('FileTransferAuditPanel', () => {
     expect(wrapper.text()).toContain('实际发起人')
     expect(wrapper.text()).toContain('失败')
     expect(wrapper.text()).toContain('TRANSFER_FAILED')
+    expect(wrapper.text()).toContain('文件传输失败')
     await wrapper
       .get('[data-testid="file-transfer-audit-hospital"]')
       .setValue('未提交')

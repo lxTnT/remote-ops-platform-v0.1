@@ -34,7 +34,7 @@ def enrolled(domain, monkeypatch):
     return client, session, user_id
 
 
-def test_pending_session_only_reads_own_status_and_logs_out(enrolled):
+def test_pending_session_reads_own_invitations_but_not_independent_access(enrolled):
     client, _, _ = enrolled
     me = client.get("/api/v1/auth/me")
     assert me.status_code == 200
@@ -52,11 +52,13 @@ def test_pending_session_only_reads_own_status_and_logs_out(enrolled):
     }
 
     missing_id = uuid4()
+    assert client.get("/api/v1/me/collaborations/pending-count").json() == {"pending_count": 0}
+    assert client.get("/api/v1/me/collaborations").json()["invitations"] == []
     protected_routes = (
         ("GET", "/api/v1/hospitals", None),
         ("GET", f"/api/v1/hospitals/{missing_id}", None),
         ("GET", "/api/v1/leases/mine", None),
-        ("GET", "/api/v1/me/collaborations/pending-count", None),
+        ("GET", f"/api/v1/leases/{missing_id}/collaboration/recipients?q=test", None),
         ("GET", "/api/v1/users", None),
         ("POST", f"/api/v1/leases/{missing_id}/launch", {}),
         (

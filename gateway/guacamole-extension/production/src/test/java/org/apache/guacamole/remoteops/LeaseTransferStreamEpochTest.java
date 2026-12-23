@@ -876,6 +876,7 @@ public final class LeaseTransferStreamEpochTest {
             throws Exception {
         String leaseId = UUID.randomUUID().toString();
         List<String> events = new ArrayList<>();
+        List<Long> observedBytes = new ArrayList<>();
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
         long statusVersion = Math.max(0, LeaseTransferRegistry.globalStateVersion());
         LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(leaseId,
@@ -884,8 +885,10 @@ public final class LeaseTransferStreamEpochTest {
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
                 new LeaseDrivePolicy(true, true, LeaseDrivePolicy.DEFAULT_DRIVE_NAME,
                         DRIVE_PATH, true),
-                new LeaseTransferEventBridge((context, kind, bytes, reason) ->
-                        events.add(context.getDirection().name() + ":" + kind.name())),
+                new LeaseTransferEventBridge((context, kind, bytes, reason) -> {
+                    events.add(context.getDirection().name() + ":" + kind.name());
+                    observedBytes.add(bytes);
+                }),
                 leaseId, "synthetic-writer", null, monitor);
         MemorySocket guacd = new MemorySocket(
                 new GuacamoleInstruction("filesystem", "0", "Shared Drive"),
@@ -935,6 +938,7 @@ public final class LeaseTransferStreamEpochTest {
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
             Assert.assertEquals(Arrays.asList("UPLOAD:START", "UPLOAD:COMPLETE",
                     "DOWNLOAD:START", "DOWNLOAD:COMPLETE"), events);
+            Assert.assertEquals(Arrays.asList(0L, 2L, 0L, 2L), observedBytes);
 
             writer.writeInstruction(new GuacamoleInstruction("file", "5", "text/plain",
                     "cancelled.txt"));

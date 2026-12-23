@@ -2,7 +2,7 @@ import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 
 import type { AdminTaskAuditKind } from '@/api/admin'
 
-const auditViews = ['current', 'history', 'files', 'login', 'password', 'operation', 'all', 'tasks'] as const
+const auditViews = ['current', 'history', 'collaborations', 'files', 'login', 'password', 'operation', 'all', 'tasks'] as const
 export type AuditView = (typeof auditViews)[number]
 
 export type Route =
@@ -28,6 +28,7 @@ export type Route =
     }
   | {
       name: 'admin-resources'
+      initialAssetSection?: 'operations' | 'power' | 'unavailable'
       initialHospitalId?: string
       initialEnvironmentId?: string
       initialAssetId?: string
@@ -123,9 +124,12 @@ export function parseRoute(
         ? { name: 'admin-resources', initialHospitalId, initialEnvironmentId }
         : { name: 'admin-resources', initialHospitalId }
     }
-    return initialAssetId
-      ? { name: 'admin-resources', initialAssetId }
-      : { name: 'admin-resources' }
+    if (initialAssetId) return { name: 'admin-resources', initialAssetId }
+    const section = params.get('section')
+    if (section === 'operations' || section === 'power' || section === 'unavailable') {
+      return { name: 'admin-resources', initialAssetSection: section }
+    }
+    return { name: 'admin-resources' }
   }
   return { name: 'directory' }
 }
@@ -153,6 +157,8 @@ function resourcesPath(route: Extract<Route, { name: 'admin-resources' }>): stri
     if (route.initialEnvironmentId) search.set('environment_id', route.initialEnvironmentId)
   } else if (route.initialAssetId) {
     search.set('asset_id', route.initialAssetId)
+  } else if (route.initialAssetSection) {
+    search.set('section', route.initialAssetSection)
   }
   return search.size ? `/admin/resources?${search}` : '/admin/resources'
 }

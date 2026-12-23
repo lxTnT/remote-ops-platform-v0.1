@@ -473,7 +473,7 @@ final class LeaseTransferInterpreter {
         }
         for (TransferState state : cancelled) {
             try {
-                eventBridge.cancel(state.context, safeReason);
+                eventBridge.cancel(state.context, safeReason, state.byteCount);
             }
             catch (Exception ignored) {
                 // Cancellation still sends the protocol abort and never
@@ -496,6 +496,7 @@ final class LeaseTransferInterpreter {
      * underlying tunnel.
      */
     private void disconnectSocket(LeaseTransferSocket socket) {
+        socket.retire();
         cancelSocket(socket, "TUNNEL_DISCONNECTED");
         clearMetadata(socket);
     }
@@ -1376,10 +1377,12 @@ final class LeaseTransferInterpreter {
             state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
                 return true;
-            if (state.terminal)
+            if (state.terminal || state.startPending || state.endWriting || state.clientEnded)
                 return false;
             try {
                 state.byteCount += Base64.getDecoder().decode(encoded).length;
+                state.sawBlob = true;
+                state.serverSuccessAck = false;
             }
             catch (IllegalArgumentException exception) {
                 transfers.remove(state.key, state);
@@ -1387,7 +1390,7 @@ final class LeaseTransferInterpreter {
                 rememberTransferTerminal(state);
                 boolean auditOk = true;
                 try {
-                    eventBridge.fail(state.context, "INVALID_BLOB_BASE64");
+                    eventBridge.fail(state.context, "INVALID_BLOB_BASE64", state.byteCount);
                 }
                 catch (Exception auditException) {
                     auditOk = false;
@@ -1402,24 +1405,82 @@ final class LeaseTransferInterpreter {
         return true;
     }
 
+    @FunctionalInterface
+    interface FrameWrite {
+        void forward() throws GuacamoleException;
+    }
+
+    void forwardEnd(LeaseTransferSocket socket, GuacamoleInstruction instruction, FrameWrite write)
+            throws GuacamoleException {
+        requireArgumentsExact(instruction.getArgs(), 1, "end");
+        String stream = streamId(instruction.getArgs().get(0));
+        TransferState state;
+        synchronized (gate) {
+            requireActiveSocket(socket);
+            state = transfers.get(key(socket, LeaseTransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null) {
+                if (!observeClientInstruction(socket, instruction))
+                    return;
+            }
+            else {
+                if (state.startPending || state.endWriting || state.clientEnded || state.terminal
+                        || isTransferTerminal(socket, state.direction, stream))
+                    return;
+                state.endWriting = true;
+            }
+        }
+        try {
+            write.forward();
+        }
+        catch (GuacamoleException | RuntimeException failure) {
+            if (state != null) {
+                boolean removed;
+                synchronized (gate) {
+                    removed = transfers.remove(state.key, state);
+                    if (removed) {
+                        state.terminal = true;
+                        rememberTransferTerminal(state);
+                    }
+                }
+                if (removed)
+                    failState(state, "TRANSFER_END_WRITE_FAILED");
+            }
+            throw failure;
+        }
+        if (state != null) {
+            TransferState completed;
+            synchronized (gate) {
+                if (!socket.isActive() || transfers.get(state.key) != state)
+                    return;
+                state.endWriting = false;
+                completed = finishUploadEnd(state);
+            }
+            complete(completed);
+        }
+    }
+
+    private TransferState finishUploadEnd(TransferState state) {
+        if (state.terminal || state.startPending || state.endWriting || state.clientEnded)
+            return null;
+        state.clientEnded = true;
+        if (!state.serverSuccessAck)
+            return null;
+        transfers.remove(state.key, state);
+        state.terminal = true;
+        rememberTransferTerminal(state, TransferTerminalOutcome.COMPLETED);
+        return state;
+    }
+
     private void endUpload(LeaseTransferSocket socket, String streamValue)
             throws GuacamoleException {
-        TransferState complete = null;
+        TransferState complete;
         String stream = streamId(streamValue);
         synchronized (gate) {
             TransferState state = transfers.get(key(socket,
                     LeaseTransferEventBridge.Direction.UPLOAD, stream));
             if (state == null || state.socket != socket)
                 return;
-            if (state.terminal)
-                return;
-            state.clientEnded = true;
-            if (state.serverSuccessAck) {
-                transfers.remove(state.key, state);
-                state.terminal = true;
-                rememberTransferTerminal(state, TransferTerminalOutcome.COMPLETED);
-                complete = state;
-            }
+            complete = finishUploadEnd(state);
         }
         complete(complete);
     }
@@ -1438,7 +1499,7 @@ final class LeaseTransferInterpreter {
                     LeaseTransferEventBridge.Direction.UPLOAD, stream));
             if (state == null || state.socket != socket)
                 return;
-            if (state.terminal)
+            if (state.terminal || state.startPending)
                 return;
             state.serverSuccessAck = true;
             if (state.clientEnded) {
@@ -1468,7 +1529,7 @@ final class LeaseTransferInterpreter {
                     LeaseTransferEventBridge.Direction.DOWNLOAD, stream));
             if (complete == null || complete.socket != socket)
                 return;
-            if (complete.terminal)
+            if (complete.terminal || complete.startPending)
                 return;
             transfers.remove(complete.key, complete);
             complete.terminal = true;
@@ -1481,7 +1542,7 @@ final class LeaseTransferInterpreter {
         if (state == null)
             return;
         try {
-            eventBridge.complete(state.context, state.byteCount);
+            eventBridge.complete(state.context, state.byteCount, state.sawBlob);
         }
         catch (Exception exception) {
             boolean ownsTerminal = false;
@@ -1687,7 +1748,7 @@ final class LeaseTransferInterpreter {
 
     private void failState(TransferState state, String reason) {
         try {
-            eventBridge.fail(state.context, reason);
+            eventBridge.fail(state.context, reason, state.byteCount);
         }
         catch (Exception exception) {
             state.socket.sendAbort(state.direction, state.streamId,
@@ -1851,6 +1912,8 @@ final class LeaseTransferInterpreter {
         private final LeaseTransferEventBridge.EventContext context;
         private final long transferEpoch;
         private long byteCount;
+        private boolean sawBlob;
+        private boolean endWriting;
         private boolean clientEnded;
         private boolean serverSuccessAck;
         private boolean terminal;

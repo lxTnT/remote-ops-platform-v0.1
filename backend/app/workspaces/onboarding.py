@@ -38,6 +38,7 @@ from app.db.models import (
     User,
     UserRole,
     UserStatus,
+    WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
@@ -49,6 +50,7 @@ from app.db.models import (
     TransferStatus,
 )
 from app.onboarding_contract import (
+    ASSET_UPDATE_PROJECTION_FIELDS,
     CERTIFICATE_EXCEPTION_APPROVAL,
     CERTIFICATE_POLICIES,
     FENCE_SCOPE as CONTRACT_FENCE_SCOPE,
@@ -61,6 +63,8 @@ from app.onboarding_contract import (
 )
 from app.workspaces.onboarding_rpc import OnboardingRpcClient, OnboardingRpcError
 from app.workspaces.registration import (
+    EDITABLE_CONNECTION_STATES,
+    connection_update_source,
     register_workspace_instance_in_transaction,
     pool_configuration_version,
     validate_frozen_registration_source,
@@ -401,6 +405,7 @@ def lock_maintenance_fence(session: Session) -> GuacamoleMaintenanceFence:
         select(GuacamoleMaintenanceFence)
         .where(GuacamoleMaintenanceFence.scope == FENCE_SCOPE)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if fence is not None:
         return fence
@@ -479,8 +484,9 @@ def assert_new_activity_allowed(
     if not targets:
         return
     query = query.where(or_(*targets))
-    reserved = session.execute(query.with_for_update()).first()
-    if reserved is not None and reserved[0] != operation_id:
+    if operation_id is not None:
+        query = query.where(operation_table.c.id != operation_id)
+    if session.execute(query.with_for_update()).first() is not None:
         raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
 
 
@@ -521,6 +527,9 @@ def _lock_fence_and_operation(
 def _activity_reason(session: Session, instance_id: UUID | None = None) -> str | None:
     """Mirror the control-layer complement checks, including unknown states."""
 
+    def current(query):
+        return query.with_for_update(read=True) if instance_id is not None else query
+
     lease_table = WorkspaceLease.__table__
     lease_filter = lease_table.c.workspace_instance_id == instance_id if instance_id is not None else None
     known_lease_states = {status.value for status in WorkspaceLeaseStatus}
@@ -531,7 +540,7 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
     lease_query = select(cast(lease_table.c.status, String))
     if lease_filter is not None:
         lease_query = lease_query.where(lease_filter)
-    for value in session.scalars(lease_query):
+    for value in session.scalars(current(lease_query)):
         value = value.value if isinstance(value, WorkspaceLeaseStatus) else value
         if value is None or value not in known_lease_states:
             return "UNKNOWN_ACTIVITY_STATE"
@@ -541,13 +550,13 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
     slot_query = select(WorkspaceLeaseSlot.workspace_instance_id)
     if instance_id is not None:
         slot_query = slot_query.where(WorkspaceLeaseSlot.workspace_instance_id == instance_id)
-    if session.scalar(slot_query.limit(1)) is not None:
+    if session.scalar(current(slot_query.limit(1))) is not None:
         return "ACTIVE_LEASE_SLOT"
 
     session_query = select(RemoteSession.id).where(RemoteSession.disconnected_at.is_(None))
     if lease_filter is not None:
         session_query = session_query.join(WorkspaceLease, WorkspaceLease.id == RemoteSession.lease_id).where(lease_filter)
-    if session.scalar(session_query.limit(1)) is not None:
+    if session.scalar(current(session_query.limit(1))) is not None:
         return "ACTIVE_REMOTE_SESSION"
 
     intent_table = GuacamoleLaunchIntent.__table__
@@ -557,7 +566,7 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
             lease_table, lease_table.c.id == intent_table.c.lease_id
         ).where(lease_filter)
     known_intent_states = {status.value for status in GuacamoleLaunchIntentStatus}
-    for value in session.scalars(intent_query):
+    for value in session.scalars(current(intent_query)):
         value = value.value if isinstance(value, GuacamoleLaunchIntentStatus) else value
         if value is None or value not in known_intent_states:
             return "UNKNOWN_ACTIVITY_STATE"
@@ -571,7 +580,7 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
     if lease_filter is not None:
         transfer_query = transfer_query.where(lease_filter)
     known_transfer_states = {status.value for status in TransferStatus}
-    for value in session.scalars(transfer_query):
+    for value in session.scalars(current(transfer_query)):
         value = value.value if isinstance(value, TransferStatus) else value
         if value is None or value not in known_transfer_states:
             return "UNKNOWN_ACTIVITY_STATE"
@@ -593,7 +602,7 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
         "RELEASED",
         "REVOKED",
     }
-    for value, claim_expires_at in session.execute(claim_query):
+    for value, claim_expires_at in session.execute(current(claim_query)):
         if value is None:
             return "UNKNOWN_ACTIVITY_STATE"
         value = str(value)
@@ -621,7 +630,7 @@ def _activity_reason(session: Session, instance_id: UUID | None = None) -> str |
         revoke_query = revoke_query.where(lease_filter)
     terminal_revoke = {"DELIVERED", "CANCELLED", "SUCCEEDED", "FAILED"}
     known_revoke = terminal_revoke | {"READY", "IN_FLIGHT", "RETRYABLE", "DEAD_LETTER"}
-    for required, release_generation, value, current_generation in session.execute(revoke_query):
+    for required, release_generation, value, current_generation in session.execute(current(revoke_query)):
         if value is None or value not in known_revoke:
             return "UNKNOWN_ACTIVITY_STATE"
         if not required:
@@ -645,11 +654,119 @@ def _active_facts_for_instance(session: Session, instance_id: UUID) -> bool:
     return _activity_reason(session, instance_id) is not None
 
 
+def require_connection_update_target(
+    session: Session,
+    instance: WorkspaceInstance,
+    *,
+    operation: ResourceOnboardingOperation | None = None,
+) -> None:
+    from app.workspaces.vm_power import matches, power_control
+
+    if not instance.guacamole_connection_id or (
+        (instance.pool_id is None) == (instance.dedicated_environment_id is None)
+    ):
+        raise _app_error("TARGET_CHANGED")
+    if operation is not None and (
+        operation.active_reservation is not True
+        or operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE
+        or operation.instance_id != instance.id
+        or operation.proxmox_node != instance.proxmox_node
+        or operation.proxmox_vm_id != instance.proxmox_vm_id
+        or operation.connection_id != instance.guacamole_connection_id
+        or operation.pool_id != instance.pool_id
+        or operation.dedicated_environment_id != instance.dedicated_environment_id
+        or operation.compatibility_key != instance.compatibility_key
+    ):
+        raise _app_error("TARGET_CHANGED")
+    assert_new_activity_allowed(
+        session,
+        operation_id=operation.id if operation is not None else None,
+        target_instance_id=instance.id,
+        proxmox_node=instance.proxmox_node,
+        proxmox_vm_id=instance.proxmox_vm_id,
+        connection_id=instance.guacamole_connection_id,
+    )
+    if instance.status not in EDITABLE_CONNECTION_STATES or _active_facts_for_instance(
+        session, instance.id
+    ):
+        raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
+    if session.scalar(
+        select(WorkspaceCollaboration.id)
+        .where(
+            WorkspaceCollaboration.instance_id == instance.id,
+            or_(
+                WorkspaceCollaboration.active_parent_id.is_not(None),
+                WorkspaceCollaboration.state != "closed",
+                WorkspaceCollaboration.release_after_close.is_(True),
+                WorkspaceCollaboration.activated_at.is_not(None)
+                & or_(
+                    WorkspaceCollaboration.close_runtime_generation.is_(None),
+                    WorkspaceCollaboration.close_witness_id.is_(None),
+                    WorkspaceCollaboration.stop_operation_id.is_(None),
+                    WorkspaceCollaboration.stop_generation.is_(None),
+                ),
+            ),
+        )
+        .limit(1)
+        .with_for_update()
+    ) is not None:
+        raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
+    control = power_control(session, instance.id, lock=True)
+    if control and (
+        control.wake_request_id is not None
+        or control.phase not in {"ONLINE", "IDLE", "PARKED"}
+        or (control.phase == "PARKED" and not matches(control, instance))
+    ):
+        raise AppError("INSTANCE_POWER_OPERATION", "Managed power operation is pending", 409)
+
+
+def lock_connection_update_target(
+    session: Session, operation: ResourceOnboardingOperation
+) -> WorkspaceInstance:
+    lock_maintenance_fence(session)
+    instance = session.scalar(
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id == operation.instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if instance is None:
+        raise _app_error("TARGET_CHANGED")
+    require_connection_update_target(session, instance, operation=operation)
+    return instance
+
+
+def require_update_source(
+    session: Session, operation: ResourceOnboardingOperation, instance: WorkspaceInstance
+) -> str:
+    source, policy = connection_update_source(session, instance)
+    if operation.source_version_marker != source.marker:
+        raise _app_error("SOURCE_CHANGED")
+    frozen = authorization_projection(session, operation)
+    if frozen is not None and (
+        frozen["certificate_policy"] != policy or frozen["source_version_marker"] != source.marker
+    ):
+        raise _app_error("SOURCE_CHANGED")
+    return policy
+
+
 def _maintenance_has_active_facts(session: Session) -> bool:
     """Check all current activity after the singleton fence is locked."""
 
     from app.db.models import VmSnapshotOperation
 
+    if session.scalar(
+        select(ResourceOnboardingOperation.id)
+        .join(AuditLog, AuditLog.object_id == ResourceOnboardingOperation.id)
+        .where(
+            ResourceOnboardingOperation.active_reservation.is_(True),
+            AuditLog.object_type == "RESOURCE_ONBOARDING_OPERATION",
+            AuditLog.action == _ASSET_BEGIN,
+        )
+        .limit(1)
+        .with_for_update()
+    ) is not None:
+        return True
     return _activity_reason(session) is not None or session.scalar(select(VmSnapshotOperation.id).where(
         VmSnapshotOperation.active_instance_id.is_not(None)).limit(1).with_for_update()) is not None
 
@@ -721,6 +838,7 @@ def _metadata_fingerprint(
     retry_of: UUID | None,
     pool_config_version: str | None = None,
     vm_power_enabled: bool = True,
+    connection_revision: str | None = None,
 ) -> str:
     value = {
         "mode": mode.value,
@@ -737,11 +855,226 @@ def _metadata_fingerprint(
     }
     if pool_config_version is not None:
         value["pool_config_version"] = pool_config_version
+    if connection_revision is not None:
+        if mode != OnboardingMode.CREDENTIAL_UPDATE:
+            raise _app_error("INVALID_INPUT", 422)
+        value["connection_revision"] = _require_marker(connection_revision)
     # Preserve the existing replay key for older requests using the default.
     if not vm_power_enabled:
         value["vm_power_enabled"] = False
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _require_legacy_correction(session: Session, instance: WorkspaceInstance) -> None:
+    edited = session.scalar(
+        select(ResourceOnboardingOperation.id)
+        .join(AuditLog, AuditLog.object_id == ResourceOnboardingOperation.id)
+        .where(
+            ResourceOnboardingOperation.connection_id == instance.guacamole_connection_id,
+            ResourceOnboardingOperation.status == ResourceOnboardingStatus.COMPLETED,
+            AuditLog.action == _ASSET_FINISH,
+            AuditLog.result == "SUCCESS",
+        )
+        .limit(1)
+        .with_for_update(read=True)
+    )
+    if edited:
+        raise _app_error("SOURCE_CHANGED")
+    if instance.status != WorkspaceInstanceStatus.MAINTENANCE or not session.scalar(
+        select(ResourceOnboardingOperation.id)
+        .where(
+            ResourceOnboardingOperation.result_instance_id == instance.id,
+            ResourceOnboardingOperation.mode == ResourceOnboardingMode.CREATE,
+            ResourceOnboardingOperation.status == ResourceOnboardingStatus.COMPLETED,
+        )
+        .limit(1)
+        .with_for_update(read=True)
+    ):
+        raise _app_error("SOURCE_CHANGED")
+
+
+def verify_update_revision(
+    session: Session, operation: ResourceOnboardingOperation, revision: str | None
+) -> None:
+    expected = _metadata_fingerprint(
+        mode=OnboardingMode.CREDENTIAL_UPDATE,
+        proxmox_node=operation.proxmox_node,
+        proxmox_vm_id=operation.proxmox_vm_id,
+        pve_selection_marker=operation.pve_selection_marker,
+        pool_id=None,
+        dedicated_environment_id=None,
+        compatibility_key=None,
+        instance_id=operation.instance_id,
+        retry_of=operation.retry_of,
+        connection_revision=revision,
+    )
+    if expected != operation.metadata_fingerprint:
+        raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+    if revision is None:
+        _require_legacy_correction(session, lock_connection_update_target(session, operation))
+
+
+_ASSET_BEGIN = "RESOURCE_ONBOARDING_ASSET_UPDATE_STARTED"
+_ASSET_FINISH = "RESOURCE_ONBOARDING_ASSET_UPDATE_FINISHED"
+
+
+def _check_edit_assignment(session: Session, instance: WorkspaceInstance) -> None:
+    from app.workspaces.assets import (
+        WINDOWS_ASSET_INVENTORY_KEY,
+        WINDOWS_ASSET_INVENTORY_NAME,
+        WINDOWS_ASSET_INVENTORY_POOL_ID,
+    )
+
+    if instance.pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID:
+        pool = session.get(WorkspacePool, instance.pool_id, with_for_update=True, populate_existing=True)
+        if (
+            pool is None or pool.enabled or pool.pool_type != "SHARED"
+            or pool.name != WINDOWS_ASSET_INVENTORY_NAME
+            or pool.compatibility_key != WINDOWS_ASSET_INVENTORY_KEY
+        ):
+            raise _app_error("TARGET_CHANGED")
+    elif instance.pool_id is not None:
+        pool = session.get(WorkspacePool, instance.pool_id, with_for_update=True, populate_existing=True)
+        if not pool or not (pool.compatibility_key or "").strip() or instance.compatibility_key != pool.compatibility_key:
+            raise AppError("WORKSPACE_COMPATIBILITY_INVALID", "Invalid pool assignment", 409)
+    else:
+        environment = session.get(
+            RemoteEnvironment, instance.dedicated_environment_id,
+            with_for_update=True, populate_existing=True,
+        )
+        if (
+            not environment or environment.workspace_policy != WorkspacePolicy.DEDICATED
+            or environment.workspace_pool_id is not None
+        ):
+            raise _app_error("TARGET_CHANGED")
+
+
+def asset_update_projection(
+    session: Session, operation: ResourceOnboardingOperation
+) -> dict[str, Any] | None:
+    if operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE:
+        return None
+    records = list(session.scalars(
+        select(AuditLog).where(
+            AuditLog.object_type == "RESOURCE_ONBOARDING_OPERATION",
+            AuditLog.object_id == operation.id,
+            AuditLog.action.in_((_ASSET_BEGIN, _ASSET_FINISH)),
+        ).limit(3)
+    ))
+    if not records:
+        return None
+    phases = {item.action: item.change_summary for item in records}
+    if len(records) != len(phases) or _ASSET_BEGIN not in phases:
+        raise _app_error("CONFIRMATION_REQUIRED")
+    for record in records:
+        data = record.change_summary
+        if (
+            record.actor_user_id != operation.actor_user_id
+            or not isinstance(data, dict)
+            or set(data) != ASSET_UPDATE_PROJECTION_FIELDS | {"instance_id"}
+            or data["instance_id"] != str(operation.instance_id)
+        ):
+            raise _app_error("TARGET_CHANGED")
+        verify_update_revision(session, operation, _require_marker(data["connection_revision"]))
+        if record.action == _ASSET_BEGIN:
+            if data["outcome"] != "PENDING" or data["applied_revision"] is not None:
+                raise _app_error("CONFIRMATION_REQUIRED")
+        elif data["outcome"] == "APPLIED":
+            _require_marker(data["applied_revision"])
+            if operation.status != ResourceOnboardingStatus.COMPLETED or operation.result_instance_id != operation.instance_id:
+                raise _app_error("CONFIRMATION_REQUIRED")
+        elif (
+            data["outcome"] != "NOT_APPLIED" or data["applied_revision"] is not None
+            or operation.status != ResourceOnboardingStatus.FAILED
+        ):
+            raise _app_error("CONFIRMATION_REQUIRED")
+    if (_ASSET_FINISH in phases) != (_enum_value(operation.status) in TERMINAL_STATUSES):
+        raise _app_error("CONFIRMATION_REQUIRED")
+    chosen = phases.get(_ASSET_FINISH, phases[_ASSET_BEGIN])
+    return {key: chosen[key] for key in ASSET_UPDATE_PROJECTION_FIELDS}
+
+
+def transition_asset_update(
+    session: Session,
+    *,
+    operation_id: UUID,
+    connection_revision: str,
+    outcome: str = "PENDING",
+    applied_revision: str | None = None,
+    observed_marker: str | None = None,
+) -> tuple[ResourceOnboardingOperation, dict[str, Any]]:
+    """A credential-only update retains the asset reservation, never the global fence."""
+    fence, operation = _lock_fence_and_operation(session, operation_id)
+    if operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE or operation.instance_id is None:
+        raise _app_error("TARGET_CHANGED")
+    verify_update_revision(session, operation, _require_marker(connection_revision))
+    if outcome == "APPLIED":
+        _require_marker(applied_revision)
+        if applied_revision == connection_revision:
+            raise _app_error("SOURCE_CHANGED")
+    elif outcome not in {"NOT_APPLIED", "PENDING"} or applied_revision is not None:
+        raise _app_error("PROTOCOL_INVALID")
+    proof = dict(connection_revision=connection_revision, outcome=outcome, applied_revision=applied_revision)
+    recorded = asset_update_projection(session, operation)
+    if _enum_value(operation.status) in TERMINAL_STATUSES:
+        if not recorded or (outcome != "PENDING" and recorded != proof):
+            raise _app_error("CONFIRMATION_REQUIRED")
+        return operation, recorded
+    if fence.phase != FENCE_IDLE or fence.holder_operation_id is not None:
+        raise _app_error("WORKSPACE_CONFIGURATION_MAINTENANCE")
+    if not operation.credentials_received or operation.active_reservation is not True:
+        raise _app_error("TARGET_CHANGED")
+    _require_effect_actor(session, operation)
+    instance = lock_connection_update_target(session, operation)
+    _check_edit_assignment(session, instance)
+    if outcome != "NOT_APPLIED":
+        if observed_marker != operation.pve_selection_marker:
+            raise _app_error("TARGET_CHANGED")
+        if authorization_projection(session, operation, for_update=True) is None:
+            raise _app_error("ACTOR_NOT_AUTHORIZED")
+        require_update_source(session, operation, instance)
+    if recorded:
+        if recorded["outcome"] != "PENDING" or recorded["connection_revision"] != connection_revision:
+            raise _app_error("CONFIRMATION_REQUIRED")
+        if outcome == "PENDING":
+            if operation.status == ResourceOnboardingStatus.NEEDS_ATTENTION:
+                operation.status = ResourceOnboardingStatus.APPLYING
+                operation.stage = ResourceOnboardingStage.VERIFYING_JAVA
+                operation.reason_code = "NONE"
+                _commit_loaded(session)
+            return operation, recorded
+    elif outcome != "PENDING" or operation.status not in {
+        ResourceOnboardingStatus.QUEUED,
+        ResourceOnboardingStatus.WAITING_FOR_IDLE,
+        ResourceOnboardingStatus.NEEDS_ATTENTION,
+    }:
+        raise _app_error("CONFIRMATION_REQUIRED")
+    if outcome == "PENDING":
+        operation.status = ResourceOnboardingStatus.APPLYING
+        operation.stage = ResourceOnboardingStage.APPLYING_CATALOG
+    elif outcome == "APPLIED":
+        operation.status = ResourceOnboardingStatus.COMPLETED
+        operation.stage = ResourceOnboardingStage.COMPLETED
+        operation.result_instance_id = instance.id
+        operation.active_reservation = None
+        _append_audit(session, actor_user_id=operation.actor_user_id, operation=operation,
+                      action="RESOURCE_ONBOARDING_CREDENTIALS_REGISTERED")
+    else:
+        operation.status = ResourceOnboardingStatus.FAILED
+        operation.stage = ResourceOnboardingStage.FAILED
+        operation.active_reservation = None
+    operation.reason_code = "CONFIG_FAILED" if outcome == "NOT_APPLIED" else "NONE"
+    session.add(AuditLog(
+        actor_user_id=operation.actor_user_id,
+        action=_ASSET_BEGIN if outcome == "PENDING" else _ASSET_FINISH,
+        object_type="RESOURCE_ONBOARDING_OPERATION",
+        object_id=operation.id,
+        result="FAILURE" if outcome == "NOT_APPLIED" else "SUCCESS",
+        change_summary={**proof, "instance_id": str(instance.id)},
+    ))
+    _commit_loaded(session)
+    return operation, proof
 
 
 def create_operation(
@@ -760,6 +1093,7 @@ def create_operation(
     retry_of: UUID | None,
     pool_config_version: str | None = None,
     vm_power_enabled: bool = True,
+    connection_revision: str | None = None,
 ) -> ResourceOnboardingOperation:
     """Reserve one target and create/replay its secret-free operation row."""
 
@@ -783,10 +1117,12 @@ def create_operation(
     else:
         if instance_id is None:
             raise _app_error("INVALID_INPUT", 422)
+        lock_maintenance_fence(session)
         instance = session.scalar(
             select(WorkspaceInstance)
             .where(WorkspaceInstance.id == instance_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if instance is None:
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -820,6 +1156,7 @@ def create_operation(
         retry_of=retry_of,
         pool_config_version=pool_config_version,
         vm_power_enabled=vm_power_enabled,
+        connection_revision=connection_revision,
     )
     operation_filter = (
         ResourceOnboardingOperation.actor_user_id == actor_user_id,
@@ -840,6 +1177,12 @@ def create_operation(
     if existing is not None:
         if existing.metadata_fingerprint != fingerprint:
             raise _app_error("CREDENTIAL_INPUT_CONFLICT")
+        if (
+            instance is not None
+            and connection_revision is None
+            and existing.status == ResourceOnboardingStatus.AWAITING_INPUT
+        ):
+            _require_legacy_correction(session, instance)
         # A same-key replay must not leave the FOR UPDATE row lock open for
         # the caller's subsequent root RPC.  The caller re-locks the newest
         # row after the reply; this commit only ends this read/replay scope.
@@ -855,26 +1198,6 @@ def create_operation(
             pool_config_version=pool_config_version,
         )
 
-    if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
-        from app.workspaces.wake_request import assert_power_edit_allowed
-
-        assert_power_edit_allowed(session, instance.id)
-        if instance.status != WorkspaceInstanceStatus.MAINTENANCE or _active_facts_for_instance(
-            session, instance.id
-        ):
-            raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
-        prior = session.scalar(
-            select(ResourceOnboardingOperation.id)
-            .where(
-                ResourceOnboardingOperation.result_instance_id == instance.id,
-                ResourceOnboardingOperation.mode == ResourceOnboardingMode.CREATE,
-                ResourceOnboardingOperation.status == ResourceOnboardingStatus.COMPLETED,
-            )
-            .limit(1)
-        )
-        if prior is None:
-            raise _app_error("TARGET_RESERVATION_CONFLICT")
-
     if mode == OnboardingMode.CREATE and session.scalar(
         select(WorkspaceInstance.id)
         .where(
@@ -887,10 +1210,16 @@ def create_operation(
 
     source_version_marker = None
     connection_id = None
-    if mode == OnboardingMode.CREDENTIAL_UPDATE and instance_id is not None:
-        target = session.get(WorkspaceInstance, instance_id)
-        source_version_marker = target.registration_source_marker if target else None
-        connection_id = target.guacamole_connection_id if target else None
+    if mode == OnboardingMode.CREDENTIAL_UPDATE and instance is not None:
+        if connection_revision is None:
+            _require_legacy_correction(session, instance)
+        require_connection_update_target(session, instance)
+        if connection_revision is not None:
+            _check_edit_assignment(session, instance)
+        source, _policy = connection_update_source(session, instance)
+        source_version_marker = source.marker
+        connection_id = instance.guacamole_connection_id
+        vm_power_enabled = instance.vm_power_enabled
     elif mode == OnboardingMode.CREATE:
         # The CID is a new, non-secret durable identity.  Host authorization
         # may only publish this reserved identity for a VM absent from the
@@ -1007,6 +1336,7 @@ def apply_host_projection(
     stage: str | None = None,
     reason_code: str | None = None,
     credentials_received: bool | None = None,
+    confirmed_missing_input: bool = False,
 ) -> ResourceOnboardingOperation:
     """Apply a bounded host projection, rejecting stale sequence regression."""
 
@@ -1016,6 +1346,36 @@ def apply_host_projection(
         else None
     )
     operation = _lock_operation(session, operation_id)
+    if reason_code == "INPUT_NOT_RECEIVED":
+        if (
+            not confirmed_missing_input
+            or operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE
+            or operation.instance_id is None
+            or operation.result_instance_id is not None
+            or operation.credentials_received is not False
+            or credentials_received is not False
+            or type(sequence) is not int or sequence != 1
+            or status != "FAILED" or stage != "FAILED"
+            or fence is None or fence.holder_operation_id == operation.id
+        ):
+            raise _app_error("PROTOCOL_INVALID", 503)
+        if (
+            operation.status == ResourceOnboardingStatus.FAILED
+            and operation.stage == ResourceOnboardingStage.FAILED
+            and operation.reason_code == "INPUT_NOT_RECEIVED"
+            and operation.last_host_sequence == 1
+            and operation.active_reservation is None
+        ):
+            return operation
+        if (
+            operation.status != ResourceOnboardingStatus.AWAITING_INPUT
+            or operation.stage != ResourceOnboardingStage.AWAITING_INPUT
+            or operation.last_host_sequence != 0
+            or operation.active_reservation is not True
+            or authorization_projection(session, operation, for_update=True) is not None
+            or asset_update_projection(session, operation) is not None
+        ):
+            raise _app_error("PROTOCOL_INVALID", 503)
     preserve_registered_stage = False
     if sequence is not None:
         if type(sequence) is not int or sequence < 0:
@@ -1101,16 +1461,28 @@ def apply_host_projection(
             # report may become terminal only before any effect/maintenance;
             # otherwise both reservation and a held fence remain attention
             # state for confirmation.
+            refused_edit = (
+                operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE
+                and current == ResourceOnboardingStatus.AWAITING_INPUT.value
+                and credentials_received is False
+                and operation.credentials_received is False
+                and sequence == 1
+                and stage == ResourceOnboardingStage.FAILED.value
+                and reason_code in {"TARGET_CHANGED", "SOURCE_CHANGED", "INPUT_NOT_RECEIVED"}
+                and fence is not None
+                and fence.holder_operation_id != operation.id
+            )
             pre_effect_failure = (
                 status == ResourceOnboardingStatus.FAILED.value
                 and fence is not None
-                and fence.phase == FENCE_IDLE
+                and (fence.phase == FENCE_IDLE or refused_edit)
                 and current
                 in {
                     ResourceOnboardingStatus.AWAITING_INPUT.value,
                     ResourceOnboardingStatus.QUEUED.value,
                     ResourceOnboardingStatus.WAITING_FOR_IDLE.value,
                 }
+                and asset_update_projection(session, operation) is None
             )
             if pre_effect_failure:
                 operation.status = ResourceOnboardingStatus.FAILED
@@ -1118,6 +1490,15 @@ def apply_host_projection(
                 operation.active_reservation = None
                 if reason_code in (None, "NONE"):
                     reason_code = "CONFIG_FAILED"
+                if operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE:
+                    _append_audit(
+                        session,
+                        actor_user_id=operation.actor_user_id,
+                        action="RESOURCE_ONBOARDING_UPDATE_FAILED",
+                        operation=operation,
+                        result="FAILURE",
+                        reason_code=reason_code,
+                    )
             else:
                 operation.status = ResourceOnboardingStatus.NEEDS_ATTENTION
                 operation.stage = ResourceOnboardingStage.NEEDS_ATTENTION
@@ -1187,8 +1568,19 @@ def submit_credentials(
             raise _app_error(error.code, 503) from None
         return operation
     _validate_host_reply(reply, operation_id)
+    if reply["status"] == OnboardingStatus.FAILED.value:
+        lock_maintenance_fence(session)
     operation = _lock_operation(session, operation_id)
     _require_operation_identity(operation, expected_identity)
+    if reply.get("accepted") is False and (
+        "revision" not in credentials
+        or operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE
+        or operation.credentials_received
+        or operation.status not in {
+            ResourceOnboardingStatus.AWAITING_INPUT, ResourceOnboardingStatus.FAILED
+        }
+    ):
+        raise _app_error("PROTOCOL_INVALID", 503)
     if _enum_value(operation.status) in TERMINAL_STATUSES:
         # A trusted root ACK may race the final DB transaction.  Once the
         # database has committed a terminal result, preserve that result and
@@ -1211,26 +1603,29 @@ def submit_credentials(
         status=reply["status"],
         stage=reply["stage"],
         reason_code=reply.get("reason_code") or "NONE",
-        credentials_received=True,
+        credentials_received=reply.get("accepted") is not False,
     )
     _commit_loaded(session)
     return operation
 
 
 def confirm_operation(
-    session: Session, *, operation_id: UUID, rpc: OnboardingRpcClient
+    session: Session, *, operation_id: UUID, rpc: OnboardingRpcClient, resolve_input: bool = False
 ) -> ResourceOnboardingOperation:
     operation = session.get(ResourceOnboardingOperation, operation_id)
     if operation is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
+    if resolve_input and operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE:
+        raise _app_error("INVALID_INPUT", 422)
     expected_identity = _operation_identity(operation)
     session.rollback()
     try:
-        reply = rpc.confirm(operation_id)
+        reply = rpc.resolve_input(operation_id) if resolve_input else rpc.confirm(operation_id)
     except OnboardingRpcError as error:
         operation = _lock_operation(session, operation_id)
         _require_operation_identity(operation, expected_identity)
-        operation.reason_code = _validate_host_reason(error.code)
+        if _enum_value(operation.status) not in TERMINAL_STATUSES:
+            operation.reason_code = _validate_host_reason(error.code)
         _commit_loaded(session)
         return operation
     _validate_reply_operation_id(reply, operation_id)
@@ -1240,6 +1635,8 @@ def confirm_operation(
     # credentials bit, but never roll a non-NEEDS_ATTENTION state (or a
     # terminal result) backwards.  NEEDS_ATTENTION remains explicitly
     # recoverable through the normal monotonic projection path below.
+    if reply.get("status") == "FAILED":
+        lock_maintenance_fence(session)
     current = _lock_operation(session, operation_id)
     if current is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
@@ -1263,6 +1660,7 @@ def confirm_operation(
         stage=reply.get("stage"),
         reason_code=reply.get("reason_code"),
         credentials_received=reply.get("credentials_received"),
+        confirmed_missing_input=resolve_input and reply.get("action") == "resolve-input" and reply.get("ok") is True,
     )
     _commit_loaded(session)
     return operation
@@ -1275,6 +1673,8 @@ def begin_maintenance(
     _require_effect_actor(session, operation)
     if _enum_value(operation.status) in TERMINAL_STATUSES:
         return operation, fence
+    if asset_update_projection(session, operation) is not None:
+        raise _app_error("CONFIRMATION_REQUIRED")
     if not operation.credentials_received:
         operation.reason_code = "CONFIRMATION_REQUIRED"
         session.commit()
@@ -1288,6 +1688,9 @@ def begin_maintenance(
     if fence.holder_operation_id == operation.id and fence.phase != FENCE_IDLE:
         session.commit()
         return operation, fence
+    if operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE:
+        target = lock_connection_update_target(session, operation)
+        require_update_source(session, operation, target)
     if _maintenance_has_active_facts(session):
         operation.status = ResourceOnboardingStatus.WAITING_FOR_IDLE
         operation.stage = ResourceOnboardingStage.WAITING_FOR_IDLE
@@ -1379,6 +1782,8 @@ def complete_registration(
         ResourceOnboardingStatus.REGISTERING.value,
         ResourceOnboardingStatus.COMPLETED.value,
     }:
+        if operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE:
+            registration_result_projection(session, operation, fence)
         session.commit()
         return operation, fence
     proof_marker = result.get("pve_selection_marker")
@@ -1460,19 +1865,7 @@ def complete_registration(
             raise _app_error("REGISTRATION_CONFLICT") from exc
         operation.result_instance_id = instance.id
     else:
-        if operation.instance_id is None:
-            raise _app_error("REGISTRATION_CONFLICT")
-        instance = session.scalar(
-            select(WorkspaceInstance)
-            .where(WorkspaceInstance.id == operation.instance_id)
-            .with_for_update()
-        )
-        if instance is None or instance.status != WorkspaceInstanceStatus.MAINTENANCE:
-            raise _app_error("TARGET_CHANGED")
-        if _active_facts_for_instance(session, instance.id):
-            raise _app_error("WORKSPACE_CONFIGURATION_MAINTENANCE")
-        if instance.guacamole_connection_id != operation.connection_id:
-            raise _app_error("TARGET_CHANGED")
+        instance = lock_connection_update_target(session, operation)
         operation.result_instance_id = instance.id
         _append_audit(
             session,
@@ -1515,6 +1908,10 @@ def end_maintenance(
         raise _app_error("CONFIRMATION_REQUIRED")
     if operation.result_instance_id is None:
         raise _app_error("REGISTRATION_CONFLICT")
+    if operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE:
+        instance = lock_connection_update_target(session, operation)
+        if instance.id != operation.result_instance_id:
+            raise _app_error("REGISTRATION_CONFLICT")
     fence.phase = "ENDING_MAINTENANCE"
     operation.stage = ResourceOnboardingStage.ENDING_MAINTENANCE
     operation.reason_code = "NONE"
@@ -1571,7 +1968,14 @@ def registration_result_projection(
         or instance.dedicated_environment_id != operation.dedicated_environment_id
         or instance.compatibility_key != operation.compatibility_key
         or (operation.instance_id is not None and instance.id != operation.instance_id)
-        or (registered and instance.status != WorkspaceInstanceStatus.MAINTENANCE)
+        or (
+            registered
+            and (
+                instance.status not in EDITABLE_CONNECTION_STATES
+                if operation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE
+                else instance.status != WorkspaceInstanceStatus.MAINTENANCE
+            )
+        )
     ):
         raise _app_error("REGISTRATION_CONFLICT", 503)
     if registered and (

@@ -14,7 +14,7 @@ from app.api.admin_access import AccessWriter, AdminUser, DBSession, _no_store
 from app.api.errors import AppError
 from app.api.schema import ApiModel
 from app.db.models import WorkspaceInstance, utcnow
-from app.workspaces.onboarding import lock_maintenance_fence
+from app.workspaces.onboarding import assert_new_activity_allowed
 from app.workspaces.vm_power import (
     DEFAULT_IDLE_MINUTES,
     VmPowerControl,
@@ -57,9 +57,7 @@ class ControlView(Admission):
 def _instance(session: Session, instance_id: UUID, lock: bool = False) -> WorkspaceInstance:
     query = select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id)
     if lock:
-        fence = lock_maintenance_fence(session)
-        if fence.phase != "IDLE":
-            raise AppError("WORKSPACE_CONFIGURATION_MAINTENANCE", "Maintenance in progress", 409)
+        assert_new_activity_allowed(session, target_instance_id=instance_id)
         query = query.with_for_update().execution_options(populate_existing=True)
     row = session.scalar(query)
     if row is None:

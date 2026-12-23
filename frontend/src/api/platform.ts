@@ -3,6 +3,7 @@ import type { SnapshotApi } from './snapshots'
 import type {
   AccessManagementApi,
   AdminAuditLogPage,
+  CollaborationAuditPage,
   AdminFileTransferAuditFilters,
   AdminFileTransferAuditPage,
   AdminTaskAuditPage,
@@ -13,6 +14,7 @@ import type {
   AdminWorkspaceLeasePage,
   AdminWorkspaceOccupancyTrend,
   AdminWorkspaceSummary,
+  AdminAttention,
   OpsHealthSummary,
 } from './admin'
 import { createUuid } from '@/uuid'
@@ -261,7 +263,10 @@ export interface RemoteEnvironment {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
-  /** Future backend contract fields; values are never rendered as raw URLs. */
+  access_vpn_entry?: string | null
+  bastion_name?: string | null
+  access_bastion_url?: string | null
+  /** Legacy private fields are never used as access instructions. */
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
@@ -275,7 +280,6 @@ export interface RemoteEnvironment {
   file_download_enabled?: boolean
   vpn_entry_configured?: boolean | null
   bastion_configured?: boolean | null
-  credential_configured?: boolean | null
   computed_state?: RemoteEnvironmentComputedState
   status_category?: RemoteEnvironmentStatusCategory
   requestable?: boolean
@@ -402,7 +406,26 @@ export interface WorkspaceInstance {
 export type WorkspaceInstanceCompatibilityMarker =
   'MATCHED' | 'MISMATCHED' | 'UNCONFIGURED'
 
+export interface AssetActivity {
+  observed_at: string
+  hospital_count: number
+  occupied: boolean
+  occupant_name: string | null
+  expected_release_at: string | null
+  last_used_at: string | null
+  idle_since: string | null
+  idle_due_at: string | null
+  wakeable: boolean
+  unavailable: boolean
+  unavailable_reason: string | null
+  connection_update_status?: ResourceOnboardingStatus | null
+  connection_update_reason?: string | null
+  power_issue: string | null
+  power_phase: string | null
+}
+
 export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  activity?: AssetActivity
   vm_power_enabled?: boolean
   vm_power_revision?: number
   asset_is_unassigned?: boolean
@@ -682,6 +705,7 @@ export interface ResourceOnboardingAssignment {
 }
 
 export interface ResourceOnboardingOperation {
+  backend_reachable?: boolean | null
   id: string
   operation_key: string
   mode: ResourceOnboardingMode
@@ -709,6 +733,27 @@ export interface ResourceOnboardingOperationPage {
   limit: number
 }
 
+export interface AssetOperation {
+  id: string
+  instance_id: string | null
+  kind: ResourceOnboardingMode | 'REBIND' | 'IMPORT'
+  occurred_at: string
+  actor_name: string | null
+  vm_id: number | null
+  previous_vm_id: number | null
+  status: ResourceOnboardingStatus
+  reason_code: string | null
+}
+
+export type AssetOperationStatus = ResourceOnboardingStatus | 'ISSUES'
+
+export interface AssetOperationPage {
+  items: AssetOperation[]
+  offset: number
+  limit: number
+  total: number
+}
+
 export interface ResourceOnboardingCreateCredentials {
   hostname: string
   port: number
@@ -717,8 +762,23 @@ export interface ResourceOnboardingCreateCredentials {
   domain: string | null
 }
 
+export interface AssetConnection {
+  instance_id: string
+  editable: boolean
+  reason_code: string | null
+  occupant_name: string | null
+  hostname: string | null
+  port: number | null
+  username: string | null
+  domain: string | null
+  revision: string | null
+}
+
 export interface ResourceOnboardingUpdateCredentials {
-  password: string
+  revision: string
+  hostname?: string
+  port?: number
+  password?: string
   username_action: ResourceOnboardingUsernameAction
   username?: string
   domain_action: ResourceOnboardingDomainAction
@@ -742,12 +802,6 @@ export interface ResourceOnboardingCreateInput {
 export interface ResourceOnboardingUpdateInput {
   operation_key: string
   mode: 'CREDENTIAL_UPDATE'
-  proxmox_node?: string
-  proxmox_vm_id?: number
-  pve_selection_marker?: string
-  pool_id?: string | null
-  dedicated_environment_id?: string | null
-  compatibility_key?: string | null
   instance_id: string
   retry_of?: string | null
   credentials: ResourceOnboardingUpdateCredentials
@@ -792,6 +846,8 @@ export interface WorkspaceLease {
 export type CollaborationRole = 'owner' | 'guest'
 
 export interface CollaborationSession {
+  presence?: 'owner' | 'both' | 'away' | 'left' | null
+  owner_remaining_ms?: number | null
   id: string
   lease_id: string
   role: CollaborationRole
@@ -815,6 +871,8 @@ export interface CollaborationInvitation {
   id: string
   lease_id: string
   owner_display_name: string
+  hospital_name?: string | null
+  environment_name?: string | null
   expires_at: string
 }
 
@@ -849,6 +907,7 @@ export interface CollaborationApi {
   invite(leaseId: string, confirmationId: string, key: string): Promise<CollaborationOperation>
   inviteRecipient(leaseId: string, userId: string, key: string): Promise<CollaborationOperation>
   accept(invitationId: string, key: string): Promise<CollaborationOperation>
+  decline(invitationId: string, key: string): Promise<{ declined: true }>
   connect(id: string, epoch: number, key: string): Promise<CollaborationOperation>
   leave(id: string, key: string): Promise<CollaborationOperation>
   end(id: string, release: boolean, key: string): Promise<CollaborationOperation>
@@ -1119,7 +1178,10 @@ export interface RemoteEnvironmentInput {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
-  /** Accepted only after the backend remote-environment contract is available. */
+  access_vpn_entry?: string | null
+  bastion_name?: string | null
+  access_bastion_url?: string | null
+  /** Legacy private fields are never used as access instructions. */
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
@@ -1363,6 +1425,12 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     limit?: number
   }): Promise<ApiCollection<WorkspacePool>>
   listWindowsAssets?(): Promise<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>
+  listAssetOperations?(query: {
+    status?: AssetOperationStatus
+    instanceId?: string
+    offset: number
+    limit: number
+  }): Promise<AssetOperationPage>
   prepareWindowsAssetInventory?(): Promise<WorkspacePool>
   createWorkspacePool?(input: WorkspacePoolCreateInput): Promise<WorkspacePool>
   updateWorkspacePool?(
@@ -1390,6 +1458,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     vmId: number,
   ): Promise<RegistrationRdpOptions>
   getResourceOnboardingCapabilities?(): Promise<ResourceOnboardingCapabilities>
+  getAssetConnection?(instanceId: string): Promise<AssetConnection>
   listResourceOnboardingOperations?(query?: {
     offset?: number
     limit?: number
@@ -1404,6 +1473,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
   confirmResourceOnboardingOperation?(
     id: string,
   ): Promise<ResourceOnboardingOperation>
+  resolveResourceOnboardingInput?(id: string): Promise<ResourceOnboardingOperation>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
   ): Promise<WorkspaceInstanceAdmin>
@@ -1501,7 +1571,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   collaboration: {
     pendingInvitationCount: (signal) =>
       request('/api/v1/me/collaborations/pending-count', { signal, cache: 'no-store' }),
-    status: () => request('/api/v1/me/collaborations'),
+    status: () => request('/api/v1/me/collaborations', { cache: 'no-store' }),
     pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
     searchRecipients: (leaseId, query) =>
       request(`${collaborationLeasePath(leaseId)}/recipients?${new URLSearchParams({ q: query })}`),
@@ -1517,6 +1587,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       }, key),
     accept: (invitationId, key) =>
       collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/accept`, {}, key),
+    decline: (invitationId, key) =>
+      collaborationPost(`/api/v1/collaboration/invitations/${encodeURIComponent(invitationId)}/decline`, {}, key),
     connect: (id, epoch, key) =>
       collaborationPost(`${collaborationPath(id)}/connections`, { expected_epoch: epoch }, key),
     leave: (id, key) => collaborationPost(`${collaborationPath(id)}/leave`, {}, key),
@@ -1726,6 +1798,17 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   listWindowsAssets: () =>
     request<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>(
       '/api/v1/admin/windows-assets',
+      { cache: 'no-store' },
+    ),
+  listAssetOperations: (query) =>
+    request<AssetOperationPage>(
+      pathWithQuery('/api/v1/admin/windows-assets/operations', {
+        status: query.status,
+        instance_id: query.instanceId,
+        offset: query.offset,
+        limit: query.limit,
+      }),
+      { cache: 'no-store' },
     ),
 
   prepareWindowsAssetInventory: () =>
@@ -1798,6 +1881,11 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request<ResourceOnboardingCapabilities>(
       '/api/v1/admin/resource-onboarding/capabilities',
     ),
+  getAssetConnection: (instanceId) =>
+    request<AssetConnection>(
+      `/api/v1/admin/resource-onboarding/instances/${encodeURIComponent(instanceId)}/connection`,
+      { cache: 'no-store' },
+    ),
   listResourceOnboardingOperations: (query = {}) =>
     request<ResourceOnboardingOperation[] | ResourceOnboardingOperationPage>(
       pathWithQuery('/api/v1/admin/resource-onboarding/operations', {
@@ -1823,6 +1911,11 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   getResourceOnboardingOperation: (id) =>
     request<ResourceOnboardingOperation>(
       `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}`,
+    ),
+  resolveResourceOnboardingInput: (id) =>
+    request<ResourceOnboardingOperation>(
+      `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}/resolve-input`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
   confirmResourceOnboardingOperation: (id) =>
     request<ResourceOnboardingOperation>(
@@ -2057,6 +2150,8 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     ),
 
   getOpsHealth: () => request<OpsHealthSummary>('/api/v1/admin/ops-health'),
+  getAdminAttention: (signal) =>
+    request<AdminAttention>('/api/v1/admin/ops-health/attention', { signal, cache: 'no-store' }),
 
   getAdminWorkspaceSummary: () =>
     request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),
@@ -2157,6 +2252,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     return response.blob()
   },
 
+  listCollaborationAudit: (query) =>
+    request<CollaborationAuditPage>(
+      pathWithQuery('/api/v1/admin/collaboration-audit', { ...query }),
+      { cache: 'no-store' },
+    ),
+
   listAdminTaskAudit: (query) =>
     request<AdminTaskAuditPage>(
       pathWithQuery('/api/v1/admin/task-audit', {
@@ -2184,9 +2285,21 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
+  removeCollaborationGuest: (leaseId, collaborationId) =>
+    request<{ removed: true }>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/collaborations/${encodeURIComponent(collaborationId)}/remove-guest`,
+      { method: 'POST' },
+    ),
+
   getReleaseRecovery: (leaseId) =>
     request<AdminReleaseRecovery>(
       `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery`,
+    ),
+
+  recheckReleaseRecovery: (leaseId) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery/recheck`,
+      { method: 'POST' },
     ),
 
   retryReleaseRecovery: (leaseId, input) =>

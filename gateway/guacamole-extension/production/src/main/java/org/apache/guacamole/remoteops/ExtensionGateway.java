@@ -14,6 +14,11 @@ public interface ExtensionGateway {
         throw new UnsupportedOperationException("collaboration control unavailable");
     }
 
+    default CollaborationWire.Command collaborationPoll(UUID originalTunnel,
+            UUID runtime, String presence, long epoch, long remainingMillis) throws Exception {
+        return collaborationPoll(originalTunnel, runtime);
+    }
+
     default void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
         throw new UnsupportedOperationException("collaboration control unavailable");
     }

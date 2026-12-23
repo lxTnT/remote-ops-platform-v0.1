@@ -22,6 +22,7 @@ ProtectSystem=strict
 # subtrees and release identity files remain read-only inside that boundary.
 ReadOnlyPaths=@RUNTIME_ROOT@/scripts @RUNTIME_ROOT@/templates @RUNTIME_ROOT@/offline-images @RUNTIME_ROOT@/VERSION.json @RUNTIME_ROOT@/SOURCE-COMMIT.txt @RUNTIME_ROOT@/MANIFEST-SHA256.txt @RUNTIME_ROOT@/RELEASE-NOTES.md @PROFILE_DIR@
 ReadWritePaths=@JOB_ROOT@ @SOCKET_PARENT@ @REGISTRY_ROOT@ @RUNTIME_ROOT@ /run/lock/remote-ops-v2-operations.lock /run/lock/remote-ops-p2-003-proxmox-refresh-control.lock
+ReadWritePaths=/var/lib/remote-ops/asset-configs/@ASSET_PROJECT@
 NoNewPrivileges=false
 
 [Install]

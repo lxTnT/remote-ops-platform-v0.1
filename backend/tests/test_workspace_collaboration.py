@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +17,7 @@ from app.collaboration import service
 from app.collaboration.gateway import Handoff, Snapshot
 from app.core.config import Settings, get_settings
 from app.db.models import (
+    AuditLog,
     AuthSession,
     CollaborationOperation,
     GuacamoleLaunchIntent,
@@ -361,8 +362,11 @@ def test_revoke_worker_reconciles_ldap_owner_invitation_without_directory_access
         "disconnect",
         "force",
         "expire",
+        "expire-recheck",
         "owner-logout",
+        "owner-timeout",
         "guest-leave",
+        "guest-leave-expire",
     ],
 )
 def test_collaboration_uses_bound_identities_and_both_closure_receipts(
@@ -383,6 +387,7 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         session.flush()
         actors = (
             (owner, "owner"),
+            (admin, "admin"),
             (guest, "guest"),
             (guest, "guest-other"),
             (stranger, "stranger"),
@@ -552,7 +557,7 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
             guest_session.expires_at = utcnow() + timedelta(minutes=10)
             session.commit()
 
-        if stop_reason == "guest-leave":
+        if stop_reason in {"guest-leave", "guest-leave-expire"}:
             renewed = write(
                 f"leases/{lease_id}/renew",
                 "owner",
@@ -575,7 +580,8 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                 "state": "collaboration_ended"
             }
             assert desktop("owner").json() == {"state": "active"}
-            return
+            if stop_reason == "guest-leave":
+                return
         if stop_reason in {"owner-release", "owner-keep", "owner-keep-disconnect-first"}:
             release = stop_reason == "owner-release"
             closed = write(
@@ -595,6 +601,45 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     transport.disconnect_reason = "unknown"
                     mark_disconnected(session, lease_id, actor_user_id=owner.id)
                 pending = WorkspaceLeaseStatus.DISCONNECTED
+        elif stop_reason == "owner-timeout":
+            path = "/api/v1/guacamole/collaboration/owner-timeout"
+            generation = uuid4()
+            timeout = {
+                **session_binding, "original_tunnel_id": str(original_tunnel),
+                "runtime_generation": str(generation), "epoch": 1,
+            }
+            assert client.post(path, json=timeout).status_code == 401
+            assert client.post(path, json=timeout, headers=auth).status_code == 409
+            observed = Snapshot(
+                state="unknown", epoch=1, revision=15, owner_timed_out=True,
+                runtime_generation=generation,
+            )
+            prepare = next(item for item in gateway.operations if item.kind == "prepare")
+
+            def inspect_original(command):
+                assert command.kind == "inspect" and command.operation_id == prepare.operation_id
+                return observed
+
+            monkeypatch.setattr(gateway, "operation", inspect_original)
+            assert client.post(path, json=timeout, headers=auth).status_code == 409
+            with workspace_db() as session:
+                current = session.get(WorkspaceCollaboration, UUID(collaboration_id))
+                assert current.state == "active" and current.stop_generation is None
+                current.last_operation_id = uuid4()
+                session.commit()
+            observed.operation_observed = True
+            for field in ("runtime_generation", "original_tunnel_id", "lease_id"):
+                wrong = timeout | {field: str(uuid4())}
+                assert client.post(path, json=wrong, headers=auth).status_code == 409
+            for _ in range(2):
+                assert client.post(path, json=timeout, headers=auth).json() == {
+                    "acknowledged": True
+                }
+            with workspace_db() as session:
+                assert len(session.scalars(select(AuditLog).where(
+                    AuditLog.action == "COLLABORATION_OWNER_ABSENT"
+                )).all()) == 1
+            pending, terminal = WorkspaceLeaseStatus.IN_USE, WorkspaceLeaseStatus.DISCONNECTED
         elif stop_reason in {"disconnect", "owner-logout"}:
             if stop_reason == "disconnect":
                 closed = write(
@@ -639,11 +684,17 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
                     # A scheduled deadline is not the durable release result.
                     assert desktop("owner", include_expiry=True).json() == {"state": "active"}
                     due_guest = desktop("guest", invite=collaboration_id, include_expiry=True)
-                    assert due_guest.json() == {"state": "active"}
+                    assert due_guest.json() == {
+                        "state": (
+                            "collaboration_ended"
+                            if stop_reason == "guest-leave-expire"
+                            else "active"
+                        )
+                    }
                     expire_due_leases(session, now=utcnow())
                     terminal = WorkspaceLeaseStatus.EXPIRED
         assert desktop("guest", invite=collaboration_id, include_expiry=True).json() == {
-            "state": "ending"
+            "state": "collaboration_ended" if stop_reason == "guest-leave-expire" else "ending"
         }
         if stop_reason != "owner-logout":
             assert desktop("owner").json() == {"state": "ending"}
@@ -666,6 +717,45 @@ def test_collaboration_uses_bound_identities_and_both_closure_receipts(
         auth = {"X-Guacamole-Control-Key": "test-key"}
         wrong = evidence | {"operation_id": str(uuid4())}
         assert client.post(closure_url, json=wrong, headers=auth).status_code == 409
+        if stop_reason == "expire-recheck":
+            path = f"admin/workspace-leases/{lease_id}/release-recovery/recheck"
+            assert write(path, "owner").status_code == 403
+            assert write(path, "admin").status_code == 409
+            with workspace_db() as session:
+                revoke = session.scalar(
+                    select(GuacamoleRevokeOutbox).where(
+                        GuacamoleRevokeOutbox.launch_reference == launch_reference
+                    )
+                )
+                revoke.status = "SUCCEEDED"
+                session.commit()
+                service.reconcile_workspaces(session, limit=10)
+                assert session.get(RemoteSession, parent_id).disconnected_at is None
+                assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+            pending_result = write(path, "admin")
+            assert pending_result.json()["blocker_reason"] == "COLLABORATION_CLOSE_PENDING"
+            assert gateway.operations[-1].kind == "inspect"
+            snapshot = Snapshot(
+                state="closed", epoch=1, revision=4,
+                stop_operation_id=UUID(evidence["operation_id"]),
+                stop_generation=uuid4(),
+                runtime_generation=UUID(evidence["runtime_generation"]),
+                witness_id=UUID(evidence["witness_id"]),
+            )
+            monkeypatch.setattr(gateway, "operation", lambda command: snapshot)
+            assert write(path, "admin").status_code == 409
+            snapshot.stop_generation = UUID(evidence["stop_generation"])
+            assert write(path, "admin").json()["blocker_reason"] == "COLLABORATION_FINALIZING"
+            with workspace_db() as session:
+                assert session.scalar(select(AuditLog).where(
+                    AuditLog.actor_user_id == admin.id,
+                    AuditLog.action == "COLLABORATION_CLOSE_RECHECK_REQUESTED",
+                ))
+                service.reconcile_workspaces(session, limit=10)
+                complete_release(session, lease_id)
+                assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.EXPIRED
+                assert session.get(WorkspaceLeaseSlot, instance.id) is None
+            return
         assert client.post(closure_url, json=evidence, headers=auth).json() == {
             "acknowledged": True
         }

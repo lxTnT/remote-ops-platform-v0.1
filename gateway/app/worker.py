@@ -6,7 +6,9 @@ import logging
 import time
 
 from app.client import ControlClient
+from app.collaboration import CollaborationCoordinator
 from app.config import Settings, get_settings
+from app.errors import GatewayError
 from app.service import EventWorker
 from app.sql_store import SqlAlchemyStore
 from app.store import utcnow
@@ -32,6 +34,7 @@ def main() -> None:
     store = SqlAlchemyStore(settings.database_url.get_secret_value())
     control = ControlClient(settings)
     worker = EventWorker(settings, store, control)
+    collaboration = CollaborationCoordinator(settings, store, control)
     last_reap = 0.0
     while True:
         try:
@@ -39,6 +42,10 @@ def main() -> None:
             if now - last_reap >= settings.browser_session_reap_interval_seconds:
                 run_reaper_once(store, settings)
                 last_reap = now
+                try:
+                    collaboration.replay_owner_timeout()
+                except GatewayError:
+                    logger.warning("COLLABORATION_OWNER_TIMEOUT_REPLAY_PENDING")
             worker.run_once()
         except Exception:
             # A malformed row or transient database/provider fault must not

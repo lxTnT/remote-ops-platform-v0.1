@@ -399,6 +399,17 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     @Override
+    public CollaborationWire.Command collaborationPoll(UUID originalTunnel, UUID runtime,
+            String presence, long epoch, long remainingMillis) throws Exception {
+        return CollaborationWire.Command.parse(collaborationRequest("poll", JsonCodec.object(
+                "original_tunnel_id", originalTunnel.toString(),
+                "runtime_id", runtime.toString(),
+                "presence", presence,
+                "presence_epoch", Long.toString(epoch),
+                "owner_remaining_ms", Long.toString(remainingMillis))));
+    }
+
+    @Override
     public void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
         java.util.List<String> body = new java.util.ArrayList<>(Arrays.asList(
                 "collaboration_id", receipt.collaborationId.toString(),

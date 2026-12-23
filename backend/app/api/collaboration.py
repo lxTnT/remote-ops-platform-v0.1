@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.auth import get_current_auth
+from app.api.auth import get_current_auth, get_invitation_auth
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.workspaces import require_guacamole_control
@@ -24,6 +24,7 @@ from app.core.config import get_settings
 from app.db.models import (
     AuthSession,
     CollaborationOperation,
+    Hospital,
     RemoteEnvironment,
     User,
     UserRole,
@@ -77,6 +78,12 @@ class AuthorizationRequest(Body):
     launch_reference: str = Field(min_length=1, max_length=255)
 
 
+class OwnerTimeoutRequest(AuthorizationRequest):
+    original_tunnel_id: UUID
+    runtime_generation: UUID
+    epoch: int = Field(ge=1)
+
+
 class ClosureRequest(AuthorizationRequest):
     original_tunnel_id: UUID
     stop_generation: UUID
@@ -105,6 +112,8 @@ class CollaborationResponse(Body):
     owner_display_name: str
     guest_display_name: str
     capabilities: CapabilityResponse
+    presence: Literal["owner", "both", "away", "left"] | None = None
+    owner_remaining_ms: int | None = Field(default=None, ge=0, le=120000)
 
 
 class OperationResponse(Body):
@@ -138,6 +147,8 @@ class InvitationResponse(Body):
     id: UUID
     lease_id: UUID
     owner_display_name: str
+    hospital_name: str
+    environment_name: str
     expires_at: datetime
 
 
@@ -159,6 +170,16 @@ def _operator(request: Request, session: DBSession) -> tuple[AuthSession, User]:
 
 
 Operator = Annotated[tuple[AuthSession, User], Depends(_operator)]
+
+
+def _participant(request: Request, session: DBSession) -> tuple[AuthSession, User]:
+    token, user = get_invitation_auth(request, session)
+    if user.role != UserRole.OPERATOR:
+        raise service.reject("OPERATOR_REQUIRED", "An operator account is required", 403)
+    return token, user
+
+
+Participant = Annotated[tuple[AuthSession, User], Depends(_participant)]
 
 
 def _gateway() -> CollaborationGateway:
@@ -191,7 +212,7 @@ def _operation_response(
 
 
 @router.post("/collaboration/pairing-codes")
-def pairing_code(response: Response, session: DBSession, actor: Operator) -> PairingResponse:
+def pairing_code(response: Response, session: DBSession, actor: Participant) -> PairingResponse:
     _private(response)
     token, user = actor
     code, expires = service.issue_pairing(session, token, user.id)
@@ -257,21 +278,12 @@ def recipient_search(
     )
 
 
-def _member_scope_filters() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
-    at = utcnow()
-    return (
-        hospital_scope_filter(
-            WorkspaceCollaboration.owner_user_id,
-            RemoteEnvironment.hospital_id,
-            at=at,
-            for_lease=True,
-        ),
-        hospital_scope_filter(
-            WorkspaceCollaboration.guest_user_id,
-            RemoteEnvironment.hospital_id,
-            at=at,
-            for_lease=True,
-        ),
+def _owner_scope() -> ColumnElement[bool]:
+    return (WorkspaceCollaboration.owner_user_id == WorkspaceLease.user_id) & hospital_scope_filter(
+        WorkspaceCollaboration.owner_user_id,
+        RemoteEnvironment.hospital_id,
+        at=utcnow(),
+        for_lease=True,
     )
 
 
@@ -289,7 +301,7 @@ def _observe(
             select(WorkspaceCollaboration.id)
             .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
             .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
-            .where(WorkspaceCollaboration.id == row_id, *_member_scope_filters())
+            .where(WorkspaceCollaboration.id == row_id, _owner_scope())
         )
         session.commit()
         if visible is None:
@@ -382,7 +394,7 @@ def accept_invitation(
     invitation_id: UUID,
     response: Response,
     session: DBSession,
-    actor: Operator,
+    actor: Participant,
     gateway: Gateway,
     key: OperationKey,
 ) -> OperationResponse:
@@ -397,35 +409,56 @@ def accept_invitation(
     )
 
 
+@router.post("/collaboration/invitations/{invitation_id}/decline")
+def decline_invitation(
+    invitation_id: UUID,
+    response: Response,
+    session: DBSession,
+    actor: Participant,
+    key: OperationKey,
+) -> dict[str, bool]:
+    _private(response)
+    token, user = actor
+    service.decline_invitation(session, invitation_id, token, user.id, key)
+    return {"declined": True}
+
+
 def _received_invitations(
     session: Session, user_id: UUID
-) -> Iterator[tuple[WorkspaceCollaboration, str]]:
+) -> Iterator[tuple[WorkspaceCollaboration, str, str, str]]:
     rows = (
         session.execute(
-            select(WorkspaceCollaboration, WorkspaceLease, User.name)
+            select(
+                WorkspaceCollaboration,
+                WorkspaceLease,
+                User.name,
+                Hospital.name,
+                RemoteEnvironment.name,
+            )
             .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
             .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
+            .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
             .join(User, User.id == WorkspaceCollaboration.owner_user_id)
             .where(
                 WorkspaceCollaboration.guest_user_id == user_id,
                 WorkspaceCollaboration.state == "invited",
                 WorkspaceCollaboration.active_parent_id.is_not(None),
                 WorkspaceCollaboration.invitation_expires_at > utcnow(),
-                *_member_scope_filters(),
+                _owner_scope(),
             )
             .order_by(WorkspaceCollaboration.created_at.desc(), WorkspaceCollaboration.id.desc())
         )
         .tuples()
         .all()
     )
-    for row, lease, owner_name in rows:
+    for row, lease, owner_name, hospital_name, environment_name in rows:
         if service.collaboration_available_for_invite(session, lease, row):
-            yield row, owner_name
+            yield row, owner_name, hospital_name, environment_name
 
 
 @router.get("/me/collaborations/pending-count")
 def pending_collaboration_count(
-    response: Response, session: DBSession, actor: Operator
+    response: Response, session: DBSession, actor: Participant
 ) -> PendingCountResponse:
     _private(response)
     _, user = actor
@@ -438,7 +471,7 @@ def pending_collaboration_count(
 def my_collaborations(
     response: Response,
     session: DBSession,
-    actor: Operator,
+    actor: Participant,
     gateway: Gateway,
 ) -> OverviewResponse:
     _private(response)
@@ -450,26 +483,26 @@ def my_collaborations(
                 id=row.id,
                 lease_id=row.lease_id,
                 owner_display_name=owner_name,
+                hospital_name=hospital_name,
+                environment_name=environment_name,
                 expires_at=row.invitation_expires_at.replace(tzinfo=timezone.utc),
             )
-            for row, owner_name in islice(_received_invitations(session, user.id), OVERVIEW_LIMIT)
+            for row, owner_name, hospital_name, environment_name in islice(
+                _received_invitations(session, user.id), OVERVIEW_LIMIT
+            )
         ]
-    owner_scope, guest_scope = _member_scope_filters()
     rows = session.scalars(
         select(WorkspaceCollaboration)
         .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
         .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
         .where(
             WorkspaceCollaboration.active_parent_id.is_not(None),
-            owner_scope,
+            _owner_scope(),
             or_(
-                guest_scope,
-                (WorkspaceCollaboration.owner_user_id == user.id)
-                & (WorkspaceCollaboration.state != "invited"),
-            ),
-            or_(
-                WorkspaceCollaboration.owner_auth_session_id == token.id,
-                (WorkspaceCollaboration.guest_auth_session_id == token.id)
+                (WorkspaceCollaboration.owner_auth_session_id == token.id)
+                & (WorkspaceCollaboration.owner_user_id == user.id),
+                (WorkspaceCollaboration.guest_user_id == user.id)
+                & (WorkspaceCollaboration.guest_auth_session_id == token.id)
                 & (WorkspaceCollaboration.state != "invited"),
             ),
         )
@@ -478,6 +511,7 @@ def my_collaborations(
     ).all()
     for row in rows:
         confirmed = True
+        snapshot = None
         member: Member = "owner" if row.owner_user_id == user.id else "guest"
         if row.state == "invited":
             if member == "guest" or row.invitation_expires_at <= utcnow() or not result.enabled:
@@ -495,12 +529,92 @@ def my_collaborations(
                 )
                 confirmed = snapshot is not None
         if row.state != "closed":
-            result.collaborations.append(
-                CollaborationResponse.model_validate(
-                    service.view(session, row, user.id, confirmed=confirmed)
-                )
+            view = CollaborationResponse.model_validate(
+                service.view(session, row, user.id, confirmed=confirmed)
             )
+            if row.guest_left_at is not None and member == "owner":
+                view.presence = "left"
+            elif snapshot and snapshot.epoch == row.epoch and row.state == "active":
+                view.presence = snapshot.presence
+                view.owner_remaining_ms = snapshot.owner_remaining_ms
+            result.collaborations.append(view)
     return result
+
+
+class DesktopPresence(Body):
+    state: Literal["none", "unknown", "owner", "both", "away", "left", "ending"]
+    peer: str | None = None
+    owner_remaining_ms: int | None = None
+
+
+@router.get("/leases/{lease_id}/collaboration/presence", response_model=DesktopPresence)
+def desktop_presence(
+    lease_id: UUID,
+    session: DBSession,
+    actor: Participant,
+    gateway: Gateway,
+    response: Response,
+    collaboration_id: UUID | None = None,
+) -> DesktopPresence:
+    _private(response)
+    token, user = actor
+    member: Member = "guest" if collaboration_id else "owner"
+    binding = (
+        (
+            WorkspaceCollaboration.id == collaboration_id,
+            WorkspaceCollaboration.guest_user_id == user.id,
+            WorkspaceCollaboration.guest_auth_session_id == token.id,
+        )
+        if collaboration_id else (
+            WorkspaceCollaboration.owner_user_id == user.id,
+            WorkspaceCollaboration.owner_auth_session_id == token.id,
+        )
+    )
+    query = (
+        select(WorkspaceCollaboration)
+        .join(WorkspaceLease, WorkspaceLease.id == WorkspaceCollaboration.lease_id)
+        .join(RemoteEnvironment, RemoteEnvironment.id == WorkspaceLease.remote_environment_id)
+        .where(
+            WorkspaceCollaboration.lease_id == lease_id,
+            WorkspaceCollaboration.active_parent_id.is_not(None),
+            WorkspaceCollaboration.state != "invited",
+            _owner_scope(),
+            *binding,
+        )
+        .execution_options(populate_existing=True)
+    )
+    row = session.scalar(query)
+    if row is None or (member == "guest" and row.guest_left_at):
+        return DesktopPresence(state="none")
+    if row.state == "stopping":
+        return DesktopPresence(state="ending")
+    if row.guest_left_at:
+        return DesktopPresence(state="left")
+    if row.last_operation_id is None or row.state != "active":
+        return DesktopPresence(state="unknown")
+    command = service.command(row, "inspect", operation_id=row.last_operation_id, actor=member)
+    session.rollback()
+    try:
+        snapshot = gateway.operation(command)
+    except AppError:
+        return DesktopPresence(state="unknown")
+    row = session.scalar(query)
+    if (
+        row is None or row.id != command.collaboration_id
+        or row.guest_left_at is not None or row.state != "active"
+        or row.epoch != snapshot.epoch or snapshot.state != "active"
+        or snapshot.revision < row.gateway_revision or not snapshot.presence
+    ):
+        return DesktopPresence(state="unknown")
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None or not all(service.authorization(session, row, lease)):
+        return DesktopPresence(state="unknown")
+    peer_id = row.guest_user_id if member == "owner" else row.owner_user_id
+    return DesktopPresence(
+        state=snapshot.presence,
+        peer=session.scalar(select(User.name).where(User.id == peer_id)),
+        owner_remaining_ms=snapshot.owner_remaining_ms,
+    )
 
 
 @router.post("/collaborations/{collaboration_id}/connections")
@@ -510,7 +624,7 @@ def collaboration_connection(
     request: Request,
     response: Response,
     session: DBSession,
-    actor: Operator,
+    actor: Participant,
     gateway: Gateway,
     key: OperationKey,
 ) -> OperationResponse:
@@ -598,7 +712,7 @@ def leave(
     collaboration_id: UUID,
     response: Response,
     session: DBSession,
-    actor: Operator,
+    actor: Participant,
     gateway: Gateway,
     key: OperationKey,
 ) -> OperationResponse:
@@ -663,6 +777,18 @@ def gateway_authorization(
         "owner_max_age_ms": min(10000, owner),
         "guest_max_age_ms": min(10000, guest),
     }
+
+
+@router.post(
+    "/guacamole/collaboration/owner-timeout",
+    dependencies=[Depends(require_guacamole_control)],
+)
+def owner_timeout(
+    payload: OwnerTimeoutRequest, response: Response, session: DBSession, gateway: Gateway
+) -> dict[str, bool]:
+    _private(response)
+    service.confirm_owner_timeout(session, gateway, **payload.model_dump())
+    return {"acknowledged": True}
 
 
 @router.post(

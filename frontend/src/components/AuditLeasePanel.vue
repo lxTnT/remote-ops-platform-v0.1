@@ -14,6 +14,7 @@ import type {
 import { safeErrorMessage } from '@/api/platform'
 import type { CurrentUser, WorkspaceLeaseStatus } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { transferBytes, transferReason } from '@/fileTransferAudit'
 import LeaseSearchPicker from './LeaseSearchPicker.vue'
 import AccessPagination from './AccessPagination.vue'
 import StatePanel from './StatePanel.vue'
@@ -90,15 +91,26 @@ const eventActions: Record<string, string> = {
   GUACAMOLE_LAUNCH_REJECTED: '远程桌面连接被拒绝',
   GUACAMOLE_SESSION_CONNECTED: '远程桌面已连接',
   GUACAMOLE_SESSION_DISCONNECTED: '远程桌面已断开',
-  COLLABORATION_INVITED: '发出协作邀请',
+  COLLABORATION_INVITED: '发出临时协作邀请',
+  COLLABORATION_DECLINED: '受邀人拒绝协作',
+  COLLABORATION_GUEST_REMOVED: '管理员移除协作者',
+  COLLABORATION_GUEST_JOINED: '协作者首次接入确认',
+  COLLABORATION_INVITATION_EXPIRED: '协作邀请过期',
+  COLLABORATION_LEASE_EXPIRED: '租约到期，结束协作',
+  COLLABORATION_LEASE_FORCE_RELEASED: '管理员回收租约，结束协作',
+  COLLABORATION_LEASE_RELEASE_REQUESTED: '租约释放，结束协作',
+  COLLABORATION_ACCESS_REVOKED: '医院授权失效，结束协作',
+  COLLABORATION_GUEST_INVALIDATED: '协作者身份失效',
+  COLLABORATION_OWNER_ABSENT: '发起人离线超时',
   COLLABORATION_ACCEPT: '接受协作邀请',
   COLLABORATION_GRANT: '授予协作操作权',
   COLLABORATION_ACTIVATED: '协作已启用',
-  COLLABORATION_LEAVE: '请求退出协作',
+  COLLABORATION_LEAVE: '协作者已离开',
   COLLABORATION_PREPARE_REJECTED: '协作准备被拒绝',
   COLLABORATION_STOP_REQUESTED: '请求结束协作',
   COLLABORATION_ENDED: '协作已结束',
   COLLABORATION_CLOSE_WITNESSED: '确认协作断开',
+  COLLABORATION_CLOSE_RECHECK_REQUESTED: '管理员请求复核协作关闭状态',
   COLLABORATION_CLOSED: '协作已关闭',
   FILE_TRANSFER_START: '开始文件中转',
   FILE_TRANSFER_COMPLETED: '文件中转完成',
@@ -676,7 +688,11 @@ onBeforeUnmount(() => {
             <span v-if="event.direction">{{
               event.direction === 'UPLOAD' ? '上传' : '下载'
             }}</span>
-            <span v-if="event.byte_count !== null">{{ event.byte_count.toLocaleString('zh-CN') }} 字节</span>
+            <template v-if="event.category === 'FILE_TRANSFER' && event.action !== 'FILE_TRANSFER_START'">
+              <span>{{ transferBytes(event.byte_count, event.reason_code) }}</span>
+              <span v-if="transferReason(event.reason_code)">{{ transferReason(event.reason_code) }}</span>
+              <span v-if="event.action === 'FILE_TRANSFER_COMPLETED'">协议已结束，文件保存情况需另行确认</span>
+            </template>
           </p>
           <details>
             <summary>技术详情</summary>

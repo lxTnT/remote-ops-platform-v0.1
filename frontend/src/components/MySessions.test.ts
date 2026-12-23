@@ -181,12 +181,148 @@ describe('MySessions', () => {
       invite: vi.fn(),
       inviteRecipient: vi.fn(),
       accept: vi.fn(),
+      decline: vi.fn(),
       connect: vi.fn(),
       leave: vi.fn(),
       end: vi.fn(),
       ...overrides,
     }
   }
+
+  it('accepts a scoped invitation and opens and leaves its desktop without hospital or lease access', async () => {
+    const guestSession: CollaborationSession = {
+      ...ownerSession,
+      role: 'guest',
+      capabilities: { ...ownerSession.capabilities, leave: true, end: false },
+    }
+    const invitation = {
+      id: guestSession.id, lease_id: guestSession.lease_id, owner_display_name: '示例运维',
+      hospital_name: '示例医院', environment_name: '示例环境', expires_at: '2026-12-23T02:00:00Z',
+    }
+    const operation = { operation_id: 'guest-operation', collaboration: guestSession }
+    let invited = true
+    let joined = false
+    const collaboration = collaborationApi({
+      status: vi.fn(async () => ({
+        enabled: true, invitations: invited ? [invitation] : [], collaborations: joined ? [guestSession] : [],
+      })),
+      accept: vi.fn(async () => {
+        invited = false
+        joined = true
+        return operation
+      }),
+      connect: vi.fn().mockResolvedValue({ ...operation, handoff_path: '/guacamole/' }),
+      leave: vi.fn(async () => {
+        joined = false
+        return operation
+      }),
+    })
+    const tab = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn(() => tab))
+    const api = apiWith({ collaboration })
+    const wrapper = mount(MySessions, { props: { api, user: { ...operator, access_pending: true } } })
+    const button = (label: string) => wrapper.findAll('button').find((item) => item.text() === label)!
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('示例医院 · 示例环境')
+      expect(wrapper.text()).toContain('仅限本次协作')
+      expect(wrapper.text()).not.toMatch(/生成配对码|历史记录|申请工作空间|发起协作|我的会话/)
+      await button('接受并进入').trigger('click')
+      await flushPromises()
+      expect(collaboration.accept).toHaveBeenCalledWith(invitation.id, expect.any(String))
+      expect(collaboration.connect).toHaveBeenCalledOnce()
+      expect(collaboration.connect).toHaveBeenCalledWith(guestSession.id, guestSession.epoch, expect.any(String))
+      expect(tab.location.replace).toHaveBeenCalledWith('/guacamole/')
+      expect(tab.sessionStorage.setItem).toHaveBeenCalledWith(
+        'remote-ops-desktop-context', expect.stringContaining(guestSession.id),
+      )
+      await button('退出协作').trigger('click')
+      await flushPromises()
+      expect(collaboration.leave).toHaveBeenCalledWith(guestSession.id, expect.any(String))
+      expect(wrapper.text()).toContain('临时权限已收回')
+      expect(wrapper.text()).not.toMatch(/打开协作桌面|示例医院/)
+      for (const request of [api.listMyLeases, api.getWorkspaceDurationPolicy, api.acquireLease, api.getHospital, api.listHospitals, api.launchLease]) {
+        expect(request).not.toHaveBeenCalled()
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('waits for the accepted invitation and handles a blocked desktop without a second accept', async () => {
+    const guest: CollaborationSession = {
+      ...ownerSession, role: 'guest', presence: 'owner',
+      capabilities: { ...ownerSession.capabilities, end: false, leave: true },
+    }
+    const invitation = {
+      id: guest.id, lease_id: guest.lease_id, owner_display_name: guest.owner_display_name,
+      expires_at: '2026-12-23T02:00:00Z',
+    }
+    const preparing = { ...guest, state: 'preparing' }
+    const api = collaborationApi({
+      status: vi.fn()
+        .mockResolvedValueOnce({ enabled: true, invitations: [invitation], collaborations: [] })
+        .mockResolvedValueOnce({ enabled: true, invitations: [], collaborations: [preparing] })
+        .mockResolvedValue({ enabled: true, invitations: [], collaborations: [guest] }),
+      accept: vi.fn().mockResolvedValue({ operation_id: 'first', collaboration: preparing }),
+      connect: vi.fn().mockResolvedValue({ operation_id: 'second', collaboration: guest, handoff_path: '/guacamole/' }),
+    })
+    const tab = desktopTabFixture()
+    vi.stubGlobal('open', vi.fn().mockReturnValueOnce(null).mockReturnValue(tab))
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ collaboration: api }), user: { ...operator, access_pending: true } },
+    })
+    const button = (text: string) => wrapper.findAll('button').find(item => item.text() === text)!
+    try {
+      await flushPromises()
+      await button('接受并进入').trigger('click')
+      await flushPromises()
+      expect(api.connect).not.toHaveBeenCalled()
+      await button('刷新协作状态').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('在本页打开')
+      await button('重试打开新标签页').trigger('click')
+      await flushPromises()
+      expect(api.accept).toHaveBeenCalledOnce()
+      expect(api.connect).toHaveBeenCalledOnce()
+      expect(tab.location.replace).toHaveBeenCalledWith('/guacamole/')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('declines only the selected invitation and retries an uncertain response with the same key', async () => {
+    const invitation = {
+      id: 'pending-invite', lease_id: activeLease.id, owner_display_name: '示例运维',
+      expires_at: '2026-12-23T02:00:00Z',
+    }
+    let invitations = [invitation, { ...invitation, id: 'other-invite', owner_display_name: '另一个同事' }]
+    const decline = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => {
+      invitations = invitations.slice(1)
+      return { declined: true }
+    })
+    const collaboration = collaborationApi({
+      status: vi.fn(async () => ({ enabled: true, invitations, collaborations: [] })),
+      decline,
+    })
+    const wrapper = mount(MySessions, { props: { api: apiWith({ collaboration }), user: operator } })
+    try {
+      await flushPromises()
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await wrapper.findAll('button').find((item) => item.text() === '拒绝')!.trigger('click')
+        await flushPromises()
+      }
+      expect(decline).toHaveBeenCalledTimes(2)
+      expect(decline.mock.calls[0]).toEqual([invitation.id, expect.any(String)])
+      expect(decline.mock.calls[1]).toEqual(decline.mock.calls[0])
+      expect(wrapper.text()).not.toContain('示例运维')
+      expect(wrapper.text()).toContain('另一个同事')
+      expect(collaboration.accept).not.toHaveBeenCalled()
+      expect(collaboration.connect).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 
   it('names the collaboration target and returns focus on Escape without ending the session', async () => {
     const end = vi.fn()
@@ -253,12 +389,12 @@ describe('MySessions', () => {
     expect(document.activeElement).toBe(heading())
 
     const panel = wrapper.get('[data-testid="collaboration-invitations"]')
-    const accept = panel.findAll('button').find((button) => button.text() === '接受邀请')
+    const accept = panel.findAll('button').find((button) => button.text() === '接受并进入')
     expect(accept).toBeDefined()
     await accept!.trigger('click')
     await flushPromises()
     expect(wrapper.emitted('invitationsChanged')).toHaveLength(2)
-    expect(panel.text()).toContain('接受邀请')
+    expect(panel.text()).not.toContain('接受并进入')
     settleOverview({ enabled: true, invitations: [], collaborations: [] })
     await flushPromises()
     expect(panel.text()).toContain('暂无待处理邀请')

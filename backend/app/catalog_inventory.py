@@ -45,9 +45,9 @@ class CatalogInventory:
         return tuple(sorted(self.records))
 
 
-def _parse_entries(path: Path) -> dict[str, str]:
+def _parse_entries(raw: bytes) -> dict[str, str]:
     entries: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="iso-8859-1").splitlines():
+    for raw_line in raw.decode("iso-8859-1").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("!"):
             continue
@@ -62,7 +62,11 @@ def _parse_entries(path: Path) -> dict[str, str]:
 
 
 def load_catalog_inventory(path: Path) -> CatalogInventory:
-    entries = _parse_entries(path)
+    return parse_catalog_inventory(path.read_bytes())
+
+
+def parse_catalog_inventory(raw: bytes) -> CatalogInventory:
+    entries = _parse_entries(raw)
     grouped: dict[str, dict[str, str]] = {}
     for key, value in entries.items():
         if not key.startswith("connection."):
@@ -125,5 +129,6 @@ __all__ = [
     "CatalogInventory",
     "CatalogRecord",
     "load_catalog_inventory",
+    "parse_catalog_inventory",
     "validate_catalog_bindings",
 ]

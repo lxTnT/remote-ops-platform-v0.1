@@ -86,3 +86,21 @@
     outline: 2px solid #0b6163;
     outline-offset: 2px;
 }
+
+.remote-ops-desktop-presence {
+    position: fixed;
+    z-index: 19;
+    inset: auto auto 0.75rem 0.75rem;
+    max-width: calc(100vw - 3rem);
+    overflow-wrap: anywhere;
+    padding: 0.35rem 0.65rem;
+    border-radius: 0.5rem;
+    background: rgba(8, 58, 64, 0.9);
+    color: white;
+    font: 0.875rem/1.5 system-ui, sans-serif;
+    pointer-events: none;
+}
+.remote-ops-desktop-exit .remote-ops-desktop-presence {
+    position: static;
+    margin-top: 0.8rem;
+}

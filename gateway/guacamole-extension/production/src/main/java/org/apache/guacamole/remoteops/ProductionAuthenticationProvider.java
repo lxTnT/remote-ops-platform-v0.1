@@ -152,7 +152,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                             resolved.configuration,
                             new LeaseTransferProtocol.Recipe(policy, leaseId, operatorId,
                                     transferStatusPollMillis),
-                            gateway, cookies, trackCollaboration));
+                            gateway, cookies, trackCollaboration, catalog));
         }
         catch (Exception ignored) {
             return null;

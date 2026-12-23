@@ -198,6 +198,11 @@ def test_admin_health_projects_safe_live_observations(admin_context, monkeypatch
     assert pve["items"][1]["state"] == "MISSING"
     assert pve["items"][1]["observed_at"] is None
     releases = data["releases"]
+    with _client(factory, admin=admin) as client:
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        attention = client.get(ROUTE + "/attention")
+        assert attention.headers["cache-control"] == "no-store"
+        assert attention.json()["release_timeouts"] == 22
     assert releases["total"] == 22
     assert [item["lease_id"] for item in releases["items"]] == release_ids[:20]
     assert [(item["status"], item["reason_code"]) for item in releases["items"][:3]] == [
@@ -300,6 +305,7 @@ def test_sync_failure_reason_is_allowlisted(admin_context):
 def test_operator_and_anonymous_cannot_read_health(admin_context):
     factory, _, operator = admin_context
     with _client(factory, admin=None, operator=operator) as client:
+        assert client.get(ROUTE + "/attention").status_code == 403
         response = client.get(ROUTE)
     assert response.status_code == 403
     assert response.headers["Cache-Control"] == "no-store"

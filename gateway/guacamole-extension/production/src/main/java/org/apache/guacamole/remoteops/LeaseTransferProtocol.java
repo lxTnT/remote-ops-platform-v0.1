@@ -204,6 +204,16 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         return forwarded;
     }
 
+    void forwardClient(LeaseTransferSocket socket, GuacamoleInstruction instruction,
+            LeaseTransferInterpreter.FrameWrite write) throws GuacamoleException {
+        if (isOpcode(instruction, "end")) {
+            requireOwnedSocket(socket, "CLIENT", instruction);
+            interpreter.forwardEnd(socket, instruction, write);
+        }
+        else if (observeClient(socket, instruction))
+            write.forward();
+    }
+
     boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         requireOwnedSocket(socket, "SERVER", instruction);

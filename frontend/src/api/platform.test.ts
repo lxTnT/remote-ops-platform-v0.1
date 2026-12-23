@@ -18,6 +18,21 @@ afterEach(() => {
 })
 
 describe('collaboration invitation count API', () => {
+  it('declines an invitation with a scoped operation key and no lease details', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => ({ declined: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(platformApi.collaboration?.decline('test/invite', 'test-op')).resolves.toEqual({ declined: true })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/collaboration/invitations/test%2Finvite/decline',
+      expect.objectContaining({
+        credentials: 'include', method: 'POST', body: '{}',
+        headers: expect.objectContaining({ 'Idempotency-Key': 'test-op' }),
+      }),
+    )
+  })
+
   it('uses only the pending count and ignores an obsolete unauthorized response', async () => {
     const expired = vi.fn()
     const controller = new AbortController()
@@ -158,6 +173,18 @@ describe('administrator file transfer audit CSV', () => {
 })
 
 describe('administrator resource onboarding API', () => {
+  it('reads the connection for one exact encoded instance without browser caching', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => ({ editable: false, reason_code: 'WORKSPACE_IN_USE' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await platformApi.getAssetConnection!('synthetic/instance')
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/admin/resource-onboarding/instances/synthetic%2Finstance/connection',
+      expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
+    )
+  })
+
   const operation = {
     id: 'operation-redacted',
     operation_key: '11111111-1111-4111-8111-111111111111',
@@ -1172,5 +1199,10 @@ describe('platform API session handling', () => {
     expect(
       JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
     ).toEqual({ idempotency_key: 'recovery-key-redacted' })
+    await platformApi.recheckReleaseRecovery?.('lease-redacted')
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery/recheck',
+    )
+    expect((fetchMock.mock.calls[2]?.[1] as RequestInit).method).toBe('POST')
   })
 })

@@ -1,10 +1,13 @@
 package org.apache.guacamole.remoteops;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
@@ -15,6 +18,7 @@ import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
 import org.apache.guacamole.net.GuacamoleSocket;
 import org.apache.guacamole.protocol.GuacamoleInstruction;
+import org.apache.guacamole.protocol.GuacamoleParser;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -23,6 +27,166 @@ public final class LeaseTransferDefectRegressionTest {
 
     private static final String DRIVE_PATH =
             "/transfer/0123456789abcdef0123456789abcdef";
+
+    @Test
+    public void rawSplitUploadAndDownloadCountOnlyDecodedFileBytes() throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        RecordingAudit audit = new RecordingAudit();
+        LeaseTransferProtocol protocol = protocol(new LeaseDrivePolicy(true, true,
+                LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                leaseId, audit, new RecordingDiagnostics());
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        byte[] expected = new byte[16387];
+        for (int index = 0; index < expected.length; index++)
+            expected[index] = (byte) (index * 73 + 11);
+        MemorySocket raw = new MemorySocket();
+        LeaseTransferSocket socket = decorate(protocol, raw);
+        try {
+            GuacamoleWriter writer = socket.getWriter();
+            GuacamoleReader reader = socket.getReader();
+            StringBuilder payload = new StringBuilder(
+                    new GuacamoleInstruction("put", "8", "0", "application/octet-stream",
+                            "sample.bin").toString());
+            raw.reads.add(new GuacamoleInstruction("body", "8", "2",
+                    "application/octet-stream", "sample.bin"));
+            for (int offset = 0; offset < expected.length; offset += 4093) {
+                String encoded = Base64.getEncoder().encodeToString(Arrays.copyOfRange(
+                        expected, offset, Math.min(offset + 4093, expected.length)));
+                payload.append(new GuacamoleInstruction("blob", "0", encoded));
+                raw.reads.add(new GuacamoleInstruction("blob", "2", encoded));
+            }
+            raw.reads.add(new GuacamoleInstruction("end", "2"));
+            payload.append(new GuacamoleInstruction("end", "0"));
+            char[] frames = payload.toString().toCharArray();
+            for (int offset = 0; offset < frames.length; offset += 337)
+                writer.write(frames, offset, Math.min(337, frames.length - offset));
+            ByteArrayOutputStream uploaded = new ByteArrayOutputStream();
+            for (GuacamoleInstruction frame : raw.writes)
+                if ("blob".equals(frame.getOpcode()))
+                    uploaded.write(Base64.getDecoder().decode(frame.getArgs().get(1)));
+            Assert.assertArrayEquals(expected, uploaded.toByteArray());
+            ByteArrayOutputStream downloaded = new ByteArrayOutputStream();
+            while (reader.available()) {
+                char[] data = reader.read();
+                GuacamoleInstruction frame = parseFrame(data, 0, data.length);
+                if ("blob".equals(frame.getOpcode()))
+                    downloaded.write(Base64.getDecoder().decode(frame.getArgs().get(1)));
+            }
+            Assert.assertArrayEquals(expected, downloaded.toByteArray());
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            raw.reads.add(new GuacamoleInstruction("ack", "0", "ok", "0"));
+            reader.readInstruction();
+            Assert.assertEquals(Arrays.asList("DOWNLOAD:TRANSFER_COMPLETED:16387",
+                    "UPLOAD:TRANSFER_COMPLETED:16387"), audit.terminals);
+        }
+        finally {
+            socket.close();
+        }
+    }
+
+    @Test
+    public void disconnectBatchForwardsOnlyThroughDisconnectAndIsolatesReusedStream()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        RecordingAudit audit = new RecordingAudit();
+        LeaseTransferProtocol protocol = protocol(new LeaseDrivePolicy(true, true,
+                LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                leaseId, audit, new RecordingDiagnostics());
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        MemorySocket raw = new MemorySocket();
+        LeaseTransferSocket old = decorate(protocol, raw);
+        LeaseTransferSocket current = null;
+        try {
+            GuacamoleInstruction blob = new GuacamoleInstruction("blob", "0", "AQID");
+            String batch = new GuacamoleInstruction("file", "0", "text/plain", "batch.txt")
+                    .toString() + blob + new GuacamoleInstruction("disconnect") + blob
+                    + new GuacamoleInstruction("end", "0");
+            old.getWriter().write(batch.toCharArray());
+            Assert.assertEquals(1, raw.writes.stream()
+                    .filter(frame -> "blob".equals(frame.getOpcode())).count());
+            Assert.assertEquals("disconnect", raw.writes.get(raw.writes.size() - 1).getOpcode());
+            Assert.assertEquals(Arrays.asList("UPLOAD:TUNNEL_DISCONNECTED:3"), audit.terminals);
+            current = decorate(protocol, new MemorySocket());
+            Assert.assertTrue(protocol.observeClient(current,
+                    new GuacamoleInstruction("file", "0", "text/plain", "new.txt")));
+            Assert.assertThrows(GuacamoleException.class, () -> protocol.observeClient(old, blob));
+            Assert.assertTrue(protocol.observeClient(current, new GuacamoleInstruction("blob", "0", "AQ==")));
+            Assert.assertTrue(protocol.observeServer(current, new GuacamoleInstruction("ack", "0", "ok", "0")));
+            current.getWriter().writeInstruction(new GuacamoleInstruction("end", "0"));
+            Assert.assertEquals("UPLOAD:TRANSFER_COMPLETED:1", audit.terminals.get(1));
+        }
+        finally {
+            old.close();
+            if (current != null)
+                current.close();
+        }
+    }
+
+    @Test
+    public void headerAckDoesNotCompleteDataAndWriteFailuresDoNotClaimDelivery() throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        RecordingAudit audit = new RecordingAudit();
+        LeaseTransferProtocol protocol = protocol(new LeaseDrivePolicy(true, true,
+                LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                leaseId, audit, new RecordingDiagnostics());
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        MemorySocket raw = new MemorySocket();
+        LeaseTransferSocket socket = decorate(protocol, raw);
+        try {
+            GuacamoleWriter writer = socket.getWriter();
+            GuacamoleInstruction ack = new GuacamoleInstruction("ack", "0", "ok", "0");
+            GuacamoleInstruction start = new GuacamoleInstruction("file", "0", "text/plain", "test.txt");
+            GuacamoleInstruction end = new GuacamoleInstruction("end", "0");
+            GuacamoleInstruction blob = new GuacamoleInstruction("blob", "0", "aGk=");
+            writer.writeInstruction(start);
+            protocol.observeServer(socket, ack);
+            writer.writeInstruction(blob);
+            writer.writeInstruction(end);
+            Assert.assertTrue(audit.terminals.isEmpty());
+            writer.writeInstruction(blob);
+            protocol.observeServer(socket, ack);
+            Assert.assertEquals("UPLOAD:TRANSFER_COMPLETED:2", audit.terminals.get(0));
+            writer.writeInstruction(start);
+            protocol.observeServer(socket, ack);
+            writer.writeInstruction(end);
+            Assert.assertEquals("UPLOAD:TRANSFER_NO_BLOB:0", audit.terminals.get(1));
+            writer.writeInstruction(start);
+            writer.writeInstruction(new GuacamoleInstruction("blob", "0", ""));
+            protocol.observeServer(socket, ack);
+            writer.writeInstruction(end);
+            Assert.assertEquals("UPLOAD:TRANSFER_ZERO_BYTES:0", audit.terminals.get(2));
+            writer.writeInstruction(start);
+            writer.writeInstruction(blob);
+            protocol.observeServer(socket, ack);
+            raw.writer.failEnd = true;
+            Assert.assertThrows(GuacamoleException.class, () -> writer.writeInstruction(end));
+            Assert.assertEquals("UPLOAD:TRANSFER_END_WRITE_FAILED:2", audit.terminals.get(3));
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            raw.writer.failEnd = false;
+            writer.writeInstruction(start);
+            writer.writeInstruction(blob);
+            protocol.observeServer(socket, ack);
+            raw.writer.duringEnd = () -> protocol.closeSocket(socket);
+            writer.writeInstruction(end);
+            Assert.assertEquals("UPLOAD:TUNNEL_CLOSED:2", audit.terminals.get(4));
+            Assert.assertEquals(5, audit.terminals.size());
+            Assert.assertThrows(GuacamoleException.class, () -> writer.writeInstruction(blob));
+            LeaseTransferSocket replacement = decorate(protocol, new MemorySocket());
+            try {
+                completeUpload(protocol, replacement, "0", "new.txt");
+                Assert.assertEquals("UPLOAD:TRANSFER_COMPLETED:2", audit.terminals.get(5));
+            }
+            finally {
+                replacement.close();
+            }
+        }
+        finally {
+            socket.close();
+        }
+    }
 
     @Test
     public void transientGlobalStatusFenceRejectsUploadWithoutClosingTunnel()
@@ -376,6 +540,8 @@ public final class LeaseTransferDefectRegressionTest {
         return new LeaseTransferProtocol(policy,
                 new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
                     audit.kinds.add(kind);
+                    if (kind != LeaseTransferEventBridge.EventKind.START)
+                        audit.terminals.add(context.getDirection() + ":" + reasonCode + ":" + byteCount);
                 }), leaseId, "operator-redacted", System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
@@ -415,7 +581,22 @@ public final class LeaseTransferDefectRegressionTest {
                 });
     }
 
+    private static GuacamoleInstruction parseFrame(char[] chars, int offset, int length)
+            throws GuacamoleException {
+        GuacamoleParser parser = new GuacamoleParser();
+        int end = offset + length;
+        while (offset < end) {
+            int consumed = parser.append(chars, offset, end - offset);
+            Assert.assertTrue(consumed > 0);
+            offset += consumed;
+        }
+        GuacamoleInstruction frame = parser.next();
+        Assert.assertNotNull(frame);
+        return frame;
+    }
+
     private static final class RecordingAudit {
+        private final List<String> terminals = Collections.synchronizedList(new ArrayList<>());
         private final List<LeaseTransferEventBridge.EventKind> kinds =
                 Collections.synchronizedList(
                         new ArrayList<LeaseTransferEventBridge.EventKind>());
@@ -446,7 +627,7 @@ public final class LeaseTransferDefectRegressionTest {
                 Collections.synchronizedList(new ArrayList<GuacamoleInstruction>());
         private final Queue<GuacamoleInstruction> reads =
                 new ConcurrentLinkedQueue<GuacamoleInstruction>();
-        private final GuacamoleWriter writer = new MemoryWriter(writes);
+        private final MemoryWriter writer = new MemoryWriter(writes);
         private volatile boolean open = true;
 
         private MemorySocket(GuacamoleInstruction... initialReads) {
@@ -499,23 +680,34 @@ public final class LeaseTransferDefectRegressionTest {
 
     private static final class MemoryWriter implements GuacamoleWriter {
         private final List<GuacamoleInstruction> writes;
+        private boolean failEnd;
+        private Runnable duringEnd;
 
         private MemoryWriter(List<GuacamoleInstruction> writes) {
             this.writes = writes;
         }
 
         @Override
-        public void write(char[] chars, int offset, int length) {
-            // Direct instruction calls are sufficient for this replay.
+        public void write(char[] chars, int offset, int length) throws GuacamoleException {
+            writeInstruction(parseFrame(chars, offset, length));
         }
 
         @Override
-        public void write(char[] chars) {
+        public void write(char[] chars) throws GuacamoleException {
             write(chars, 0, chars.length);
         }
 
         @Override
-        public void writeInstruction(GuacamoleInstruction instruction) {
+        public void writeInstruction(GuacamoleInstruction instruction) throws GuacamoleException {
+            if ("end".equals(instruction.getOpcode())) {
+                if (failEnd)
+                    throw new GuacamoleException("synthetic write failure");
+                if (duringEnd != null) {
+                    Runnable callback = duringEnd;
+                    duringEnd = null;
+                    callback.run();
+                }
+            }
             writes.add(instruction);
         }
     }

@@ -13,6 +13,7 @@ import {
 
 import {
   ApiError,
+  type AssetActivity,
   type ApiCollection,
   type AppliedSummaryQuery,
   type AvailabilitySummary,
@@ -38,6 +39,8 @@ import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { helpPath, navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
+import AssetOperationHistory from './AssetOperationHistory.vue'
+import { connectionUpdateLabels, connectionUpdateMessage, hasConnectionUpdate } from './connectionUpdate'
 import AssetPowerPreference from './AssetPowerPreference.vue'
 import AssetSnapshotDialog from './AssetSnapshotDialog.vue'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
@@ -58,6 +61,7 @@ const props = defineProps<{
   initialHospitalId?: string
   initialEnvironmentId?: string
   initialAssetId?: string
+  initialAssetSection?: 'operations' | 'unavailable' | 'power'
 }>()
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
@@ -104,12 +108,16 @@ const onboardingWizard = ref<InstanceType<
 > | null>(null)
 const instances = ref<WorkspaceInstanceAdmin[]>([])
 const emptyAssetFilters = {
+  activity: '' as '' | 'unavailable' | 'power' | 'idle' | 'occupied' | 'wakeable' | 'shutdown',
   query: '',
   status: '' as WorkspaceInstanceStatus | '',
   assignment: '' as 'assigned' | 'unassigned' | '',
   reuse: '' as WorkspaceReuseStatus | '',
 }
 const assetFilters = reactive({ ...emptyAssetFilters })
+const operationHistory = ref<{ issues: boolean; asset?: { id: string; vm_name: string } }>()
+const inventoryClock = ref(Date.now())
+let clockTimer: number | undefined
 const assetDetailId = ref<string>()
 const assetDetailDialog = ref<HTMLDialogElement | null>(null)
 const inventoryReceivedAt = ref<number | null>(null)
@@ -761,9 +769,66 @@ function isUnassignedAsset(instance: WorkspaceInstanceAdmin): boolean {
 function assetLinkLabel(instance: WorkspaceInstanceAdmin): string {
   if (Array.isArray(instance.linked_environment_ids)) {
     const count = instance.linked_environment_ids.length
+    if (count && instance.activity) return `${instance.activity.hospital_count} 家医院 · ${count} 个环境`
     return count ? `${count} 个环境` : '未分配'
   }
   return isUnassignedAsset(instance) ? '未分配' : '关联待确认'
+}
+
+function activityMatches(activity: AssetActivity | undefined) {
+  if (!assetFilters.activity) return true
+  if (!activity) return false
+  switch (assetFilters.activity) {
+    case 'unavailable': return activity.unavailable
+    case 'power': return !!activity.power_issue
+    case 'occupied': return activity.occupied
+    case 'idle': return !activity.occupied && !!activity.idle_since
+    case 'wakeable': return activity.wakeable
+    case 'shutdown': return !!activity.idle_due_at
+  }
+}
+
+function activityTime(activity: AssetActivity, value: string, due: boolean): string {
+  const instant = parseApiDateTime(value)
+  const observed = parseApiDateTime(activity.observed_at)
+  if (!instant || !observed || !inventoryReceivedAt.value) return '时间待确认'
+  const elapsed = Math.max(0, inventoryClock.value - inventoryReceivedAt.value)
+  const delta = instant.getTime() - observed.getTime() - elapsed
+  if (due) return delta <= 0 ? '已到关机时间，等待确认' : `约 ${Math.ceil(delta / 60000)} 分钟后关机`
+  if (delta > 0) return '闲置时间待确认'
+  const minutes = Math.floor(-delta / 60000)
+  if (minutes >= 1440) return `闲置 ${Math.floor(minutes / 1440)} 天`
+  if (minutes >= 60) return `闲置 ${Math.floor(minutes / 60)} 小时`
+  return minutes ? `闲置 ${minutes} 分钟` : '闲置不足 1 分钟'
+}
+
+function powerLabel(activity: AssetActivity): string {
+  if (activity.power_issue === 'BINDING_CHANGED') return '托管目标已变更'
+  if (activity.power_issue === 'WORKER_UNAVAILABLE') return '启停服务失联'
+  if (activity.power_issue) return '自动启停待检查'
+  if (activity.idle_due_at) return activityTime(activity, activity.idle_due_at, true)
+  if (activity.wakeable) return '可唤醒'
+  if (activity.power_phase === 'STARTING') return '正在启动'
+  if (activity.power_phase === 'STOPPING') return '正在关机'
+  return ''
+}
+
+function showAssetOperations(asset?: WorkspaceInstanceAdmin) {
+  if (!isAdmin.value || !inventoryPage.value || !props.api.listAssetOperations) return
+  if (assetDetailId.value) closeAssetDetail(false)
+  operationHistory.value = {
+    issues: false,
+    asset: asset ? { id: asset.id, vm_name: asset.vm_name } : undefined,
+  }
+}
+
+function returnToInventory(id?: string) {
+  operationHistory.value = undefined
+  if (props.initialAssetSection === 'operations') {
+    navigate({ name: 'admin-resources', initialAssetId: id })
+  } else if (id) {
+    void focusInventoryAsset({ id }, 'link')
+  }
 }
 
 function assetFilterMatches(instance: WorkspaceInstanceAdmin) {
@@ -775,6 +840,7 @@ function assetFilterMatches(instance: WorkspaceInstanceAdmin) {
       ? 'assigned'
       : undefined
   return {
+    activity: activityMatches(instance.activity),
     query: !query || instance.vm_name.normalize('NFKC').toLowerCase().includes(query) ||
       (vmNumber !== undefined && Number(vmNumber) === instance.proxmox_vm_id),
     status: !assetFilters.status || instance.status === assetFilters.status,
@@ -810,7 +876,7 @@ function closeAssetDetail(restoreFocus = true): void {
   })
 }
 
-async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history'): Promise<void> {
+async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history' | 'connection'): Promise<void> {
   const asset = inventoryAssetDetail.value
   if (!asset) return
   const scopeStillCurrent = currentResourceScope()
@@ -821,7 +887,9 @@ async function openAssetDetailAction(action: 'snapshots' | 'replace' | 'history'
   if (!scopeStillCurrent() || props.user.id !== userId || props.api !== api || assetDetailId.value) return
   const current = instances.value.find((item) => item.id === asset.id)
   if (!current) return
-  if (action === 'snapshots') {
+  if (action === 'connection') {
+    if (isAdmin.value && inventoryPage.value) void onboardingWizard.value?.openUpdateWizard(current)
+  } else if (action === 'snapshots') {
     if (props.api.getVmSnapshots && !requestInFlight.value) snapshotAsset.value = current
   } else if (action === 'history' || (!requestInFlight.value && !instanceSubmitting.value && !isUnassignedAsset(current))) {
     bindingDialog.value = { instance: current, tab: action }
@@ -942,6 +1010,7 @@ const availabilitySummaryPollStates = new Set([
   'CHECK_FAILED',
 ])
 const resourceReasonLabels: Record<string, string> = {
+  RESOURCE_ONBOARDING_IN_PROGRESS: '此资产的连接配置正在处理，请查看操作记录',
   CATALOG_OPTION_SOURCE_UNAVAILABLE: '受控资源来源未启用或已失效',
   HOSPITAL_NOT_AVAILABLE: '医院主数据不可用',
   ENVIRONMENT_NOT_ENABLED: '环境尚未启用',
@@ -955,6 +1024,7 @@ const resourceReasonLabels: Record<string, string> = {
   INSTANCE_COMPATIBILITY_MISMATCH: '共享池兼容性不匹配',
   INSTANCE_REUSE_NOT_READY: '工作空间清理未完成，待复用检查',
   INSTANCE_SNAPSHOT_OPERATION: '资产有待完成的快照操作，暂时无法申请',
+  INSTANCE_POWER_OPERATION: '请核对自动启停状态',
   INSTANCE_NOT_AVAILABLE: '工作空间当前不可分配',
   INSTANCE_OFFLINE: '工作空间处于离线状态',
   INSTANCE_ACTIVE_FACTS: '工作空间仍有活动事实',
@@ -1185,6 +1255,13 @@ const manageableInstanceStatuses: WorkspaceInstanceStatus[] = [
   'OFFLINE',
   'ERROR',
 ]
+const editingInventoryAsset = computed(() =>
+  instanceMode.value === 'edit' && Boolean(inventoryPoolId.value) &&
+  selectedInstance.value?.pool_id === inventoryPoolId.value,
+)
+const unassignedInventoryAsset = computed(() =>
+  editingInventoryAsset.value && selectedInstance.value?.asset_is_unassigned === true,
+)
 const instanceStatusesForForm = computed<WorkspaceInstanceStatus[]>(() => {
   const current = selectedInstance.value?.status
   if (current && !manageableInstanceStatuses.includes(current)) {
@@ -1391,6 +1468,7 @@ function errorText(error: unknown, fallback: string): string {
       WORKSPACE_CONFIGURATION_INCOMPLETE:
         '工作空间配置不完整，不能标记可复用。',
       WORKSPACE_COMPATIBILITY_INVALID: '兼容性配置与共享池不一致。',
+      WINDOWS_ASSET_NOT_ASSIGNED: '请先在医院的远程环境中选择该资产，再保存并启用。',
       WORKSPACE_COMPATIBILITY_UNAVAILABLE:
         '共享池还没有兼容性配置，请先补填后再登记。',
       WORKSPACE_POOL_CONFIGURATION_CHANGED:
@@ -2001,14 +2079,17 @@ function writeOutcomeUnknown(error: unknown): boolean {
 
 const hasActiveResourceState = computed(() =>
   instances.value.some((instance) =>
-    ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(instance.status),
+    ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(instance.status) ||
+    ['QUEUED', 'APPLYING', 'REGISTERING', 'WAITING_FOR_IDLE'].includes(instance.activity?.connection_update_status ?? '') ||
+    Boolean(instance.activity?.idle_due_at) ||
+    ['STARTING', 'STOPPING'].includes(instance.activity?.power_phase ?? ''),
   ),
 )
 
 const resourceIntervalMs = computed(() =>
   availabilitySummaryNeedsPolling.value
     ? AVAILABILITY_POLL_INTERVAL_MS
-    : instances.value.some((instance) => instance.status === 'IN_USE')
+    : instances.value.some((instance) => instance.status === 'IN_USE' || instance.activity?.idle_due_at)
       ? 15_000
       : 5_000,
 )
@@ -2535,6 +2616,7 @@ function instancePayload(): Record<string, unknown> {
         instanceForm.guacamole_connection_id.trim()
     }
   }
+  if (editingInventoryAsset.value) return payload
   if (instanceForm.pool_id) {
     payload.pool_id = instanceForm.pool_id
     payload.dedicated_environment_id = null
@@ -2886,6 +2968,7 @@ let mounted = false
 
 onMounted(() => {
   mounted = true
+  clockTimer = window.setInterval(() => { inventoryClock.value = Date.now() }, 15000)
   const initialLoad = props.initialAssetId && !props.initialHospitalId && inventoryPage.value
     ? focusInventoryAsset({ id: props.initialAssetId }, 'link')
     : load()
@@ -2893,6 +2976,12 @@ onMounted(() => {
     if (mounted) polling.start()
   })
 })
+
+watch([() => props.initialAssetSection, () => props.user.id, isAdmin], ([section, , admin]) => {
+  operationHistory.value = admin && section === 'operations' ? { issues: true } : undefined
+  Object.assign(assetFilters, emptyAssetFilters)
+  if (admin && (section === 'power' || section === 'unavailable')) assetFilters.activity = section
+}, { immediate: true })
 
 watch(
   [() => props.initialHospitalId, () => props.initialEnvironmentId, () => props.initialAssetId],
@@ -2911,6 +3000,7 @@ watch(
   },
 )
 onBeforeUnmount(() => {
+  window.clearInterval(clockTimer)
   returnFocus = null
   mounted = false
   activeEnvironmentOptionDialogGeneration = 0
@@ -2956,7 +3046,7 @@ onBeforeUnmount(() => {
       <div>
         <p class="eyebrow">管理员资源管理</p>
         <h1 id="workspace-resources-title">{{ inventoryPage ? 'Windows 资产库' : '工作空间资源' }}</h1>
-        <p class="muted">
+        <p v-if="!operationHistory" class="muted">
           {{
             assetInventoryEnabled
               ? '登记 Windows 资产，或为医院选择已登记的资产。'
@@ -2964,7 +3054,7 @@ onBeforeUnmount(() => {
           }}
         </p>
         <PageRefresh
-          v-if="isAdmin"
+          v-if="isAdmin && !operationHistory"
           data-testid="resource-freshness"
           button-test-id="refresh-resources"
           :freshness="freshness"
@@ -2975,7 +3065,7 @@ onBeforeUnmount(() => {
           @refresh="polling.refreshManually"
         />
       </div>
-      <div class="page-actions" :class="{ 'asset-page-actions': inventoryPage }">
+      <div v-show="!operationHistory" class="page-actions" :class="{ 'asset-page-actions': inventoryPage }">
         <ResourceOnboardingWizard
           ref="onboardingWizard"
           :key="onboardingWizardGeneration"
@@ -2988,9 +3078,18 @@ onBeforeUnmount(() => {
             assetInventoryEnabled && Boolean(hospitalResourceAction)
           "
           @completed="load(true)"
+          @connection-changed="load(true)"
+          @open-operations="showAssetOperations"
           @open-existing="focusInventoryAsset($event, 'existing')"
           @asset-registered="focusInventoryAsset($event, 'registered')"
         />
+        <button
+          v-if="isAdmin && inventoryPage && api.listAssetOperations && !operationHistory"
+          class="secondary-button"
+          type="button"
+          data-testid="open-asset-operations"
+          @click="showAssetOperations()"
+        >操作记录</button>
         <button
           v-if="isAdmin && !hospitalResourceAction"
           :class="inventoryPage ? 'secondary-button' : 'primary-button'"
@@ -3129,14 +3228,14 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <p v-if="noticeMessage" class="notice" role="status">
+    <p v-if="noticeMessage && !operationHistory" class="notice" role="status">
       {{ noticeMessage }}
     </p>
-    <p v-if="errorMessage" class="form-error" role="alert">
+    <p v-if="errorMessage && !operationHistory" class="form-error" role="alert">
       {{ errorMessage }}
     </p>
     <p
-      v-if="!hospitalResourceAction && summaryQuerySupport === 'unsupported'"
+      v-if="!operationHistory && !hospitalResourceAction && summaryQuerySupport === 'unsupported'"
       class="notice"
       role="status"
       data-testid="resource-summary-query-unsupported"
@@ -3151,8 +3250,18 @@ onBeforeUnmount(() => {
       <template v-else>当前条件下的列表尚未获取。</template>
       可点击“刷新列表”重新检查支持情况。
     </p>
+    <AssetOperationHistory
+      v-if="isAdmin && inventoryPage && operationHistory && api.listAssetOperations"
+      :key="user.id"
+      :api="api"
+      :issues="operationHistory.issues"
+      :asset="operationHistory.asset"
+      @locate="returnToInventory"
+      @close="returnToInventory()"
+      @changed="load(true)"
+    />
     <StatePanel
-      v-if="state === 'loading'"
+      v-else-if="state === 'loading'"
       variant="loading"
       title="正在读取工作空间资源"
       message="请稍候。"
@@ -3713,6 +3822,18 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <label class="control-field">
+              <span>运行与占用</span>
+              <select v-model="assetFilters.activity" data-testid="asset-activity-filter">
+                <option value="">全部</option>
+                <option value="occupied">有租约</option>
+                <option value="idle">已释放闲置</option>
+                <option value="wakeable">可唤醒</option>
+                <option value="shutdown">待自动关机</option>
+                <option value="unavailable">已分配但不可申请</option>
+                <option value="power">自动启停异常</option>
+              </select>
+            </label>
+            <label class="control-field">
               <span>复用状态</span>
               <select
                 v-model="assetFilters.reuse"
@@ -3767,6 +3888,7 @@ onBeforeUnmount(() => {
                 <th>名称</th>
                 <th>{{ inventoryPage ? '关联环境' : '归属' }}</th>
                 <th>状态</th>
+                <th v-if="inventoryPage">占用与最近使用</th>
                 <th>复用状态</th>
                 <th>Proxmox</th>
                 <th>操作</th>
@@ -3818,13 +3940,41 @@ onBeforeUnmount(() => {
                     : environmentLabel(instance.dedicated_environment_id) }}</template>
                 </td>
                 <td data-label="状态">
+                  <template v-if="inventoryPage && hasConnectionUpdate(instance.activity)">
+                    <span class="status-pill status-configuring">
+                      {{ connectionUpdateLabels[instance.activity.connection_update_status] }}
+                    </span>
+                    <small class="muted resource-observed-at">
+                      {{ connectionUpdateMessage(instance.activity) }}
+                    </small>
+                  </template>
                   <span
+                    v-else
                     :class="['status-pill', statusTone(instance.status)]"
                   >
                     {{
-                      instanceStatusLabels[instance.status] ?? '状态待确认'
+                      inventoryPage && instance.status === 'AVAILABLE' && instance.activity?.unavailable
+                        ? '暂不可申请' : instanceStatusLabels[instance.status] ?? '状态待确认'
                     }}
                   </span>
+                  <small v-if="inventoryPage && instance.activity?.unavailable && !hasConnectionUpdate(instance.activity)" class="asset-activity-warning">
+                    {{ instance.activity.unavailable_reason ? resourceReasonLabel(instance.activity.unavailable_reason) : '暂不可申请' }}
+                  </small>
+                </td>
+                <td v-if="inventoryPage" data-label="占用与最近使用">
+                  <template v-if="instance.activity">
+                    <template v-if="instance.activity.occupied">
+                      <strong>{{ instance.activity.occupant_name || '占用人待确认' }}</strong>
+                      <small class="muted resource-observed-at">
+                        {{ instance.activity.expected_release_at ? `预计释放 ${formatDate(instance.activity.expected_release_at)}` : '正在释放，时间待确认' }}
+                      </small>
+                    </template>
+                    <template v-else>
+                      {{ instance.activity.idle_since ? activityTime(instance.activity, instance.activity.idle_since, false) : '无当前租约' }}
+                      <small class="muted resource-observed-at">最近使用 {{ formatDate(instance.activity.last_used_at) }}</small>
+                    </template>
+                  </template>
+                  <span v-else class="muted">占用待确认</span>
                 </td>
                 <td data-label="复用状态">
                   <span
@@ -3845,6 +3995,15 @@ onBeforeUnmount(() => {
                 </td>
                 <td data-label="运行观测">
                   <span>{{ inventoryPage ? assetObservationLabel(instance) : proxmoxStatusLabel(instance.proxmox_status) }}</span>
+                  <button
+                    v-if="inventoryPage && instance.activity?.power_issue"
+                    type="button"
+                    class="link-button asset-activity-warning"
+                    @click="openAssetDetail(instance, $event)"
+                  >{{ powerLabel(instance.activity) }} · 查看</button>
+                  <small v-else-if="inventoryPage && instance.activity && powerLabel(instance.activity)" class="resource-observed-at">
+                    {{ powerLabel(instance.activity) }}
+                  </small>
                   <small v-if="!inventoryPage && instance.proxmox_status" class="status-code">{{
                     instance.proxmox_status
                   }}</small>
@@ -3854,16 +4013,31 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-cell" data-label="操作">
                   <button
+                    v-if="isAdmin && inventoryPage && api.listAssetOperations && hasConnectionUpdate(instance.activity)"
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="check-connection-operation"
+                    @click="showAssetOperations(instance)"
+                  >查看操作记录</button>
+                  <button
+                    v-else-if="isAdmin && inventoryPage && api.getAssetConnection"
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="edit-asset-connection"
+                    :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(instance.activity)"
+                    @click="onboardingWizard?.openUpdateWizard(instance)"
+                  >编辑连接</button>
+                  <button
                     v-if="
                       !hospitalResourceAction &&
                       (!isUnassignedAsset(instance) || (inventoryPage && api.getVmPowerAsset))
                     "
                     class="secondary-button compact-button"
                     type="button"
-                    :disabled="requestInFlight"
+                    :disabled="requestInFlight || hasConnectionUpdate(instance.activity)"
                     @click="openInstanceDialog(instance, $event)"
                   >
-                    编辑
+                    {{ inventoryPage && api.getAssetConnection ? '资产设置' : '编辑' }}
                   </button>
                   <details v-if="!inventoryPage && !hospitalResourceAction" class="asset-row-more">
                     <summary class="secondary-button compact-button">更多</summary>
@@ -3906,6 +4080,7 @@ onBeforeUnmount(() => {
                     :disabled="
                       requestInFlight ||
                       instanceSubmitting ||
+                      hasConnectionUpdate(instance.activity) ||
                       pendingReuseReadbacks.has(instance.id)
                     "
                     @click="requestReuse(instance)"
@@ -3948,7 +4123,11 @@ onBeforeUnmount(() => {
         </div>
         <div>
           <dt>资产状态</dt>
-          <dd>{{ instanceStatusLabels[inventoryAssetDetail.status] ?? inventoryAssetDetail.status }}</dd>
+          <template v-if="hasConnectionUpdate(inventoryAssetDetail.activity)">
+            <dd>{{ connectionUpdateLabels[inventoryAssetDetail.activity.connection_update_status] }}</dd>
+            <dd class="muted">{{ connectionUpdateMessage(inventoryAssetDetail.activity) }}</dd>
+          </template>
+          <dd v-else>{{ instanceStatusLabels[inventoryAssetDetail.status] ?? inventoryAssetDetail.status }}</dd>
         </div>
         <div>
           <dt>复用状态</dt>
@@ -3997,6 +4176,21 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="asset-detail-actions">
+        <button
+          v-if="api.listAssetOperations"
+          class="secondary-button compact-button"
+          type="button"
+          data-testid="detail-asset-operations"
+          @click="showAssetOperations(inventoryAssetDetail)"
+        >该资产的操作记录</button>
+        <button
+          v-if="isAdmin && api.getAssetConnection"
+          type="button"
+          class="secondary-button compact-button"
+          data-testid="edit-detail-connection"
+          :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(inventoryAssetDetail.activity)"
+          @click="openAssetDetailAction('connection')"
+        >编辑连接</button>
         <AssetPowerManagement
           v-if="api.getVmPowerAsset"
           :key="user.id + ':' + inventoryAssetDetail.id"
@@ -4009,7 +4203,7 @@ onBeforeUnmount(() => {
           v-if="api.getVmSnapshots"
           type="button"
           class="secondary-button compact-button"
-          :disabled="requestInFlight"
+          :disabled="requestInFlight || hasConnectionUpdate(inventoryAssetDetail.activity)"
           @click="openAssetDetailAction('snapshots')"
         >磁盘快照</button>
         <button
@@ -4021,7 +4215,7 @@ onBeforeUnmount(() => {
           v-if="!isUnassignedAsset(inventoryAssetDetail)"
           type="button"
           class="secondary-button compact-button"
-          :disabled="requestInFlight || instanceSubmitting"
+          :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(inventoryAssetDetail.activity)"
           @click="openAssetDetailAction('replace')"
         >更换已准备目标</button>
       </div>
@@ -4316,10 +4510,14 @@ onBeforeUnmount(() => {
                 v-for="status in instanceStatusesForForm"
                 :key="status"
                 :value="status"
+                :disabled="unassignedInventoryAsset && status === 'AVAILABLE'"
               >
                 {{ instanceStatusLabels[status] }}
               </option>
             </select>
+            <span v-if="unassignedInventoryAsset" class="muted">
+              资产尚未分配。请在医院的远程环境中选择该资产，保存并启用后才能申请。
+            </span>
             <span
               v-if="instanceMode === 'edit' && !statusCanBeEdited()"
               class="muted"
@@ -4612,7 +4810,7 @@ onBeforeUnmount(() => {
                   {{ selectedInstance.guacamole_connection_id || '未登记' }}
                 </dd>
               </div>
-              <div v-if="selectedInstance.assignment_type === 'POOL'">
+              <div v-if="selectedInstance.assignment_type === 'POOL' && !editingInventoryAsset">
                 <dt>兼容性标识</dt>
                 <dd>
                   {{ selectedInstance.compatibility_key || '未配置' }} ·
@@ -4625,7 +4823,7 @@ onBeforeUnmount(() => {
               连接标识只指向受控映射。
             </p>
           </section>
-          <label v-if="instanceForm.pool_id" for="instance-compatibility"
+          <label v-if="instanceForm.pool_id && !editingInventoryAsset" for="instance-compatibility"
             >兼容性标识（可选，留空保持不变）<input
               id="instance-compatibility"
               v-model="instanceForm.compatibility_key"
@@ -4871,6 +5069,12 @@ onBeforeUnmount(() => {
 .asset-filters {
   display: grid;
   align-items: stretch;
+}
+.asset-activity-warning {
+  display: block;
+  margin-top: 4px;
+  color: var(--fe-danger, #a3392b);
+  overflow-wrap: anywhere;
 }
 
 .asset-filter-actions {

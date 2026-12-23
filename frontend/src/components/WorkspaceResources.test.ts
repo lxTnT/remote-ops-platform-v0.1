@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ApiCollection,
+  AssetOperation,
   AvailabilitySummaryState,
   CurrentUser,
   HospitalDetailsResponse,
@@ -300,6 +301,253 @@ describe('WorkspaceResources', () => {
     window.history.replaceState({}, '', '/')
   })
 
+  it('filters dashboard issues against live activity without mislabeling occupied or wakeable assets', async () => {
+    const activity = {
+      observed_at: '2026-12-21T06:00:00Z', hospital_count: 2, occupied: false,
+      occupant_name: null, expected_release_at: null, last_used_at: '2026-12-21T04:00:00Z',
+      idle_since: '2026-12-21T05:52:00Z', idle_due_at: null, wakeable: false,
+      unavailable: false, unavailable_reason: null, power_issue: null, power_phase: null,
+    }
+    const items = [
+      { ...instance, activity: { ...activity, unavailable: true, unavailable_reason: 'INSTANCE_OFFLINE' } },
+      { ...secondInstance, activity: { ...activity, power_issue: 'REVIEW' } },
+      { ...instance, id: 'idle', activity: { ...activity, idle_due_at: '2026-12-21T06:22:00Z' } },
+      { ...instance, id: 'cold', linked_environment_ids: ['one', 'two', 'three'], activity: { ...activity, wakeable: true } },
+      { ...instance, id: 'busy', activity: {
+        ...activity, occupied: true, occupant_name: '示例同事', expected_release_at: '2026-12-21T07:00:00Z',
+      } },
+    ]
+    const api = apiWith({ listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: pool.id }) })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin, initialAssetSection: 'unavailable' } })
+    await flushPromises()
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('工作空间处于离线状态')
+    await wrapper.setProps({ initialAssetSection: 'power' })
+    expect(wrapper.text()).toContain('自动启停待检查')
+    const filter = wrapper.get('[data-testid="asset-activity-filter"]')
+    await filter.setValue('shutdown')
+    expect(wrapper.text()).toContain('22 分钟后关机')
+    expect(wrapper.text()).toContain('闲置 8 分钟')
+    await filter.setValue('occupied')
+    expect(wrapper.text()).toContain('示例同事')
+    expect(wrapper.text()).toContain('预计释放')
+    await filter.setValue('wakeable')
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(1)
+    expect(wrapper.get('[data-windows-asset-id="cold"]').text()).toContain('可唤醒')
+    expect(wrapper.text()).toContain('2 家医院 · 3 个环境')
+    await wrapper.get('[data-testid="asset-inventory-clear"]').trigger('click')
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(5)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['APPLYING', '正在更新连接', '此资产暂不接受新申请。'],
+    ['NEEDS_ATTENTION', '连接更新待核对', '请在操作记录中核对原任务'],
+  ] as const)('limits the %s connection notice and action to the reserved asset', async (status, label, hint) => {
+    const activity = {
+      observed_at: '2026-12-21T06:00:00Z', hospital_count: 1, occupied: false,
+      occupant_name: null, expected_release_at: null, last_used_at: null, idle_since: null,
+      idle_due_at: null, wakeable: false, unavailable: false, unavailable_reason: null,
+      power_issue: null, power_phase: null,
+    }
+    const items: WorkspaceInstanceAdmin[] = [
+      { ...instance, status: 'AVAILABLE', activity: {
+        ...activity, unavailable: true, unavailable_reason: 'RESOURCE_ONBOARDING_IN_PROGRESS',
+        connection_update_status: status, connection_update_reason: status === 'APPLYING' ? 'NONE' : 'CONFIG_EFFECT_UNKNOWN',
+      } },
+      { ...secondInstance, status: 'AVAILABLE', activity },
+    ]
+    const api = apiWith({
+      getAssetConnection: vi.fn(),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: pool.id }),
+      listAssetOperations: vi.fn().mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    try {
+      await flushPromises()
+      const target = wrapper.get(`[data-windows-asset-id="${instance.id}"]`)
+      const other = wrapper.get(`[data-windows-asset-id="${secondInstance.id}"]`)
+      expect(target.text()).toContain(label)
+      expect(target.text()).toContain(hint)
+      expect(target.find('[data-testid="edit-asset-connection"]').exists()).toBe(false)
+      expect(other.text()).not.toContain(label)
+      expect(other.text()).toContain('可用')
+      expect(other.get('[data-testid="edit-asset-connection"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.text()).not.toContain('受控资源来源未启用或已失效')
+      await target.get('[data-testid="asset-inventory-detail"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('dialog').text()).toContain(label)
+      expect(wrapper.get('[data-testid="edit-detail-connection"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('[data-testid="close-asset-detail"]').trigger('click')
+      await target.get('[data-testid="check-connection-operation"]').trigger('click')
+      await flushPromises()
+      expect(api.listAssetOperations).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ instanceId: instance.id }),
+      )
+      expect(api.getAssetConnection).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([true, false])('resolves waiting edits from history after closing the wizard, received=%s', async (received) => {
+    const task: AssetOperation = {
+      id: 'awaiting-operation', instance_id: instance.id, actor_name: '测试操作人',
+      occurred_at: '2026-12-21T03:00:00Z', vm_id: instance.proxmox_vm_id, previous_vm_id: null,
+      kind: 'CREDENTIAL_UPDATE', status: 'AWAITING_INPUT', reason_code: 'INPUT_REQUIRED',
+    }
+    const pending = {
+      id: task.id, instance_id: task.instance_id, mode: task.kind, proxmox_vm_id: task.vm_id,
+      proxmox_node: instance.proxmox_node, status: task.status, stage: task.status,
+      reason_code: task.reason_code, credentials_received: false,
+    }
+    const submit = vi.fn().mockImplementation(async ({ operation_key }) => ({ ...pending, operation_key }))
+    const read = vi.fn().mockResolvedValue(pending)
+    const confirm = vi.fn().mockImplementation(async () => {
+      task.status = received ? 'NEEDS_ATTENTION' : 'FAILED'
+      task.reason_code = received ? 'NONE' : 'INPUT_NOT_RECEIVED'
+      return { ...pending, status: task.status, reason_code: task.reason_code, credentials_received: received }
+    })
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [instance], inventory_pool_id: pool.id }),
+      getAssetConnection: vi.fn().mockResolvedValue({
+        instance_id: instance.id, editable: true, reason_code: null, occupant_name: null,
+        hostname: 'desktop.example.test', port: 3389, username: 'fixture', domain: null, revision: 'a'.repeat(64),
+      }),
+      getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+        available: true, modes: ['CREDENTIAL_UPDATE'], reason_code: null,
+      }),
+      createResourceOnboardingOperation: submit,
+      getResourceOnboardingOperation: read,
+      resolveResourceOnboardingInput: confirm,
+      confirmResourceOnboardingOperation: vi.fn(),
+      listAssetOperations: vi.fn().mockImplementation(async () => ({
+        items: [{ ...task }, { ...task, id: 'create-task', kind: 'CREATE', status: 'AWAITING_INPUT', reason_code: 'INPUT_REQUIRED' }],
+        total: 2, limit: 20, offset: 0,
+      })),
+    })
+    const props = { api, user: admin }
+    const editor = mount(WorkspaceResources, { props })
+    try {
+      await flushPromises()
+      await editor.get('[data-testid="edit-asset-connection"]').trigger('click')
+      await flushPromises()
+      await editor.get('#onboarding-password').setValue('private-fixture')
+      await editor.get('[aria-labelledby="resource-onboarding-title"] form').trigger('submit')
+      await editor.get('[data-testid="submit-onboarding"]').trigger('click')
+      await flushPromises()
+      expect(editor.text()).toContain('处理等待输入')
+      await editor.get('[data-testid="close-onboarding-result"]').trigger('click')
+      expect(editor.find('[aria-labelledby="resource-onboarding-title"]').exists()).toBe(false)
+    } finally {
+      editor.unmount()
+    }
+    const history = mount(WorkspaceResources, { props })
+    const buttons = (name: string) => history.findAll('button').filter((button) => button.text() === name)
+    try {
+      await flushPromises()
+      await history.get('[data-testid="open-asset-operations"]').trigger('click')
+      await flushPromises()
+      expect(buttons('处理等待输入')).toHaveLength(1)
+      await buttons('核对原操作')[0].trigger('click')
+      await flushPromises()
+      expect(read).toHaveBeenCalledExactlyOnceWith(task.id)
+      expect(confirm).not.toHaveBeenCalled()
+      await buttons('处理等待输入')[0].trigger('click')
+      await flushPromises()
+      const prompt = history.get('dialog')
+      expect(prompt.text()).toContain('VM 1001')
+      expect(prompt.text()).toContain('配置服务确认未收到连接信息')
+      expect(prompt.text()).toContain('释放这台资产的预留')
+      expect(prompt.text()).toContain('需要重新编辑连接')
+      expect(prompt.text()).toContain('只核对原任务')
+      await buttons('取消')[0].trigger('click')
+      await flushPromises()
+      expect(confirm).not.toHaveBeenCalled()
+      await buttons('处理等待输入')[0].trigger('click')
+      await flushPromises()
+      await buttons('核实并处理')[0].trigger('click')
+      await flushPromises()
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(task.id)
+      expect(api.confirmResourceOnboardingOperation).not.toHaveBeenCalled()
+      expect(submit).toHaveBeenCalledOnce()
+      expect(history.html()).not.toContain('private-fixture')
+      expect(buttons('处理等待输入')).toHaveLength(0)
+      if (received) {
+        expect(history.text()).toContain('连接更新待核对')
+        expect(buttons('继续原任务')).toHaveLength(1)
+        expect(history.text()).not.toContain('资产预留已释放')
+      } else {
+        expect(history.text()).toContain('资产预留已释放')
+        expect(history.text()).toContain('请重新编辑连接')
+      }
+    } finally {
+      history.unmount()
+    }
+  })
+
+  it('filters operation history and reconciles only the matching original task', async () => {
+    const task: AssetOperation = {
+      id: 'original-operation', instance_id: instance.id, actor_name: '测试操作人',
+      occurred_at: '2026-12-21T03:00:00Z', vm_id: 879, previous_vm_id: null,
+      kind: 'CREDENTIAL_UPDATE', status: 'NEEDS_ATTENTION', reason_code: 'CONFIG_EFFECT_UNKNOWN',
+    }
+    const rebound: AssetOperation = {
+      ...task, id: 'binding', kind: 'REBIND', previous_vm_id: 879,
+      vm_id: 889, status: 'COMPLETED', reason_code: null,
+    }
+    const listAssetOperations = vi.fn(async ({ status }) => ({
+      items: status === 'COMPLETED' ? [rebound] : [task], total: 1, limit: 20, offset: 0,
+    }))
+    const confirmResourceOnboardingOperation = vi.fn().mockResolvedValue({
+      id: task.id, instance_id: instance.id, mode: task.kind, proxmox_vm_id: 879, status: 'COMPLETED',
+    })
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [instance], inventory_pool_id: pool.id }),
+      listAssetOperations, confirmResourceOnboardingOperation,
+      getResourceOnboardingOperation: vi.fn().mockResolvedValue({ id: 'unrelated', status: 'COMPLETED' }),
+      createResourceOnboardingOperation: vi.fn(),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin, initialAssetSection: 'operations' } })
+    const button = (text: string) => wrapper.findAll('button').find((candidate) => candidate.text() === text)!
+    try {
+      await flushPromises()
+      expect(listAssetOperations).toHaveBeenCalledWith(expect.objectContaining({ status: 'ISSUES' }))
+      expect(wrapper.text()).toContain('测试操作人')
+      expect(wrapper.text()).toContain('VM 879')
+      expect(wrapper.text()).toContain('配置生效情况待核对')
+      await button('核对原操作').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('暂时无法核实')
+      expect(confirmResourceOnboardingOperation).not.toHaveBeenCalled()
+      await button('继续原任务').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('dialog').text()).toContain('VM 879')
+      await button('确认继续').trigger('click')
+      await flushPromises()
+      expect(confirmResourceOnboardingOperation).toHaveBeenCalledWith(task.id)
+      expect(wrapper.text()).toContain('任务状态再次发生变化')
+      expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="operation-status"]').setValue('COMPLETED')
+      await flushPromises()
+      expect(wrapper.text()).toMatch(/VM 879 →\s+VM 889/)
+      expect(wrapper.text()).not.toContain('核对原操作')
+      await wrapper.setProps({ initialAssetSection: undefined })
+      await flushPromises()
+      await wrapper.get('[data-testid="asset-inventory-detail"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="detail-asset-operations"]').trigger('click')
+      await flushPromises()
+      expect(listAssetOperations).toHaveBeenLastCalledWith(expect.objectContaining({ instanceId: instance.id }))
+      await button('查看当前资产').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-windows-asset-id]').text()).toContain('VM 1001')
+      expect(wrapper.text()).toContain('已定位现有 Windows 资产')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows inventory assets as unassigned and keeps the stock pool out of maintenance', async () => {
     const inventory = { ...pool, id: 'inventory-redacted', name: '库存内部池' }
     const stockAsset = {
@@ -345,6 +593,69 @@ describe('WorkspaceResources', () => {
     expect(wrapper.text()).not.toContain(pool.name)
     expect(wrapper.text()).not.toContain(inventory.name)
     expect(wrapper.findAll('button').some((button) => button.text() === '复用复核')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('reads only the selected connection from the row or detail, including the current occupant', async () => {
+    const asset = { ...instance, status: 'IN_USE' as const }
+    const getAssetConnection = vi.fn().mockResolvedValue({
+      instance_id: asset.id, editable: false, reason_code: 'WORKSPACE_IN_USE', occupant_name: '示例同事',
+    })
+    const api = apiWith({
+      getAssetConnection, getVmPowerAsset: vi.fn(),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    expect(getAssetConnection).not.toHaveBeenCalled()
+    const row = wrapper.get('[data-windows-asset-id]')
+    expect(row.text()).toContain('资产设置')
+    await row.get('[data-testid="edit-asset-connection"]').trigger('click')
+    await flushPromises()
+    expect(getAssetConnection).toHaveBeenCalledExactlyOnceWith(asset.id)
+    const dialog = wrapper.get('[aria-labelledby="resource-onboarding-title"]')
+    expect(dialog.text()).toContain('当前占用人：示例同事')
+    expect(dialog.find('input').exists()).toBe(false)
+    expect(dialog.find('[data-testid="review-onboarding"]').exists()).toBe(false)
+    await dialog.get('button[aria-label="关闭"]').trigger('click')
+    await row.get('[data-testid="asset-inventory-detail"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('dialog').text()).toContain('自动启停')
+    await wrapper.get('[data-testid="edit-detail-connection"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-labelledby="asset-detail-title"]').exists()).toBe(false)
+    expect(getAssetConnection).toHaveBeenCalledTimes(2)
+    expect(getAssetConnection).toHaveBeenLastCalledWith(asset.id)
+    expect(wrapper.get('[aria-labelledby="resource-onboarding-title"]').text()).toContain('当前占用人：示例同事')
+    wrapper.unmount()
+  })
+
+  it('restores an offline inventory asset without legacy pool fields or premature availability', async () => {
+    const asset = {
+      ...instance, status: 'OFFLINE' as const, asset_is_unassigned: true,
+      compatibility_key: null, compatibility_configured: false,
+    }
+    const api = apiWith({
+      getAssetConnection: vi.fn(),
+      getVmPowerAsset: vi.fn(),
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(asset),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [asset], inventory_pool_id: pool.id }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-windows-asset-id]').findAll('button')
+      .find((button) => button.text() === '资产设置')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[aria-labelledby="resource-dialog-title"]')
+    expect(dialog.text()).toContain('资产尚未分配')
+    expect(dialog.find('#instance-compatibility').exists()).toBe(false)
+    expect(dialog.get('#instance-status option[value="AVAILABLE"]').attributes('disabled')).toBeDefined()
+    await dialog.get('#instance-status').setValue('MAINTENANCE')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.updateWorkspaceInstance).toHaveBeenCalledExactlyOnceWith(asset.id, {
+      vm_name: asset.vm_name, status: 'MAINTENANCE',
+    })
     wrapper.unmount()
   })
 

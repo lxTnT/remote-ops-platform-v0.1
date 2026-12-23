@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
 import org.apache.guacamole.GuacamoleException;
@@ -59,6 +60,15 @@ public class CollaborationRuntimeTest {
 
     @Test(timeout = 20000)
     public void existingDesktopRemainsAnchoredAcrossTransferAndExactStop() throws Exception {
+        exerciseExactStop(false);
+    }
+
+    @Test(timeout = 90000)
+    public void delayedRetirementRequiresPositiveEvidenceAfterAlert() throws Exception {
+        exerciseExactStop(true);
+    }
+
+    private void exerciseExactStop(boolean delayed) throws Exception {
         TestGateway gateway = new TestGateway();
         CollaborationRuntime runtime = CollaborationRuntime.INSTANCE;
         CollaborationRuntime.Original original = runtime.reserveOriginal(
@@ -142,12 +152,21 @@ public class CollaborationRuntimeTest {
             assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
             assertFalse(gateway.receipts.stream().anyMatch(receipt ->
                     "desktop_retired".equals(receipt.kind)));
+            if (delayed) {
+                guacd.retirementReply = new GuacamoleInstruction("error", "Unknown", "512");
+                long alert = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (System.nanoTime() < alert) {
+                    assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(36, TimeUnit.SECONDS));
+                    assertFalse(gateway.receipts.stream().anyMatch(receipt ->
+                            "desktop_retired".equals(receipt.kind)));
+                }
+            }
             guacd.retirementReply = new GuacamoleInstruction("error", "Not found",
                     Integer.toString(GuacamoleStatus.RESOURCE_NOT_FOUND.getGuacamoleStatusCode()));
+            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(delayed ? 36 : 5, TimeUnit.SECONDS));
             CollaborationWire.Receipt retired = gateway.witness("desktop_retired", gateway.original,
                     commandId);
             assertEquals(stop, retired.stopGeneration);
-            assertEquals(EXISTING_DESKTOP, guacd.observedSelections.poll(5, TimeUnit.SECONDS));
             assertTrue(guacd.observationUnexpectedInstructions.isEmpty());
             listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedObserver));
             listener.handleEvent(new TunnelCloseEvent(null, credentials, wrappedWriter));
@@ -157,6 +176,53 @@ public class CollaborationRuntimeTest {
         finally {
             original.close();
             gateway.command = gateway.command("finished", 1, null, Arrays.asList(), DENIED);
+        }
+    }
+
+    @Test(timeout = 18000)
+    public void anchorAloneCannotKeepGuestActiveAndOwnerMustReturnWithinGrace() throws Exception {
+        TestGateway gateway = new TestGateway();
+        AtomicLong clock = new AtomicLong();
+        CollaborationRuntime runtime = new CollaborationRuntime(clock::get);
+        CollaborationRuntime.Original original = runtime.reserveOriginal(
+                gateway.original, gateway, COOKIES);
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            original.open(guacd.configuration(), new GuacamoleClientInformation());
+            guacd.nextConnection();
+            gateway.command = gateway.command("prepare", 1, null, Arrays.asList(), VALID);
+            original.connected();
+            Connected anchor = guacd.nextConnection();
+            gateway.witness("promoted", gateway.anchor, gateway.command.commandId);
+            gateway.command = gateway.command("none", 1, null, Arrays.asList(), VALID);
+            CollaborationRuntime.ParticipantTunnel guest = runtime.openParticipant(
+                    gateway.grant(1, false, true), COOKIES, new GuacamoleClientInformation());
+            Connected guestPeer = guacd.nextConnection();
+            assertDisplayOnly(guest);
+            assertTrue(gateway.bothPresent.await(4, TimeUnit.SECONDS));
+            original.close();
+            assertTrue(guestPeer.closed.await(2, TimeUnit.SECONDS));
+            assertFalse(runtime.owns(gateway.grant(1, false, true)));
+            assertEquals(1, anchor.closed.getCount());
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(119));
+            assertTrue(gateway.ownerGrace.await(4, TimeUnit.SECONDS));
+            CollaborationRuntime.ParticipantTunnel owner = runtime.openParticipant(
+                    gateway.grant(1, true), COOKIES, new GuacamoleClientInformation());
+            guacd.nextConnection();
+            assertFalse(runtime.owns(gateway.grant(1, false, true)));
+            assertDisplayOnly(owner);
+            clock.addAndGet(TimeUnit.MINUTES.toNanos(3));
+            assertTrue(runtime.owns(gateway.grant(1, false, true)));
+            owner.close();
+            clock.addAndGet(TimeUnit.MINUTES.toNanos(2));
+            assertFalse(runtime.owns(gateway.grant(1, true)));
+            assertTrue(anchor.closed.await(2, TimeUnit.SECONDS));
+            assertTrue(gateway.ownerTimeout.await(5, TimeUnit.SECONDS));
+            assertFalse(gateway.receipts.stream().anyMatch(receipt ->
+                    "desktop_retired".equals(receipt.kind)));
+        }
+        finally {
+            gateway.command = gateway.command("finished", 1, null, Arrays.asList(), DENIED);
+            original.close();
         }
     }
 
@@ -776,6 +842,9 @@ public class CollaborationRuntimeTest {
         final UUID lease = UUID.randomUUID();
         private final BlockingQueue<CollaborationWire.Receipt> receipts = new LinkedBlockingQueue<>();
         private final AtomicInteger polls = new AtomicInteger();
+        private final CountDownLatch ownerTimeout = new CountDownLatch(1);
+        private final CountDownLatch bothPresent = new CountDownLatch(1);
+        private final CountDownLatch ownerGrace = new CountDownLatch(1);
         private final BlockingQueue<String> promotionOrder = new LinkedBlockingQueue<>();
         private volatile boolean losePromotionAcknowledgement;
         private CountDownLatch resumeAfterFirstPoll;
@@ -804,6 +873,16 @@ public class CollaborationRuntimeTest {
         }
 
         @Override
+        public CollaborationWire.Command collaborationPoll(UUID transport, UUID runtime,
+                String presence, long epoch, long remainingMillis) throws Exception {
+            if (epoch == 1 && "both".equals(presence))
+                bothPresent.countDown();
+            if (epoch == 1 && "away".equals(presence) && remainingMillis == 1000)
+                ownerGrace.countDown();
+            return collaborationPoll(transport, runtime);
+        }
+
+        @Override
         public CollaborationWire.Command collaborationPoll(UUID transport, UUID runtime)
                 throws Exception {
             assertEquals(original, transport);
@@ -815,6 +894,13 @@ public class CollaborationRuntimeTest {
 
         @Override
         public void collaborationReceipt(CollaborationWire.Receipt receipt) throws Exception {
+            if ("owner_timeout".equals(receipt.kind)) {
+                assertEquals(original, receipt.transportId);
+                assertEquals(collaboration, receipt.collaborationId);
+                assertEquals(runtime, receipt.runtimeId);
+                assertEquals(1, receipt.epoch);
+                ownerTimeout.countDown();
+            }
             if ("promoted".equals(receipt.kind)) {
                 if (losePromotionAcknowledgement) {
                     losePromotionAcknowledgement = false;
@@ -864,7 +950,7 @@ public class CollaborationRuntimeTest {
 
         CollaborationWire.Grant grant(long epoch, boolean writable, boolean inputAllowed) {
             return new CollaborationWire.Grant(collaboration, runtime, epoch, UUID.randomUUID(),
-                    true, writable, inputAllowed, original, Instant.now().plusSeconds(30), lease);
+                    !writable, writable, inputAllowed, original, Instant.now().plusSeconds(30), lease);
         }
 
         CollaborationWire.Receipt witness(String kind, UUID transport, UUID commandId)

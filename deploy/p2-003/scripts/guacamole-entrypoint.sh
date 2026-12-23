@@ -53,6 +53,9 @@ copy_runtime_file() {
 export REMOTE_OPS_EXTENSION_KEY_FILE="$(copy_runtime_file /run/secrets/extension_key extension_key)"
 export REMOTE_OPS_GATEWAY_CA_FILE="$(copy_runtime_file /run/secrets/gateway_tls_ca gateway_tls_ca)"
 export REMOTE_OPS_CONNECTION_CATALOG_FILE="$(copy_runtime_file /run/secrets/guac_connection_catalog connection_catalog)"
+export REMOTE_OPS_ASSET_STORE_DIR=/run/remote-ops/assets
+export REMOTE_OPS_ASSET_KEY_FILE=/run/secrets/remote_ops_asset_key
+[[ -f "$REMOTE_OPS_ASSET_STORE_DIR/index.bin" && -f "$REMOTE_OPS_ASSET_KEY_FILE" ]] || exit 78
 export MYSQL_PASSWORD_FILE="$(copy_runtime_file "$secret_file" guac_db_password)"
 
 # Docker's group_add is applied before this wrapper starts, but runuser resets

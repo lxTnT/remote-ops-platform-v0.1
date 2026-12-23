@@ -75,7 +75,10 @@ def _rendered_onboarding():
 def test_default_off_render_preserves_old_compose_and_env():
     values = actual_values()
     compose = _compose_text()
-    assert "APP_RESOURCE_ONBOARDING_ENABLED=false\n" in actual_env_text()
+    example = Path(__file__).parents[2] / "deploy/p2-003/.env.example"
+    assert config.parse_env(example)["APP_RESOURCE_ONBOARDING_ENABLED"] == "false"
+    assert "APP_RESOURCE_ONBOARDING_ENABLED" not in config.parse_env(actual_env_text())
+    assert config._onboarding_compose(compose, values | {"APP_RESOURCE_ONBOARDING_ENABLED": "false"}) == compose
     assert config._onboarding_compose(compose, values) == compose
     config._validate_onboarding_render(
         {"services": {"api": {"environment": {}, "volumes": []}}}, values

@@ -17,7 +17,6 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.api.errors import AppError
 from app.auth.hospital_access import (
     hospital_access_enforced,
-    hospital_scope_filter,
     lock_hospital_access,
     require_lease_hospital_access,
 )
@@ -102,7 +101,13 @@ def _auth_remaining_ms(session: Session, user_id: UUID, auth_session_id: UUID | 
         or user is None
         or user.role != UserRole.OPERATOR
         or user.status != UserStatus.ACTIVE
-        or (user.local_credentials is not None and user.local_credentials.password_must_change)
+        or (
+            user.local_credentials is not None
+            and (
+                user.local_credentials.password_must_change
+                or (user.local_credentials.locked_until or datetime.min) > now
+            )
+        )
     ):
         return 0
     expires = token.expires_at
@@ -112,6 +117,7 @@ def _auth_remaining_ms(session: Session, user_id: UUID, auth_session_id: UUID | 
         if (
             not config.ldap_enabled
             or ldap_state is None
+            or (ldap_state.locked_until or datetime.min) > now
             or token.ldap_verified_at is None
             or config.ldap_directory_id != ldap_state.directory_id
             or not (config.ldap_recheck_seconds == 0 or 30 <= config.ldap_recheck_seconds <= 900)
@@ -170,8 +176,9 @@ def _has_lease_hospital_scope(
 def _require_collaboration_scope(
     session: Session, row: WorkspaceCollaboration, lease: WorkspaceLease
 ) -> None:
+    if lease.user_id != row.owner_user_id:
+        raise reject("NOT_FOUND", "Collaboration is not available", 404)
     require_lease_hospital_access(session, lease, user_id=row.owner_user_id, locked=True)
-    require_lease_hospital_access(session, lease, user_id=row.guest_user_id, locked=True)
 
 
 def launch_tracking_allowed(session: Session, lease: WorkspaceLease) -> bool:
@@ -308,9 +315,17 @@ def collaboration_available_for_invite(
     return (
         parent is not None
         and parent.id == row.remote_session_id
+        and row.owner_user_id == lease.user_id
+        and row.instance_id == lease.workspace_instance_id
+        and row.launch_reference == parent.launch_reference
+        and row.original_tunnel_id == parent.guacamole_session_id
         and (_auth_remaining_ms(session, row.owner_user_id, row.owner_auth_session_id) > 0)
         and _has_lease_hospital_scope(session, lease, row.owner_user_id)
-        and _has_lease_hospital_scope(session, lease, row.guest_user_id)
+        and session.scalar(
+            select(User.id).where(
+                User.id == row.guest_user_id, *_recipient_eligibility(lease.user_id)
+            )
+        ) is not None
     )
 
 
@@ -332,7 +347,16 @@ def _recipient_eligibility(owner_id: UUID) -> tuple[ColumnElement[bool], ...]:
         User.id != owner_id,
         User.role == UserRole.OPERATOR,
         User.status == UserStatus.ACTIVE,
-        ~User.local_credentials.has(LocalCredential.password_must_change.is_(True)),
+        ~select(LdapIdentityState.user_id).where(
+            LdapIdentityState.user_id == User.id,
+            LdapIdentityState.locked_until > utcnow(),
+        ).correlate(User).exists(),
+        ~User.local_credentials.has(
+            or_(
+                LocalCredential.password_must_change.is_(True),
+                LocalCredential.locked_until > utcnow(),
+            )
+        ),
     )
 
 
@@ -362,12 +386,6 @@ def search_recipients(
         .outerjoin(LdapIdentityState, and_(LdapIdentityState.user_id == User.id, directory))
         .where(
             *_recipient_eligibility(owner_id),
-            hospital_scope_filter(
-                User.id,
-                select(RemoteEnvironment.hospital_id)
-                .where(RemoteEnvironment.id == lease.remote_environment_id)
-                .scalar_subquery(),
-            ),
             or_(
                 User.name.ilike(pattern, escape="!"),
                 LocalCredential.username.ilike(pattern, escape="!"),
@@ -472,7 +490,6 @@ def _check_recipient(
         or pair.consumed_at is not None
         or pair.expires_at <= utcnow()
         or _auth_remaining_ms(session, pair.user_id, pair.auth_session_id) <= 0
-        or not _has_lease_hospital_scope(session, lease, pair.user_id, locked=True)
     ):
         raise reject("CODE_INVALID", "Pairing code is invalid or expired")
     user = session.get(User, pair.user_id)
@@ -591,13 +608,13 @@ def invite(
     if existing is not None:
         row = session.get(WorkspaceCollaboration, existing.collaboration_id)
         assert row is not None
-        require_lease_hospital_access(session, lease, user_id=row.guest_user_id, locked=True)
         return row, existing
     parent = _require_parent(session, lease)
     previous = open_collaboration(session, lease_id, lock=True)
     if previous is not None:
         if previous.state == "invited" and previous.invitation_expires_at <= utcnow():
             previous.state, previous.active_parent_id = "closed", None
+            _audit(session, previous, None, "INVITATION_EXPIRED")
             session.flush()
         else:
             raise reject("MEMBER_EXISTS", "This remote desktop already has a collaboration")
@@ -608,7 +625,7 @@ def invite(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if guest is None or not _has_lease_hospital_scope(session, lease, guest.id, locked=True):
+        if guest is None:
             raise reject("RECIPIENT_INVALID", "The selected recipient is no longer eligible")
     else:
         confirmation = session.get(CollaborationRecipientConfirmation, confirmation_id)
@@ -651,6 +668,56 @@ def invite(
     _audit(session, row, user_id, "INVITED")
     session.commit()
     return row, operation
+
+
+def decline_invitation(
+    session: Session, invitation_id: UUID, token: AuthSession, user_id: UUID, key: str
+) -> None:
+    _, row, _ = lock_for_member(
+        session, invitation_id, token, user_id, required="guest", accepting=True
+    )
+    digest, fingerprint = _key_values(key, invitation_id, "decline", {})
+    if _lookup_operation(session, token, digest, fingerprint) is not None:
+        return
+    if row.state != "invited" or row.invitation_expires_at <= utcnow():
+        raise reject("INVITATION_EXPIRED", "Invitation is no longer pending")
+    _add_operation(session, row, token, "decline", digest, fingerprint)
+    row.state, row.active_parent_id = "closed", None
+    _audit(session, row, user_id, "DECLINED")
+    session.commit()
+
+
+def remove_guest_by_admin(
+    session: Session,
+    lease_id: UUID,
+    collaboration_id: UUID,
+    actor_id: UUID,
+    gateway: CollaborationGateway,
+) -> None:
+    actor = session.get(User, actor_id)
+    if actor is None or actor.role != UserRole.ADMIN or actor.status != UserStatus.ACTIVE:
+        raise reject("ADMIN_REQUIRED", "Administrator access required", 403)
+    lease = locked_lease(session, lease_id)
+    row = open_collaboration(session, lease_id, lock=True)
+    if (
+        row is None
+        or row.id != collaboration_id
+        or row.owner_user_id != lease.user_id
+        or row.state not in {"preparing", "active", "switching", "unknown"}
+        or row.guest_left_at is not None
+    ):
+        raise reject("NOT_ACTIVE", "The requested collaboration is no longer active")
+    row.guest_left_at = utcnow()
+    operation_id = uuid4()
+    row.last_operation_id = operation_id
+    payload = command(row, "leave", operation_id=operation_id, actor="guest")
+    _audit(session, row, actor_id, "GUEST_REMOVED")
+    session.commit()
+    try:
+        snapshot = gateway.operation(payload)
+    except AppError:
+        return
+    apply_snapshot(session, collaboration_id, snapshot, observed_operation_id=operation_id)
 
 
 def command(
@@ -703,7 +770,6 @@ def authorization(
     guest = (
         min(remaining, _auth_remaining_ms(session, row.guest_user_id, row.guest_auth_session_id))
         if row.guest_left_at is None
-        and _has_lease_hospital_scope(session, lease, row.guest_user_id, locked=scope_locked)
         else 0
     )
     return owner, guest if owner else 0
@@ -756,12 +822,14 @@ def prepare_action(
         _check_parent(session, lease, row)
         if row.state != "invited" or row.invitation_expires_at <= utcnow():
             raise reject("INVITATION_EXPIRED", "Invitation cannot be accepted")
-        if not _auth_remaining_ms(session, row.owner_user_id, row.owner_auth_session_id):
-            raise reject("INVITATION_EXPIRED", "Invitation owner is no longer available")
+        if not _auth_remaining_ms(session, row.owner_user_id, row.owner_auth_session_id) or not (
+            _auth_remaining_ms(session, row.guest_user_id, token.id)
+        ):
+            raise reject("INVITATION_EXPIRED", "Invitation participant is no longer available")
     elif kind == "grant":
         _check_parent(session, lease, row)
         owner_ms, guest_ms = authorization(session, row, lease, scope_locked=True)
-        if not owner_ms or (member == "guest" and not guest_ms):
+        if not owner_ms or (member == "guest" and (not guest_ms or row.writer != "owner")):
             raise reject("MEMBER_UNAVAILABLE", "Collaboration member is no longer available")
         if row.state not in {"active", "switching"}:
             raise reject("NOT_ACTIVE", "Collaboration is not active")
@@ -862,8 +930,12 @@ def apply_snapshot(
                 row.state, row.writer = "switching", None
             else:
                 owner_ms, guest_ms = authorization(session, row, lease, scope_locked=True)
-                new_scoped_pair = hospital_access_enforced() and row.activated_at is None
-                if owner_ms and (guest_ms or (snapshot.writer != "guest" and not new_scoped_pair)):
+                owner_only = snapshot.writer != "guest" and (
+                    row.guest_left_at is not None
+                    or row.activated_at is not None
+                    or not hospital_access_enforced()
+                )
+                if owner_ms and (guest_ms or owner_only):
                     row.state, row.writer = "active", snapshot.writer
                     if row.activated_at is None:
                         row.activated_at = utcnow()
@@ -876,6 +948,77 @@ def apply_snapshot(
     return row
 
 
+def confirm_owner_timeout(
+    session: Session,
+    gateway: CollaborationGateway,
+    *,
+    collaboration_id: UUID,
+    lease_id: UUID,
+    launch_reference: str,
+    original_tunnel_id: UUID,
+    runtime_generation: UUID,
+    epoch: int,
+) -> None:
+    from app.guacamole.service import cancel_guacamole_facts
+
+    row = session.get(WorkspaceCollaboration, collaboration_id)
+    if (
+        row is None
+        or row.lease_id != lease_id
+        or row.launch_reference != launch_reference
+        or row.original_tunnel_id != str(original_tunnel_id)
+        or epoch < row.epoch
+    ):
+        raise reject("TIMEOUT_BINDING", "Owner timeout does not match this desktop")
+    if row.state in {"closed", "stopping"}:
+        return
+    operation_id = session.execute(
+        select(CollaborationOperation.id).where(
+            CollaborationOperation.collaboration_id == row.id,
+            CollaborationOperation.kind == "accept",
+            CollaborationOperation.auth_session_id == row.guest_auth_session_id,
+        )
+    ).scalar_one_or_none()
+    if operation_id is None or row.state == "invited" or row.active_parent_id is None:
+        raise reject("TIMEOUT_BINDING", "No active collaboration")
+    inspect = command(row, "inspect", operation_id=operation_id)
+    session.commit()
+    snapshot = gateway.operation(inspect)
+    if (
+        not snapshot.owner_timed_out
+        or not snapshot.operation_observed
+        or snapshot.state != "unknown"
+        or snapshot.writer is not None
+        or snapshot.runtime_generation != runtime_generation
+        or snapshot.epoch != epoch
+    ):
+        raise reject("TIMEOUT_BINDING", "Owner absence was not confirmed by Gateway")
+    lock_hospital_access(session)
+    lease = locked_lease(session, lease_id)
+    current = open_collaboration(session, lease_id, lock=True)
+    if (
+        current is None
+        or current.id != collaboration_id
+        or current.launch_reference != launch_reference
+        or current.original_tunnel_id != str(original_tunnel_id)
+        or current.owner_user_id != lease.user_id
+        or current.instance_id != lease.workspace_instance_id
+        or current.active_parent_id != current.remote_session_id
+        or current.epoch > epoch
+        or current.gateway_revision > snapshot.revision
+    ):
+        raise reject("TIMEOUT_BINDING", "Desktop changed while verifying owner absence")
+    if current.state == "stopping":
+        return
+    if current.state not in {"preparing", "active", "switching", "unknown"}:
+        raise reject("TIMEOUT_BINDING", "No active collaboration")
+    _audit(session, current, None, "OWNER_ABSENT")
+    cancel_guacamole_facts(
+        session, lease_id=lease.id, reason="USER_DISCONNECT", cancel_connected=True
+    )
+    session.commit()
+
+
 def request_stop(
     session: Session,
     lease: WorkspaceLease,
@@ -885,6 +1028,15 @@ def request_stop(
     row = open_collaboration(session, lease.id, lock=True)
     if row is None:
         return None
+    if row.stop_generation is None and lease.status == WorkspaceLeaseStatus.RELEASING:
+        if lease.force_release_requested:
+            _audit(session, row, None, "LEASE_FORCE_RELEASED")
+        elif lease.release_reason == "lease_expired":
+            _audit(session, row, None, "LEASE_EXPIRED")
+        elif lease.release_reason == "hospital_access_revoked":
+            _audit(session, row, None, "ACCESS_REVOKED")
+        else:
+            _audit(session, row, None, "LEASE_RELEASE_REQUESTED")
     if row.state == "invited":
         # Neither prepare nor a participant reservation can have reached Gateway.
         row.state, row.active_parent_id = "closed", None
@@ -1009,32 +1161,71 @@ def recover_close_witness(session: Session, gateway: CollaborationGateway) -> No
     if row is None or row.stop_operation_id is None or row.stop_generation is None:
         session.commit()
         return
-    payload = command(row, "inspect", operation_id=row.stop_operation_id)
-    expected_stop_generation = row.stop_generation
-    row.updated_at = utcnow()  # Rotate unresolved rows between bounded worker iterations.
-    session.commit()
+    row.updated_at = utcnow()
     try:
-        snapshot = gateway.operation(payload)
-        if (
-            snapshot.state == "closed"
-            and snapshot.stop_operation_id == payload.operation_id
-            and snapshot.stop_generation == expected_stop_generation
-            and snapshot.runtime_generation is not None
-            and snapshot.witness_id is not None
-        ):
-            closure_seen(
-                session,
-                collaboration_id=payload.collaboration_id,
-                lease_id=payload.lease_id,
-                launch_reference=payload.launch_reference,
-                original_tunnel_id=payload.original_tunnel_id,
-                operation_id=payload.operation_id,
-                stop_generation=expected_stop_generation,
-                runtime_generation=snapshot.runtime_generation,
-                witness_id=snapshot.witness_id,
-            )
+        _inspect_closure(session, row, gateway)
     except AppError:
         session.rollback()
+
+
+def recheck_release_closure(
+    session: Session, lease_id: UUID, actor: UUID, gateway: CollaborationGateway
+) -> None:
+    lease = locked_lease(session, lease_id)
+    row = open_collaboration(session, lease.id, lock=True)
+    if (
+        lease.status != WorkspaceLeaseStatus.RELEASING
+        or lease.release_generation is None
+        or row is None
+        or row.state != "stopping"
+        or not row.stop_operation_id
+        or not row.stop_generation
+        or row.close_witness_id is not None
+        or not session.scalar(
+            select(GuacamoleRevokeOutbox.id).where(
+                GuacamoleRevokeOutbox.lease_id == lease.id,
+                GuacamoleRevokeOutbox.launch_reference == row.launch_reference,
+                GuacamoleRevokeOutbox.required_for_release.is_(True),
+                GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+                GuacamoleRevokeOutbox.status == "SUCCEEDED",
+            )
+        )
+    ):
+        raise reject("RECHECK_CONFLICT", "Refresh release status before rechecking")
+    _audit(session, row, actor, "CLOSE_RECHECK_REQUESTED")
+    _inspect_closure(session, row, gateway)
+
+
+def _inspect_closure(
+    session: Session, row: WorkspaceCollaboration, gateway: CollaborationGateway
+) -> None:
+    if not row.stop_operation_id or not row.stop_generation:
+        raise reject("CLOSE_BINDING", "Missing stop operation")
+    payload = command(row, "inspect", operation_id=row.stop_operation_id)
+    expected_stop_generation = row.stop_generation
+    session.commit()
+    snapshot = gateway.operation(payload)
+    if snapshot.state != "closed":
+        return
+    if (
+        snapshot.stop_operation_id != payload.operation_id
+        or snapshot.stop_generation != expected_stop_generation
+        or snapshot.runtime_generation is None
+        or snapshot.witness_id is None
+    ):
+        raise reject("CLOSE_BINDING", "Closure evidence did not match the current stop")
+    closure_seen(
+        session,
+        collaboration_id=payload.collaboration_id,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
+        original_tunnel_id=payload.original_tunnel_id,
+        operation_id=payload.operation_id,
+        stop_generation=expected_stop_generation,
+        runtime_generation=snapshot.runtime_generation,
+        witness_id=snapshot.witness_id,
+    )
+    session.expire_all()
 
 
 def finish_closure(session: Session, lease: WorkspaceLease, row: WorkspaceCollaboration) -> bool:
@@ -1108,9 +1299,7 @@ def view(
         owner_visible = lease is not None and _has_lease_hospital_scope(
             session, lease, row.owner_user_id
         )
-        guest_visible = lease is not None and _has_lease_hospital_scope(
-            session, lease, row.guest_user_id
-        )
+        guest_visible = owner_visible and row.guest_left_at is None
     member_visible = owner_visible if member == "owner" else guest_visible
     owner = session.get(User, row.owner_user_id) if member_visible and owner_visible else None
     guest = session.get(User, row.guest_user_id) if member_visible and guest_visible else None
@@ -1141,8 +1330,7 @@ def view(
         "capabilities": {
             "connect": running
             and owner_visible
-            and guest_visible
-            and (member == "owner" or guest_active),
+            and (member == "owner" or (guest_visible and guest_active and row.writer == "owner")),
             "transfer": False,
             "reclaim": False,
             "leave": member == "guest"
@@ -1198,11 +1386,11 @@ def reconcile_workspaces(
                 session.rollback()
                 continue
             if row.state == "invited":
-                if not (
-                    row.invitation_expires_at > utcnow()
-                    and collaboration_available_for_invite(session, lease, row)
-                ):
+                expired = row.invitation_expires_at <= utcnow()
+                if expired or not collaboration_available_for_invite(session, lease, row):
                     row.state, row.active_parent_id = "closed", None
+                    if expired:
+                        _audit(session, row, None, "INVITATION_EXPIRED")
             elif row.state == "stopping":
                 finish_closure(session, lease, row)
             elif (
@@ -1215,6 +1403,13 @@ def reconcile_workspaces(
                     reason="USER_DISCONNECT",
                     cancel_connected=True,
                 )
+            elif (
+                row.state in {"active", "switching", "preparing", "unknown"}
+                and row.guest_left_at is None
+                and not _auth_remaining_ms(session, row.guest_user_id, row.guest_auth_session_id)
+            ):
+                row.guest_left_at = utcnow()
+                _audit(session, row, None, "GUEST_INVALIDATED")
 
             if row.state == "closed" and row.release_after_close:
                 if lease.status == WorkspaceLeaseStatus.DISCONNECTED:

@@ -125,6 +125,49 @@ describe('AdminDashboard', () => {
     window.history.replaceState({}, '', '/admin/workspaces')
   })
 
+  it('confirms the exact guest and preserves the owner lease when revoking collaboration', async () => {
+    const guest = { collaboration_id: 'invitation-a', display_name: '受邀研发' }
+    const removeCollaborationGuest = vi.fn().mockResolvedValue({ removed: true })
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn()
+        .mockResolvedValueOnce({ items: [{ ...lease, collaboration_guest: guest }], total: 1, offset: 0, limit: 20 })
+        .mockResolvedValue({ items: [lease], total: 1, offset: 0, limit: 20 }),
+      removeCollaborationGuest,
+    })
+    const prototype = HTMLDialogElement.prototype
+    const show = Object.getOwnPropertyDescriptor(prototype, 'showModal')
+    const close = Object.getOwnPropertyDescriptor(prototype, 'close')
+    Object.defineProperties(prototype, {
+      showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true } },
+      close: { configurable: true, value(this: HTMLDialogElement) { this.open = false } },
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    try {
+      await flushPromises()
+      const selector = '[data-testid="remove-collaboration-guest"]'
+      expect(wrapper.text()).toContain('临时协作 · 受邀研发')
+      await wrapper.get(selector).trigger('click')
+      await flushPromises()
+      expect(wrapper.get('dialog').text()).toContain('「脱敏运维」的租约将保留')
+      await wrapper.get('dialog .secondary-button').trigger('click')
+      expect(removeCollaborationGuest).not.toHaveBeenCalled()
+      await wrapper.get(selector).trigger('click')
+      await flushPromises()
+      await wrapper.get('dialog .primary-button').trigger('click')
+      await flushPromises()
+      expect(removeCollaborationGuest).toHaveBeenCalledExactlyOnceWith(lease.lease_id, guest.collaboration_id)
+      expect(api.forceReleaseLease).not.toHaveBeenCalled()
+      expect(wrapper.find(selector).exists()).toBe(false)
+      expect(wrapper.text()).toContain('已撤销本次协作权限')
+    } finally {
+      wrapper.unmount()
+      if (show) Object.defineProperty(prototype, 'showModal', show)
+      else Reflect.deleteProperty(prototype, 'showModal')
+      if (close) Object.defineProperty(prototype, 'close', close)
+      else Reflect.deleteProperty(prototype, 'close')
+    }
+  })
+
   it('loads the link’s exact lease and read-only release diagnosis without retaining a superseded result', async () => {
     let finishOldRecovery!: (value: typeof readOnlyRecovery) => void
     const listAdminWorkspaceLeases = vi.fn().mockImplementation(({ lease_id: id }) =>
@@ -1122,6 +1165,40 @@ describe('AdminDashboard', () => {
     )
     expect(api.listAdminWorkspaceLeases).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('重试已提交')
+  })
+
+  it('rechecks a pending collaboration without resending revoke or claiming release', async () => {
+    const pending = {
+      lease_status: 'RELEASING',
+      release_delivery_status: 'WAITING_FOR_DISCONNECT',
+      blocker_reason: 'COLLABORATION_CLOSE_PENDING',
+      required_count: 1, succeeded_count: 1, failed_count: 0, pending_count: 0,
+      rearmed_count: 0, idempotent_replay: false,
+    }
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [{ ...lease, status: 'RELEASING' }], total: 1, offset: 0, limit: 20,
+      }),
+      getReleaseRecovery: vi.fn().mockResolvedValue(pending),
+      recheckReleaseRecovery: vi.fn().mockResolvedValueOnce(pending)
+        .mockResolvedValueOnce({ ...pending, blocker_reason: 'COLLABORATION_FINALIZING' }),
+      retryReleaseRecovery: vi.fn(),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper.get('[data-testid="release-recovery-open"]').trigger('click')
+    await flushPromises()
+    const button = '[data-testid="release-recovery-recheck"]'
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(api.recheckReleaseRecovery).toHaveBeenCalledWith('lease-redacted')
+    expect(wrapper.text()).toContain('资产仍保留')
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已收到协作关闭确认')
+    expect(wrapper.find(button).exists()).toBe(false)
+    expect(api.retryReleaseRecovery).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('traps recovery dialog focus, restores the trigger, and locks Escape while retrying', async () => {

@@ -14,7 +14,8 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.auth import get_current_auth, get_current_user, require_admin
+from app.api.asset_operations import router as asset_operations_router
+from app.api.auth import get_current_user, get_invitation_auth, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
@@ -66,6 +67,8 @@ from app.guacamole.service import (
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import invalidate_observation_binding, refresh_workspace_instance
 from app.workspaces import bindings
+from app.workspaces.asset_overview import AssetActivity, asset_activity
+from app.workspaces.asset_overview import linked_environments as _linked_environments
 from app.workspaces.assets import (
     GENERATED_ASSET_GROUP_SUFFIX,
     WINDOWS_ASSET_INVENTORY_KEY,
@@ -91,9 +94,10 @@ from app.workspaces.service import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["workspaces"])
+router.include_router(asset_operations_router)
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
-CurrentAuth = Annotated[tuple[AuthSession, User], Depends(get_current_auth)]
+DesktopAuth = Annotated[tuple[AuthSession, User], Depends(get_invitation_auth)]
 AdminUser = Annotated[User, Depends(require_admin)]
 
 
@@ -261,8 +265,12 @@ class WorkspaceInstanceListResponse(ApiModel):
     freshness: ApiFreshness
 
 
+class WindowsAssetResponse(WorkspaceInstanceAdminResponse):
+    activity: AssetActivity
+
+
 class WindowsAssetInventoryResponse(ApiModel):
-    items: list[WorkspaceInstanceAdminResponse]
+    items: list[WindowsAssetResponse]
     inventory_pool_id: UUID
 
 
@@ -965,31 +973,6 @@ def _compatibility_marker(
     if pool is None or not pool.compatibility_key or not pool.compatibility_key.strip():
         return "UNCONFIGURED"
     return "MATCHED" if instance.compatibility_key == pool.compatibility_key else "MISMATCHED"
-
-
-def _linked_environments(session: Session, instance_ids: list[UUID]) -> dict[UUID, list[UUID]]:
-    if not instance_ids:
-        return {}
-    modern = select(
-        RemoteEnvironmentAsset.workspace_instance_id, RemoteEnvironmentAsset.remote_environment_id
-    ).where(RemoteEnvironmentAsset.workspace_instance_id.in_(instance_ids))
-    legacy = (
-        select(WorkspaceInstance.id, RemoteEnvironment.id)
-        .join(
-            RemoteEnvironment,
-            or_(
-                WorkspaceInstance.dedicated_environment_id == RemoteEnvironment.id,
-                WorkspaceInstance.pool_id == RemoteEnvironment.workspace_pool_id,
-            ),
-        )
-        .where(
-            WorkspaceInstance.id.in_(instance_ids), RemoteEnvironment.asset_list_enabled.is_(False)
-        )
-    )
-    result: dict[UUID, list[UUID]] = {}
-    for asset_id, environment_id in session.execute(modern.union(legacy)):
-        result.setdefault(asset_id, []).append(environment_id)
-    return {asset_id: sorted(envs) for asset_id, envs in result.items()}
 
 
 def _modern_environment_ids(session: Session, asset_id: UUID) -> list[UUID]:
@@ -1841,10 +1824,14 @@ def list_windows_assets(
         )
     )
     linked = _linked_environments(session, [item.id for item in items])
+    activity = asset_activity(session, items, linked)
     return WindowsAssetInventoryResponse(
         items=[
-            serialize_workspace_instance_admin(
-                session, item, linked_environment_ids=linked.get(item.id, [])
+            WindowsAssetResponse(
+                **serialize_workspace_instance_admin(
+                    session, item, linked_environment_ids=linked.get(item.id, [])
+                ).model_dump(),
+                activity=activity[item.id],
             )
             for item in items
         ],
@@ -2117,6 +2104,8 @@ def update_workspace_instance(
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
     compatibility_key = updates.get("compatibility_key", instance.compatibility_key)
     if not modern_environments or "compatibility_key" in updates:
+        if pool_id == WINDOWS_ASSET_INVENTORY_POOL_ID and "compatibility_key" not in updates:
+            compatibility_key = WINDOWS_ASSET_INVENTORY_KEY
         _validate_assignment(
             session,
             pool_id=pool_id,
@@ -2668,7 +2657,7 @@ def desktop_exit_status(
     lease_id: Annotated[UUID, Path()],
     response: Response,
     session: DBSession,
-    actor: CurrentAuth,
+    actor: DesktopAuth,
     collaboration_id: Annotated[UUID | None, Query()] = None,
     include_expiry: Annotated[bool, Query()] = False,
 ) -> DesktopExitResponse:
@@ -2699,7 +2688,7 @@ def desktop_exit_status(
         return DesktopExitResponse(state=terminal)
     if guest_collaboration is not None and guest_collaboration.guest_left_at is not None:
         return DesktopExitResponse(state="collaboration_ended")
-    if not _lease_hospital_access_allowed(session, lease, user.id):
+    if not _lease_hospital_access_allowed(session, lease, lease.user_id):
         return DesktopExitResponse(state="ending")
     if lease.status == WorkspaceLeaseStatus.RELEASING or lease.disconnect_requested_at is not None:
         return DesktopExitResponse(state="ending")

@@ -8,6 +8,7 @@ identity, private job storage and the long-running worker.
 from __future__ import annotations
 
 import json
+import re
 import socket
 from collections.abc import Mapping
 from typing import Any
@@ -16,10 +17,10 @@ from uuid import UUID
 from app.core.config import Settings
 from app.onboarding_contract import (
     CERTIFICATE_EXCEPTION_APPROVAL,
-    PUBLIC_CERTIFICATE_POLICIES,
     MAX_REQUEST_BYTES,
-    PUBLIC_STATUSES,
     PROTOCOL_VERSION,
+    PUBLIC_CERTIFICATE_POLICIES,
+    PUBLIC_STATUSES,
     REASON_CODES,
     RPC_ACTIONS,
     RPC_REQUEST_FIELDS,
@@ -62,8 +63,6 @@ def _safe_json(raw: bytes) -> dict[str, Any]:
         raise OnboardingRpcError("PROTOCOL_INVALID") from None
     if not isinstance(value, dict):
         raise OnboardingRpcError("PROTOCOL_INVALID")
-    # A host response is deliberately a projection.  Secret-bearing fields
-    # are never accepted even if a faulty peer sends them.
     if any(key in value for key in ("password", "credentials", "secret", "token")):
         raise OnboardingRpcError("PROTOCOL_INVALID")
     return value
@@ -80,7 +79,7 @@ def _validate_response(
         raise OnboardingRpcError("PROTOCOL_INVALID")
     if not response["ok"]:
         code = response.get("code")
-        if not isinstance(code, str) or code not in REASON_CODES:
+        if not isinstance(code, str) or code not in REASON_CODES or code == "INPUT_NOT_RECEIVED":
             code = "PROTOCOL_INVALID"
         raise OnboardingRpcError(code)
     if response.get("action") != action:
@@ -88,6 +87,31 @@ def _validate_response(
     expected_operation_id = str(operation_id) if operation_id is not None else None
     if response.get("operation_id") != expected_operation_id:
         raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "connection":
+        if operation_id is None or set(response) != {
+            "version", "action", "operation_id", "ok", "hostname", "port",
+            "username", "domain", "revision",
+        }:
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        for key in ("hostname", "username", "domain"):
+            value = response[key]
+            if key == "domain" and value is None:
+                continue
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > 255
+                or any(char in value for char in "\r\n\x00")
+            ):
+                raise OnboardingRpcError("PROTOCOL_INVALID")
+        if (
+            type(response["port"]) is not int
+            or not 1 <= response["port"] <= 65535
+            or not isinstance(response["revision"], str)
+            or not re.fullmatch("[0-9a-f]{64}", response["revision"])
+        ):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        return response
     if action == "status" and operation_id is None:
         if response.get("status") != "OK" or type(response.get("backend_reachable")) is not bool:
             raise OnboardingRpcError("PROTOCOL_INVALID")
@@ -106,6 +130,34 @@ def _validate_response(
         or sequence < 0
     ):
         raise OnboardingRpcError("PROTOCOL_INVALID")
+    if reason_code == "INPUT_NOT_RECEIVED":
+        fields = {
+            "version", "ok", "operation_id", "action", "status", "stage",
+            "reason_code", "sequence", "credentials_received",
+        }
+        if action == "status":
+            fields.add("backend_reachable")
+        if (
+            action not in {"status", "resolve-input"}
+            or operation_id is None
+            or set(response) != fields
+            or status != "FAILED"
+            or stage != "FAILED"
+            or sequence != 1
+            or response.get("credentials_received") is not False
+            or (action == "status" and response.get("backend_reachable") is not True)
+        ):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "submit" and response.get("accepted") is False:
+        if (
+            response.get("credentials_received") is not False
+            or sequence != 1
+            or status != "FAILED"
+            or stage != "FAILED"
+            or reason_code not in {"TARGET_CHANGED", "SOURCE_CHANGED"}
+        ):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        return response
     if action == "submit" and (
         response.get("accepted") is not True
         or response.get("credentials_received") is not True
@@ -171,11 +223,27 @@ class OnboardingRpcClient:
     def submit(self, operation_id: UUID, credentials: Mapping[str, Any]) -> dict[str, Any]:
         return self._request("submit", operation_id, credentials=dict(credentials))
 
+    def connection(
+        self, instance_id: UUID, connection_id: str, proxmox_node: str, proxmox_vm_id: int
+    ) -> dict[str, Any]:
+        return self._request(
+            "connection",
+            instance_id,
+            target={
+                "connection_id": connection_id,
+                "proxmox_node": proxmox_node,
+                "proxmox_vm_id": proxmox_vm_id,
+            },
+        )
+
     def status(self, operation_id: UUID) -> dict[str, Any]:
         return self._request("status", operation_id)
 
     def confirm(self, operation_id: UUID) -> dict[str, Any]:
         return self._request("confirm", operation_id)
+
+    def resolve_input(self, operation_id: UUID) -> dict[str, Any]:
+        return self._request("resolve-input", operation_id)
 
     def _request(
         self,
@@ -183,6 +251,7 @@ class OnboardingRpcClient:
         operation_id: UUID | None,
         *,
         credentials: Mapping[str, Any] | None = None,
+        target: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if action not in RPC_ACTIONS:
             raise OnboardingRpcError("PROTOCOL_INVALID")
@@ -197,6 +266,8 @@ class OnboardingRpcClient:
             if credentials is None:
                 raise OnboardingRpcError("PROTOCOL_INVALID")
             payload["credentials"] = dict(credentials)
+        elif action == "connection" and target is not None:
+            payload.update(target)
         expected = RPC_REQUEST_FIELDS[action]
         if set(payload) != set(expected):
             raise OnboardingRpcError("PROTOCOL_INVALID")
@@ -226,7 +297,7 @@ class OnboardingRpcClient:
                     received.extend(chunk)
                     if b"\n" in chunk:
                         break
-        except (OSError, TimeoutError, socket.timeout):
+        except OSError:
             raise OnboardingRpcError("HOST_UNAVAILABLE") from None
         if b"\n" not in received:
             raise OnboardingRpcError("PROTOCOL_INVALID")

@@ -33,6 +33,7 @@ from app.api.admin_workspaces import (
     _release_delivery,
 )
 from app.api.errors import AppError
+from app.api.file_transfer_audit import observed_bytes, safe_transfer_reason
 from app.api.schema import ApiModel
 from app.core.config import Settings
 from app.db.models import (
@@ -91,11 +92,23 @@ _RDP_INTENT_AUDIT_ACTIONS = {
 }
 _COLLABORATION_AUDIT_ACTIONS = {
     "COLLABORATION_ACCEPT",
+    "COLLABORATION_GUEST_REMOVED",
+    "COLLABORATION_GUEST_JOINED",
+    "COLLABORATION_INVITATION_EXPIRED",
+    "COLLABORATION_LEASE_EXPIRED",
+    "COLLABORATION_LEASE_FORCE_RELEASED",
+    "COLLABORATION_LEASE_RELEASE_REQUESTED",
+    "COLLABORATION_ACCESS_REVOKED",
+    "COLLABORATION_DECLINED",
+    "COLLABORATION_OWNER_ABSENT",
+    "COLLABORATION_GUEST_INVALIDATED",
+    "COLLABORATION_LEAVE",
     "COLLABORATION_GRANT",
     "COLLABORATION_ENDED",
     "COLLABORATION_STOP_REQUESTED",
     "COLLABORATION_PREPARE_REJECTED",
     "COLLABORATION_CLOSE_WITNESSED",
+    "COLLABORATION_CLOSE_RECHECK_REQUESTED",
     "COLLABORATION_CLOSED",
 }
 _PENDING_ACTIONS = {
@@ -111,6 +124,7 @@ _PENDING_ACTIONS = {
     "COLLABORATION_GRANT",
     "COLLABORATION_ENDED",
     "COLLABORATION_STOP_REQUESTED",
+    "COLLABORATION_CLOSE_RECHECK_REQUESTED",
 }
 _DENIED_ACTIONS = {*_RDP_LEASE_AUDIT_ACTIONS, "COLLABORATION_PREPARE_REJECTED"}
 _SAFE_REASON_CODES = {
@@ -305,6 +319,19 @@ def _collaboration_scope(lease: WorkspaceLease) -> SQLColumnExpression[bool]:
 
 def _collaboration_events(lease: WorkspaceLease) -> list[Select[Any]]:
     scope = _collaboration_scope(lease)
+    recorded_departure = exists().where(
+        AuditLog.object_type == "WORKSPACE_COLLABORATION",
+        AuditLog.object_id == WorkspaceCollaboration.id,
+        AuditLog.action.in_(
+            (
+                "COLLABORATION_GUEST_REMOVED",
+                "COLLABORATION_GUEST_INVALIDATED",
+                "COLLABORATION_DECLINED",
+                "COLLABORATION_LEAVE",
+            )
+        ),
+        AuditLog.result == "SUCCESS",
+    )
     return [
         _event(
             WorkspaceCollaboration.id,
@@ -331,8 +358,8 @@ def _collaboration_events(lease: WorkspaceLease) -> list[Select[Any]]:
             category="COLLABORATION",
             action="COLLABORATION_LEAVE",
             outcome="RECORDED",
-            actor=WorkspaceCollaboration.guest_user_id,
-        ).where(scope),
+            subject=WorkspaceCollaboration.guest_user_id,
+        ).where(scope, ~recorded_departure),
     ]
 
 
@@ -364,7 +391,7 @@ def _transfer_events(lease_id: UUID) -> list[Select[Any]]:
             action=case(terminal_actions, value=FileTransferRecord.status),
             outcome=case(
                 {
-                    TransferStatus.COMPLETED: "SUCCESS",
+                    TransferStatus.COMPLETED: "RECORDED",
                     TransferStatus.FAILED: "FAILURE",
                     TransferStatus.CANCELLED: "CANCELLED",
                 },
@@ -544,8 +571,18 @@ def get_audit_timeline(
             actor_name=names.get(row.actor_id),
             subject_name=names.get(row.subject_id),
             direction=row.direction,
-            byte_count=row.byte_count,
-            reason_code=_safe_reason(row.reason_code),
+            byte_count=(
+                observed_bytes(
+                    row.byte_count,
+                    TransferStatus(row.action.removeprefix("FILE_TRANSFER_")),
+                    row.reason_code,
+                )
+                if row.stream == "transfer-end" else row.byte_count
+            ),
+            reason_code=(
+                safe_transfer_reason(row.reason_code)
+                if row.stream == "transfer-end" else _safe_reason(row.reason_code)
+            ),
         )
         for row in rows
     ]

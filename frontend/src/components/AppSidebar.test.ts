@@ -65,6 +65,8 @@ describe('AppSidebar', () => {
     expect(audit.findAll('h3').map((heading) => heading.text())).toEqual([
       '会话审计', '日志审计', '任务审计',
     ])
+    await audit.get('a[data-audit-view="collaborations"]').trigger('click')
+    expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit', auditView: 'collaborations' })
     await audit.get('a[data-audit-view="files"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit', auditView: 'files' })
     await wrapper.setProps({ route: { name: 'admin-audit', auditView: 'files', leaseTimelineId: 'lease-ref' } })

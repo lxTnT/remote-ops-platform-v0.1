@@ -1,6 +1,6 @@
 """Administrator health summary from existing operational observations."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.proxmox.runtime_status import read_status
 from app.sync.service import FeishuHospitalSyncService
+from app.workspaces.asset_overview import asset_issue_counts
 from app.workspaces.file_transfer import GLOBAL_SETTING_ID, FileTransferService
 
 router = APIRouter(prefix="/api/v1/admin", tags=["ops-health"])
@@ -97,6 +98,31 @@ class OpsHealthResponse(ApiModel):
     pve: PveHealth
     releases: ReleaseHealth
     transfer: TransferHealth
+
+
+class AttentionResponse(ApiModel):
+    unavailable: int
+    operations: int
+    power: int
+    release_timeouts: int
+
+
+@router.get("/ops-health/attention", response_model=AttentionResponse)
+def attention(
+    response: Response,
+    session: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AttentionResponse:
+    response.headers["Cache-Control"] = "no-store"
+    cutoff = utcnow() - timedelta(seconds=settings.guacamole_disconnect_alert_seconds)
+    timeouts = session.scalar(
+        select(func.count(WorkspaceLease.id)).where(
+            WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING,
+            func.coalesce(WorkspaceLease.last_activity_at, WorkspaceLease.started_at) <= cutoff,
+        )
+    )
+    return AttentionResponse(release_timeouts=timeouts or 0, **asset_issue_counts(session))
 
 
 def _sync_health(session: Session) -> SyncHealth:

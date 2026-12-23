@@ -1,7 +1,9 @@
+import hashlib
 import importlib.util
 import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_vm_power_worker import lab as lab
@@ -10,7 +12,7 @@ from test_vm_snapshots import snapshot_lab as snapshot_lab
 
 from app.core.config import get_settings
 from app.proxmox import snapshots
-from app.proxmox.power import PowerRejected
+from app.proxmox.power import PowerConfig, PowerRejected
 from app.tasks.vm_snapshots import SnapshotWorker
 
 
@@ -48,6 +50,42 @@ def test_host_returns_only_the_intersection_with_the_actual_api(host, snapshot_l
     if change != "mismatch":
         live["Config"]["Env"] = [f"{k}={v}" for k, v in values.items()]
     assert host.registered_snapshot_targets(values, live, raw) == set()
+
+
+def test_current_catalog_updates_readiness_without_rebinding_snapshot(
+    host, snapshot_lab, tmp_path, monkeypatch
+):
+    from runtime_release import core
+
+    config, target = snapshot_lab.power.config, snapshot_lab.target
+    raw = config.model_dump(mode="json")
+    values = {
+        "APP_REGISTRATION_ENABLED": "true",
+        "APP_REGISTRATION_SOURCE_JSON": get_settings().registration_source_json,
+        "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH": "test.properties",
+    }
+    content = "".join(
+        f"connection.{target.connection_id}.{key}={value}\n"
+        for key, value in {
+            "protocol": "rdp", "parameter.hostname": "changed.example.test",
+            "parameter.port": "3395", "parameter.security": "nla",
+            "parameter.username": "synthetic-user", "parameter.password": "synthetic-secret",
+        }.items()
+    ).encode()
+    monkeypatch.setattr(core, "read_ordinary", lambda path, private: content)
+    peer = SimpleNamespace(loaded_catalog=lambda: (hashlib.sha256(content).hexdigest(), {"id": 1}))
+    endpoints = host.current_rdp_endpoints(values, raw, tmp_path, peer)
+    assert endpoints == {str(target.instance_id): ["changed.example.test", 3395]}
+    updated = PowerConfig.model_validate(raw | {"rdp_endpoints": endpoints})
+    assert updated.target_digest(target) == config.target_digest(target)
+    assert updated.targets == config.targets
+    disabled = values | {"APP_REGISTRATION_ENABLED": "false"}
+    assert host.current_rdp_endpoints(disabled, raw, tmp_path, None) == {}
+    raw["targets"][0]["vm_id"] += 1
+    assert host.current_rdp_endpoints(values, raw, tmp_path, peer) == {}
+    peer.loaded_catalog = lambda: ("0" * 64, {"id": 1})
+    with pytest.raises(ValueError, match="WORKER_CATALOG_MISMATCH"):
+        host.current_rdp_endpoints(values, raw, tmp_path, peer)
 
 
 @pytest.mark.parametrize("phase", ["QUEUED", "TRACKING"])

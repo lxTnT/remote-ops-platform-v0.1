@@ -17,13 +17,14 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.remote_environments import (
-    RemoteEnvironmentResponse,
+    EnvironmentAccessResponse,
     build_occupancy_summaries,
     remote_environment_response,
     visible_environments,
 )
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.auth.hospital_access import (
+    hospital_grant_predicate,
     hospital_has_remote_environment,
     hospital_scope_filter,
     operator_hospital_visibility,
@@ -67,7 +68,7 @@ class HospitalResponse(ApiModel):
 
 
 class HospitalDetailResponse(HospitalResponse):
-    remote_environments: list[RemoteEnvironmentResponse] = Field(default_factory=list)
+    remote_environments: list[EnvironmentAccessResponse] = Field(default_factory=list)
     freshness: ApiFreshness
 
 
@@ -234,6 +235,9 @@ def get_hospital(
         include_pool_details=user.role == UserRole.OPERATOR,
         observed_at=now,
     )
+    include_access = user.role == UserRole.ADMIN or bool(
+        session.scalar(select(hospital_grant_predicate(user.id, hospital.id, now)))
+    )
     base = _hospital_response(hospital, remote_status)
     return HospitalDetailResponse(
         **base.model_dump(),
@@ -242,6 +246,7 @@ def get_hospital(
                 environment,
                 session,
                 include_evaluation=user.role == UserRole.ADMIN,
+                include_access=include_access,
                 evaluation=evaluations[environment.id],
                 occupancy=occupancies.get(environment.id),
             )

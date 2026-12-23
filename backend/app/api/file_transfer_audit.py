@@ -2,6 +2,7 @@
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated
@@ -47,10 +48,25 @@ _CSV_RESULTS = {
 SAFE_TRANSFER_REASON_CODES = frozenset(
     {
         "GLOBAL_TRANSFER_DISABLED",
+        "COLLABORATION_TRANSPORT_CLOSED",
+        "FILE_TRANSFER_DIRECTION_DISABLED",
+        "FILE_TRANSFER_GLOBAL_DISABLED",
+        "FILE_TRANSFER_LEASE_DISABLED",
+        "FILE_TRANSFER_STATUS_STALE",
+        "FILE_TRANSFER_STATUS_UNAVAILABLE",
+        "FILE_TRANSFER_VERSION_FENCE",
+        "HOSPITAL_ACCESS_REVOKED",
         "INVALID_BLOB_BASE64",
         "TRANSFER_BLOCKED",
         "TRANSFER_CANCELLED",
         "TRANSFER_COMPLETED",
+        "TRANSFER_END_WRITE_FAILED",
+        "TRANSFER_NO_BLOB",
+        "TRANSFER_ZERO_BYTES",
+        "TRANSFER_STATUS_UNAVAILABLE",
+        "TRANSFER_STATUS_STALE",
+        "TRANSFER_START_AUDIT_FAILED",
+        "TRANSFER_COMPLETE_AUDIT_FAILED",
         "TRANSFER_EXPIRED",
         "TRANSFER_FAILED",
         "TRANSFER_FORCE_CANCELLED",
@@ -62,6 +78,22 @@ SAFE_TRANSFER_REASON_CODES = frozenset(
 )
 
 
+def safe_transfer_reason(code: str | None) -> str | None:
+    if code in SAFE_TRANSFER_REASON_CODES:
+        return code
+    if code and re.fullmatch(r"GUAC_(ACK|ERROR)_[0-9]{1,5}", code):
+        return "GUAC_ACK_FAILED" if code.startswith("GUAC_ACK_") else "GUAC_PROTOCOL_ERROR"
+    return None
+
+
+def observed_bytes(count: int, status: TransferStatus, reason: str | None) -> int | None:
+    if count > 0 or (
+        count == 0 and status == TransferStatus.COMPLETED and reason == "TRANSFER_ZERO_BYTES"
+    ):
+        return count
+    return None
+
+
 class FileTransferAuditItem(ApiModel):
     id: UUID
     lease_id: UUID
@@ -70,7 +102,7 @@ class FileTransferAuditItem(ApiModel):
     operator_name: str | None
     direction: TransferDirection
     status: TransferStatus
-    byte_count: int
+    byte_count: int | None
     started_at: datetime
     finished_at: datetime | None
     reason_code: str | None
@@ -174,9 +206,8 @@ def list_file_transfer_audit(
             FileTransferAuditItem.model_validate(
                 {
                     **row,
-                    "reason_code": (
-                        row.reason_code if row.reason_code in SAFE_TRANSFER_REASON_CODES else None
-                    ),
+                    "reason_code": safe_transfer_reason(row.reason_code),
+                    "byte_count": observed_bytes(row.byte_count, row.status, row.reason_code),
                 }
             )
             for row in rows
@@ -250,6 +281,7 @@ def export_file_transfer_audit(
         FileTransferRecord.status,
         FileTransferRecord.byte_count,
         FileTransferRecord.lease_id,
+        FileTransferRecord.reason_code,
     )
     with session.no_autoflush:
         rows = session.execute(statement.limit(_MAX_CSV_ROWS + 1)).all()
@@ -270,13 +302,14 @@ def export_file_transfer_audit(
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(_CSV_COLUMNS)
-    for started_at, direction, status, byte_count, lease_id in rows:
+    for started_at, direction, status, byte_count, lease_id, reason in rows:
+        count = observed_bytes(byte_count, status, reason)
         writer.writerow(
             (
                 _utc_query_time(started_at).isoformat() + "Z",
                 _CSV_DIRECTIONS[direction],
                 _CSV_RESULTS[status],
-                byte_count,
+                count if count is not None else "未确认",
                 str(lease_id),
             )
         )

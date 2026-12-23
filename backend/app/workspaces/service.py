@@ -2585,6 +2585,8 @@ def force_release_revoke_delivered(session: Session, lease_id: UUID) -> bool:
 def release_recovery_diagnostics(session: Session, lease_id: UUID) -> dict[str, object]:
     """Return fixed, de-identified release-fence diagnostics for administrators."""
 
+    from app.collaboration.service import open_collaboration
+
     lease = session.get(WorkspaceLease, lease_id)
     if lease is None:
         raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
@@ -2609,6 +2611,15 @@ def release_recovery_diagnostics(session: Session, lease_id: UUID) -> dict[str, 
         elif pending_count or not required_count:
             release_delivery_status = "REVOKE_PENDING"
             blocker_reason = "REVOKE_PENDING" if pending_count else "REVOKE_NOT_QUEUED"
+        elif (collaboration := open_collaboration(session, lease.id)) and (
+            collaboration.state == "stopping"
+        ):
+            release_delivery_status = "WAITING_FOR_DISCONNECT"
+            blocker_reason = (
+                "COLLABORATION_FINALIZING"
+                if collaboration.close_witness_id is not None
+                else "COLLABORATION_CLOSE_PENDING"
+            )
         elif _active_session_exists(session, lease.id):
             release_delivery_status = "WAITING_FOR_DISCONNECT"
             blocker_reason = "ACTIVE_SESSION"

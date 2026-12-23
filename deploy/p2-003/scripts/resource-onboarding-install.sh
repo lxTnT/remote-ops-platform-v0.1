@@ -148,6 +148,10 @@ from pathlib import Path
 import sys
 source=Path(sys.argv[1]); target=Path(sys.argv[2]); runtime=Path(sys.argv[3]); profile=Path(sys.argv[4]); commit=sys.argv[5]; jobs=Path(sys.argv[6]); socket_parent=Path(sys.argv[7]); profile_dir=Path(sys.argv[8]); registry=Path(sys.argv[9])
 text=source.read_text(encoding="utf-8")
+import json,re
+project=json.loads(profile.read_bytes())["api_project"]
+if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}",project): raise SystemExit(1)
+text=text.replace("@ASSET_PROJECT@",project)
 for old,new in {"@RUNTIME_ROOT@":str(runtime),"@PROFILE_PATH@":str(profile),"@SOURCE_COMMIT@":commit,"@JOB_ROOT@":str(jobs),"@SOCKET_PARENT@":str(socket_parent),"@PROFILE_DIR@":str(profile_dir),"@REGISTRY_ROOT@":str(registry)}.items(): text=text.replace(old,new)
 if "@" in text: raise SystemExit(1)
 with target.open("w",encoding="utf-8",newline="\n") as stream:

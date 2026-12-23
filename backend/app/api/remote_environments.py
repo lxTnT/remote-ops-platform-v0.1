@@ -1,22 +1,24 @@
 """Remote-environment read and administrator configuration APIs.
 
-The endpoint deliberately treats VPN and bastion values as write-only fields:
-they may be accepted by an administrator request, but response models expose
-only whether a value is configured.  Hospital master data remains owned by
-the Feishu sync module.
+Legacy vpn_entry and bastion_url remain write-only. Only explicitly published
+addresses are returned to administrators and authorized hospital viewers.
+Hospital master data remains owned by the Feishu sync module.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import Select, String, and_, case, cast, exists, func, or_, select
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
@@ -158,6 +160,10 @@ class PoolDetailsResponse(ApiModel):
     occupants: list[PoolOccupantResponse]
     unavailable: list[PoolUnavailableResponse]
 
+    def all_occupied(self, total: int | None) -> bool:
+        hidden = sum(item.count for item in self.unavailable if item.reason == "OCCUPIED")
+        return bool(total) and total == len(self.occupants) + hidden
+
 
 class WorkspaceOccupancyResponse(ApiModel):
     """Minimal, visibility-scoped occupancy facts for a remote environment."""
@@ -209,6 +215,12 @@ class RemoteEnvironmentResponse(BaseModel):
     activation_error_code: str | None = None
 
 
+class EnvironmentAccessResponse(RemoteEnvironmentResponse):
+    access_vpn_entry: str | None = None
+    bastion_name: str | None = None
+    access_bastion_url: str | None = None
+
+
 class AppliedSummaryQueryResponse(BaseModel):
     """Echo the validated server-side summary query applied to this page."""
 
@@ -256,7 +268,61 @@ class RemoteEnvironmentOptionListResponse(ApiModel):
     limit: int
 
 
-class RemoteEnvironmentCreate(BaseModel):
+def _validate_address(value: str, *, vpn: bool) -> str:
+    # Copy-only metadata. No requests, redirects, URL credentials or signed links.
+    if re.search(r"[\s\\?#@%\x00-\x1f\x7f]", value):
+        raise ValueError("Invalid access address")
+    bare = "://" not in value
+    parts = urlsplit("//" + value if bare else value)
+    if (bare and (not vpn or parts.path)) or (not bare and parts.scheme not in {"https", "http"}):
+        raise ValueError("Invalid access protocol")
+    if not parts.hostname or parts.netloc.endswith(":") or parts.port == 0:
+        raise ValueError("Invalid access host")
+    host = parts.hostname
+    if "[" in parts.netloc and not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parts.netloc):
+        raise ValueError("Invalid access host")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if (
+            len(host) > 253
+            or re.fullmatch(r"[0-9.]+", host)
+            or not all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                for part in host.split(".")
+            )
+        ):
+            raise ValueError("Invalid access host") from None
+    return value
+
+
+class AccessFields(BaseModel):
+    access_vpn_entry: str | None = Field(default=None, max_length=512)
+    bastion_name: str | None = Field(default=None, max_length=128)
+    access_bastion_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("access_vpn_entry", "access_bastion_url", "bastion_name", mode="before")
+    @classmethod
+    def trim_access(cls, value: object) -> object:
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @field_validator("access_vpn_entry", "access_bastion_url")
+    @classmethod
+    def validate_access(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        try:
+            return _validate_address(value, vpn=info.field_name == "access_vpn_entry")
+        except ValueError:
+            code = (
+                "INVALID_VPN_ENTRY"
+                if info.field_name == "access_vpn_entry"
+                else "INVALID_BASTION_URL"
+            )
+            raise AppError(code, "Invalid access address", 422) from None
+
+
+class RemoteEnvironmentCreate(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
     hospital_id: UUID
@@ -284,7 +350,7 @@ class RemoteEnvironmentCreate(BaseModel):
         return value
 
 
-class RemoteEnvironmentPatch(BaseModel):
+class RemoteEnvironmentPatch(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -444,7 +510,6 @@ def _pool_member_occupant(
     viewer_user_id: UUID,
     *,
     observed_at: datetime,
-    hospital_id: UUID | None = None,
 ) -> PoolOccupantResponse | None:
     if len(rows) != 1:
         return None
@@ -467,8 +532,7 @@ def _pool_member_occupant(
     ):
         return None
     is_self = row["lease_user_id"] == viewer_user_id
-    name_visible = hospital_id is None or row["lease_hospital_id"] == hospital_id
-    display_name = "你" if is_self else (row["visible_name"] if name_visible else None)
+    display_name = "你" if is_self else row["visible_name"]
     expected_end_at = row["lease_expected_end_at"]
     # Lease DATETIME values in storage use naive UTC.
     show_expected_end = (
@@ -572,17 +636,11 @@ def _blocked_pool_details(
         )
     )
     scope_enforced = hospital_access_enforced()
-    visible_name_conditions = [
+    source_enabled = and_(
         Hospital.feishu_record_id.is_not(None),
         *_operator_environment_visibility(),
-    ]
-    if scope_enforced:
-        visible_name_conditions.append(
-            RemoteEnvironment.hospital_id.in_(
-                {environment.hospital_id for environment, _members in memberships.values()}
-            )
-        )
-    visible_name = case((and_(*visible_name_conditions), User.name), else_=None)
+    )
+    visible_name = case((source_enabled, User.name), else_=None)
     lease_had_asset_membership = case(
         (
             RemoteEnvironment.asset_list_enabled.is_(True),
@@ -619,6 +677,7 @@ def _blocked_pool_details(
             WorkspaceLease.expected_end_at.label("lease_expected_end_at"),
             RemoteEnvironment.workspace_pool_id.label("lease_pool_id"),
             RemoteEnvironment.hospital_id.label("lease_hospital_id"),
+            source_enabled.label("source_enabled"),
             cast(RemoteEnvironment.workspace_policy, String).label("lease_policy"),
             lease_had_asset_membership.label("lease_had_asset_membership"),
             visible_name.label("visible_name"),
@@ -668,12 +727,12 @@ def _blocked_pool_details(
                 pool_id,
                 viewer_user_id,
                 observed_at=observed_at,
-                hospital_id=environment.hospital_id if environment.asset_list_enabled else None,
             )
             if occupant is not None:
                 if (
                     scope_enforced
                     and member_rows[0]["lease_hospital_id"] != environment.hospital_id
+                    and not member_rows[0]["source_enabled"]
                 ):
                     unavailable["OCCUPIED"] += 1
                 else:
@@ -871,6 +930,7 @@ def remote_environment_response(
     session: Session | None = None,
     *,
     include_evaluation: bool = False,
+    include_access: bool = False,
     evaluation: RemoteEnvironmentEvaluation | None = None,
     occupancy: WorkspaceOccupancyResponse | None = None,
     workspace_names: dict[UUID, str | None] | None = None,
@@ -948,7 +1008,18 @@ def remote_environment_response(
         status_category = "AVAILABLE"
     else:
         status_category = "UNKNOWN"
-    return RemoteEnvironmentResponse(
+    availability_message = _availability_message(availability_error_code)
+    if (
+        availability_error_code == "VM_EXTERNAL_STATUS_UNSAFE"
+        and occupancy is not None
+        and occupancy.pool_details is not None
+        and occupancy.pool_details.all_occupied(occupancy.capacity_total)
+    ):
+        availability_message = "当前资产均已占用，请在释放后重试。"
+    return EnvironmentAccessResponse(
+        access_vpn_entry=environment.access_vpn_entry if include_access else None,
+        bastion_name=environment.bastion_name if include_access else None,
+        access_bastion_url=environment.access_bastion_url if include_access else None,
         id=environment.id,
         hospital_id=environment.hospital_id,
         name=environment.name,
@@ -967,7 +1038,7 @@ def remote_environment_response(
         status_category=status_category,
         requestable=requestable,
         availability_error_code=availability_error_code,
-        availability_message=_availability_message(availability_error_code),
+        availability_message=availability_message,
         freshness=api_freshness(environment.updated_at),
         evaluation=(
             _evaluation_response(evaluation, workspace_names=workspace_names)
@@ -1369,7 +1440,8 @@ def _activate_saved_assets(
     if not evaluation.safe_instance_ids or plan.confirmations:
         candidates = sorted(
             (
-                item for item in evaluation.members
+                item
+                for item in evaluation.members
                 if "INSTANCE_ACTIVE_FACTS" not in item.reason_codes
                 and {
                     "INSTANCE_PROXMOX_STALE",
@@ -1479,16 +1551,18 @@ def _prepared_activation(
 
 @router.post(
     "/remote-environments",
-    response_model=RemoteEnvironmentResponse,
+    response_model=EnvironmentAccessResponse,
     status_code=201,
     summary="Create a remote environment",
 )
 def create_remote_environment(
     payload: RemoteEnvironmentCreate,
     request: Request,
+    response: Response,
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    response.headers["Cache-Control"] = "no-store"
     if payload.asset_ids is not None:
         assert_new_activity_allowed(session)
         if payload.workspace_pool_id is not None:
@@ -1558,22 +1632,28 @@ def create_remote_environment(
             request=request,
         )
     return remote_environment_response(
-        environment, session, include_evaluation=True, activation_error_code=activation_error
+        environment,
+        session,
+        include_evaluation=True,
+        include_access=True,
+        activation_error_code=activation_error,
     )
 
 
 @router.patch(
     "/remote-environments/{environment_id}",
-    response_model=RemoteEnvironmentResponse,
+    response_model=EnvironmentAccessResponse,
     summary="Update a remote environment",
 )
 def update_remote_environment(
     payload: RemoteEnvironmentPatch,
     request: Request,
+    response: Response,
     environment_id: Annotated[UUID, Path()],
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
+    response.headers["Cache-Control"] = "no-store"
     if payload.asset_ids is not None or payload.confirm_asset_cleanup:
         assert_new_activity_allowed(session)
     elif payload.model_fields_set & {
@@ -1745,7 +1825,11 @@ def update_remote_environment(
             request=request,
         )
     return remote_environment_response(
-        environment, session, include_evaluation=True, activation_error_code=activation_error
+        environment,
+        session,
+        include_evaluation=True,
+        include_access=True,
+        activation_error_code=activation_error,
     )
 
 

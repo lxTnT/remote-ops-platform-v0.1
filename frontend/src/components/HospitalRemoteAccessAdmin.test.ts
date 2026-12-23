@@ -467,6 +467,34 @@ describe('HospitalRemoteAccessAdmin', () => {
     expect(wrapper.emitted('changed')).toBeUndefined()
   })
 
+  it('preloads published addresses and only submits changed access fields', async () => {
+    const existing = { ...dedicated, access_vpn_entry: 'vpn.example.test:443', bastion_name: '示例入口', access_bastion_url: 'https://bastion.example.test' }
+    const updated = { ...existing, access_vpn_entry: null, bastion_name: '运维入口' }
+    const updateRemoteEnvironment = vi.fn().mockResolvedValue(updated)
+    const wrapper = mount(HospitalRemoteAccessAdmin, {
+      props: { api: apiWith({
+        updateRemoteEnvironment,
+        getHospital: vi.fn().mockResolvedValueOnce({ ...hospital('one'), remote_environments: [existing] })
+          .mockResolvedValue({ ...hospital('one'), remote_environments: [updated] }),
+      }), pools: [], initialHospitalId: 'one' },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '编辑配置')!.trigger('click')
+    await flushPromises()
+    expect((wrapper.get('#hospital-bastion-url').element as HTMLInputElement).value).toBe(existing.access_bastion_url)
+    expect((wrapper.get('#hospital-vpn-entry').element as HTMLInputElement).value).toBe(existing.access_vpn_entry)
+    await wrapper.get('#hospital-vpn-entry').setValue('  ')
+    await wrapper.get('#hospital-bastion-name').setValue(' 运维入口 ')
+    await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await flushPromises()
+    const patch = updateRemoteEnvironment.mock.calls[0]![1]
+    expect(patch).toMatchObject({access_vpn_entry:null,bastion_name:'运维入口'})
+    expect(patch).not.toHaveProperty('access_bastion_url')
+    expect(patch).not.toHaveProperty('vpn_entry')
+    expect(patch).not.toHaveProperty('bastion_url')
+    wrapper.unmount()
+  })
+
   it('loads the explicit association before saving an unchanged asset list', async () => {
     const existing: RemoteEnvironment = {
       ...dedicated,

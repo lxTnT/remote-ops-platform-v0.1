@@ -474,7 +474,10 @@ class LdapTransport:
             if event is not None:
                 event.set()
             if not connection.bind() or not connection.bound:
-                return Outcome(bind_failure(connection.result), credential_attempted=True)
+                reason = bind_failure(connection.result)
+                if reason == "UNAVAILABLE":
+                    reason = "DIRECTORY_BIND_FAILED"
+                return Outcome(reason, credential_attempted=True)
             connection.password = None
             stage = "IDENTITY"
             directory_id = self.directory_id(connection)

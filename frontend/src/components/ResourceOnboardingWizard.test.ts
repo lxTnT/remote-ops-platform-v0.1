@@ -6,6 +6,7 @@ import type {
   PlatformApi,
   RegistrationRdpOptions,
   ResourceOnboardingOperation,
+  ResourceOnboardingUpdateInput,
   WorkspaceInstanceAdmin,
 } from '@/api/platform'
 import {
@@ -70,6 +71,19 @@ const instance: WorkspaceInstanceAdmin = {
   compatibility_marker: 'MATCHED',
 }
 
+const profile = {
+  instance_id: instance.id, editable: true, reason_code: null, occupant_name: null,
+  hostname: 'desktop.example.test', port: 3389, username: 'fixture', domain: 'DEMO',
+  revision: 'd'.repeat(64),
+}
+
+function updateResult(input: ResourceOnboardingUpdateInput) {
+  return operation({
+    mode: 'CREDENTIAL_UPDATE', operation_key: input.operation_key,
+    status: 'COMPLETED', stage: 'COMPLETED', instance_id: input.instance_id,
+  })
+}
+
 function operation(
   overrides: Partial<ResourceOnboardingOperation> = {},
 ): ResourceOnboardingOperation {
@@ -95,6 +109,7 @@ function operation(
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
+    getAssetConnection: vi.fn().mockResolvedValue(profile),
     getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
       available: true,
       modes: ['CREATE', 'CREDENTIAL_UPDATE'],
@@ -935,9 +950,12 @@ describe('ResourceOnboardingWizard', () => {
   })
 
   it('does not render an onboarding entry for an operator', async () => {
+    const api = apiWith()
     const wrapper = mount(ResourceOnboardingWizard, {
-      props: { api: apiWith(), user: operator, instances: [] },
+      props: { api, user: operator, instances: [] },
     })
+    await wrapper.vm.openUpdateWizard(instance)
+    expect(api.getAssetConnection).not.toHaveBeenCalled()
     await flushPromises()
     expect(
       wrapper.find('[data-testid="resource-onboarding-entry"]').exists(),
@@ -948,28 +966,10 @@ describe('ResourceOnboardingWizard', () => {
   })
 
   it('sends explicit username/domain actions for a wizard-origin credential update', async () => {
-    const update = vi.fn().mockResolvedValue(
-      operation({
-        mode: 'CREDENTIAL_UPDATE',
-        instance_id: instance.id,
-        pool_id: instance.pool_id,
-        status: 'QUEUED',
-      }),
-    )
-    const completed = operation({
-      mode: 'CREATE',
-      status: 'COMPLETED',
-      result_instance_id: instance.id,
-    })
+    const update = vi.fn().mockImplementation(updateResult)
     const wrapper = mount(ResourceOnboardingWizard, {
       props: {
         api: apiWith({
-          listResourceOnboardingOperations: vi.fn().mockResolvedValue({
-            items: [completed],
-            total: 1,
-            offset: 0,
-            limit: 100,
-          }),
           createResourceOnboardingOperation: update,
         }),
         user: admin,
@@ -977,20 +977,18 @@ describe('ResourceOnboardingWizard', () => {
       },
     })
     await flushPromises()
-    await wrapper.get('[data-testid="open-credential-update"]').trigger('click')
+    expect(wrapper.find('[data-testid="open-credential-update"]').exists()).toBe(false)
+    await wrapper.vm.openUpdateWizard({ ...instance, onboarding_origin: 'RESOURCE_ONBOARDING' })
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#onboarding-password').element.value).toBe('')
     await wrapper
-      .get('[data-testid="onboarding-update-password"]')
+      .get('[data-testid="onboarding-password"]')
       .setValue('secret-not-rendered')
-    await wrapper
-      .get('[data-testid="onboarding-username-action"]')
-      .setValue('SET')
-    await wrapper
-      .get('[data-testid="onboarding-username-value"]')
-      .setValue('new-admin')
-    await wrapper
-      .get('[data-testid="onboarding-domain-action"]')
-      .setValue('CLEAR')
+    await wrapper.get('#onboarding-username').setValue('new-admin')
+    await wrapper.get('#onboarding-domain').setValue('')
     await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('明确清空')
+    expect(wrapper.html()).not.toContain('secret-not-rendered')
     await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
     await flushPromises()
 
@@ -998,9 +996,8 @@ describe('ResourceOnboardingWizard', () => {
       operation_key: expect.any(String),
       mode: 'CREDENTIAL_UPDATE',
       instance_id: instance.id,
-      proxmox_node: vm.node,
-      proxmox_vm_id: vm.vm_id,
       credentials: {
+        revision: profile.revision,
         password: 'secret-not-rendered',
         username_action: 'SET',
         username: 'new-admin',
@@ -1008,6 +1005,211 @@ describe('ResourceOnboardingWizard', () => {
       },
     })
     expect(wrapper.text()).not.toContain('secret-not-rendered')
+    expect(wrapper.text()).toContain('连接配置已更新')
+    expect(wrapper.text()).not.toContain('已登记为维护')
+    wrapper.unmount()
+  })
+
+  it('checks a lost response by operation key without resending an imported asset edit', async () => {
+    const update = vi.fn<(input: ResourceOnboardingUpdateInput) => Promise<never>>()
+      .mockRejectedValue(new Error('offline'))
+    const list = vi.fn(async () => ({
+      items: [updateResult(update.mock.calls[0][0])], total: 1, offset: 0, limit: 100,
+    }))
+    const imported = { ...profile, username: ' 示例\\用户', domain: 'EXAMPLE ' }
+    const api = apiWith({
+      createResourceOnboardingOperation: update,
+      getAssetConnection: vi.fn().mockResolvedValue(imported),
+      listResourceOnboardingOperations: list,
+    })
+    const asset = { ...instance, status: 'AVAILABLE' as const, vm_power_enabled: false }
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [asset] } })
+    await wrapper.vm.openUpdateWizard(asset)
+    await flushPromises()
+    expect(api.listResourceOnboardingOperations).not.toHaveBeenCalled()
+    expect(wrapper.get<HTMLInputElement>('#onboarding-hostname').element.value).toBe(profile.hostname)
+    expect(wrapper.get<HTMLInputElement>('#onboarding-username').element.value).toBe(imported.username)
+    expect(wrapper.get<HTMLInputElement>('#onboarding-domain').element.value).toBe(imported.domain)
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('请至少修改一项')
+    await wrapper.get('#onboarding-hostname').setValue('desktop.example.test:3389')
+    await wrapper.get('#onboarding-port').setValue('65536')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('请输入主机地址')
+    expect(wrapper.text()).toContain('65535')
+    await wrapper.get('#onboarding-hostname').setValue(profile.hostname)
+    await wrapper.get('#onboarding-port').setValue('3391')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('沿用原密码')
+    expect(wrapper.text()).toContain('其他资产的连接和文件传输不受影响')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="retry-onboarding"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('勿重复提交')
+    await wrapper.get('[data-testid="locate-update-operation"]').trigger('click')
+    await flushPromises()
+    expect(update.mock.calls[0][0]).toEqual({
+      mode: 'CREDENTIAL_UPDATE', operation_key: expect.any(String), instance_id: instance.id,
+      credentials: { revision: profile.revision, port: 3391, username_action: 'KEEP', domain_action: 'KEEP' },
+    })
+    expect(list).toHaveBeenCalledExactlyOnceWith({ instanceId: asset.id, offset: 0, limit: 100 })
+    expect(update).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('平台未验证 Windows 登录')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('never reports a different asset as completed after an ambiguous update', async () => {
+    const update = vi.fn<(input: ResourceOnboardingUpdateInput) => Promise<never>>()
+      .mockRejectedValue(new ApiError(500, 'INTERNAL', 'sensitive'))
+    const api = apiWith({
+      createResourceOnboardingOperation: update,
+      listResourceOnboardingOperations: vi.fn(async () => ({
+        items: [{ ...updateResult(update.mock.calls[0][0]), instance_id: 'other-asset' }],
+        total: 1, offset: 0, limit: 100,
+      })),
+      listAssetOperations: vi.fn(),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await wrapper.vm.openUpdateWizard(instance)
+    await wrapper.get('#onboarding-password').setValue('private-value')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="locate-update-operation"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.html()).not.toMatch(/private-value|sensitive|连接配置已更新/)
+    expect(wrapper.text()).toContain('暂时无法核实')
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.findAll('button').find((item) => item.text() === '查看操作记录')!.trigger('click')
+    expect(wrapper.emitted('open-operations')?.[0][0]).toMatchObject({ id: instance.id })
+    expect(update).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('rechecks an interrupted update before continuing the original task only', async () => {
+    let result: ResourceOnboardingOperation
+    const update = vi.fn(async (input: ResourceOnboardingUpdateInput) => {
+      result = updateResult(input)
+      return operation({ ...result, status: 'NEEDS_ATTENTION', stage: 'NEEDS_ATTENTION', reason_code: 'CONFIG_EFFECT_UNKNOWN' })
+    })
+    const read = vi.fn().mockRejectedValueOnce(new Error('private')).mockImplementation(async () => result)
+    const confirm = vi.fn(async () => result)
+    const api = apiWith({
+      createResourceOnboardingOperation: update, getResourceOnboardingOperation: read,
+      confirmResourceOnboardingOperation: confirm,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await wrapper.vm.openUpdateWizard(instance)
+    await wrapper.get('#onboarding-password').setValue('private-value')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('连接更新待核对')
+    await wrapper.get('[data-testid="check-update-operation"]').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith('operation-redacted')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.html()).not.toContain('private')
+    await wrapper.get('[data-testid="confirm-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledExactlyOnceWith('operation-redacted')
+    expect(update).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('连接配置已更新')
+    wrapper.unmount()
+  })
+
+  it('requires fresh readback after a stale source and discards the password', async () => {
+    const update = vi.fn().mockRejectedValueOnce(new ApiError(409, 'SOURCE_CHANGED', 'private message'))
+      .mockImplementation(updateResult)
+    const read = vi.fn().mockResolvedValueOnce(profile).mockResolvedValue({
+      ...profile, hostname: 'next.example.test', revision: 'a'.repeat(64),
+    })
+    const api = apiWith({ getAssetConnection: read, createResourceOnboardingOperation: update })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await wrapper.vm.openUpdateWizard(instance)
+    await flushPromises()
+    await wrapper.get('#onboarding-password').setValue('private-value')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('配置已被更新')
+    expect(wrapper.html()).not.toMatch(/private-value|private message|desktop.example.test/)
+    expect(wrapper.find('[data-testid="review-onboarding"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="reload-asset-connection"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#onboarding-password').element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>('#onboarding-hostname').element.value).toBe('next.example.test')
+    await wrapper.get('#onboarding-hostname').setValue('updated.example.test')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(update.mock.calls[1][0].credentials).toEqual({
+      revision: 'a'.repeat(64), hostname: 'updated.example.test', username_action: 'KEEP', domain_action: 'KEEP',
+    })
+    expect(update.mock.calls[1][0].operation_key).not.toBe(update.mock.calls[0][0].operation_key)
+    wrapper.unmount()
+  })
+
+  it.each([true, false])('polls the exact update operation after waiting for idle, matching target %s', async (matching) => {
+    vi.useFakeTimers()
+    let result: ResourceOnboardingOperation
+    const update = vi.fn().mockImplementation(async (input: ResourceOnboardingUpdateInput) => {
+      result = updateResult(input)
+      return { ...result, status: 'WAITING_FOR_IDLE', stage: 'WAITING_FOR_IDLE' }
+    })
+    const poll = vi.fn(async () => ({ ...result, instance_id: matching ? instance.id : 'wrong-asset' }))
+    const api = apiWith({ createResourceOnboardingOperation: update, getResourceOnboardingOperation: poll })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    try {
+      await wrapper.vm.openUpdateWizard(instance)
+      await flushPromises()
+      await wrapper.get('#onboarding-password').setValue('mock-only')
+      await wrapper.get('form').trigger('submit')
+      await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('等待资产可更新')
+      expect(wrapper.text()).not.toContain('等待当前会话结束')
+      expect(wrapper.html()).not.toContain('mock-only')
+      await vi.advanceTimersByTimeAsync(1500)
+      await flushPromises()
+      expect(poll).toHaveBeenCalledExactlyOnceWith('operation-redacted')
+      expect(update).toHaveBeenCalledOnce()
+      expect(wrapper.text().includes('连接配置已更新')).toBe(matching)
+      expect(Boolean(wrapper.emitted('completed'))).toBe(matching)
+      expect(wrapper.text()).not.toContain('已登记为维护')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([{ revision: null }, { instance_id: 'other-instance' }, { editable: false, reason_code: 'TARGET_CHANGED' }])(
+    'does not expose profile fields when the response is incomplete or mismatched',
+    async (change) => {
+      const api = apiWith({ getAssetConnection: vi.fn().mockResolvedValue({ ...profile, ...change }) })
+      const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+      await wrapper.vm.openUpdateWizard(instance)
+      await flushPromises()
+      expect(wrapper.find('#onboarding-hostname').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="review-onboarding"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain(profile.hostname)
+      wrapper.unmount()
+    },
+  )
+
+  it('discards late connection details after switching users', async () => {
+    let resolve!: (result: typeof profile) => void
+    const api = apiWith({ getAssetConnection: vi.fn(() => new Promise<typeof profile>((done) => { resolve = done })) })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await flushPromises()
+    const pending = wrapper.vm.openUpdateWizard(instance)
+    await wrapper.setProps({ user: operator })
+    resolve(profile)
+    await pending
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain(profile.hostname)
+    wrapper.unmount()
   })
 
   it('confirms a NEEDS_ATTENTION operation by original id without replaying the terminal submit', async () => {

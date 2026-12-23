@@ -10,11 +10,12 @@ from sqlalchemy import select
 from test_domain_auth import approve, local_login
 from test_domain_auth import domain as domain
 
+from app.api.admin_workspaces import _audit_log_details
 from app.auth.directory import Directory, LdapTransport, configuration
 from app.auth.directory_check import check_config
 from app.collaboration.service import _auth_remaining_ms
 from app.core.config import get_settings
-from app.db.models import AuthSession, User, UserIdentityProvider, UserStatus, utcnow
+from app.db.models import AuditLog, AuthSession, User, UserIdentityProvider, UserStatus, utcnow
 
 
 def enable_direct(monkeypatch):
@@ -98,6 +99,41 @@ def test_direct_password_limit_covers_case_and_suffixes(domain, monkeypatch):
         assert sign_in(client, name).status_code == 401
     assert len(provider.calls) == 5
     assert session.scalar(select(AuthSession)) is None
+
+
+@pytest.mark.parametrize("code", [
+    "AMBIGUOUS", "ACCOUNT_DISABLED", "ACCOUNT_LOCKED", "ACCOUNT_EXPIRED",
+    "PASSWORD_EXPIRED", "PASSWORD_MUST_CHANGE", "DIRECTORY_BIND_FAILED",
+    "DIRECTORY_CONNECT_FAILED", "DIRECTORY_IDENTITY_FAILED", "DIRECTORY_PROFILE_FAILED",
+])
+def test_only_administrative_audit_explains_directory_failure(domain, monkeypatch, code):
+    client, session, _, provider = domain
+    enable_direct(monkeypatch)
+    provider.login_code = code
+    result = sign_in(client, "alice")
+    assert result.status_code == (503 if code.startswith("DIRECTORY_") else 401)
+    assert code not in result.text and "example credential" not in result.text
+    log = session.scalar(select(AuditLog).where(AuditLog.action == "AUTH_LOGIN"))
+    assert _audit_log_details(log)[:2] == ("LDAP", code)
+    assert "example credential" not in str(log.change_summary)
+    assert session.scalar(select(AuthSession)) is None
+
+
+def test_unavailable_bind_is_distinguished_from_a_connection_failure(domain, monkeypatch):
+    enable_direct(monkeypatch)
+    connection = SimpleNamespace(
+        password=None, bound=False, bind=lambda: False, closed=True, unbind=lambda: None,
+        result={"result": 52, "message": "private directory diagnostic data 775"},
+    )
+
+    class Transport(LdapTransport):
+        def connect(self, principal):
+            return connection
+
+    directory = Directory(transport_factory=Transport)
+    outcome = directory.perform(get_settings(), "login", "alice", "test")
+    assert outcome.code == "DIRECTORY_BIND_FAILED"
+    assert "private" not in repr(outcome)
 
 
 @pytest.mark.parametrize("name", ["alice", "alice@region.invalid"])
