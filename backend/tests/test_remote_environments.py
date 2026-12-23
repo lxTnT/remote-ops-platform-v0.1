@@ -817,6 +817,85 @@ def _pool_lease(
     return lease
 
 
+@pytest.mark.parametrize("asset_list", [True, False])
+@pytest.mark.parametrize("via_group", [True, False])
+def test_shared_asset_occupancy_requires_only_requested_hospital_grant(
+    remote_context, monkeypatch, asset_list: bool, via_group: bool
+) -> None:
+    factory, hospital, viewer, _admin = remote_context
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
+    with factory() as session:
+        owner = User(name="共享资产占用人", role=UserRole.OPERATOR)
+        source = Hospital(
+            id=uuid.uuid4(), name="来源医院", external_hospital_id="fixture-source",
+            feishu_record_id="fixture-record", enabled=True,
+        )
+        pool = WorkspacePool(name="合成资源池", compatibility_key="fixture", enabled=True)
+        requested = _pool_environment(hospital, pool, "申请环境")
+        holding = _pool_environment(source, pool, "来源环境")
+        member = _pool_member(pool, 3500, snapshot_fresh=False)
+        session.add_all([owner, source, requested, holding, member])
+        if asset_list:
+            for environment in (requested, holding):
+                environment.asset_list_enabled = True
+                environment.workspace_policy = WorkspacePolicy.DEDICATED
+                environment.workspace_pool = None
+                session.add(RemoteEnvironmentAsset(
+                    remote_environment_id=environment.id, workspace_instance_id=member.id
+                ))
+        group = AccessGroup(name="协同组", name_key=access_group_name_key("协同组"))
+        session.add(group)
+        session.flush()
+        if via_group:
+            session.add(AccessGroupMember(group_id=group.id, user_id=viewer.id))
+            grant = HospitalAccessGrant(group_id=group.id, hospital_id=hospital.id)
+        else:
+            grant = HospitalAccessGrant(user_id=viewer.id, hospital_id=hospital.id)
+        session.add(grant)
+        session.flush()
+        lease = _pool_lease(session, member, holding, owner, status=WorkspaceLeaseStatus.IN_USE)
+        session.commit()
+
+    def read_details() -> dict[str, object]:
+        with _client(factory, user=viewer) as client:
+            response = client.get(f"/api/v1/hospitals/{hospital.id}")
+        assert response.status_code == 200
+        for hidden in (
+            source.name, holding.name, source.id, holding.id, owner.id, member.id, lease.id,
+            lease.reason, member.vm_name, member.guacamole_connection_id,
+        ):
+            assert str(hidden) not in response.text
+        environment = response.json()["remote_environments"][0]
+        assert environment["requestable"] is False
+        assert environment["availability_message"] == "当前资产均已占用，请在释放后重试。"
+        return environment["occupancy"]["pool_details"]
+
+    expected = {
+        "occupants": [{
+            "display_name": owner.name, "is_self": False, "status": "IN_USE",
+            "expected_end_at": lease.expected_end_at.isoformat() + "Z",
+        }],
+        "unavailable": [],
+    }
+    with _client(factory, user=viewer) as client:
+        assert client.get(f"/api/v1/hospitals/{source.id}").status_code == 404
+    assert read_details() == expected
+    with factory() as session:
+        session.add(HospitalAccessGrant(hospital_id=source.id, user_id=viewer.id))
+        session.commit()
+    assert read_details() == expected
+    with factory() as session:
+        if via_group:
+            session.get(AccessGroup, group.id).enabled = False
+        else:
+            session.get(HospitalAccessGrant, grant.id).expires_at = utcnow() - timedelta(seconds=1)
+        session.commit()
+    with _client(factory, user=viewer) as client:
+        denied = client.get(f"/api/v1/hospitals/{hospital.id}")
+        assert denied.status_code == 404
+        assert owner.name not in denied.text
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 def test_blocked_pool_details_use_shared_members_and_redact_source(
     remote_context, monkeypatch: pytest.MonkeyPatch, scoped: bool
@@ -884,17 +963,16 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(
         assert occupancy["state"] == "CAPACITY"
         assert occupancy["capacity_available"] == 0
         details = occupancy["pool_details"]
-        expected_occupants = [self_occupant]
-        if not scoped:
-            expected_occupants.append(
-                {
-                    "display_name": "跨院运维甲",
-                    "is_self": False,
-                    "status": "IN_USE",
-                    "expected_end_at": first.expected_end_at.isoformat() + "Z",
-                }
-            )
-        assert details["unavailable"] == ([{"reason": "OCCUPIED", "count": 1}] if scoped else [])
+        expected_occupants = [
+            self_occupant,
+            {
+                "display_name": "跨院运维甲",
+                "is_self": False,
+                "status": "IN_USE",
+                "expected_end_at": first.expected_end_at.isoformat() + "Z",
+            },
+        ]
+        assert details["unavailable"] == []
         assert sorted(details["occupants"], key=lambda occupant: occupant["status"]) == (
             expected_occupants
         )
@@ -902,8 +980,6 @@ def test_blocked_pool_details_use_shared_members_and_redact_source(
         assert str(hidden) not in response.text
     for hidden_value in (source.name, holding.name, behind.name, "合成夹具事由"):
         assert hidden_value not in response.text
-    if scoped:
-        assert other.name not in response.text
 
     with factory() as session:
         session.get(Hospital, source.id).enabled = False
@@ -1023,13 +1099,35 @@ def test_blocked_pool_details_separate_real_occupancy_from_other_blockers(
     }
 
 
-def test_pool_details_clear_after_release_and_viewer_can_acquire(remote_context) -> None:
+@pytest.mark.parametrize("cross_hospital", [False, True])
+def test_pool_details_clear_after_release_and_viewer_can_acquire(
+    remote_context, monkeypatch, cross_hospital
+) -> None:
     factory, hospital, operator, _admin = remote_context
+    monkeypatch.setattr(get_settings(), "hospital_access_enforced", True)
     occupant = User(id=uuid.uuid4(), name="先申请的运维", role=UserRole.OPERATOR)
     with factory() as session:
         pool = WorkspacePool(name="轮转验证池", compatibility_key="fixture", enabled=True)
         environment = _pool_environment(hospital, pool, "轮转环境")
         member = _pool_member(pool, 3521)
+        source = hospital
+        holding = environment
+        if cross_hospital:
+            source = Hospital(
+                id=uuid.uuid4(), external_hospital_id="fixture-roundtrip",
+                feishu_record_id="fixture-roundtrip", name="另一家医院", enabled=True,
+            )
+            holding = _pool_environment(source, pool, "另一环境")
+            session.add_all([source, holding])
+            for shared in (environment, holding):
+                shared.asset_list_enabled = True
+                shared.workspace_policy = WorkspacePolicy.DEDICATED
+                shared.workspace_pool = None
+                session.add(RemoteEnvironmentAsset(
+                    remote_environment_id=shared.id, workspace_instance_id=member.id
+                ))
+        session.add(HospitalAccessGrant(user_id=operator.id, hospital_id=hospital.id))
+        session.add(HospitalAccessGrant(user_id=occupant.id, hospital_id=source.id))
         session.add_all([occupant, environment, member])
         session.commit()
 
@@ -1037,7 +1135,8 @@ def test_pool_details_clear_after_release_and_viewer_can_acquire(remote_context)
     detail_url = f"/api/v1/hospitals/{hospital.id}"
     with _client(factory, user=occupant) as first, _client(factory, user=operator) as next_user:
         first_response = first.post(
-            acquire_url, json={"idempotency_key": "first", "reason": "合成测试"}
+            f"/api/v1/remote-environments/{holding.id}/leases",
+            json={"idempotency_key": "first", "reason": "合成测试"},
         )
         assert first_response.status_code == 201, first_response.text
         busy = next_user.get(detail_url).json()["remote_environments"][0]["occupancy"]
@@ -2009,10 +2108,10 @@ def test_windows_asset_lists_overlap_and_refresh_requires_cleanup_confirmation(
         assert details["occupancy"]["capacity_available"] == 0
         occupants = details["occupancy"]["pool_details"]["occupants"]
         assert len(occupants) == 2
-        assert {item["display_name"]: item["expected_end_at"] for item in occupants} == {
-            None: None,
-            admin.name: expected_end_at.isoformat() + "Z",
-        }
+        assert all(item["display_name"] == admin.name for item in occupants)
+        assert all(
+            item["expected_end_at"] == expected_end_at.isoformat() + "Z" for item in occupants
+        )
 
 
 def test_windows_asset_dedicated_binding_respects_test_certificate_policy(

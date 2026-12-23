@@ -160,6 +160,10 @@ class PoolDetailsResponse(ApiModel):
     occupants: list[PoolOccupantResponse]
     unavailable: list[PoolUnavailableResponse]
 
+    def all_occupied(self, total: int | None) -> bool:
+        hidden = sum(item.count for item in self.unavailable if item.reason == "OCCUPIED")
+        return bool(total) and total == len(self.occupants) + hidden
+
 
 class WorkspaceOccupancyResponse(ApiModel):
     """Minimal, visibility-scoped occupancy facts for a remote environment."""
@@ -506,7 +510,6 @@ def _pool_member_occupant(
     viewer_user_id: UUID,
     *,
     observed_at: datetime,
-    hospital_id: UUID | None = None,
 ) -> PoolOccupantResponse | None:
     if len(rows) != 1:
         return None
@@ -529,8 +532,7 @@ def _pool_member_occupant(
     ):
         return None
     is_self = row["lease_user_id"] == viewer_user_id
-    name_visible = hospital_id is None or row["lease_hospital_id"] == hospital_id
-    display_name = "你" if is_self else (row["visible_name"] if name_visible else None)
+    display_name = "你" if is_self else row["visible_name"]
     expected_end_at = row["lease_expected_end_at"]
     # Lease DATETIME values in storage use naive UTC.
     show_expected_end = (
@@ -634,17 +636,11 @@ def _blocked_pool_details(
         )
     )
     scope_enforced = hospital_access_enforced()
-    visible_name_conditions = [
+    source_enabled = and_(
         Hospital.feishu_record_id.is_not(None),
         *_operator_environment_visibility(),
-    ]
-    if scope_enforced:
-        visible_name_conditions.append(
-            RemoteEnvironment.hospital_id.in_(
-                {environment.hospital_id for environment, _members in memberships.values()}
-            )
-        )
-    visible_name = case((and_(*visible_name_conditions), User.name), else_=None)
+    )
+    visible_name = case((source_enabled, User.name), else_=None)
     lease_had_asset_membership = case(
         (
             RemoteEnvironment.asset_list_enabled.is_(True),
@@ -681,6 +677,7 @@ def _blocked_pool_details(
             WorkspaceLease.expected_end_at.label("lease_expected_end_at"),
             RemoteEnvironment.workspace_pool_id.label("lease_pool_id"),
             RemoteEnvironment.hospital_id.label("lease_hospital_id"),
+            source_enabled.label("source_enabled"),
             cast(RemoteEnvironment.workspace_policy, String).label("lease_policy"),
             lease_had_asset_membership.label("lease_had_asset_membership"),
             visible_name.label("visible_name"),
@@ -730,12 +727,12 @@ def _blocked_pool_details(
                 pool_id,
                 viewer_user_id,
                 observed_at=observed_at,
-                hospital_id=environment.hospital_id if environment.asset_list_enabled else None,
             )
             if occupant is not None:
                 if (
                     scope_enforced
                     and member_rows[0]["lease_hospital_id"] != environment.hospital_id
+                    and not member_rows[0]["source_enabled"]
                 ):
                     unavailable["OCCUPIED"] += 1
                 else:
@@ -1011,6 +1008,14 @@ def remote_environment_response(
         status_category = "AVAILABLE"
     else:
         status_category = "UNKNOWN"
+    availability_message = _availability_message(availability_error_code)
+    if (
+        availability_error_code == "VM_EXTERNAL_STATUS_UNSAFE"
+        and occupancy is not None
+        and occupancy.pool_details is not None
+        and occupancy.pool_details.all_occupied(occupancy.capacity_total)
+    ):
+        availability_message = "当前资产均已占用，请在释放后重试。"
     return EnvironmentAccessResponse(
         access_vpn_entry=environment.access_vpn_entry if include_access else None,
         bastion_name=environment.bastion_name if include_access else None,
@@ -1033,7 +1038,7 @@ def remote_environment_response(
         status_category=status_category,
         requestable=requestable,
         availability_error_code=availability_error_code,
-        availability_message=_availability_message(availability_error_code),
+        availability_message=availability_message,
         freshness=api_freshness(environment.updated_at),
         evaluation=(
             _evaluation_response(evaluation, workspace_names=workspace_names)
