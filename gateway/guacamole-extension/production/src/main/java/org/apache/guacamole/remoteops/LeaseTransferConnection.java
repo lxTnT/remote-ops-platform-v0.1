@@ -38,6 +38,8 @@ public final class LeaseTransferConnection extends AbstractConnection {
     private final ExtensionGateway collaborationGateway;
     private final CookieClaims collaborationCookies;
     private final LeaseTransferProtocol.Recipe productionTransfers;
+    private final ConnectionCatalog catalog;
+    private final String approvedId;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private volatile Map<String, String> attributes = Collections.emptyMap();
     private volatile Date lastActive;
@@ -76,7 +78,7 @@ public final class LeaseTransferConnection extends AbstractConnection {
             GuacamoleConfiguration configuration,
             ProtocolFactory protocolFactory,
             SocketFactory socketFactory) {
-        this(identifier, name, configuration, protocolFactory, socketFactory, null, null, null);
+        this(identifier, name, configuration, protocolFactory, socketFactory, null, null, null, null);
     }
 
     LeaseTransferConnection(
@@ -86,12 +88,13 @@ public final class LeaseTransferConnection extends AbstractConnection {
             LeaseTransferProtocol.Recipe productionTransfers,
             ExtensionGateway gateway,
             CookieClaims cookies,
-            boolean trackCollaboration) {
+            boolean trackCollaboration,
+            ConnectionCatalog catalog) {
         this(identifier, name, configuration, transport -> productionTransfers.create(gateway,
                 cookies, transport, null, productionTransfers.ownerId),
                 LeaseTransferConnection::openGuacdSocket,
                 trackCollaboration ? gateway : null, trackCollaboration ? cookies : null,
-                productionTransfers);
+                productionTransfers, catalog);
     }
 
     private LeaseTransferConnection(
@@ -102,7 +105,8 @@ public final class LeaseTransferConnection extends AbstractConnection {
             SocketFactory socketFactory,
             ExtensionGateway collaborationGateway,
             CookieClaims collaborationCookies,
-            LeaseTransferProtocol.Recipe productionTransfers) {
+            LeaseTransferProtocol.Recipe productionTransfers,
+            ConnectionCatalog catalog) {
         if (identifier == null || name == null || configuration == null || protocolFactory == null
                 || socketFactory == null)
             throw new IllegalArgumentException("lease transfer connection arguments are required");
@@ -119,6 +123,8 @@ public final class LeaseTransferConnection extends AbstractConnection {
         this.collaborationGateway = collaborationGateway;
         this.collaborationCookies = collaborationCookies;
         this.productionTransfers = productionTransfers;
+        this.catalog = catalog;
+        this.approvedId = identifier;
     }
 
     @Override
@@ -138,9 +144,25 @@ public final class LeaseTransferConnection extends AbstractConnection {
         return activeConnections.get();
     }
 
+    GuacamoleConfiguration configurationForOpen() throws GuacamoleException {
+        GuacamoleConfiguration selected = getConfiguration();
+        if (catalog != null && catalog.dynamic()) {
+            GuacamoleConfiguration current = catalog.configurationFor(approvedId);
+            if (current == null)
+                throw new GuacamoleException("Connection settings unavailable");
+            productionTransfers.policy.apply(current);
+            if (!current.getProtocol().equals(selected.getProtocol())
+                    || !current.getParameters().equals(selected.getParameters()))
+                throw new GuacamoleException("Connection settings changed");
+            selected = current;
+        }
+        return selected;
+    }
+
     @Override
     public GuacamoleTunnel connect(GuacamoleClientInformation clientInformation,
             Map<String, String> tokens) throws GuacamoleException {
+        GuacamoleConfiguration selected = configurationForOpen();
         UUID guacamoleSessionId = UUID.randomUUID();
         GuacamoleClientInformation information = clientInformation == null
                 ? new GuacamoleClientInformation() : clientInformation;
@@ -150,11 +172,11 @@ public final class LeaseTransferConnection extends AbstractConnection {
         GuacamoleSocket socket = null;
         try {
             if (original == null) {
-                socket = socketFactory.open(getConfiguration());
-                socket = new ConfiguredGuacamoleSocket(socket, getConfiguration(), information);
+                socket = socketFactory.open(selected);
+                socket = new ConfiguredGuacamoleSocket(socket, selected, information);
             }
             else {
-                socket = original.open(getConfiguration(), information);
+                socket = original.open(selected, information);
             }
             LeaseTransferProtocol transferProtocol = original == null
                     ? protocolFactory.create(guacamoleSessionId) : original.createTransfers();

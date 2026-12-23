@@ -612,6 +612,16 @@ services:
     volumes:
       - ${GUACAMOLE_ENTRYPOINT_HOST_PATH:?set GUACAMOLE_ENTRYPOINT_HOST_PATH}:/run/remote-ops/guacamole-entrypoint.sh:ro
       - ${GUACAMOLE_EXTENSION_JAR_HOST_PATH:?set GUACAMOLE_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro
+      - type: bind
+        source: /var/lib/remote-ops/asset-configs/${COMPOSE_PROJECT_NAME:?set project}/records
+        target: /run/remote-ops/assets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /var/lib/remote-ops/asset-configs/${COMPOSE_PROJECT_NAME:?set project}/key
+        target: /run/secrets/remote_ops_asset_key
+        read_only: true
+        bind: {create_host_path: false}
       - guac-transfer:/transfer:ro
     networks: [guac-backend, operator-ingress, guac-extension-control]
     depends_on:

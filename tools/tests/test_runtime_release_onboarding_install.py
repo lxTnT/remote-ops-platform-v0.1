@@ -52,6 +52,7 @@ def test_systemd_template_renders_string_commit_and_dynamic_write_paths(tmp_path
         "@SOCKET_PARENT@": "/var/lib/remote-ops/resource-onboarding/socket",
         "@PROFILE_DIR@": "/etc/remote-ops/resource-onboarding",
         "@REGISTRY_ROOT@": "/etc/remote-ops/environments",
+        "@ASSET_PROJECT@": "synthetic",
     }
     rendered = text
     for old, new in replacements.items():

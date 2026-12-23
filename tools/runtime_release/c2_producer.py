@@ -25,9 +25,13 @@ selected=''
 selected_start=''
 selected_executable=''
 value=''
+is_check() {
+  test "$(tr '\000' '\n' < "$1/cmdline" 2>/dev/null | tail -n 1)" = org.apache.guacamole.remoteops.AssetConfigCheck
+}
 for process in /proc/[0-9]*; do
   executable=$(readlink "$process/exe" 2>/dev/null || true)
   case "$executable" in */java) ;; *) continue ;; esac
+  if is_check "$process"; then continue; fi
   started=$(awk '{print $22}' "$process/stat")
   current=$(grep -az '^REMOTE_OPS_CONNECTION_CATALOG_FILE=' "$process/environ" | tr '\000' '\n')
   case "$current" in *'
@@ -60,7 +64,10 @@ test "$(readlink "$selected/exe")" = "$selected_executable"
 again_count=0
 for process in /proc/[0-9]*; do
   executable=$(readlink "$process/exe" 2>/dev/null || true)
-  case "$executable" in */java) again_count=$((again_count + 1)); test "$process" = "$selected" ;; esac
+  case "$executable" in */java)
+    if is_check "$process"; then continue; fi
+    again_count=$((again_count + 1)); test "$process" = "$selected" ;;
+  esac
 done
 test "$again_count" = 1
 printf '%s\n' "$digest"
@@ -183,6 +190,32 @@ engine.dispose()
         ):
             raise ReleaseError("REGISTRATION_PRODUCER_IDENTITY_INVALID")
         return result[0], identity
+
+    def verify_asset(self, store, connection, operation, base_digest, *, candidate):
+        from .asset_store import STORE_MOUNT, KEY_MOUNT, identity, version
+
+        identity(connection)
+        version(operation)
+        row = self.service("guacamole")
+        for source, target in ((store.records, STORE_MOUNT), (store.key_file, KEY_MOUNT)):
+            mounts = [item for item in row["Mounts"] if item["Destination"] == target]
+            if len(mounts) != 1 or mounts[0]["Source"] != str(source) or mounts[0]["RW"] is not False:
+                raise ReleaseError("ASSET_MOUNT_UNVERIFIED")
+        script = LOADED_CATALOG_SCRIPT + r"""
+grep -azqx 'REMOTE_OPS_ASSET_STORE_DIR=/run/remote-ops/assets' "$selected/environ"
+grep -azqx 'REMOTE_OPS_ASSET_KEY_FILE=/run/secrets/remote_ops_asset_key' "$selected/environ"
+export REMOTE_OPS_ASSET_STORE_DIR=/run/remote-ops/assets
+export REMOTE_OPS_ASSET_KEY_FILE=/run/secrets/remote_ops_asset_key
+export REMOTE_OPS_CONNECTION_CATALOG_FILE="$value"
+exec "$selected_executable" -Xmx32m -cp /etc/guacamole/extensions/remote-ops-guacamole.jar org.apache.guacamole.remoteops.AssetConfigCheck
+"""
+        data = f"{connection}\n{operation}\n" + ("candidate\n" if candidate else "")
+        result = self.run(["exec", "-i", "--user", "1001:1001", row["Id"], "sh", "-eu", "-c", script],
+                          data=data.encode(), timeout=10).decode().split()
+        after = self.service("guacamole")
+        if (len(result) != 3 or result[0] != base_digest or result[2] != operation
+                or after["Id"] != row["Id"] or after["State"]["StartedAt"] != row["State"]["StartedAt"]):
+            raise ReleaseError("ASSET_READBACK_UNVERIFIED")
 
 
 def produce(

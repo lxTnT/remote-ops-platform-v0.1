@@ -12,6 +12,7 @@ from app.api.schema import ApiModel
 from app.db.models import (
     RemoteEnvironment,
     RemoteEnvironmentAsset,
+    ResourceOnboardingMode,
     ResourceOnboardingOperation,
     User,
     WorkspaceInstance,
@@ -19,7 +20,7 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     utcnow,
 )
-from app.onboarding_contract import OnboardingStatus
+from app.onboarding_contract import REASON_CODES, OnboardingStatus
 from app.workspaces.onboarding import ACTIVE_LEASE_STATUSES
 from app.workspaces.resource_evaluator import evaluate_remote_environments
 from app.workspaces.vm_power import VmPowerControl, matches, worker_online
@@ -48,6 +49,8 @@ class AssetActivity(ApiModel):
     unavailable_reason: str | None
     power_issue: str | None
     power_phase: str | None
+    connection_update_status: str | None = None
+    connection_update_reason: str | None = None
 
 
 def linked_environments(session: Session, instance_ids: list[UUID]) -> dict[UUID, list[UUID]]:
@@ -96,6 +99,15 @@ def asset_activity(
         return {}
     now = utcnow()
     ids = [item.id for item in instances]
+    pending = {
+        task.instance_id: task for task in session.scalars(
+            select(ResourceOnboardingOperation).where(
+                ResourceOnboardingOperation.instance_id.in_(ids),
+                ResourceOnboardingOperation.mode == ResourceOnboardingMode.CREDENTIAL_UPDATE,
+                ResourceOnboardingOperation.active_reservation.is_(True),
+            )
+        )
+    }
     environment_ids = {env for links in linked.values() for env in links}
     hospitals = dict(session.execute(
         select(RemoteEnvironment.id, RemoteEnvironment.hospital_id)
@@ -165,7 +177,8 @@ def asset_activity(
             and links == [control.scope_environment_id]
             else None
         )
-        unavailable = bool(links and not lease and key not in available and key not in cold)
+        editing = pending.get(key)
+        unavailable = bool(editing or (links and not lease and key not in available and key not in cold))
         result[key] = AssetActivity(
             observed_at=now,
             hospital_count=len({hospitals[env] for env in links}),
@@ -178,9 +191,15 @@ def asset_activity(
             last_used_at=lease.started_at if lease else started,
             idle_since=None if lease else released,
             idle_due_at=due,
-            wakeable=key in cold and not lease,
+            wakeable=key in cold and not lease and editing is None,
             unavailable=unavailable,
-            unavailable_reason=reasons.get(key) if unavailable else None,
+            unavailable_reason=(
+                "RESOURCE_ONBOARDING_IN_PROGRESS" if editing else reasons.get(key) if unavailable else None
+            ),
+            connection_update_status=editing.status.value if editing else None,
+            connection_update_reason=(
+                editing.reason_code if editing and editing.reason_code in REASON_CODES else None
+            ),
             power_issue=issue,
             power_phase=control.phase if managed and control else None,
         )

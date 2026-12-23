@@ -19,10 +19,20 @@ public final class ConnectionCatalog {
 
     private final Properties properties;
     private final String digest;
+    private final AssetConnectionStore store;
 
-    private ConnectionCatalog(Properties properties, String digest) {
+    private ConnectionCatalog(Properties properties, String digest, AssetConnectionStore store) {
         this.properties = properties;
         this.digest = digest;
+        this.store = store;
+    }
+
+    ConnectionCatalog withStore(AssetConnectionStore store) {
+        return new ConnectionCatalog(properties, digest, store);
+    }
+
+    boolean dynamic() {
+        return store != null;
     }
 
     public static ConnectionCatalog from(InputStream input) throws IOException {
@@ -31,7 +41,7 @@ public final class ConnectionCatalog {
         byte[] bytes = readAll(input);
         Properties properties = new Properties();
         properties.load(new ByteArrayInputStream(bytes));
-        return new ConnectionCatalog(properties, sha256(bytes));
+        return new ConnectionCatalog(properties, sha256(bytes), null);
     }
 
     public static ConnectionCatalog from(Path path) throws IOException {
@@ -51,10 +61,17 @@ public final class ConnectionCatalog {
         String protocol = trim(properties.getProperty(base + "protocol"));
         if (protocol == null)
             return null;
+        Properties selected;
+        try {
+            selected = store == null ? properties : store.select(properties, connectionId, null, false);
+        }
+        catch (IOException | RuntimeException failure) {
+            return null;
+        }
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setProtocol(protocol);
         int parameters = 0;
-        for (Map.Entry<Object, Object> entry : properties.entrySet()) {
+        for (Map.Entry<Object, Object> entry : selected.entrySet()) {
             String key = String.valueOf(entry.getKey());
             if (!key.startsWith(base + "parameter."))
                 continue;

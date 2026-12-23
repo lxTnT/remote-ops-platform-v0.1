@@ -6,6 +6,7 @@ import type {
 import { formatApiDateTime } from '@/dateTime'
 import AccessPagination from './AccessPagination.vue'
 import DangerConfirmDialog from './DangerConfirmDialog.vue'
+import { connectionUpdateLabels } from './connectionUpdate'
 
 const props = defineProps<{
   api: PlatformApi
@@ -48,6 +49,9 @@ const reasons: Record<string, string> = {
   OPERATION_NOT_FOUND: '未找到原操作',
   PROTOCOL_INVALID: '接入请求格式无效',
   FEATURE_DISABLED: '接入功能未启用',
+}
+function statusLabel(kind: AssetOperation['kind'], status: AssetOperation['status']) {
+  return kind === 'CREDENTIAL_UPDATE' ? connectionUpdateLabels[status] : labels[status]
 }
 const status = ref<AssetOperationStatus | ''>('')
 const page = ref<AssetOperationPage>()
@@ -99,7 +103,9 @@ async function check(item: AssetOperation, resume = false) {
     const approved = await confirmResume.value?.confirm({
       title: '继续原连接任务',
       target: `VM ${item.vm_id} · ${kinds[item.kind]} · ${formatApiDateTime(item.occurred_at)}`,
-      message: '后台将核对原任务。条件满足时会继续应用尚未完成的配置，可能需要等待会话空闲。',
+      message: item.kind === 'CREDENTIAL_UPDATE'
+        ? '后台将核对这台资产的原任务，条件满足后继续未完成的更新。不会重新提交凭据。'
+        : '后台将核对原任务。条件满足时会继续应用尚未完成的配置，可能需要等待会话空闲。',
       confirmLabel: '确认继续',
       tone: 'default',
     })
@@ -117,7 +123,7 @@ async function check(item: AssetOperation, resume = false) {
     }
     const notice = result.backend_reachable === false
       ? '接入服务不可达，仅显示已保存的任务状态。'
-      : `原操作当前状态为「${labels[result.status]}」。`
+      : `原操作当前状态为「${statusLabel(item.kind, result.status)}」。`
     emit('changed')
     checking.value = ''
     await load(page.value.offset, notice)
@@ -185,7 +191,7 @@ onBeforeUnmount(() => { generation++ })
               </td>
               <td data-label="操作者">{{ item.actor_name || '未记录' }}</td>
               <td data-label="状态与原因">
-                <strong>{{ labels[item.status] }}</strong>
+                <strong>{{ statusLabel(item.kind, item.status) }}</strong>
                 <small v-if="item.reason_code && item.reason_code !== 'NONE'" class="muted">
                   {{ reasons[item.reason_code] || '原因待核实' }}
                 </small>

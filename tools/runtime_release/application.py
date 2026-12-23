@@ -30,6 +30,7 @@ from .config import (
     DEFAULT_SCHEMA,
     SourceIdentity,
     RoleSnapshot,
+    VolumeReference,
     map_database_clients,
     SubprocessComposeRenderer,
     build_compose_render,
@@ -114,6 +115,45 @@ _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 LEGACY_WINDOW_FILE = "legacy-maintenance-window.json"
 LEGACY_ACCEPTANCE_FILE = "legacy-acceptance.json"
 LEGACY_SOURCE_COMMIT = "1ff539a5d7bf2404860ec3a9ddf094932f763e8a"
+ASSET_STORE_PROFILE = "flat-v2-asset-store-v1"
+
+
+def _asset_store_roles(roles, project, *, enabled):
+    """Project exactly two fixed read-only mounts when changing material generations."""
+    if not enabled and not any(
+        volume.target in ("/run/remote-ops/assets", "/run/secrets/remote_ops_asset_key")
+        or volume.source.startswith("/var/lib/remote-ops/asset-configs/")
+        for snapshot in roles.values() for volume in snapshot.volumes
+    ):
+        return roles
+    from .asset_store import DIRECTORY, KEY_MOUNT, STORE_MOUNT
+
+    if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project):
+        _fail("DEPLOY_ASSET_PROJECT_INVALID")
+    mounts = (
+        VolumeReference((DIRECTORY / project / "records").as_posix(), STORE_MOUNT, True, "bind"),
+        VolumeReference((DIRECTORY / project / "key").as_posix(), KEY_MOUNT, True, "bind"),
+    )
+    result = dict(roles)
+    if enabled and "guacamole" not in roles:
+        _fail("DEPLOY_ASSET_MOUNTS_INVALID")
+    for role, snapshot in roles.items():
+        attached = tuple(volume for volume in snapshot.volumes if (
+            volume.target in (STORE_MOUNT, KEY_MOUNT)
+            or volume.source.startswith(DIRECTORY.as_posix() + "/")
+            or volume.source == DIRECTORY.as_posix()
+        ))
+        if attached and (role != "guacamole" or len(attached) != 2 or set(attached) != set(mounts)):
+            _fail("DEPLOY_ASSET_MOUNTS_INVALID")
+        if role != "guacamole" or bool(attached) == enabled:
+            continue
+        volumes = (snapshot.volumes + mounts if enabled else
+                   tuple(volume for volume in snapshot.volumes if volume not in mounts))
+        refs = tuple(f"{mount.source}:{mount.target}:ro" for mount in mounts)
+        binds = (snapshot.bind_refs + refs if enabled else
+                 tuple(ref for ref in snapshot.bind_refs if ref not in refs))
+        result[role] = replace(snapshot, volumes=volumes, bind_refs=binds)
+    return result
 
 
 def _fail(code: str) -> None:
@@ -1508,6 +1548,10 @@ class RuntimeApplication:
                 base_source=projection_source, target_source=target_source,
                 guac_db_image=material.version_record.get("guac_db_image"),
             )
+            planned_roles = _asset_store_roles(
+                planned_roles, target_values.get("COMPOSE_PROJECT_NAME"),
+                enabled=material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE,
+            )
             draft = replace(
                 draft,
                 values=target_values,
@@ -1748,6 +1792,8 @@ class RuntimeApplication:
             self._require_guacd_replacement(
                 self.store.read_revision(current.revision), revision, services
             )
+        if self._complete_material_required and profile != "legacy-migrate":
+            self._require_asset_store_transition(source_revision, revision, material, services)
         self._require_registration_staged_for_guacamole(services)
         plan = self.engine.plan_deployment(
             target_revision=revision.revision,
@@ -2364,6 +2410,10 @@ class RuntimeApplication:
             previous_roles, base_values=previous.values, target_values=values,
             base_source=previous.source, target_source=source,
             guac_db_image=material.version_record.get("guac_db_image"),
+        )
+        roles = _asset_store_roles(
+            roles, values.get("COMPOSE_PROJECT_NAME"),
+            enabled=material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE,
         )
         revision = ConfigRevision.from_values(
             target['revision'], self.environment, source, values,
@@ -4072,6 +4122,80 @@ class RuntimeApplication:
         } <= set(services):
             _fail("DEPLOY_COLLABORATION_FILES_SERVICES_REQUIRED")
 
+    @staticmethod
+    def _asset_catalog(revision):
+        root = Path(revision.source.version_root)
+        key = "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"
+        actual = parse_env(read_ordinary(root / ".env", private=True).decode(), schema=DEFAULT_SCHEMA)
+        if any(actual.get(name) != revision.values.get(name) for name in (key, "COMPOSE_PROJECT_NAME")):
+            _fail("DEPLOY_ASSET_INPUT_CHANGED")
+        path = _trusted_file(root / revision.values[key], code="DEPLOY_ASSET_CATALOG_INVALID")
+        return path, read_ordinary(path, private=True)
+
+    def _require_asset_store_transition(self, source, target, material, services):
+        """Validate again under the deployment mutex before any transition effect."""
+        enabled = material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE
+        previous = False
+        if source is not None and source.source.material_digest is None:
+            guacamole = source.role_values.get("guacamole")
+            if enabled or any(
+                volume.target in ("/run/remote-ops/assets", "/run/secrets/remote_ops_asset_key")
+                for volume in getattr(guacamole, "volumes", ())
+            ):
+                _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
+        if source is not None and source.source.material_digest is not None:
+            try:
+                record = json.loads(read_ordinary(Path(source.source.version_root) / "VERSION.json"))
+            except (OSError, ValueError, ReleaseError):
+                raise ReleaseError("DEPLOY_ASSET_SOURCE_UNVERIFIED") from None
+            if not isinstance(record, dict):
+                _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
+            if (record.get("source_commit") != source.source.source_commit
+                    or sha256(canonical_bytes(record)) != source.source.material_digest):
+                _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
+            previous = record.get("static_materials_profile") == ASSET_STORE_PROFILE
+        if not enabled and not previous:
+            return
+        from .asset_store import AssetStore, merged_catalog
+
+        project = self._project_for_revision(target)
+        if source is not None and self._project_for_revision(source) != project:
+            _fail("DEPLOY_ASSET_PROJECT_INVALID")
+        if previous != enabled and "guacamole" not in services:
+            _fail("DEPLOY_ASSET_SERVICE_REQUIRED")
+        for revision, dynamic in ((source, previous), (target, enabled)):
+            if revision is not None and _asset_store_roles(
+                revision.role_values, project, enabled=dynamic
+            ) != revision.role_values:
+                _fail("DEPLOY_ASSET_MOUNTS_INVALID")
+        try:
+            store = AssetStore(project)
+            start = store.index()
+            target_path, target_raw = self._asset_catalog(target)
+            if enabled:
+                effective_target = merged_catalog(store, target_raw)
+            else:
+                effective_target = target_raw
+            if start:
+                if source is None:
+                    _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
+                source_path, source_raw = self._asset_catalog(source)
+                effective_source = merged_catalog(store, source_raw)
+                if not previous and source_raw != effective_source:
+                    _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
+                if not enabled and (target_path == source_path or target_raw != effective_source):
+                    _fail("DEPLOY_ASSET_ROLLBACK_EXPORT_REQUIRED")
+                if effective_target != effective_source:
+                    _fail("DEPLOY_ASSET_CATALOG_CHANGED")
+                if source_raw != read_ordinary(source_path, private=True):
+                    _fail("DEPLOY_ASSET_INPUT_CHANGED")
+            if start != store.index() or target_raw != read_ordinary(target_path, private=True):
+                _fail("DEPLOY_ASSET_INPUT_CHANGED")
+        except (OSError, ValueError, KeyError, TypeError, ReleaseError) as failure:
+            if isinstance(failure, ReleaseError) and failure.code.startswith("DEPLOY_ASSET_"):
+                raise
+            raise ReleaseError("DEPLOY_ASSET_STORE_UNVERIFIED") from None
+
     def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
         try:
             revision = self.store.read_revision(plan.target_revision)
@@ -4099,6 +4223,8 @@ class RuntimeApplication:
                         or sha256(read_ordinary(root / '.env', private=True)) != plan.metadata.get('target_env_sha256')
                         or sha256(read_ordinary(root / 'docker-compose.yml', private=True)) != plan.metadata.get('target_compose_sha256')):
                     return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
+                if self._complete_material_required and profile != "legacy-migrate":
+                    self._require_asset_store_transition(source_revision, revision, material, plan.services)
                 if (profile in {"ordinary", "retained-rollback"} and current is not None
                         and self._complete_material_required):
                     self._require_guacd_replacement(source_revision, revision, plan.services)
@@ -4127,7 +4253,7 @@ class RuntimeApplication:
                             return ActionOutcome('UNKNOWN', 'SCHEMA_PAIRED_TRANSITION_REQUIRED')
             return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
         except ReleaseError as exc:
-            if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_', 'SCHEMA_HOSPITAL_ACCESS_')):
+            if exc.code.startswith(('REGISTRATION_', 'DEPLOY_GUAC_DB_', 'DEPLOY_ASSET_', 'SCHEMA_HOSPITAL_ACCESS_')):
                 return ActionOutcome('UNKNOWN', exc.code)
             return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
         except (KeyError, ValueError, TypeError, OSError):

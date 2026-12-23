@@ -729,10 +729,13 @@ def list_onboarding_operations(
     response: Response,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
+    instance_id: UUID | None = None,
 ) -> ResourceOnboardingOperationListResponse:
-    total = int(session.scalar(select(func.count(ResourceOnboardingOperation.id))) or 0)
+    filters = (ResourceOnboardingOperation.instance_id == instance_id,) if instance_id else ()
+    total = int(session.scalar(select(func.count(ResourceOnboardingOperation.id)).where(*filters)) or 0)
     operations = session.scalars(
         select(ResourceOnboardingOperation)
+        .where(*filters)
         .order_by(ResourceOnboardingOperation.created_at.desc(), ResourceOnboardingOperation.id.desc())
         .offset(offset)
         .limit(limit)

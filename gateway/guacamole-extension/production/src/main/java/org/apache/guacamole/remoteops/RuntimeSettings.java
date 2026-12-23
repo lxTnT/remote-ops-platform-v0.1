@@ -58,7 +58,8 @@ final class RuntimeSettings {
                 sslContext,
                 integerEnv("REMOTE_OPS_GATEWAY_TIMEOUT_MILLIS", 5000));
         ConnectionCatalog catalog = ConnectionCatalog.from(
-                Paths.get(requiredEnv("REMOTE_OPS_CONNECTION_CATALOG_FILE")));
+                Paths.get(requiredEnv("REMOTE_OPS_CONNECTION_CATALOG_FILE")))
+                .withStore(AssetConnectionStore.fromEnvironment());
         return new RuntimeSettings(
                 optionalEnv("REMOTE_OPS_TICKET_COOKIE_NAME", DEFAULT_TICKET_COOKIE),
                 optionalEnv("REMOTE_OPS_SESSION_COOKIE_NAME", DEFAULT_SESSION_COOKIE),

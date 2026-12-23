@@ -1010,12 +1010,17 @@ describe('ResourceOnboardingWizard', () => {
     wrapper.unmount()
   })
 
-  it('edits an imported idle asset, retaining non-edited fields and retrying the exact request', async () => {
-    const update = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(updateResult)
+  it('checks a lost response by operation key without resending an imported asset edit', async () => {
+    const update = vi.fn<(input: ResourceOnboardingUpdateInput) => Promise<never>>()
+      .mockRejectedValue(new Error('offline'))
+    const list = vi.fn(async () => ({
+      items: [updateResult(update.mock.calls[0][0])], total: 1, offset: 0, limit: 100,
+    }))
     const imported = { ...profile, username: ' 示例\\用户', domain: 'EXAMPLE ' }
     const api = apiWith({
       createResourceOnboardingOperation: update,
       getAssetConnection: vi.fn().mockResolvedValue(imported),
+      listResourceOnboardingOperations: list,
     })
     const asset = { ...instance, status: 'AVAILABLE' as const, vm_power_enabled: false }
     const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [asset] } })
@@ -1036,16 +1041,81 @@ describe('ResourceOnboardingWizard', () => {
     await wrapper.get('#onboarding-port').setValue('3391')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('沿用原密码')
+    expect(wrapper.text()).toContain('其他资产的连接和文件传输不受影响')
     await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="retry-onboarding"]').trigger('click')
+    expect(wrapper.find('[data-testid="retry-onboarding"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('勿重复提交')
+    await wrapper.get('[data-testid="locate-update-operation"]').trigger('click')
     await flushPromises()
     expect(update.mock.calls[0][0]).toEqual({
       mode: 'CREDENTIAL_UPDATE', operation_key: expect.any(String), instance_id: instance.id,
       credentials: { revision: profile.revision, port: 3391, username_action: 'KEEP', domain_action: 'KEEP' },
     })
-    expect(update.mock.calls[1][0]).toEqual(update.mock.calls[0][0])
+    expect(list).toHaveBeenCalledExactlyOnceWith({ instanceId: asset.id, offset: 0, limit: 100 })
+    expect(update).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('平台未验证 Windows 登录')
     expect(wrapper.emitted('completed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('never reports a different asset as completed after an ambiguous update', async () => {
+    const update = vi.fn<(input: ResourceOnboardingUpdateInput) => Promise<never>>()
+      .mockRejectedValue(new ApiError(500, 'INTERNAL', 'sensitive'))
+    const api = apiWith({
+      createResourceOnboardingOperation: update,
+      listResourceOnboardingOperations: vi.fn(async () => ({
+        items: [{ ...updateResult(update.mock.calls[0][0]), instance_id: 'other-asset' }],
+        total: 1, offset: 0, limit: 100,
+      })),
+      listAssetOperations: vi.fn(),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await wrapper.vm.openUpdateWizard(instance)
+    await wrapper.get('#onboarding-password').setValue('private-value')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="locate-update-operation"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.html()).not.toMatch(/private-value|sensitive|连接配置已更新/)
+    expect(wrapper.text()).toContain('暂时无法核实')
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.findAll('button').find((item) => item.text() === '查看操作记录')!.trigger('click')
+    expect(wrapper.emitted('open-operations')?.[0][0]).toMatchObject({ id: instance.id })
+    expect(update).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('rechecks an interrupted update before continuing the original task only', async () => {
+    let result: ResourceOnboardingOperation
+    const update = vi.fn(async (input: ResourceOnboardingUpdateInput) => {
+      result = updateResult(input)
+      return operation({ ...result, status: 'NEEDS_ATTENTION', stage: 'NEEDS_ATTENTION', reason_code: 'CONFIG_EFFECT_UNKNOWN' })
+    })
+    const read = vi.fn().mockRejectedValueOnce(new Error('private')).mockImplementation(async () => result)
+    const confirm = vi.fn(async () => result)
+    const api = apiWith({
+      createResourceOnboardingOperation: update, getResourceOnboardingOperation: read,
+      confirmResourceOnboardingOperation: confirm,
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [instance] } })
+    await wrapper.vm.openUpdateWizard(instance)
+    await wrapper.get('#onboarding-password').setValue('private-value')
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('连接更新待核对')
+    await wrapper.get('[data-testid="check-update-operation"]').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith('operation-redacted')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.html()).not.toContain('private')
+    await wrapper.get('[data-testid="confirm-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledExactlyOnceWith('operation-redacted')
+    expect(update).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('连接配置已更新')
     wrapper.unmount()
   })
 
@@ -1098,7 +1168,8 @@ describe('ResourceOnboardingWizard', () => {
       await wrapper.get('form').trigger('submit')
       await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('等待当前会话结束')
+      expect(wrapper.text()).toContain('等待资产可更新')
+      expect(wrapper.text()).not.toContain('等待当前会话结束')
       expect(wrapper.html()).not.toContain('mock-only')
       await vi.advanceTimersByTimeAsync(1500)
       await flushPromises()

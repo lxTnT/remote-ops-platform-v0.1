@@ -40,6 +40,7 @@ import { createBoundedPolling } from '@/freshnessPolling'
 import { helpPath, navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
 import AssetOperationHistory from './AssetOperationHistory.vue'
+import { connectionUpdateLabels, connectionUpdateMessage, hasConnectionUpdate } from './connectionUpdate'
 import AssetPowerPreference from './AssetPowerPreference.vue'
 import AssetSnapshotDialog from './AssetSnapshotDialog.vue'
 import ResourceOnboardingWizard from './ResourceOnboardingWizard.vue'
@@ -1009,6 +1010,7 @@ const availabilitySummaryPollStates = new Set([
   'CHECK_FAILED',
 ])
 const resourceReasonLabels: Record<string, string> = {
+  RESOURCE_ONBOARDING_IN_PROGRESS: '此资产的连接配置正在处理，请查看操作记录',
   CATALOG_OPTION_SOURCE_UNAVAILABLE: '受控资源来源未启用或已失效',
   HOSPITAL_NOT_AVAILABLE: '医院主数据不可用',
   ENVIRONMENT_NOT_ENABLED: '环境尚未启用',
@@ -2078,6 +2080,7 @@ function writeOutcomeUnknown(error: unknown): boolean {
 const hasActiveResourceState = computed(() =>
   instances.value.some((instance) =>
     ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(instance.status) ||
+    ['QUEUED', 'APPLYING', 'REGISTERING', 'WAITING_FOR_IDLE'].includes(instance.activity?.connection_update_status ?? '') ||
     Boolean(instance.activity?.idle_due_at) ||
     ['STARTING', 'STOPPING'].includes(instance.activity?.power_phase ?? ''),
   ),
@@ -3075,6 +3078,8 @@ onBeforeUnmount(() => {
             assetInventoryEnabled && Boolean(hospitalResourceAction)
           "
           @completed="load(true)"
+          @connection-changed="load(true)"
+          @open-operations="showAssetOperations"
           @open-existing="focusInventoryAsset($event, 'existing')"
           @asset-registered="focusInventoryAsset($event, 'registered')"
         />
@@ -3935,7 +3940,16 @@ onBeforeUnmount(() => {
                     : environmentLabel(instance.dedicated_environment_id) }}</template>
                 </td>
                 <td data-label="状态">
+                  <template v-if="inventoryPage && hasConnectionUpdate(instance.activity)">
+                    <span class="status-pill status-configuring">
+                      {{ connectionUpdateLabels[instance.activity.connection_update_status] }}
+                    </span>
+                    <small class="muted resource-observed-at">
+                      {{ connectionUpdateMessage(instance.activity) }}
+                    </small>
+                  </template>
                   <span
+                    v-else
                     :class="['status-pill', statusTone(instance.status)]"
                   >
                     {{
@@ -3943,7 +3957,7 @@ onBeforeUnmount(() => {
                         ? '暂不可申请' : instanceStatusLabels[instance.status] ?? '状态待确认'
                     }}
                   </span>
-                  <small v-if="inventoryPage && instance.activity?.unavailable" class="asset-activity-warning">
+                  <small v-if="inventoryPage && instance.activity?.unavailable && !hasConnectionUpdate(instance.activity)" class="asset-activity-warning">
                     {{ instance.activity.unavailable_reason ? resourceReasonLabel(instance.activity.unavailable_reason) : '暂不可申请' }}
                   </small>
                 </td>
@@ -3999,11 +4013,18 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-cell" data-label="操作">
                   <button
-                    v-if="isAdmin && inventoryPage && api.getAssetConnection"
+                    v-if="isAdmin && inventoryPage && api.listAssetOperations && hasConnectionUpdate(instance.activity)"
+                    class="secondary-button compact-button"
+                    type="button"
+                    data-testid="check-connection-operation"
+                    @click="showAssetOperations(instance)"
+                  >查看操作记录</button>
+                  <button
+                    v-else-if="isAdmin && inventoryPage && api.getAssetConnection"
                     class="secondary-button compact-button"
                     type="button"
                     data-testid="edit-asset-connection"
-                    :disabled="requestInFlight || instanceSubmitting"
+                    :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(instance.activity)"
                     @click="onboardingWizard?.openUpdateWizard(instance)"
                   >编辑连接</button>
                   <button
@@ -4013,7 +4034,7 @@ onBeforeUnmount(() => {
                     "
                     class="secondary-button compact-button"
                     type="button"
-                    :disabled="requestInFlight"
+                    :disabled="requestInFlight || hasConnectionUpdate(instance.activity)"
                     @click="openInstanceDialog(instance, $event)"
                   >
                     {{ inventoryPage && api.getAssetConnection ? '资产设置' : '编辑' }}
@@ -4059,6 +4080,7 @@ onBeforeUnmount(() => {
                     :disabled="
                       requestInFlight ||
                       instanceSubmitting ||
+                      hasConnectionUpdate(instance.activity) ||
                       pendingReuseReadbacks.has(instance.id)
                     "
                     @click="requestReuse(instance)"
@@ -4101,7 +4123,11 @@ onBeforeUnmount(() => {
         </div>
         <div>
           <dt>资产状态</dt>
-          <dd>{{ instanceStatusLabels[inventoryAssetDetail.status] ?? inventoryAssetDetail.status }}</dd>
+          <template v-if="hasConnectionUpdate(inventoryAssetDetail.activity)">
+            <dd>{{ connectionUpdateLabels[inventoryAssetDetail.activity.connection_update_status] }}</dd>
+            <dd class="muted">{{ connectionUpdateMessage(inventoryAssetDetail.activity) }}</dd>
+          </template>
+          <dd v-else>{{ instanceStatusLabels[inventoryAssetDetail.status] ?? inventoryAssetDetail.status }}</dd>
         </div>
         <div>
           <dt>复用状态</dt>
@@ -4162,7 +4188,7 @@ onBeforeUnmount(() => {
           type="button"
           class="secondary-button compact-button"
           data-testid="edit-detail-connection"
-          :disabled="requestInFlight || instanceSubmitting"
+          :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(inventoryAssetDetail.activity)"
           @click="openAssetDetailAction('connection')"
         >编辑连接</button>
         <AssetPowerManagement
@@ -4177,7 +4203,7 @@ onBeforeUnmount(() => {
           v-if="api.getVmSnapshots"
           type="button"
           class="secondary-button compact-button"
-          :disabled="requestInFlight"
+          :disabled="requestInFlight || hasConnectionUpdate(inventoryAssetDetail.activity)"
           @click="openAssetDetailAction('snapshots')"
         >磁盘快照</button>
         <button
@@ -4189,7 +4215,7 @@ onBeforeUnmount(() => {
           v-if="!isUnassignedAsset(inventoryAssetDetail)"
           type="button"
           class="secondary-button compact-button"
-          :disabled="requestInFlight || instanceSubmitting"
+          :disabled="requestInFlight || instanceSubmitting || hasConnectionUpdate(inventoryAssetDetail.activity)"
           @click="openAssetDetailAction('replace')"
         >更换已准备目标</button>
       </div>

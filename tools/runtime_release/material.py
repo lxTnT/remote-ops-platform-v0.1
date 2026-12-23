@@ -85,7 +85,10 @@ _LEGACY_RUNTIME_RELEASE_FILES = tuple(
 _CONFIRM_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
     "tools/runtime_release/deploy_confirmation.py",
 )
-_RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + ("tools/runtime_release/artifact_proof.py", "tools/runtime_release/off_worker.py")
+_RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + (
+    "tools/runtime_release/artifact_proof.py", "tools/runtime_release/off_worker.py",
+    "tools/runtime_release/asset_store.py",
+)
 _LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
     "deploy/p2-003/scripts/resource-onboarding-install.sh",
@@ -150,10 +153,11 @@ _ARTIFACT_MATERIALS_PROFILE = 'flat-v2-artifacts-v2'
 _ARTIFACT_FIXED_STATIC_MATERIALS = _CONFIRM_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/artifact_proof.py','artifact-revocations.json')
 _OFF_WORKER_MATERIALS_PROFILE = 'flat-v2-off-worker-v1'
 _OFF_WORKER_STATIC_MATERIALS = _ARTIFACT_FIXED_STATIC_MATERIALS + ('scripts/runtime_release/off_worker.py',)
-_STATIC_MATERIALS_PROFILE = 'flat-v2-vm-power-v1'
-_FIXED_STATIC_MATERIALS = _OFF_WORKER_STATIC_MATERIALS + (
+_POWER_STATIC_MATERIALS = _OFF_WORKER_STATIC_MATERIALS + (
     "scripts/vm-power-service.py", "templates/vm-power-compose.yml", "systemd/remote-ops-vm-power@.service",
 )
+_STATIC_MATERIALS_PROFILE = 'flat-v2-asset-store-v1'
+_FIXED_STATIC_MATERIALS = _POWER_STATIC_MATERIALS + ("scripts/runtime_release/asset_store.py",)
 
 
 def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
@@ -166,6 +170,8 @@ def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
         return sorted(_ARTIFACT_FIXED_STATIC_MATERIALS)
     if record['static_materials_profile'] == _OFF_WORKER_MATERIALS_PROFILE:
         return sorted(_OFF_WORKER_STATIC_MATERIALS)
+    if record['static_materials_profile'] == 'flat-v2-vm-power-v1':
+        return sorted(_POWER_STATIC_MATERIALS)
     if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")

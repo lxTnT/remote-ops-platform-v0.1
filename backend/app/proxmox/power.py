@@ -59,6 +59,7 @@ class PowerConfig(BaseModel):
     token_file: Path
     ca_file: Path
     min_free_memory_mib: int = Field(default=1024, ge=1, strict=True)
+    dynamic_rdp: bool = Field(default=False, strict=True)
     targets: list[Target] = Field(min_length=1, max_length=256)
     rdp_endpoints: dict[
         UUID, tuple[str, Annotated[int, Field(ge=1, le=65535, strict=True)]]
@@ -105,6 +106,27 @@ class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> None:
+        return None
+
+
+def _current_rdp_endpoint(target_digest: str) -> tuple[str, int] | None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect("/run/remote-ops/snapshot-admission.sock")
+            client.sendall((target_digest + "?").encode("ascii"))
+            with client.makefile("rb") as stream:
+                payload = stream.readline(512)
+        if not payload.endswith(b"\n"):
+            return None
+        result = json.loads(payload)
+        if not isinstance(result, list) or len(result) != 2:
+            return None
+        host, port = result
+        if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
+            return None
+        return Target.validate_host(host), port
+    except (OSError, ValueError, AttributeError):
         return None
 
 
@@ -371,7 +393,12 @@ class PowerProvider:
         if self._targets.get(target.instance_id) != target:
             return False
         endpoint = (target.rdp_host, target.rdp_port)
-        if self.config.rdp_endpoints is not None:
+        if self.config.dynamic_rdp:
+            current = _current_rdp_endpoint(self.config.target_digest(target))
+            if current is None:
+                return False
+            endpoint = current
+        elif self.config.rdp_endpoints is not None:
             if target.instance_id not in self.config.rdp_endpoints:
                 return False
             endpoint = self.config.rdp_endpoints[target.instance_id]

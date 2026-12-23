@@ -418,6 +418,8 @@ export interface AssetActivity {
   wakeable: boolean
   unavailable: boolean
   unavailable_reason: string | null
+  connection_update_status?: ResourceOnboardingStatus | null
+  connection_update_reason?: string | null
   power_issue: string | null
   power_phase: string | null
 }

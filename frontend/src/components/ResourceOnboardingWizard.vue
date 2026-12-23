@@ -30,6 +30,7 @@ import {
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
 import AssetPowerPreference from './AssetPowerPreference.vue'
+import { connectionUpdateLabels } from './connectionUpdate'
 
 const props = defineProps<{
   api: PlatformApi
@@ -53,6 +54,8 @@ type SelectedInventoryAsset = {
 
 const emit = defineEmits<{
   completed: [operation: ResourceOnboardingOperation]
+  'connection-changed': []
+  'open-operations': [asset: WorkspaceInstanceAdmin]
   'open-existing': [asset: SelectedInventoryAsset]
   'asset-registered': [asset: SelectedInventoryAsset]
 }>()
@@ -129,6 +132,7 @@ const fixedReasonLabels: Record<string, string> = {
   PEER_FORBIDDEN: '受控接入权限未通过',
   CREDENTIAL_INPUT_CONFLICT: '同一操作键的凭据不一致',
   WORKSPACE_POOL_CONFIGURATION_CHANGED: '共享池配置已变化，请刷新后重新确认',
+  WORKSPACE_COMPATIBILITY_INVALID: '资产与所属共享池的配置不一致，请先核对资产归属。',
   TARGET_RESERVATION_CONFLICT: '目标正在被其他操作处理',
   RESOURCE_ONBOARDING_IN_PROGRESS: '目标已有接入操作进行中',
   WORKSPACE_CONFIGURATION_MAINTENANCE: '配置维护正在进行',
@@ -163,6 +167,7 @@ const fieldErrors = reactive<Record<string, string>>({})
 const loadingFormOptions = ref(false)
 const formOptionsError = ref('')
 const submitting = ref(false)
+const checkingOperation = ref(false)
 const polling = ref(false)
 const operation = ref<ResourceOnboardingOperation | null>(null)
 const operationError = ref('')
@@ -301,23 +306,48 @@ const selectedAssignmentLabel = computed(() => {
   return form.assignmentType === 'POOL' ? '共享池' : '专属环境'
 })
 const currentStatusLabel = computed(() => {
-  const status = operation.value?.status
-  if (operation.value?.mode === 'CREDENTIAL_UPDATE') {
-    if (status === 'COMPLETED') return '连接配置已更新'
-    if (status === 'FAILED') return '连接配置更新失败'
-    if (status === 'REGISTERING') return '正在核对连接配置'
-  }
-  return status ? statusLabels[status] : ''
+  const current = operation.value
+  if (!current) return ''
+  return current.mode === 'CREDENTIAL_UPDATE'
+    ? connectionUpdateLabels[current.status] : statusLabels[current.status]
 })
 const currentStageLabel = computed(() => {
   const current = operation.value
   if (!current) return ''
   if (current.mode === 'CREDENTIAL_UPDATE') {
+    if (current.stage === 'STAGING') return '准备新配置'
+    if (current.stage === 'APPLYING_CATALOG') return '保存连接配置'
+    if (current.stage === 'ACTIVATING') return '启用新配置'
+    if (current.stage === 'ENDING_MAINTENANCE') return '结束更新'
     if (current.stage === 'REGISTERING') return '核对资产连接'
     if (current.stage === 'REGISTERED') return '已核对资产连接'
   }
   return stageLabels[current.stage] ?? current.stage
 })
+const connectionNotice = computed(() => {
+  const task = operation.value
+  if (task?.mode !== 'CREDENTIAL_UPDATE') return ''
+  if (task.status === 'COMPLETED')
+    return '新配置已生效。平台未验证 Windows 登录，请在下次连接时确认。'
+  if (task.status === 'FAILED')
+    return '本次更新未完成。请核对原因，重新读取当前配置后再编辑。'
+  if (task.backend_reachable === false)
+    return '暂时无法联系配置服务，当前显示上次记录。请核对原操作，勿重复提交。'
+  if (task.status === 'NEEDS_ATTENTION')
+    return '请先核对原操作。若仍待确认，可继续原任务，无需重新填写密码。'
+  if (task.status === 'WAITING_FOR_IDLE')
+    return '暂时无法更新这台资产。条件满足后后台会继续，无需重复提交。'
+  if (task.status === 'AWAITING_INPUT')
+    return '原任务尚未确认收到连接信息，请核对原操作。'
+  return '更新仅针对这台资产，其他资产可正常使用。关闭窗口后可在「操作记录」查看进度。'
+})
+const connectionConflictLabels: Record<string, string> = {
+  SOURCE_CHANGED: '连接配置已被更新。请重新读取后再修改。',
+  TARGET_CHANGED: '这台资产的绑定或状态已变化，请重新读取。',
+  TARGET_RESERVATION_CONFLICT: '这台资产已有任务进行中，请先查看操作记录。',
+  RESOURCE_ONBOARDING_IN_PROGRESS: '这台资产已有任务进行中，请先查看操作记录。',
+  CREDENTIAL_INPUT_CONFLICT: '提交内容与原操作不一致，请先核对原操作。',
+}
 const operationCanConfirm = computed(
   () => operation.value?.status === 'NEEDS_ATTENTION',
 )
@@ -358,7 +388,16 @@ function clearPoll(): void {
   polling.value = false
 }
 
+function showConnectionOperations(): void {
+  const asset = selectedInstance.value
+  if (!asset || !isAdmin.value || submitting.value) return
+  closeWizard()
+  emit('open-operations', asset)
+}
+
 function closeWizard(): void {
+  if (wizardMode.value === 'CREDENTIAL_UPDATE' && wizardStep.value === 'RESULT'
+    && operation.value?.status !== 'COMPLETED' && isAdmin.value) emit('connection-changed')
   formOptionsRevision += 1
   assetResolutionRevision += 1
   operationRevision += 1
@@ -370,6 +409,7 @@ function closeWizard(): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = null
+  checkingOperation.value = false
   connectionBlocked.value = ''
   registrationVms.value = []
   nextVmPageOffset.value = null
@@ -394,6 +434,7 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = instance ?? null
+  checkingOperation.value = false
   connection.value = null
   connectionBlocked.value = ''
   inventoryRegistration.value = false
@@ -677,7 +718,8 @@ async function openUpdateWizard(instance: WorkspaceInstanceAdmin): Promise<void>
     if (!result.editable) {
       connectionBlocked.value = result.occupant_name
         ? `当前占用人：${result.occupant_name}。请在租约释放后重新读取。`
-        : fixedReasonLabels[result.reason_code ?? ''] ?? '当前无法编辑该连接，请核对资产状态。'
+        : connectionConflictLabels[result.reason_code ?? ''] ??
+          fixedReasonLabels[result.reason_code ?? ''] ?? '当前无法编辑该连接，请核对资产状态。'
       return
     }
     if (!capabilityReady.value || !supportsUpdate.value) await loadCapabilities()
@@ -1204,16 +1246,47 @@ function checkOperationTarget(result: ResourceOnboardingOperation): void {
   const instance = selectedInstance.value
   if (!instance || result.mode !== 'CREDENTIAL_UPDATE' ||
       result.instance_id !== instance.id || result.operation_key !== operationKey.value ||
+      (result.result_instance_id != null && result.result_instance_id !== instance.id) ||
       (instance.proxmox_node && result.proxmox_node !== instance.proxmox_node) ||
       (instance.proxmox_vm_id != null && result.proxmox_vm_id !== instance.proxmox_vm_id))
     throw new Error('Unexpected connection update')
 }
 
+async function findSubmittedUpdate(): Promise<void> {
+  const asset = selectedInstance.value
+  const list = props.api.listResourceOnboardingOperations
+  const key = operationKey.value
+  if (!asset || !list || !key || submitting.value || operation.value || !isAdmin.value) return
+  const isCurrent = currentOperationRequest()
+  submitting.value = true
+  try {
+    const page = await list({ instanceId: asset.id, offset: 0, limit: 100 })
+    if (!isCurrent()) return
+    const matches = page.items.filter((item) => item.operation_key === key)
+    if (matches.length !== 1) {
+      operationError.value = '暂未找到唯一匹配的更新记录，请稍后再核对，勿重复提交。'
+      return
+    }
+    const match = matches[0]
+    checkOperationTarget(match)
+    if (!match.id) throw new Error('Missing operation')
+    operation.value = match
+    unknownSubmitAvailable.value = false
+    operationError.value = ''
+    schedulePoll(match)
+  } catch {
+    if (isCurrent()) operationError.value = '暂时无法核实这台资产的原操作，请稍后核对。'
+  } finally {
+    if (isCurrent()) submitting.value = false
+  }
+}
+
 async function refreshOperation(): Promise<void> {
   const current = operation.value
   const getOperation = props.api.getResourceOnboardingOperation
-  if (!current || !getOperation) return
+  if (!current || !getOperation || submitting.value || checkingOperation.value) return
   const isCurrent = currentOperationRequest(current.id)
+  checkingOperation.value = true
   try {
     const next = await getOperation(current.id)
     if (!isCurrent()) return
@@ -1226,12 +1299,16 @@ async function refreshOperation(): Promise<void> {
   } catch (error) {
     if (!isCurrent()) return
     polling.value = false
-    operationError.value = fixedErrorMessage(error, '操作状态暂时无法确认')
+    operationError.value = current.mode === 'CREDENTIAL_UPDATE'
+      ? '暂时无法核实更新结果，请核对原操作，勿重复提交。'
+      : fixedErrorMessage(error, '操作状态暂时无法确认')
+  } finally {
+    if (isCurrent()) checkingOperation.value = false
   }
 }
 
 async function submitOperation(): Promise<void> {
-  if (submitting.value || !isAdmin.value) return
+  if (submitting.value || checkingOperation.value || !isAdmin.value) return
   if (unifiedRegistration.value && !showCredentialForm.value) return
   if (operation.value?.status === 'NEEDS_ATTENTION') {
     await confirmOperation()
@@ -1265,13 +1342,17 @@ async function submitOperation(): Promise<void> {
         [403, 404, 409].includes(error.status) && !currentId) {
       clearCredentialFields()
       wizardStep.value = 'FORM'
-      connectionBlocked.value = error.code === 'SOURCE_CHANGED'
-        ? '连接配置已被更新。请重新读取后再修改。'
-        : fixedReasonLabels[error.code] ?? '资产绑定或占用状态已变化，请重新读取。'
+      connectionBlocked.value = connectionConflictLabels[error.code] ??
+        fixedReasonLabels[error.code] ?? '资产绑定或占用状态已变化，请重新读取。'
       return
     }
     operationError.value = fixedErrorMessage(error)
-    if (isUnknownSubmitError(error)) {
+    if (isUnknownSubmitError(error) || (wizardMode.value === 'CREDENTIAL_UPDATE' &&
+      error instanceof ApiError && error.status >= 500)) {
+      if (wizardMode.value === 'CREDENTIAL_UPDATE') {
+        clearCredentialFields()
+        operationError.value = '连接更新结果未知，请核对原操作，勿重复提交。'
+      }
       unknownSubmitAvailable.value = true
       wizardStep.value = 'RESULT'
     } else {
@@ -1285,7 +1366,7 @@ async function submitOperation(): Promise<void> {
 async function confirmOperation(): Promise<void> {
   const current = operation.value
   const confirm = props.api.confirmResourceOnboardingOperation
-  if (!current || !confirm || submitting.value) return
+  if (!current || !confirm || submitting.value || checkingOperation.value) return
   const isCurrent = currentOperationRequest(current.id)
   submitting.value = true
   operationError.value = ''
@@ -1299,7 +1380,9 @@ async function confirmOperation(): Promise<void> {
     schedulePoll(next)
   } catch (error) {
     if (!isCurrent()) return
-    operationError.value = fixedErrorMessage(error, '原操作暂时无法确认')
+    operationError.value = current.mode === 'CREDENTIAL_UPDATE'
+      ? '暂时无法确认原任务是否继续，请先核对原操作。'
+      : fixedErrorMessage(error, '原操作暂时无法确认')
   } finally {
     submitting.value = false
   }
@@ -1708,7 +1791,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           </template>
 
         <p v-if="showCredentialForm && wizardMode === 'CREDENTIAL_UPDATE'" class="muted onboarding-security-note">
-          系统不会显示原密码，也不会自动尝试登录。请确认新地址仍指向这台 Windows 资产。
+          仅更新这台资产的连接，无需重启服务。系统不会显示原密码或修改 Windows 账号。请确认新地址仍指向这台资产。
         </p>
         <p v-else-if="showCredentialForm" class="muted onboarding-security-note">
           密码只在本页内存中使用；接受后立即清除，不写入 URL、localStorage 或
@@ -1723,6 +1806,14 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             @click="closeWizard"
           >
             取消
+          </button>
+          <button
+            v-if="connectionBlocked && selectedInstance && api.listAssetOperations"
+            class="secondary-button"
+            type="button"
+            @click="showConnectionOperations"
+          >
+            查看操作记录
           </button>
           <button
             v-if="connectionBlocked && selectedInstance"
@@ -1835,7 +1926,10 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             <dd>{{ form.password ? '已填写（不会显示）' : '沿用原密码' }}</dd>
           </div>
         </dl>
-        <p class="notice">
+        <p v-if="wizardMode === 'CREDENTIAL_UPDATE'" class="notice">
+          更新期间仅这台资产暂停新申请，其他资产的连接和文件传输不受影响。保存后不会自动尝试登录 Windows。
+        </p>
+        <p v-else class="notice">
           提交后后台会按状态推进；当前会话繁忙时显示等待，不会强制断开或自动试探密码。
         </p>
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
@@ -1863,15 +1957,21 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
       <section v-else class="onboarding-result" data-testid="onboarding-result">
         <div v-if="operation" class="onboarding-operation-status">
           <p class="eyebrow">操作状态</p>
-          <h3>{{ currentStatusLabel }}</h3>
+          <h3 role="status">{{ currentStatusLabel }}</h3>
           <p class="muted">
             阶段：{{ currentStageLabel }}
           </p>
-          <p v-if="operation.reason_code !== 'NONE'" class="notice">
-            {{ codeLabel(operation.reason_code) }}
+          <p v-if="operation.reason_code !== 'NONE' && !(connectionNotice && operation.reason_code === 'WAITING_FOR_IDLE')" class="notice">
+            {{ operation.mode === 'CREDENTIAL_UPDATE'
+              ? connectionConflictLabels[operation.reason_code] ?? codeLabel(operation.reason_code)
+              : codeLabel(operation.reason_code) }}
             <code>{{ operation.reason_code }}</code>
           </p>
           <dl class="data-list">
+            <div v-if="operation.mode === 'CREDENTIAL_UPDATE'">
+              <dt>目标资产</dt>
+              <dd>{{ selectedInstance?.vm_name }} · VM {{ operation.proxmox_vm_id }}</dd>
+            </div>
             <div>
               <dt>操作 ID</dt>
               <dd>{{ operation.id }}</dd>
@@ -1886,12 +1986,13 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
                 }}
               </dd>
             </div>
-            <div v-if="operation.result_instance_id">
-              <dt>{{ operation.mode === 'CREATE' ? '登记实例' : '目标资产' }}</dt>
+            <div v-if="operation.mode === 'CREATE' && operation.result_instance_id">
+              <dt>登记实例</dt>
               <dd>{{ operation.result_instance_id }}</dd>
             </div>
           </dl>
-          <p v-if="operation.status === 'WAITING_FOR_IDLE'" class="notice">
+          <p v-if="connectionNotice" class="notice">{{ connectionNotice }}</p>
+          <p v-else-if="operation.status === 'WAITING_FOR_IDLE'" class="notice">
             当前有活动会话，后台会等待空闲后继续；不会强制断开。
           </p>
           <p
@@ -1928,28 +2029,38 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               查看已登记资产
             </button>
             <button
-              v-if="operationCanConfirm"
+              v-if="operation.mode === 'CREDENTIAL_UPDATE' && !operationIsTerminal && !polling && api.getResourceOnboardingOperation"
+              class="secondary-button"
+              type="button"
+              data-testid="check-update-operation"
+              :disabled="submitting || checkingOperation"
+              @click="refreshOperation"
+            >
+              {{ checkingOperation ? '正在核对…' : '核对原操作' }}
+            </button>
+            <button
+              v-if="operationCanConfirm && api.confirmResourceOnboardingOperation"
               class="primary-button"
               type="button"
               data-testid="confirm-onboarding"
-              :disabled="submitting"
+              :disabled="submitting || checkingOperation"
               @click="confirmOperation"
             >
-              {{ submitting ? '确认中…' : '确认原操作状态' }}
+              {{ submitting ? '确认中…' : operation.mode === 'CREDENTIAL_UPDATE' ? '继续原任务' : '确认原操作状态' }}
             </button>
             <button
               v-else-if="operationCanResendCredentials"
               class="primary-button"
               type="button"
               data-testid="resend-onboarding"
-              :disabled="submitting"
+              :disabled="submitting || checkingOperation"
               @click="submitOperation"
             >
               {{ submitting ? '重送中…' : '使用相同操作键重送凭据' }}
             </button>
             <button
               v-if="
-                operationIsTerminal || operation.status === 'NEEDS_ATTENTION'
+                operation.mode === 'CREDENTIAL_UPDATE' || operationIsTerminal || operation.status === 'NEEDS_ATTENTION'
               "
               class="secondary-button"
               type="button"
@@ -1970,6 +2081,26 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           </p>
           <div v-if="unknownSubmitAvailable" class="form-actions">
             <button
+              v-if="wizardMode === 'CREDENTIAL_UPDATE' && api.listResourceOnboardingOperations"
+              class="primary-button"
+              type="button"
+              data-testid="locate-update-operation"
+              :disabled="submitting"
+              @click="findSubmittedUpdate"
+            >
+              {{ submitting ? '正在核对…' : '核对原操作' }}
+            </button>
+            <button
+              v-if="wizardMode === 'CREDENTIAL_UPDATE' && api.listAssetOperations"
+              class="secondary-button"
+              type="button"
+              :disabled="submitting"
+              @click="showConnectionOperations"
+            >
+              查看操作记录
+            </button>
+            <button
+              v-if="wizardMode === 'CREATE'"
               class="primary-button"
               type="button"
               data-testid="retry-onboarding"
@@ -1988,7 +2119,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             </button>
           </div>
         </div>
-        <p v-if="!operation && operationError" class="muted">
+        <p v-if="!operation && operationError && wizardMode === 'CREATE'" class="muted">
           网络结果未知时请保持当前操作键；不要新建第二个操作。
         </p>
       </section>

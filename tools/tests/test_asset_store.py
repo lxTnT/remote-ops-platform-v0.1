@@ -1,0 +1,166 @@
+"""Host publication, recovery and independent consumers with synthetic assets."""
+
+from pathlib import Path
+import json
+import sys
+from uuid import uuid4
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from runtime_release.asset_store import AssetStore, identity, merged_catalog, record_bytes
+from runtime_release.core import ReleaseError, sha256
+from runtime_release.onboarding import OnboardingEffectUnknown
+from test_onboarding_connection_edit import fixture
+
+
+def inventory(tmp_path):
+    case = fixture(tmp_path)
+    store = AssetStore("isolated", parent=tmp_path / "assets")
+    store.initialize()
+    case.adapter.asset_store = case.host.store.asset_store = store
+    case.assets = store
+    original = record_bytes(case.raw, "imported")
+    case.raw = original + original.replace(b"connection.imported.", b"connection.other.")
+    case.catalog.write_bytes(case.raw)
+    case.state.loaded = sha256(case.raw)
+    case.state.bindings.append({
+        "proxmox_node": "fixture", "proxmox_vm_id": 76, "guacamole_connection_id": "other",
+    })
+    source = json.loads(case.values["APP_REGISTRATION_SOURCE_JSON"])
+    source["declarations"].append(case.target | {"proxmox_vm_id": 76, "connection_id": "other"})
+    case.values["APP_REGISTRATION_SOURCE_JSON"] = json.dumps(source)
+    case.other = case.request | {
+        "operation_id": str(uuid4()), "connection_id": "other", "proxmox_vm_id": 76,
+    }
+    case.other_before = case.host._dispatch(case.other)
+    case.before = case.host._dispatch(case.request)
+    case.checks = []
+    case.actions = []
+    case.fail = None
+    case.proof = None
+    case.status = "QUEUED"
+    case.adapter.cli.argv = lambda action, identifier: [action, identifier]
+    case.adapter.config_workflow.current_declarations = lambda: source["declarations"]
+
+    def invoke(action, identifier, payload):
+        assert identifier == case.operation
+        case.actions.append(action)
+        operation = dict(case.preflight["operation"])
+        if action == "authorize" and payload.get("preflight"):
+            return case.preflight
+        if action == "authorize":
+            operation["declarations"] = source["declarations"]
+            return {"operation": operation, "authorization": payload["acceptance"]}
+        operation.pop("connection_id")
+        if action == "begin-asset-update":
+            assert payload == {"connection_revision": case.before["revision"]}
+            case.proof = {**payload, "outcome": "PENDING", "applied_revision": None}
+            case.status = "APPLYING"
+        elif action == "finish-asset-update":
+            assert case.status == "APPLYING"
+            case.proof = {"applied_revision": None, **payload}
+            case.status = "COMPLETED" if payload["outcome"] == "APPLIED" else "FAILED"
+            if case.fail == "ack":
+                raise OnboardingEffectUnknown("CONFIG_EFFECT_UNKNOWN")
+        else:
+            assert action == "inspect"
+        if case.status == "COMPLETED":
+            operation["result_instance_id"] = case.instance
+        return {"operation": operation | {"status": case.status}, "asset_update": case.proof}
+
+    def verify(assets, connection, operation, base, *, candidate):
+        assert base == case.state.loaded
+        assert b"changed-secret" in assets.load(connection, operation)
+        assert (assets.index().get(identity(connection)) == operation) is not candidate
+        assert case.host._dispatch(case.other) == case.other_before
+        case.checks.append(candidate)
+        if case.fail == ("before" if candidate else "after"):
+            raise ReleaseError("ASSET_READBACK_UNVERIFIED")
+
+    case.adapter.cli.invoke = invoke
+    case.adapter.reader.verify_asset = verify
+    case.input = {
+        "version": 1, "action": "submit", "operation_id": case.operation,
+        "credentials": {
+            "revision": case.before["revision"], "username_action": "KEEP", "domain_action": "CLEAR",
+            "hostname": "new.example.invalid", "port": 3392, "password": "changed-secret",
+        },
+    }
+    assert case.host._dispatch(case.input)["accepted"]
+    return case
+
+
+def test_asset_update_isolated_from_other_connections_and_exportable(tmp_path):
+    case = inventory(tmp_path)
+    queued = tmp_path / "jobs" / case.operation / "credentials.json"
+    assert b"changed-secret" not in queued.read_bytes()
+    case.host._process(case.operation)
+    assert case.status == "COMPLETED"
+    assert not queued.exists()
+    assert case.actions == ["authorize", "authorize", "begin-asset-update", "finish-asset-update"]
+    assert case.checks == [True, False]
+    profile = case.host._dispatch(case.request)
+    assert profile["port"] == 3392 and profile["domain"] is None
+    assert profile["username"] == case.before["username"]
+    assert profile["revision"] == case.proof["applied_revision"] != case.before["revision"]
+    assert case.host._dispatch(case.other) == case.other_before
+    assert case.catalog.read_bytes() == case.raw
+    exported = merged_catalog(case.assets, case.raw)
+    assert b"changed-secret" in record_bytes(exported, "imported")
+    assert record_bytes(exported, "other") == record_bytes(case.raw, "other")
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert b"changed-secret" not in path.read_bytes()
+    assert case.host._dispatch(case.input)["replayed"]
+    case.operation = str(uuid4())
+    case.preflight["operation"]["id"] = case.operation
+    case.preflight["preflight"]["operation_id"] = case.operation
+    stale = case.host._dispatch(case.input | {"operation_id": case.operation})
+    assert not stale["accepted"] and stale["reason_code"] == "SOURCE_CHANGED"
+
+
+@pytest.mark.parametrize("failure", ["before", "after", "ack", "index"])
+def test_recover_original_operation_without_republishing(tmp_path, failure, monkeypatch):
+    case = inventory(tmp_path)
+    case.fail = failure
+    if failure == "index":
+        def fail_write(*args):
+            raise OSError("interrupted before index replacement")
+        monkeypatch.setattr(case.assets, "publish", fail_write)
+    if failure == "before":
+        case.host._process(case.operation)
+    else:
+        with pytest.raises((ReleaseError, OSError)):
+            case.host._process(case.operation)
+        index = case.assets.index_file.read_bytes()
+        case.fail = None
+        if failure == "after":
+            case.status = "NEEDS_ATTENTION"
+        case.host._process(case.operation, confirm=True)
+        assert case.assets.index_file.read_bytes() == index
+    assert case.actions.count("finish-asset-update") == 1
+    assert case.checks.count(True) == 1
+    if failure in {"before", "index"}:
+        assert case.status == "FAILED"
+        assert case.host._dispatch(case.request) == case.before
+    else:
+        assert case.status == "COMPLETED"
+        assert case.host._dispatch(case.request)["hostname"] == "new.example.invalid"
+
+
+def test_lost_or_misbound_asset_must_not_expose_old_credentials(tmp_path):
+    case = inventory(tmp_path)
+    case.host._process(case.operation)
+    store = case.assets
+    with pytest.raises(ReleaseError):
+        store.load("other", case.operation)
+    with pytest.raises(ReleaseError):
+        store.publish("imported", None, case.operation)
+    (store.records / (case.operation + ".bin")).unlink()
+    with pytest.raises(ReleaseError):
+        case.host._dispatch(case.request)
+    assert case.host._dispatch(case.other) == case.other_before
+    store.index_file.unlink()
+    with pytest.raises(OSError):
+        store.initialize()

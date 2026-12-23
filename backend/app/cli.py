@@ -33,7 +33,11 @@ from app.db.models import (
 )
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
 from app.onboarding_contract import (
+    ASSET_UPDATE_BEGIN_FIELDS,
+    ASSET_UPDATE_FINISH_FIELDS,
+    ASSET_UPDATE_PROJECTION_KEY,
     CERTIFICATE_EXCEPTION_APPROVAL,
+    DOMAIN_CLI_ACTIONS,
     MAX_REQUEST_BYTES,
     certificate_exception_approval,
 )
@@ -52,6 +56,7 @@ from app.proxmox.control import (
 )
 from app.workspaces.file_transfer_admin import update_transfer_kill_switch
 from app.workspaces.onboarding import (
+    asset_update_projection,
     begin_maintenance,
     complete_registration,
     end_maintenance,
@@ -63,6 +68,7 @@ from app.workspaces.onboarding import (
     registration_result_projection,
     report_operation,
     safe_cli_result,
+    transition_asset_update,
     verify_update_revision,
 )
 
@@ -497,19 +503,36 @@ def _onboarding_preflight(
 def resource_onboarding_command(action: str, operation_id_text: str) -> int:
     """Run one fixed, non-secret domain action inside the API container."""
 
-    if action not in {
-        "authorize",
-        "begin-maintenance",
-        "report",
-        "complete",
-        "end-maintenance",
-        "inspect",
-    }:
+    if action not in DOMAIN_CLI_ACTIONS:
         return _onboarding_output({"reason_code": "PROTOCOL_INVALID"}, passed=False)
     try:
         operation_id = _onboarding_uuid(operation_id_text)
         payload = _read_onboarding_stdin()
         with _session_local()() as session:
+            if action in {"begin-asset-update", "finish-asset-update"}:
+                if action == "begin-asset-update":
+                    if set(payload) != ASSET_UPDATE_BEGIN_FIELDS:
+                        raise ValueError("PROTOCOL_INVALID")
+                else:
+                    outcome = payload.get("outcome")
+                    if not isinstance(outcome, str) or set(payload) != ASSET_UPDATE_FINISH_FIELDS.get(outcome):
+                        raise ValueError("PROTOCOL_INVALID")
+                operation, _fence = inspect_operation(session, operation_id=operation_id)
+                marker = None
+                if (
+                    operation.status not in {ResourceOnboardingStatus.COMPLETED, ResourceOnboardingStatus.FAILED}
+                    and payload.get("outcome") != "NOT_APPLIED"
+                ):
+                    if not get_settings().resource_onboarding_enabled:
+                        raise AppError("FEATURE_DISABLED", "Resource onboarding is unavailable", 503)
+                    marker = _fresh_onboarding_pve_proof(session, operation_id, {})["pve_selection_marker"]
+                session.rollback()
+                operation, proof = transition_asset_update(
+                    session, operation_id=operation_id, observed_marker=marker, **payload
+                )
+                result = safe_cli_result(operation)
+                result[ASSET_UPDATE_PROJECTION_KEY] = proof
+                return _onboarding_output(result)
             if action == "inspect":
                 evidence_keys = {
                     "evidence_source",
@@ -539,6 +562,7 @@ def resource_onboarding_command(action: str, operation_id_text: str) -> int:
                     result["authorization"] = authorization
                 result.update(inspect_evidence_projection(operation, fence, payload))
                 result["registration_result"] = registration_result_projection(session, operation, fence)
+                result[ASSET_UPDATE_PROJECTION_KEY] = asset_update_projection(session, operation)
                 return _onboarding_output(result)
             if action == "authorize":
                 if payload.get("preflight") is True:
@@ -1079,14 +1103,7 @@ def main() -> int:
     onboarding = subparsers.add_parser("resource-onboarding")
     onboarding.add_argument(
         "resource_action",
-        choices=(
-            "authorize",
-            "begin-maintenance",
-            "report",
-            "complete",
-            "end-maintenance",
-            "inspect",
-        ),
+        choices=sorted(DOMAIN_CLI_ACTIONS),
     )
     onboarding.add_argument("--operation-id", required=True)
     args = parser.parse_args()

@@ -340,6 +340,56 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['APPLYING', '正在更新连接', '此资产暂不接受新申请。'],
+    ['NEEDS_ATTENTION', '连接更新待核对', '请在操作记录中核对原任务'],
+  ] as const)('limits the %s connection notice and action to the reserved asset', async (status, label, hint) => {
+    const activity = {
+      observed_at: '2026-12-21T06:00:00Z', hospital_count: 1, occupied: false,
+      occupant_name: null, expected_release_at: null, last_used_at: null, idle_since: null,
+      idle_due_at: null, wakeable: false, unavailable: false, unavailable_reason: null,
+      power_issue: null, power_phase: null,
+    }
+    const items: WorkspaceInstanceAdmin[] = [
+      { ...instance, status: 'AVAILABLE', activity: {
+        ...activity, unavailable: true, unavailable_reason: 'RESOURCE_ONBOARDING_IN_PROGRESS',
+        connection_update_status: status, connection_update_reason: status === 'APPLYING' ? 'NONE' : 'CONFIG_EFFECT_UNKNOWN',
+      } },
+      { ...secondInstance, status: 'AVAILABLE', activity },
+    ]
+    const api = apiWith({
+      getAssetConnection: vi.fn(),
+      listWindowsAssets: vi.fn().mockResolvedValue({ items, inventory_pool_id: pool.id }),
+      listAssetOperations: vi.fn().mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    try {
+      await flushPromises()
+      const target = wrapper.get(`[data-windows-asset-id="${instance.id}"]`)
+      const other = wrapper.get(`[data-windows-asset-id="${secondInstance.id}"]`)
+      expect(target.text()).toContain(label)
+      expect(target.text()).toContain(hint)
+      expect(target.find('[data-testid="edit-asset-connection"]').exists()).toBe(false)
+      expect(other.text()).not.toContain(label)
+      expect(other.text()).toContain('可用')
+      expect(other.get('[data-testid="edit-asset-connection"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.text()).not.toContain('受控资源来源未启用或已失效')
+      await target.get('[data-testid="asset-inventory-detail"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('dialog').text()).toContain(label)
+      expect(wrapper.get('[data-testid="edit-detail-connection"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('[data-testid="close-asset-detail"]').trigger('click')
+      await target.get('[data-testid="check-connection-operation"]').trigger('click')
+      await flushPromises()
+      expect(api.listAssetOperations).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ instanceId: instance.id }),
+      )
+      expect(api.getAssetConnection).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('filters operation history and reconciles only the matching original task', async () => {
     const task: AssetOperation = {
       id: 'original-operation', instance_id: instance.id, actor_name: '测试操作人',

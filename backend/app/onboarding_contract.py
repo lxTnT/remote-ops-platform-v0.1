@@ -20,8 +20,16 @@ OPERATION_TABLE = "resource_onboarding_operations"
 FENCE_TABLE = "guacamole_maintenance_fence"
 FENCE_SCOPE = "GLOBAL"
 DOMAIN_CLI_ACTIONS = frozenset(
-    {"authorize", "begin-maintenance", "report", "complete", "end-maintenance", "inspect"}
+    {"authorize", "begin-maintenance", "report", "complete", "end-maintenance", "inspect",
+     "begin-asset-update", "finish-asset-update"}
 )
+ASSET_UPDATE_BEGIN_FIELDS = frozenset({"connection_revision"})
+ASSET_UPDATE_PROJECTION_KEY = "asset_update"
+ASSET_UPDATE_PROJECTION_FIELDS = frozenset({"connection_revision", "outcome", "applied_revision"})
+ASSET_UPDATE_FINISH_FIELDS = {
+    "APPLIED": frozenset({"connection_revision", "outcome", "applied_revision"}),
+    "NOT_APPLIED": frozenset({"connection_revision", "outcome"}),
+}
 
 
 class OnboardingMode(str, Enum):

@@ -712,6 +712,7 @@ class JobStore:
     """Root-private durable job and HMAC store."""
 
     def __init__(self, root: Path, *, hmac_key_path: Path | None = None, require_root: bool = True):
+        self.asset_store = None
         self.root = Path(root)
         self.hmac_key_path = Path(hmac_key_path or self.root / "hmac.key")
         self.worker_lock_path = self.root / "worker.lock"
@@ -917,7 +918,12 @@ class JobStore:
                 **frozen,
             }
             if rejected_edit is None:
-                self._atomic_write(self._credentials_json(operation_id), canonical_bytes(dict(credentials)))
+                raw = canonical_bytes(dict(credentials))
+                if self.asset_store is not None and "revision" in credentials:
+                    from .asset_store import seal
+                    job["asset_edit"] = True
+                    raw = seal(self.asset_store._key(), raw, ("job:" + operation_id).encode())
+                self._atomic_write(self._credentials_json(operation_id), raw)
             self._atomic_write(self._job_json(operation_id), canonical_bytes(job))
             self.append_journal(operation_id, {
                 "event": "EDIT_REJECTED" if rejected_edit else "ACCEPTED",
@@ -955,10 +961,20 @@ class JobStore:
     def load_credentials(self, operation_id: str) -> dict[str, Any]:
         with self._lock:
             path = self._credentials_json(operation_id)
-            if not path.is_file() or path.is_symlink() or stat.S_IMODE(path.lstat().st_mode) != 0o600:
+            if not path.is_file() or path.is_symlink() or (
+                os.name == "posix" and stat.S_IMODE(path.lstat().st_mode) != 0o600
+            ):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
-            value = self._read_mapping(path)
-            if self._hmac(value) != self.load_job(operation_id).get("credential_hmac"):
+            job = self.load_job(operation_id)
+            if job.get("asset_edit") is True:
+                from .asset_store import unseal
+                if self.asset_store is None:
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                raw = unseal(self.asset_store._key(), path.read_bytes(), ("job:" + operation_id).encode())
+                value = json.loads(raw, object_pairs_hook=_strict_object_pairs)
+            else:
+                value = self._read_mapping(path)
+            if not isinstance(value, dict) or self._hmac(value) != job.get("credential_hmac"):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
             return value
 
@@ -1543,7 +1559,9 @@ class ProductionOnboardingAdapter:
         producer: Callable[..., Mapping[str, Any]] | None = None,
         config_workflow: Any | None = None,
         application: Any | None = None,
+        asset_store: Any | None = None,
     ):
+        self.asset_store = asset_store
         self.runtime_root = Path(runtime_root)
         self.environment = environment
         self.source_commit = source_commit
@@ -1720,10 +1738,12 @@ class ProductionOnboardingAdapter:
     def _connection_revision(
         self, store: JobStore, instance_id: str, target: Mapping[str, Any],
         policy: str, base: tuple[Path, str, str], source_marker: str,
+        asset_version: str | None = None,
     ) -> str:
         path, digest, revision = base
         return store._hmac({
             "purpose": "rdp-connection-v1",
+            **({"asset_version": asset_version} if asset_version else {}),
             "instance_id": _canonical_uuid(instance_id),
             "connection_id": target["connection_id"],
             "node": target["proxmox_node"],
@@ -1756,11 +1776,6 @@ class ProductionOnboardingAdapter:
             target = {**target, "mode": OnboardingMode.CREDENTIAL_UPDATE.value}
             policy = self._target_policy(target, trusted)["certificate_policy"]
             self._connection_binding(target)
-            revision = self._connection_revision(
-                store, instance_id, target, policy, before, trusted["source_version_marker"]
-            )
-            if expected is not None and not hmac.compare_digest(revision, expected):
-                raise OnboardingEffectUnknown("SOURCE_CHANGED")
             raw = read_ordinary(before[0], expected_uid=0 if store.require_root else None, private=True)
             loaded = self.reader.loaded_catalog()
             if not (
@@ -1774,6 +1789,14 @@ class ProductionOnboardingAdapter:
                 or loaded[0] != before[1]
                 or before != self._current_catalog_path()
             ):
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            asset_version = None
+            if getattr(self, "asset_store", None) is not None:
+                raw, asset_version = self.asset_store.effective(raw, connection_id)
+            revision = self._connection_revision(
+                store, instance_id, target, policy, before, trusted["source_version_marker"], asset_version
+            )
+            if expected is not None and not hmac.compare_digest(revision, expected):
                 raise OnboardingEffectUnknown("SOURCE_CHANGED")
             return {**_connection_values(raw, connection_id, policy), "revision": revision}
         except OnboardingEffectUnknown:
@@ -2041,6 +2064,10 @@ class ProductionOnboardingAdapter:
             raise OnboardingEffectUnknown("ACTOR_NOT_AUTHORIZED" if preflight.get("actor_active") is not True else "TARGET_CHANGED")
         if _public_credentials_shape(validated) != mode:
             raise OnboardingEffectUnknown("INVALID_INPUT")
+        if mode == "CREDENTIAL_UPDATE" and "revision" not in validated and getattr(self, "asset_store", None):
+            from .asset_store import identity
+            if identity(operation.get("connection_id")) in self.asset_store.index():
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
         if "revision" in validated and revision_store is None:
             raise OnboardingEffectUnknown("HOST_UNAVAILABLE")
         if not hasattr(self, "config_workflow") or self.config_workflow is None:
@@ -3198,7 +3225,131 @@ class ProductionOnboardingAdapter:
             raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
         return AdapterResult("FAILED", "FAILED", reason, clear_credentials=True)
 
+    def _edit_receipt(self, response, context, revision, *, expected=None):
+        self._check_reply(response, context.operation_id)
+        proof = response.get("asset_update")
+        operation = self._operation(response)
+        if (
+            not isinstance(proof, Mapping)
+            or proof.get("connection_revision") != revision
+            or operation.get("mode") != "CREDENTIAL_UPDATE"
+            or (expected is not None and dict(proof) != expected)
+        ):
+            raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+        outcome = proof.get("outcome")
+        if outcome == "APPLIED" and operation.get("status") == "COMPLETED":
+            instance = _canonical_uuid(operation.get("instance_id"))
+            if operation.get("result_instance_id") != instance or not re.fullmatch(
+                "[0-9a-f]{64}", str(proof.get("applied_revision"))
+            ):
+                raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+            return AdapterResult("PASS", "COMPLETED", fields={"result_instance_id": instance},
+                                 clear_credentials=True)
+        if outcome == "NOT_APPLIED" and operation.get("status") == "FAILED":
+            return AdapterResult("FAILED", "FAILED", "CONFIG_FAILED", clear_credentials=True)
+        if (outcome != "PENDING" or operation.get("status") not in {"APPLYING", "NEEDS_ATTENTION"}
+                or expected is not None):
+            raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+        return None
+
+    def _finish_edit(self, context, revision, applied=None):
+        payload = {"connection_revision": revision, "outcome": "NOT_APPLIED"}
+        if applied is not None:
+            payload.update(outcome="APPLIED", applied_revision=applied)
+        result = self._cli("finish-asset-update", context.operation_id, payload, context, "REGISTERED")
+        return self._edit_receipt(result, context, revision, expected={"applied_revision": None, **payload})
+
+    def _edit_asset(self, job, credentials, context):
+        from .asset_store import identity
+
+        operation_id = context.operation_id
+        revision = credentials["revision"]
+        store = self.asset_store
+        with store.writer():
+            if job.get("host_phase") == "asset-update":
+                observed = self._cli("inspect", operation_id, {}, context, "VERIFYING_JAVA")
+                self._check_reply(observed, operation_id)
+                if observed.get("asset_update") is not None:
+                    terminal = self._edit_receipt(observed, context, revision)
+                    if terminal is not None:
+                        return terminal
+                target = dict(self._operation(observed))
+                target.setdefault("connection_id", job["connection_id"])
+                if observed.get("asset_update") is None and job.get("asset_publish_intent"):
+                    raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+            else:
+                if job.get("pending_edit_failure") in _EDIT_REJECTION_CODES:
+                    return self._fail_unstarted_edit(context, job["pending_edit_failure"])
+                try:
+                    target = self._authorized(operation_id, context)
+                    self.connection_projection(target, context.store, expected=revision)
+                except OnboardingEffectUnknown as failure:
+                    if failure.code in _EDIT_REJECTION_CODES:
+                        return self._fail_unstarted_edit(context, failure.code)
+                    raise
+                job = context.store.update_job(
+                    operation_id, host_phase="asset-update", connection_id=target["connection_id"],
+                    connection_edit_instance_id=target["instance_id"],
+                )
+            connection = target["connection_id"]
+            if (
+                connection != job["connection_id"]
+                or target["instance_id"] != job["connection_edit_instance_id"]
+                or target["mode"] != "CREDENTIAL_UPDATE"
+            ):
+                raise OnboardingEffectUnknown("TARGET_CHANGED")
+            begin = self._cli("begin-asset-update", operation_id, {"connection_revision": revision},
+                              context, "PREPARING")
+            terminal = self._edit_receipt(begin, context, revision)
+            if terminal:
+                return terminal
+            context.transition(status="APPLYING", stage="APPLYING_CATALOG")
+            current = store.index().get(identity(connection))
+            if current != operation_id:
+                if job.get("asset_publish_intent"):
+                    if current != job.get("previous_asset_version"):
+                        raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+                    return self._finish_edit(context, revision)
+                try:
+                    base = self._current_catalog_path()
+                    self.connection_projection(target, context.store, expected=revision, base=base)
+                    raw = read_ordinary(base[0], expected_uid=0 if context.store.require_root else None,
+                                        private=True)
+                    if sha256(raw) != base[1]:
+                        raise OnboardingEffectUnknown("SOURCE_CHANGED")
+                    record, previous = store.effective(raw, connection)
+                    if previous != current:
+                        raise OnboardingEffectUnknown("SOURCE_CHANGED")
+                    candidate = self._update_catalog_credentials(
+                        record, connection_id=connection, credentials=credentials,
+                        properties_escape=self._official_generator().properties_escape,
+                    )
+                    _connection_values(candidate, connection, job["certificate_policy"])
+                    store.stage(connection, operation_id, candidate)
+                    self.reader.verify_asset(store, connection, operation_id, base[1], candidate=True)
+                    self.connection_projection(target, context.store, expected=revision, base=base)
+                except (ReleaseError, OSError, ValueError):
+                    return self._finish_edit(context, revision)
+                context.store.update_job(operation_id, asset_publish_intent=True,
+                                         previous_asset_version=previous, asset_base_digest=base[1])
+                context.intent(stage="ACTIVATING", argv=["asset-store", "publish", operation_id],
+                               effect="publish-asset-version")
+                store.publish(connection, previous, operation_id)
+                context.result(stage="ACTIVATING", result={"status": "PUBLISHED"})
+            fresh = context.store.load_job(operation_id)
+            base = self._current_catalog_path()
+            if not fresh.get("asset_publish_intent") or fresh.get("asset_base_digest") != base[1]:
+                raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+            context.transition(status="APPLYING", stage="VERIFYING_JAVA")
+            self.reader.verify_asset(store, connection, operation_id, base[1], candidate=False)
+            applied = self.connection_projection(target, context.store, base=base)["revision"]
+            if store.index().get(identity(connection)) != operation_id:
+                raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+            return self._finish_edit(context, revision, applied)
+
     def execute(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: ExecutionContext) -> AdapterResult:
+        if job.get("asset_edit") is True:
+            return self._edit_asset(job, credentials, context)
         operation_id = str(job["operation_id"])
         resumed = self._resume_tail(job, context)
         if resumed is not None:
@@ -3391,6 +3542,8 @@ class ProductionOnboardingAdapter:
         return self._finish_registration(context.store.load_job(operation_id), generation, context)
 
     def confirm(self, job: Mapping[str, Any], credentials: Mapping[str, Any], context: ExecutionContext) -> AdapterResult:
+        if job.get("asset_edit") is True:
+            return self._edit_asset(job, credentials, context)
         # Confirm never replays up/stop/disable.  The config workflow must
         # inspect the original immutable operation and only apply a lawful
         # tail/CAS when it can prove the exact target and generation.
@@ -3454,6 +3607,7 @@ class OnboardingHostService:
         self.socket_path = Path(socket_path)
         self.job_root = Path(job_root)
         self.store = JobStore(self.job_root, hmac_key_path=hmac_key_path, require_root=require_root)
+        self.store.asset_store = getattr(adapter, "asset_store", None)
         self.adapter = adapter
         self.peer_verifier = peer_verifier
         self.poll_interval = max(0.05, min(float(poll_interval), 60.0))
@@ -3636,7 +3790,7 @@ class OnboardingHostService:
                     job = self.store.load_job(operation_id)
                     effect_started = (
                         type(job.get("generation")) is int
-                        or job.get("host_phase") in {"staged-off", "shadow-reload", "active"}
+                        or job.get("host_phase") in {"staged-off", "shadow-reload", "active", "asset-update"}
                         or job.get("stage")
                         in {
                             OnboardingStage.APPLYING_CATALOG.value,

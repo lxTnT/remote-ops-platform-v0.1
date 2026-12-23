@@ -151,7 +151,11 @@ def build_service(profile_path: Path) -> OnboardingHostService:
     bound_mapping = dict(revision.pve_host_mapping or {})
     if profile["pve_host_mapping"] != bound_mapping:
         raise ReleaseError("HOST_SOURCE_MISMATCH")
+    from .asset_store import AssetStore
+    assets = AssetStore(project)
+    assets.index()
     adapter = ProductionOnboardingAdapter(
+        asset_store=assets,
         runtime_root=runtime_root,
         environment=environment,
         source_commit=source_commit,
