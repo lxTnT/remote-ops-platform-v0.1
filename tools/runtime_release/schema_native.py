@@ -3059,8 +3059,26 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             "AND BINARY g.actor='owner' AND BINARY l.state='REVOKED' AND l.expires_at<=UTC_TIMESTAMP(6) "
             "AND BINARY t.state='REVOKED' AND t.expires_at<=UTC_TIMESTAMP(6) "
             "AND (t.handoff_claim_expires_at IS NULL OR t.handoff_claim_expires_at<=UTC_TIMESTAMP(6)) "
-            "AND b.active=0 AND b.expires_at<=UTC_TIMESTAMP(6)"
+            "AND b.active=0 "
         )
+        if committed_disconnect is None:
+            match += "AND b.expires_at<=UTC_TIMESTAMP(6) "
+        else:
+            # revoke_launch atomically disables the browser and revokes tickets.
+            # Its original browser expiry is unchanged. Only an acknowledged
+            # closed session with no other grant paths may use this proof.
+            match += (
+                "AND b.expires_at IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_browser_sessions other_b "
+                "WHERE (other_b.lease_id=l.lease_id OR BINARY other_b.launch_reference=BINARY l.launch_reference) "
+                "AND other_b.id<>b.id) "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_browser_tickets other_t "
+                "WHERE (other_t.session_id=b.id OR BINARY other_t.launch_reference=BINARY l.launch_reference) "
+                "AND other_t.id<>t.id) "
+                "AND NOT EXISTS (SELECT 1 FROM gateway_claims other_a "
+                "WHERE (other_a.lease_id=l.lease_id OR BINARY other_a.launch_reference=BINARY l.launch_reference) "
+                "AND other_a.authorization_id<>t.authorization_id) "
+            )
         if transfer:
             tid = lit(body["transfer_id"])
             other = "SELECT COUNT(*) FROM gateway_event_outbox WHERE event_id NOT IN (" + events + (

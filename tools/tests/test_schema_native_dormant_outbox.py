@@ -357,7 +357,7 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
             assert "t.authorization_id=a.authorization_id" in query
             assert "g.collaboration_id IS NULL" in query and "NOT EXISTS" in query
             return flags["claim"]
-        assert "BINARY g.state='closed'" in query and "b.expires_at<=UTC_TIMESTAMP" in query
+        assert "BINARY g.state='closed'" in query and "b.active=0" in query
         assert "BINARY l.state='REVOKED'" in query and "BINARY g.source='ordinary'" in query
         return "\n".join(map(str, flags["auth"])).encode()
 
@@ -402,6 +402,58 @@ def verify_with_bad_claim(verify, flags, bad):
         return verify()
     finally:
         flags["claim"] = old
+
+
+def test_inactive_browser_requires_exclusive_revoked_grants_for_committed_disconnect(monkeypatch):
+    first, second = [json.loads(item["body"]) for item in committed_rows()]
+    g = object.__new__(NativeGatewaySchemaTransition)
+    statements = []
+    monkeypatch.setattr(g, "sql", lambda query: statements.append(query) or b"0\n0\n")
+    ids = [first["event_id"], second["event_id"]]
+    assert not g._closed_history(first, ids)
+    assert not g._closed_history(first, ids, committed_disconnect=second)
+    db = sqlite3.connect(":memory:")
+    db.create_function("UNHEX", 1, lambda value: value)
+    db.executescript("""
+        CREATE TABLE gateway_launches(lease_id, launch_reference, connection_id, state, expires_at);
+        CREATE TABLE gateway_browser_sessions(id, lease_id, launch_reference, session_digest, active, expires_at);
+        CREATE TABLE gateway_browser_tickets(id, session_id, launch_reference, ticket_digest, state,
+            expires_at, handoff_claim_expires_at, authorization_id);
+        CREATE TABLE gateway_claims(authorization_id, lease_id, launch_reference);
+        CREATE TABLE gateway_collaboration_transports(id, launch_reference, browser_ticket_digest,
+            browser_session_digest, state, source, actor);
+    """)
+    lease, ref = UUID(first["lease_id"]).hex, first["launch_reference"]
+    ticket, browser = first["ticket_digest"], first["browser_session_digest"]
+    db.execute("INSERT INTO gateway_launches VALUES(?,?,?,'REVOKED',4)", (lease, ref, first["connection_id"]))
+    db.execute("INSERT INTO gateway_browser_sessions VALUES(1,?,?,?,0,20)", (lease, ref, browser))
+    db.execute("INSERT INTO gateway_browser_tickets VALUES(1,1,?,?,'REVOKED',5,NULL,1)", (ref, ticket))
+    db.execute("INSERT INTO gateway_claims VALUES(1,?,?)", (lease, ref))
+    db.execute("INSERT INTO gateway_collaboration_transports VALUES(?,?,?,?,'closed','ordinary','owner')",
+               (UUID(first["guacamole_session_id"]).hex, ref, ticket, browser))
+
+    def count(query):
+        sql = query.split(";")[0].replace("BINARY ", "").replace("UTC_TIMESTAMP(6)", "10")
+        sql = re.sub(r"X'([0-9a-f]+)'", lambda m: "'" + bytes.fromhex(m[1]).decode().replace("'", "''") + "'", sql)
+        return db.execute(sql).fetchone()[0]
+
+    assert [count(sql) for sql in statements] == [0, 1]
+    for mutation in (
+        "UPDATE gateway_browser_sessions SET active=1",
+        "UPDATE gateway_launches SET state='ISSUED'",
+        "UPDATE gateway_browser_tickets SET state='CONSUMED'",
+        "UPDATE gateway_browser_tickets SET expires_at=20",
+        "UPDATE gateway_browser_tickets SET handoff_claim_expires_at=20",
+        "INSERT INTO gateway_browser_sessions SELECT 2,lease_id,launch_reference,'other',1,20 FROM gateway_browser_sessions",
+        "INSERT INTO gateway_browser_tickets SELECT 2,1,launch_reference,'other','READY',20,NULL,1 FROM gateway_browser_tickets",
+        "INSERT INTO gateway_claims SELECT 2,lease_id,launch_reference FROM gateway_claims",
+    ):
+        db.execute("SAVEPOINT prior")
+        db.execute(mutation)
+        assert count(statements[1]) == 0, mutation
+        db.execute("ROLLBACK TO prior")
+        db.execute("RELEASE prior")
+    db.close()
 
 
 def test_committed_session_sql_rejects_binding_and_authorization_conflicts():
