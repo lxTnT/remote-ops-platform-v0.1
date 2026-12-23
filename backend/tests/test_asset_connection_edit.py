@@ -496,20 +496,20 @@ def test_rejected_input_and_unknown_submission_have_distinct_reservations(
 def test_missing_input_requires_an_exact_durable_status_or_confirmation():
     operation = uuid4()
     receipt = {
-        "version": 1, "action": "confirm", "ok": True, "operation_id": str(operation),
+        "version": 1, "action": "resolve-input", "ok": True, "operation_id": str(operation),
         "status": "FAILED", "stage": "FAILED", "reason_code": "INPUT_NOT_RECEIVED",
         "sequence": 1, "credentials_received": False,
     }
-    assert _validate_response("confirm", operation, receipt) == receipt
+    assert _validate_response("resolve-input", operation, receipt) == receipt
     for invalid in [
-        {"action": "submit"}, {"status": "QUEUED"}, {"stage": "AWAITING_INPUT"},
+        {"action": "submit"}, {"action": "confirm"}, {"status": "QUEUED"}, {"stage": "AWAITING_INPUT"},
         {"sequence": 2}, {"credentials_received": True}, {"credentials_received": 0},
         {"operation_id": str(uuid4())}, {"accepted": True},
         {"action": "status", "backend_reachable": False},
         {"ok": False, "code": "INPUT_NOT_RECEIVED"},
     ]:
         with pytest.raises(OnboardingRpcError, match="PROTOCOL_INVALID"):
-            _validate_response(invalid.get("action", "confirm"), operation, receipt | invalid)
+            _validate_response(invalid.get("action", "resolve-input"), operation, receipt | invalid)
 
 
 def test_missing_input_receipt_cannot_release_already_accepted_edit(asset, update_cli, monkeypatch):
@@ -618,7 +618,7 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
                 response = case.host._dispatch(request)
             except ReleaseError as failure:
                 response = {"version": 1, "ok": False, "code": failure.code}
-            if edit == "missing-confirm-ack" and request["action"] == "confirm" and len(dropped) == 1:
+            if edit == "missing-confirm-ack" and request["action"] == "resolve-input" and len(dropped) == 1:
                 dropped.append("confirm")
                 raise OSError("synthetic interruption after confirmation")
             self.output = encode_json_frame(response)
@@ -660,7 +660,7 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
         session.commit()
         lease = _acquire(session, environment, operator)
         assert lease.workspace_instance_id == other.id
-        confirmed = asset.client.post(url + "/confirm", json={})
+        confirmed = asset.client.post(url + "/resolve-input", json={})
         assert confirmed.status_code == 200, confirmed.text
         if edit == "missing-confirm-ack":
             assert confirmed.json()["status"] == "AWAITING_INPUT"
@@ -671,7 +671,7 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
         assert not confirmed.json()["credentials_received"]
         assert confirmed.json()["last_host_sequence"] == 1
         assert asset.client.get(asset.path).json()["editable"]
-        assert asset.client.post(url + "/confirm", json={}).json()["status"] == "FAILED"
+        assert asset.client.post(url + "/resolve-input", json={}).json()["status"] == "FAILED"
         assert asset.client.get(url).json()["reason_code"] == "INPUT_NOT_RECEIVED"
         assert case.host.store.load_job(operation)["reason_code"] == "INPUT_NOT_RECEIVED"
         assert "inspect" in commands and "begin-asset-update" not in commands

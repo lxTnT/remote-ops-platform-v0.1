@@ -9,7 +9,7 @@ from enum import Enum
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 32 * 1024
 RPC_TIMEOUT_SECONDS = 5
-RPC_ACTIONS = frozenset({"submit", "status", "confirm", "connection"})
+RPC_ACTIONS = frozenset({"submit", "status", "confirm", "connection", "resolve-input"})
 CERTIFICATE_EXCEPTION_APPROVAL = "COMPANY-TEST-RDP-EXCEPTION-20261020"
 CERTIFICATE_POLICIES = frozenset(
     {"STRICT", "TEST_DEDICATED_EXCEPTION", "COMPANY_TEST_VM_EXCEPTION"}
@@ -103,6 +103,7 @@ RPC_REQUEST_FIELDS = {
     "submit": frozenset({"version", "action", "operation_id", "credentials"}),
     "status": frozenset({"version", "action", "operation_id"}),
     "confirm": frozenset({"version", "action", "operation_id"}),
+    "resolve-input": frozenset({"version", "action", "operation_id"}),
 }
 CREATE_CREDENTIAL_FIELDS = frozenset({"hostname", "port", "username", "password", "domain"})
 UPDATE_CREDENTIAL_FIELDS = frozenset(

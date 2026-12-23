@@ -4024,13 +4024,15 @@ class OnboardingHostService:
         try:
             job = self.store.load_job(operation_id)
         except ReleaseError as error:
-            if (action != "confirm" or error.code != "OPERATION_NOT_FOUND"
+            if (action != "resolve-input" or error.code != "OPERATION_NOT_FOUND"
                     or self.store.asset_store is None):
                 raise
             job = self.store.confirm_missing_input(operation_id, self.adapter.cli)
-        if job.get("reason_code") == "INPUT_NOT_RECEIVED":
-            return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm",
+        if action == "resolve-input":
+            return {"version": PROTOCOL_VERSION, "ok": True, "action": action,
                     **_public_projection(job)}
+        if job.get("reason_code") == "INPUT_NOT_RECEIVED":
+            raise _error("OPERATION_NOT_FOUND")
         resume_stage = job.get("stage")
         if (
             resume_stage == OnboardingStage.NEEDS_ATTENTION.value

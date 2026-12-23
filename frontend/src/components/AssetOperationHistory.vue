@@ -57,7 +57,9 @@ function awaitingConnectionInput(item: AssetOperation) {
   return item.kind === 'CREDENTIAL_UPDATE' && item.status === 'AWAITING_INPUT'
 }
 function canConfirm(item: AssetOperation) {
-  return item.vm_id != null && (awaitingConnectionInput(item) || item.status === 'NEEDS_ATTENTION')
+  return item.vm_id != null && (awaitingConnectionInput(item)
+    ? !!props.api.resolveResourceOnboardingInput
+    : item.status === 'NEEDS_ATTENTION' && !!props.api.confirmResourceOnboardingOperation)
 }
 function reasonLabel(item: AssetOperation) {
   if (awaitingConnectionInput(item) && item.reason_code === 'INPUT_REQUIRED')
@@ -107,8 +109,9 @@ async function load(offset = 0, notice = '') {
 
 async function check(item: AssetOperation, resume = false) {
   if (checking.value || loading.value || !page.value?.items.includes(item)) return
-  const read = resume
-    ? props.api.confirmResourceOnboardingOperation : props.api.getResourceOnboardingOperation
+  const read = !resume ? props.api.getResourceOnboardingOperation
+    : awaitingConnectionInput(item) ? props.api.resolveResourceOnboardingInput
+      : props.api.confirmResourceOnboardingOperation
   if (!read || !['CREATE', 'CREDENTIAL_UPDATE'].includes(item.kind)) return
   const request = generation
   if (resume) {
@@ -225,7 +228,7 @@ onBeforeUnmount(() => { generation++ })
                   {{ checking === item.id ? '正在核对…' : '核对原操作' }}
                 </button>
                 <button
-                  v-if="canConfirm(item) && api.confirmResourceOnboardingOperation"
+                  v-if="canConfirm(item)"
                   class="secondary-button compact-button"
                   type="button"
                   :disabled="!!checking"

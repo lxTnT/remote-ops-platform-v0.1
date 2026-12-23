@@ -138,7 +138,7 @@ def _validate_response(
         if action == "status":
             fields.add("backend_reachable")
         if (
-            action not in {"status", "confirm"}
+            action not in {"status", "resolve-input"}
             or operation_id is None
             or set(response) != fields
             or status != "FAILED"
@@ -241,6 +241,9 @@ class OnboardingRpcClient:
 
     def confirm(self, operation_id: UUID) -> dict[str, Any]:
         return self._request("confirm", operation_id)
+
+    def resolve_input(self, operation_id: UUID) -> dict[str, Any]:
+        return self._request("resolve-input", operation_id)
 
     def _request(
         self,

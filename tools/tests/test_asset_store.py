@@ -204,7 +204,7 @@ def test_unreceived_confirmation_serializes_with_late_submit(tmp_path, submit_fi
     submit = {"version": 1, "action": "submit", "operation_id": case.operation,
               "credentials": {"revision": case.host._dispatch(case.request)["revision"],
                               "username_action": "KEEP", "domain_action": "KEEP", "port": 3391}}
-    confirm = {"version": 1, "action": "confirm", "operation_id": case.operation}
+    confirm = {"version": 1, "action": "resolve-input", "operation_id": case.operation}
     arrived, resume = Event(), Event()
 
     def invoke(action, identifier, payload):
@@ -234,3 +234,16 @@ def test_unreceived_confirmation_serializes_with_late_submit(tmp_path, submit_fi
             assert case.host._dispatch(confirm) == result
             assert not case.host._queued
             assert not case.host.store._credentials_json(case.operation).exists()
+
+
+def test_stale_waiting_view_cannot_resume_accepted_task(tmp_path):
+    case = inventory(tmp_path)
+    case.host._next_job()
+    case.host.store.update_job(case.operation, status="NEEDS_ATTENTION", stage="NEEDS_ATTENTION",
+                               reason_code="CONFIG_EFFECT_UNKNOWN")
+    lookup = {"version": 1, "action": "resolve-input", "operation_id": case.operation}
+    result = case.host._dispatch(lookup)
+    assert result["status"] == "NEEDS_ATTENTION" and result["credentials_received"]
+    assert not case.host._queued and not case.host.store.load_job(case.operation).get("confirm_requested")
+    assert case.host._dispatch(lookup | {"action": "confirm"})["status"] == "QUEUED"
+    assert case.operation in case.host._queued

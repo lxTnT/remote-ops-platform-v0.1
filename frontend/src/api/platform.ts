@@ -1473,6 +1473,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
   confirmResourceOnboardingOperation?(
     id: string,
   ): Promise<ResourceOnboardingOperation>
+  resolveResourceOnboardingInput?(id: string): Promise<ResourceOnboardingOperation>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
   ): Promise<WorkspaceInstanceAdmin>
@@ -1910,6 +1911,11 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   getResourceOnboardingOperation: (id) =>
     request<ResourceOnboardingOperation>(
       `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}`,
+    ),
+  resolveResourceOnboardingInput: (id) =>
+    request<ResourceOnboardingOperation>(
+      `/api/v1/admin/resource-onboarding/operations/${encodeURIComponent(id)}/resolve-input`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
   confirmResourceOnboardingOperation: (id) =>
     request<ResourceOnboardingOperation>(

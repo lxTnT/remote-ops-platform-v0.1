@@ -817,6 +817,25 @@ def get_onboarding_operation(
 
 
 @router.post(
+    "/operations/{operation_id}/resolve-input",
+    response_model=ResourceOnboardingOperationResponse,
+    dependencies=[Depends(_body_size_guard)],
+)
+def resolve_onboarding_input(
+    operation_id: Annotated[UUID, Path()],
+    session: DBSession,
+    _admin: AdminUser,
+    response: Response,
+    settings: SettingsDependency,
+) -> ResourceOnboardingOperationResponse:
+    _ensure_feature(settings)
+    rpc = OnboardingRpcClient(settings)
+    operation = confirm_operation(session, operation_id=operation_id, rpc=rpc, resolve_input=True)
+    response.headers["Cache-Control"] = "no-store"
+    return _response(operation, backend_reachable=rpc.enabled)
+
+
+@router.post(
     "/operations/{operation_id}/confirm",
     response_model=ResourceOnboardingOperationResponse,
     dependencies=[Depends(_body_size_guard)],

@@ -1610,15 +1610,17 @@ def submit_credentials(
 
 
 def confirm_operation(
-    session: Session, *, operation_id: UUID, rpc: OnboardingRpcClient
+    session: Session, *, operation_id: UUID, rpc: OnboardingRpcClient, resolve_input: bool = False
 ) -> ResourceOnboardingOperation:
     operation = session.get(ResourceOnboardingOperation, operation_id)
     if operation is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
+    if resolve_input and operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE:
+        raise _app_error("INVALID_INPUT", 422)
     expected_identity = _operation_identity(operation)
     session.rollback()
     try:
-        reply = rpc.confirm(operation_id)
+        reply = rpc.resolve_input(operation_id) if resolve_input else rpc.confirm(operation_id)
     except OnboardingRpcError as error:
         operation = _lock_operation(session, operation_id)
         _require_operation_identity(operation, expected_identity)
@@ -1658,7 +1660,7 @@ def confirm_operation(
         stage=reply.get("stage"),
         reason_code=reply.get("reason_code"),
         credentials_received=reply.get("credentials_received"),
-        confirmed_missing_input=reply.get("action") == "confirm" and reply.get("ok") is True,
+        confirmed_missing_input=resolve_input and reply.get("action") == "resolve-input" and reply.get("ok") is True,
     )
     _commit_loaded(session)
     return operation

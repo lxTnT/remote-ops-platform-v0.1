@@ -404,7 +404,7 @@ describe('WorkspaceResources', () => {
     const submit = vi.fn().mockImplementation(async ({ operation_key }) => ({ ...pending, operation_key }))
     const read = vi.fn().mockResolvedValue(pending)
     const confirm = vi.fn().mockImplementation(async () => {
-      task.status = received ? 'QUEUED' : 'FAILED'
+      task.status = received ? 'NEEDS_ATTENTION' : 'FAILED'
       task.reason_code = received ? 'NONE' : 'INPUT_NOT_RECEIVED'
       return { ...pending, status: task.status, reason_code: task.reason_code, credentials_received: received }
     })
@@ -419,7 +419,8 @@ describe('WorkspaceResources', () => {
       }),
       createResourceOnboardingOperation: submit,
       getResourceOnboardingOperation: read,
-      confirmResourceOnboardingOperation: confirm,
+      resolveResourceOnboardingInput: confirm,
+      confirmResourceOnboardingOperation: vi.fn(),
       listAssetOperations: vi.fn().mockImplementation(async () => ({
         items: [{ ...task }, { ...task, id: 'create-task', kind: 'CREATE', status: 'AWAITING_INPUT', reason_code: 'INPUT_REQUIRED' }],
         total: 2, limit: 20, offset: 0,
@@ -468,11 +469,13 @@ describe('WorkspaceResources', () => {
       await buttons('核实并处理')[0].trigger('click')
       await flushPromises()
       expect(confirm).toHaveBeenCalledExactlyOnceWith(task.id)
+      expect(api.confirmResourceOnboardingOperation).not.toHaveBeenCalled()
       expect(submit).toHaveBeenCalledOnce()
       expect(history.html()).not.toContain('private-fixture')
       expect(buttons('处理等待输入')).toHaveLength(0)
       if (received) {
-        expect(history.text()).toContain('连接更新已排队')
+        expect(history.text()).toContain('连接更新待核对')
+        expect(buttons('继续原任务')).toHaveLength(1)
         expect(history.text()).not.toContain('资产预留已释放')
       } else {
         expect(history.text()).toContain('资产预留已释放')
