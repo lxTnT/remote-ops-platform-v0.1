@@ -30,7 +30,7 @@ import {
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
 import AssetPowerPreference from './AssetPowerPreference.vue'
-import { connectionUpdateLabels } from './connectionUpdate'
+import { connectionUpdateLabels, inputNotReceivedMessage } from './connectionUpdate'
 
 const props = defineProps<{
   api: PlatformApi
@@ -329,6 +329,8 @@ const connectionNotice = computed(() => {
   if (task?.mode !== 'CREDENTIAL_UPDATE') return ''
   if (task.status === 'COMPLETED')
     return '新配置已生效。平台未验证 Windows 登录，请在下次连接时确认。'
+  if (task.status === 'FAILED' && task.reason_code === 'INPUT_NOT_RECEIVED')
+    return inputNotReceivedMessage
   if (task.status === 'FAILED')
     return '本次更新未完成。请核对原因，重新读取当前配置后再编辑。'
   if (task.backend_reachable === false)
@@ -338,7 +340,7 @@ const connectionNotice = computed(() => {
   if (task.status === 'WAITING_FOR_IDLE')
     return '暂时无法更新这台资产。条件满足后后台会继续，无需重复提交。'
   if (task.status === 'AWAITING_INPUT')
-    return '原任务尚未确认收到连接信息，请核对原操作。'
+    return '尚未确认连接信息是否已接收。可在「操作记录」中选择「处理等待输入」。'
   return '更新仅针对这台资产，其他资产可正常使用。关闭窗口后可在「操作记录」查看进度。'
 })
 const connectionConflictLabels: Record<string, string> = {
@@ -1961,7 +1963,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           <p class="muted">
             阶段：{{ currentStageLabel }}
           </p>
-          <p v-if="operation.reason_code !== 'NONE' && !(connectionNotice && operation.reason_code === 'WAITING_FOR_IDLE')" class="notice">
+          <p v-if="operation.reason_code !== 'NONE' && !(connectionNotice && ['WAITING_FOR_IDLE', 'INPUT_NOT_RECEIVED', 'INPUT_REQUIRED'].includes(operation.reason_code))" class="notice">
             {{ operation.mode === 'CREDENTIAL_UPDATE'
               ? connectionConflictLabels[operation.reason_code] ?? codeLabel(operation.reason_code)
               : codeLabel(operation.reason_code) }}
@@ -1980,9 +1982,9 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <dt>凭据接收</dt>
               <dd>
                 {{
-                  operation.credentials_received
-                    ? '已接收并清除页面输入'
-                    : '尚未确认接收'
+                  operation.credentials_received ? '已接收并清除页面输入'
+                    : operation.status === 'FAILED' && operation.reason_code === 'INPUT_NOT_RECEIVED'
+                      ? '未收到' : '尚未确认接收'
                 }}
               </dd>
             </div>
@@ -2019,6 +2021,15 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             {{ operationError }}
           </p>
           <div class="form-actions">
+            <button
+              v-if="operation.mode === 'CREDENTIAL_UPDATE' && operation.status === 'AWAITING_INPUT' && api.listAssetOperations"
+              class="secondary-button"
+              type="button"
+              :disabled="submitting || checkingOperation"
+              @click="showConnectionOperations"
+            >
+              查看操作记录
+            </button>
             <button
               v-if="completedInventoryAssetId"
               class="primary-button"

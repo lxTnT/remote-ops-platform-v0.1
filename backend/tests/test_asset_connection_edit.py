@@ -493,7 +493,47 @@ def test_rejected_input_and_unknown_submission_have_distinct_reservations(
     ))
 
 
-@pytest.mark.parametrize("edit", ["legacy", "dynamic", "rejected", "lost-ack", "lost-readback"])
+def test_missing_input_requires_an_exact_durable_status_or_confirmation():
+    operation = uuid4()
+    receipt = {
+        "version": 1, "action": "confirm", "ok": True, "operation_id": str(operation),
+        "status": "FAILED", "stage": "FAILED", "reason_code": "INPUT_NOT_RECEIVED",
+        "sequence": 1, "credentials_received": False,
+    }
+    assert _validate_response("confirm", operation, receipt) == receipt
+    for invalid in [
+        {"action": "submit"}, {"status": "QUEUED"}, {"stage": "AWAITING_INPUT"},
+        {"sequence": 2}, {"credentials_received": True}, {"credentials_received": 0},
+        {"operation_id": str(uuid4())}, {"accepted": True},
+        {"action": "status", "backend_reachable": False},
+        {"ok": False, "code": "INPUT_NOT_RECEIVED"},
+    ]:
+        with pytest.raises(OnboardingRpcError, match="PROTOCOL_INVALID"):
+            _validate_response(invalid.get("action", "confirm"), operation, receipt | invalid)
+
+
+def test_missing_input_receipt_cannot_release_already_accepted_edit(asset, update_cli, monkeypatch):
+    operation = _reserve(asset, update_cli)
+    receipt = {
+        "version": 1, "action": "status", "ok": True, "operation_id": operation,
+        "status": "FAILED", "stage": "FAILED", "reason_code": "INPUT_NOT_RECEIVED",
+        "sequence": 1, "credentials_received": False, "backend_reachable": True,
+    }
+    monkeypatch.setattr(asset.host, "status", lambda self, identity: receipt, raising=False)
+    checked = asset.client.get(f"{BASE}/operations/{operation}")
+    assert checked.json()["status"] == "QUEUED"
+    assert checked.json()["credentials_received"]
+    assert not asset.client.get(asset.path).json()["editable"]
+    pending = update_cli("begin-asset-update", operation, _BEGIN)
+    assert pending["asset_update"]["outcome"] == "PENDING"
+    assert asset.client.get(f"{BASE}/operations/{operation}").json()["status"] == "APPLYING"
+    assert asset.session.get(ResourceOnboardingOperation, UUID(operation)).active_reservation
+
+
+@pytest.mark.parametrize("edit", [
+    "legacy", "dynamic", "rejected", "lost-ack", "lost-readback",
+    "missing-input", "missing-confirm-ack",
+])
 def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch, capsys, edit):
     tools = Path(__file__).resolve().parents[2] / "tools"
     monkeypatch.syspath_prepend(str(tools))
@@ -554,6 +594,7 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
 
     monkeypatch.setattr(cli, "_fresh_onboarding_pve_proof", observe)
     case.adapter.cli = SimpleNamespace(invoke=invoke, argv=lambda action, identity: [action])
+    dropped = []
 
     class InMemoryChannel:
         def __enter__(self):
@@ -569,7 +610,18 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
             assert path == "fixture-only"
 
         def sendall(self, raw):
-            self.output = encode_json_frame(case.host._dispatch(parse_json_frame(raw)))
+            request = parse_json_frame(raw)
+            if edit.startswith("missing-") and request["action"] == "submit" and not dropped:
+                dropped.append("submit")
+                raise OSError("synthetic interruption before dispatch")
+            try:
+                response = case.host._dispatch(request)
+            except ReleaseError as failure:
+                response = {"version": 1, "ok": False, "code": failure.code}
+            if edit == "missing-confirm-ack" and request["action"] == "confirm" and len(dropped) == 1:
+                dropped.append("confirm")
+                raise OSError("synthetic interruption after confirmation")
+            self.output = encode_json_frame(response)
 
         def recv(self, size):
             assert len(self.output) <= size
@@ -582,6 +634,60 @@ def test_admin_edit_to_host_candidate_with_real_cli(asset, tmp_path, monkeypatch
     assert profile["editable"] and "old-secret" not in str(profile)
     body = _payload(asset, revision=profile["revision"], port=3392, password="")
     saved = asset.client.post(f"{BASE}/operations", json=body)
+    if edit.startswith("missing-"):
+        assert saved.status_code == 202 and saved.json()["status"] == "AWAITING_INPUT"
+        operation = saved.json()["id"]
+        url = f"{BASE}/operations/{operation}"
+        assert case.host.store.existing_jobs() == []
+        checked = asset.client.get(url).json()
+        assert checked["status"] == "AWAITING_INPUT" and checked["last_host_sequence"] == 0
+        assert not checked["credentials_received"]
+        assert not asset.client.get(asset.path).json()["editable"]
+        assert case.host.store.existing_jobs() == []
+        reopened = asset.client.get(
+            f"{BASE}/operations", params={"instance_id": str(asset.instance.id)}
+        ).json()["items"]
+        assert [row["operation_key"] for row in reopened] == [body["operation_key"]]
+        from test_fe013k_asset_list_runtime import _acquire, _asset, _environment, _link
+        session = asset.session
+        pool = ensure_windows_asset_inventory(session)
+        other = _asset(pool, 9901, 441)
+        operator = User(name="Other operator")
+        environment = _environment(session, "Other environment")
+        session.add_all([other, operator, ProxmoxRefreshControl(id=1, enabled=False)])
+        session.flush()
+        _link(session, environment, other)
+        session.commit()
+        lease = _acquire(session, environment, operator)
+        assert lease.workspace_instance_id == other.id
+        confirmed = asset.client.post(url + "/confirm", json={})
+        assert confirmed.status_code == 200, confirmed.text
+        if edit == "missing-confirm-ack":
+            assert confirmed.json()["status"] == "AWAITING_INPUT"
+            assert not asset.client.get(asset.path).json()["editable"]
+            confirmed = asset.client.get(url)
+        assert confirmed.json()["reason_code"] == "INPUT_NOT_RECEIVED"
+        assert confirmed.json()["status"] == confirmed.json()["stage"] == "FAILED"
+        assert not confirmed.json()["credentials_received"]
+        assert confirmed.json()["last_host_sequence"] == 1
+        assert asset.client.get(asset.path).json()["editable"]
+        assert asset.client.post(url + "/confirm", json={}).json()["status"] == "FAILED"
+        assert asset.client.get(url).json()["reason_code"] == "INPUT_NOT_RECEIVED"
+        assert case.host.store.load_job(operation)["reason_code"] == "INPUT_NOT_RECEIVED"
+        assert "inspect" in commands and "begin-asset-update" not in commands
+        assert case.adapter.asset_store.index() == {}
+        assert not verified
+        late = asset.client.post(f"{BASE}/operations", json=body)
+        assert late.status_code == 409 and late.json()["error"]["code"] == "CREDENTIAL_INPUT_CONFLICT"
+        assert case.host.store.load_job(operation)["status"] == "FAILED"
+        assert asset.client.get(asset.path).json()["revision"] == profile["revision"]
+        session.expire_all()
+        assert lease.status == WorkspaceLeaseStatus.LEASED
+        assert session.get(ResourceOnboardingOperation, UUID(operation)).active_reservation is None
+        assert len(session.scalars(select(AuditLog).filter_by(
+            action="RESOURCE_ONBOARDING_UPDATE_FAILED", object_id=UUID(operation)
+        )).all()) == 1
+        return
     assert saved.status_code == 202 and saved.json()["status"] == "QUEUED", saved.text
     operation = saved.json()["id"]
     store = case.host.store

@@ -1,6 +1,8 @@
 """Host publication, recovery and independent consumers with synthetic assets."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import json
 import sys
 from uuid import uuid4
@@ -164,3 +166,71 @@ def test_lost_or_misbound_asset_must_not_expose_old_credentials(tmp_path):
     store.index_file.unlink()
     with pytest.raises(OSError):
         store.initialize()
+
+
+def test_mixed_catalog_spacing_preserves_all_connections_and_values(tmp_path):
+    from runtime_release.c2_shared import catalog
+    from runtime_release.onboarding import _connection_values
+
+    case = inventory(tmp_path)
+    other = record_bytes(case.raw, "other")
+    edited = record_bytes(case.raw, "imported")
+    spaced = b"\r\n".join(b"  " + line.replace(b"=", b" \t=  ", 1)
+                            for line in edited.splitlines()) + b"\r\n"
+    raw = other + spaced
+    assert record_bytes(raw, "imported") == edited
+    before = catalog.parse_catalog_inventory(raw)
+    assert merged_catalog(case.assets, raw) == other + edited
+    updated = record_bytes(raw, "imported").replace(b"port=3389", b"port=3392")
+    case.assets.stage("imported", case.operation, updated)
+    case.assets.publish("imported", None, case.operation)
+    rollback = tmp_path / "export.properties"
+    rollback.write_bytes(merged_catalog(case.assets, raw))
+    assert catalog.load_catalog_inventory(rollback).connection_ids == before.connection_ids
+    assert _connection_values(rollback.read_bytes(), "imported", "STRICT")["port"] == 3392
+    assert record_bytes(rollback.read_bytes(), "other") == other
+    with pytest.raises((ValueError, ReleaseError)):
+        merged_catalog(case.assets, raw.replace(b"protocol=rdp", b"protocol=invalid"))
+    with pytest.raises((ValueError, ReleaseError)):
+        merged_catalog(case.assets, raw + b"connection.extra.parameter.port=3389\n")
+
+
+@pytest.mark.parametrize("submit_first", [False, True])
+def test_unreceived_confirmation_serializes_with_late_submit(tmp_path, submit_first):
+    case = fixture(tmp_path)
+    store = AssetStore("isolated", parent=tmp_path / "assets")
+    store.initialize()
+    case.adapter.asset_store = case.host.store.asset_store = store
+    submit = {"version": 1, "action": "submit", "operation_id": case.operation,
+              "credentials": {"revision": case.host._dispatch(case.request)["revision"],
+                              "username_action": "KEEP", "domain_action": "KEEP", "port": 3391}}
+    confirm = {"version": 1, "action": "confirm", "operation_id": case.operation}
+    arrived, resume = Event(), Event()
+
+    def invoke(action, identifier, payload):
+        if (action == "inspect") == submit_first:
+            arrived.set()
+            assert resume.wait(timeout=4)
+        if action == "inspect":
+            return {"operation": case.preflight["operation"] | {
+                "credentials_received": False, "stage": "AWAITING_INPUT", "last_host_sequence": 0,
+            }, "asset_update": None}
+        return case.preflight
+
+    case.adapter.cli.invoke = invoke
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(case.host._dispatch, confirm if submit_first else submit)
+        assert arrived.wait(timeout=4)
+        result = case.host._dispatch(submit if submit_first else confirm)
+        resume.set()
+        if submit_first:
+            assert result["accepted"] and delayed.result()["status"] == "QUEUED"
+            assert case.host.store.load_credentials(case.operation)["port"] == 3391
+        else:
+            assert result["reason_code"] == "INPUT_NOT_RECEIVED"
+            assert result["credentials_received"] is False
+            with pytest.raises(ReleaseError, match="CREDENTIAL_INPUT_CONFLICT"):
+                delayed.result()
+            assert case.host._dispatch(confirm) == result
+            assert not case.host._queued
+            assert not case.host.store._credentials_json(case.operation).exists()

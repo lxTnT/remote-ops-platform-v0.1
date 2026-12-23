@@ -894,9 +894,11 @@ class JobStore:
                 or frozen_policy is not None
             ):
                 raise _error("PROTOCOL_INVALID")
+            dynamic = self.asset_store is not None and "revision" in credentials
+            pending = self.root / (".input-" + uuid.uuid4().hex) if dynamic else directory
             try:
-                directory.mkdir(mode=0o700)
-                self._secure_directory(directory)
+                pending.mkdir(mode=0o700)
+                self._secure_directory(pending)
             except FileExistsError:
                 return self.create_or_replay(
                     operation_id, credentials, frozen_policy=frozen_policy, rejected_edit=rejected_edit
@@ -919,12 +921,17 @@ class JobStore:
             }
             if rejected_edit is None:
                 raw = canonical_bytes(dict(credentials))
-                if self.asset_store is not None and "revision" in credentials:
+                if dynamic:
                     from .asset_store import seal
                     job["asset_edit"] = True
                     raw = seal(self.asset_store._key(), raw, ("job:" + operation_id).encode())
-                self._atomic_write(self._credentials_json(operation_id), raw)
-            self._atomic_write(self._job_json(operation_id), canonical_bytes(job))
+                self._atomic_write(pending / "credentials.json", raw)
+            self._atomic_write(pending / "job.json", canonical_bytes(job))
+            if dynamic:
+                from .asset_store import _sync
+                _sync(pending)
+                pending.rename(directory)
+                _sync(self.root)
             self.append_journal(operation_id, {
                 "event": "EDIT_REJECTED" if rejected_edit else "ACCEPTED",
                 "stage": job["stage"], "status": job["status"],
@@ -946,6 +953,44 @@ class JobStore:
             if not hmac.compare_digest(str(job.get("credential_hmac", "")), digest):
                 raise _error("CREDENTIAL_INPUT_CONFLICT")
             return job
+
+    def confirm_missing_input(self, operation_id: str, cli: FixedDomainCli) -> dict[str, Any]:
+        response = cli.invoke("inspect", operation_id, {})
+        operation = response.get("operation", {})
+        with self._lock:
+            destination = self._job_dir(operation_id)
+            if destination.exists() or destination.is_symlink():
+                if destination.is_symlink():
+                    raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
+                return self.load_job(operation_id)
+            if (
+                not isinstance(operation, Mapping)
+                or operation.get("id") != operation_id
+                or operation.get("mode") != "CREDENTIAL_UPDATE"
+                or operation.get("status") != "AWAITING_INPUT"
+                or operation.get("stage") != "AWAITING_INPUT"
+                or operation.get("credentials_received") is not False
+                or operation.get("last_host_sequence") != 0
+                or "asset_update" not in response or response["asset_update"] is not None
+                or response.get("authorization") is not None
+            ):
+                raise OnboardingEffectUnknown("CONFIRMATION_REQUIRED")
+            now = time.time()
+            record = {
+                "version": 1, "operation_id": operation_id, "status": "FAILED",
+                "stage": "FAILED", "reason_code": "INPUT_NOT_RECEIVED",
+                "sequence": 1, "credentials_received": False, "mode": "CREDENTIAL_UPDATE",
+                "created_at": now, "updated_at": now, "boot_id": self.service_boot_id,
+            }
+            from .asset_store import _sync
+            pending = self.root / (".unreceived-" + uuid.uuid4().hex)
+            pending.mkdir(mode=0o700)
+            self._atomic_write(pending / "job.json", canonical_bytes(record))
+            _sync(pending)
+            pending.rename(destination)
+            _sync(self.root)
+            self.append_journal(operation_id, {"event": "INPUT_NOT_RECEIVED", "status": "FAILED"})
+            return record
 
     def load_job(self, operation_id: str) -> dict[str, Any]:
         with self._lock:
@@ -3976,7 +4021,16 @@ class OnboardingHostService:
         if action == "status":
             job = self.store.load_job(operation_id)
             return {"version": PROTOCOL_VERSION, "ok": True, "action": "status", **_public_projection(job), "backend_reachable": True}
-        job = self.store.load_job(operation_id)
+        try:
+            job = self.store.load_job(operation_id)
+        except ReleaseError as error:
+            if (action != "confirm" or error.code != "OPERATION_NOT_FOUND"
+                    or self.store.asset_store is None):
+                raise
+            job = self.store.confirm_missing_input(operation_id, self.adapter.cli)
+        if job.get("reason_code") == "INPUT_NOT_RECEIVED":
+            return {"version": PROTOCOL_VERSION, "ok": True, "action": "confirm",
+                    **_public_projection(job)}
         resume_stage = job.get("stage")
         if (
             resume_stage == OnboardingStage.NEEDS_ATTENTION.value

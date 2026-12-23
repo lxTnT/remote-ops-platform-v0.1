@@ -79,7 +79,7 @@ def _validate_response(
         raise OnboardingRpcError("PROTOCOL_INVALID")
     if not response["ok"]:
         code = response.get("code")
-        if not isinstance(code, str) or code not in REASON_CODES:
+        if not isinstance(code, str) or code not in REASON_CODES or code == "INPUT_NOT_RECEIVED":
             code = "PROTOCOL_INVALID"
         raise OnboardingRpcError(code)
     if response.get("action") != action:
@@ -130,6 +130,24 @@ def _validate_response(
         or sequence < 0
     ):
         raise OnboardingRpcError("PROTOCOL_INVALID")
+    if reason_code == "INPUT_NOT_RECEIVED":
+        fields = {
+            "version", "ok", "operation_id", "action", "status", "stage",
+            "reason_code", "sequence", "credentials_received",
+        }
+        if action == "status":
+            fields.add("backend_reachable")
+        if (
+            action not in {"status", "confirm"}
+            or operation_id is None
+            or set(response) != fields
+            or status != "FAILED"
+            or stage != "FAILED"
+            or sequence != 1
+            or response.get("credentials_received") is not False
+            or (action == "status" and response.get("backend_reachable") is not True)
+        ):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
     if action == "submit" and response.get("accepted") is False:
         if (
             response.get("credentials_received") is not False

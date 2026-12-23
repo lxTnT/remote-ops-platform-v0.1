@@ -1336,6 +1336,7 @@ def apply_host_projection(
     stage: str | None = None,
     reason_code: str | None = None,
     credentials_received: bool | None = None,
+    confirmed_missing_input: bool = False,
 ) -> ResourceOnboardingOperation:
     """Apply a bounded host projection, rejecting stale sequence regression."""
 
@@ -1345,6 +1346,36 @@ def apply_host_projection(
         else None
     )
     operation = _lock_operation(session, operation_id)
+    if reason_code == "INPUT_NOT_RECEIVED":
+        if (
+            not confirmed_missing_input
+            or operation.mode != ResourceOnboardingMode.CREDENTIAL_UPDATE
+            or operation.instance_id is None
+            or operation.result_instance_id is not None
+            or operation.credentials_received is not False
+            or credentials_received is not False
+            or type(sequence) is not int or sequence != 1
+            or status != "FAILED" or stage != "FAILED"
+            or fence is None or fence.holder_operation_id == operation.id
+        ):
+            raise _app_error("PROTOCOL_INVALID", 503)
+        if (
+            operation.status == ResourceOnboardingStatus.FAILED
+            and operation.stage == ResourceOnboardingStage.FAILED
+            and operation.reason_code == "INPUT_NOT_RECEIVED"
+            and operation.last_host_sequence == 1
+            and operation.active_reservation is None
+        ):
+            return operation
+        if (
+            operation.status != ResourceOnboardingStatus.AWAITING_INPUT
+            or operation.stage != ResourceOnboardingStage.AWAITING_INPUT
+            or operation.last_host_sequence != 0
+            or operation.active_reservation is not True
+            or authorization_projection(session, operation, for_update=True) is not None
+            or asset_update_projection(session, operation) is not None
+        ):
+            raise _app_error("PROTOCOL_INVALID", 503)
     preserve_registered_stage = False
     if sequence is not None:
         if type(sequence) is not int or sequence < 0:
@@ -1437,7 +1468,7 @@ def apply_host_projection(
                 and operation.credentials_received is False
                 and sequence == 1
                 and stage == ResourceOnboardingStage.FAILED.value
-                and reason_code in {"TARGET_CHANGED", "SOURCE_CHANGED"}
+                and reason_code in {"TARGET_CHANGED", "SOURCE_CHANGED", "INPUT_NOT_RECEIVED"}
                 and fence is not None
                 and fence.holder_operation_id != operation.id
             )
@@ -1591,7 +1622,8 @@ def confirm_operation(
     except OnboardingRpcError as error:
         operation = _lock_operation(session, operation_id)
         _require_operation_identity(operation, expected_identity)
-        operation.reason_code = _validate_host_reason(error.code)
+        if _enum_value(operation.status) not in TERMINAL_STATUSES:
+            operation.reason_code = _validate_host_reason(error.code)
         _commit_loaded(session)
         return operation
     _validate_reply_operation_id(reply, operation_id)
@@ -1601,6 +1633,8 @@ def confirm_operation(
     # credentials bit, but never roll a non-NEEDS_ATTENTION state (or a
     # terminal result) backwards.  NEEDS_ATTENTION remains explicitly
     # recoverable through the normal monotonic projection path below.
+    if reply.get("status") == "FAILED":
+        lock_maintenance_fence(session)
     current = _lock_operation(session, operation_id)
     if current is None:
         raise _app_error("OPERATION_NOT_FOUND", 404)
@@ -1624,6 +1658,7 @@ def confirm_operation(
         stage=reply.get("stage"),
         reason_code=reply.get("reason_code"),
         credentials_received=reply.get("credentials_received"),
+        confirmed_missing_input=reply.get("action") == "confirm" and reply.get("ok") is True,
     )
     _commit_loaded(session)
     return operation

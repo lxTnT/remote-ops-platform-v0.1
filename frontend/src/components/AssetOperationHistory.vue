@@ -6,7 +6,7 @@ import type {
 import { formatApiDateTime } from '@/dateTime'
 import AccessPagination from './AccessPagination.vue'
 import DangerConfirmDialog from './DangerConfirmDialog.vue'
-import { connectionUpdateLabels } from './connectionUpdate'
+import { connectionUpdateLabels, inputNotReceivedMessage } from './connectionUpdate'
 
 const props = defineProps<{
   api: PlatformApi
@@ -52,6 +52,19 @@ const reasons: Record<string, string> = {
 }
 function statusLabel(kind: AssetOperation['kind'], status: AssetOperation['status']) {
   return kind === 'CREDENTIAL_UPDATE' ? connectionUpdateLabels[status] : labels[status]
+}
+function awaitingConnectionInput(item: AssetOperation) {
+  return item.kind === 'CREDENTIAL_UPDATE' && item.status === 'AWAITING_INPUT'
+}
+function canConfirm(item: AssetOperation) {
+  return item.vm_id != null && (awaitingConnectionInput(item) || item.status === 'NEEDS_ATTENTION')
+}
+function reasonLabel(item: AssetOperation) {
+  if (awaitingConnectionInput(item) && item.reason_code === 'INPUT_REQUIRED')
+    return '尚未确认配置服务是否已收到连接信息。'
+  if (item.kind === 'CREDENTIAL_UPDATE' && item.status === 'FAILED' && item.reason_code === 'INPUT_NOT_RECEIVED')
+    return inputNotReceivedMessage
+  return reasons[item.reason_code ?? ''] || '原因待核实'
 }
 const status = ref<AssetOperationStatus | ''>('')
 const page = ref<AssetOperationPage>()
@@ -99,14 +112,17 @@ async function check(item: AssetOperation, resume = false) {
   if (!read || !['CREATE', 'CREDENTIAL_UPDATE'].includes(item.kind)) return
   const request = generation
   if (resume) {
-    if (item.status !== 'NEEDS_ATTENTION' || item.vm_id == null) return
+    if (!canConfirm(item)) return
+    const awaitingInput = awaitingConnectionInput(item)
     const approved = await confirmResume.value?.confirm({
-      title: '继续原连接任务',
+      title: awaitingInput ? '核实连接更新是否已受理' : '继续原连接任务',
       target: `VM ${item.vm_id} · ${kinds[item.kind]} · ${formatApiDateTime(item.occurred_at)}`,
-      message: item.kind === 'CREDENTIAL_UPDATE'
-        ? '后台将核对这台资产的原任务，条件满足后继续未完成的更新。不会重新提交凭据。'
-        : '后台将核对原任务。条件满足时会继续应用尚未完成的配置，可能需要等待会话空闲。',
-      confirmLabel: '确认继续',
+      message: awaitingInput
+        ? '仅当配置服务确认未收到连接信息时，才会结束本次更新并释放这台资产的预留，之后需要重新编辑连接。若已收到，只核对原任务，不会重复提交凭据。'
+        : item.kind === 'CREDENTIAL_UPDATE'
+          ? '后台将核对这台资产的原任务，条件满足后继续未完成的更新。不会重新提交凭据。'
+          : '后台将核对原任务。条件满足时会继续应用尚未完成的配置，可能需要等待会话空闲。',
+      confirmLabel: awaitingInput ? '核实并处理' : '确认继续',
       tone: 'default',
     })
     if (!approved || request !== generation || !page.value?.items.includes(item)) return
@@ -123,7 +139,9 @@ async function check(item: AssetOperation, resume = false) {
     }
     const notice = result.backend_reachable === false
       ? '接入服务不可达，仅显示已保存的任务状态。'
-      : `原操作当前状态为「${statusLabel(item.kind, result.status)}」。`
+      : result.mode === 'CREDENTIAL_UPDATE' && result.status === 'FAILED' && result.reason_code === 'INPUT_NOT_RECEIVED'
+        ? inputNotReceivedMessage
+        : `原操作当前状态为「${statusLabel(item.kind, result.status)}」。`
     emit('changed')
     checking.value = ''
     await load(page.value.offset, notice)
@@ -193,7 +211,7 @@ onBeforeUnmount(() => { generation++ })
               <td data-label="状态与原因">
                 <strong>{{ statusLabel(item.kind, item.status) }}</strong>
                 <small v-if="item.reason_code && item.reason_code !== 'NONE'" class="muted">
-                  {{ reasons[item.reason_code] || '原因待核实' }}
+                  {{ reasonLabel(item) }}
                 </small>
               </td>
               <td data-label="处理" class="actions-cell">
@@ -207,13 +225,13 @@ onBeforeUnmount(() => { generation++ })
                   {{ checking === item.id ? '正在核对…' : '核对原操作' }}
                 </button>
                 <button
-                  v-if="item.status === 'NEEDS_ATTENTION' && item.vm_id != null && api.confirmResourceOnboardingOperation"
+                  v-if="canConfirm(item) && api.confirmResourceOnboardingOperation"
                   class="secondary-button compact-button"
                   type="button"
                   :disabled="!!checking"
                   @click="check(item, true)"
                 >
-                  继续原任务
+                  {{ awaitingConnectionInput(item) ? '处理等待输入' : '继续原任务' }}
                 </button>
                 <button
                   v-if="item.instance_id"

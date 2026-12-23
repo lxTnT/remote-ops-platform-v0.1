@@ -71,6 +71,7 @@ REASON_CODES = frozenset(
     {
         "NONE",
         "INPUT_REQUIRED",
+        "INPUT_NOT_RECEIVED",
         "INVALID_INPUT",
         "HOST_UNAVAILABLE",
         "HOST_IDENTITY_UNAVAILABLE",

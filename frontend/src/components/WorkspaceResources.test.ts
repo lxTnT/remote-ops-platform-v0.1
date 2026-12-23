@@ -390,6 +390,99 @@ describe('WorkspaceResources', () => {
     }
   })
 
+  it.each([true, false])('resolves waiting edits from history after closing the wizard, received=%s', async (received) => {
+    const task: AssetOperation = {
+      id: 'awaiting-operation', instance_id: instance.id, actor_name: '测试操作人',
+      occurred_at: '2026-12-21T03:00:00Z', vm_id: instance.proxmox_vm_id, previous_vm_id: null,
+      kind: 'CREDENTIAL_UPDATE', status: 'AWAITING_INPUT', reason_code: 'INPUT_REQUIRED',
+    }
+    const pending = {
+      id: task.id, instance_id: task.instance_id, mode: task.kind, proxmox_vm_id: task.vm_id,
+      proxmox_node: instance.proxmox_node, status: task.status, stage: task.status,
+      reason_code: task.reason_code, credentials_received: false,
+    }
+    const submit = vi.fn().mockImplementation(async ({ operation_key }) => ({ ...pending, operation_key }))
+    const read = vi.fn().mockResolvedValue(pending)
+    const confirm = vi.fn().mockImplementation(async () => {
+      task.status = received ? 'QUEUED' : 'FAILED'
+      task.reason_code = received ? 'NONE' : 'INPUT_NOT_RECEIVED'
+      return { ...pending, status: task.status, reason_code: task.reason_code, credentials_received: received }
+    })
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({ items: [instance], inventory_pool_id: pool.id }),
+      getAssetConnection: vi.fn().mockResolvedValue({
+        instance_id: instance.id, editable: true, reason_code: null, occupant_name: null,
+        hostname: 'desktop.example.test', port: 3389, username: 'fixture', domain: null, revision: 'a'.repeat(64),
+      }),
+      getResourceOnboardingCapabilities: vi.fn().mockResolvedValue({
+        available: true, modes: ['CREDENTIAL_UPDATE'], reason_code: null,
+      }),
+      createResourceOnboardingOperation: submit,
+      getResourceOnboardingOperation: read,
+      confirmResourceOnboardingOperation: confirm,
+      listAssetOperations: vi.fn().mockImplementation(async () => ({
+        items: [{ ...task }, { ...task, id: 'create-task', kind: 'CREATE', status: 'AWAITING_INPUT', reason_code: 'INPUT_REQUIRED' }],
+        total: 2, limit: 20, offset: 0,
+      })),
+    })
+    const props = { api, user: admin }
+    const editor = mount(WorkspaceResources, { props })
+    try {
+      await flushPromises()
+      await editor.get('[data-testid="edit-asset-connection"]').trigger('click')
+      await flushPromises()
+      await editor.get('#onboarding-password').setValue('private-fixture')
+      await editor.get('[aria-labelledby="resource-onboarding-title"] form').trigger('submit')
+      await editor.get('[data-testid="submit-onboarding"]').trigger('click')
+      await flushPromises()
+      expect(editor.text()).toContain('处理等待输入')
+      await editor.get('[data-testid="close-onboarding-result"]').trigger('click')
+      expect(editor.find('[aria-labelledby="resource-onboarding-title"]').exists()).toBe(false)
+    } finally {
+      editor.unmount()
+    }
+    const history = mount(WorkspaceResources, { props })
+    const buttons = (name: string) => history.findAll('button').filter((button) => button.text() === name)
+    try {
+      await flushPromises()
+      await history.get('[data-testid="open-asset-operations"]').trigger('click')
+      await flushPromises()
+      expect(buttons('处理等待输入')).toHaveLength(1)
+      await buttons('核对原操作')[0].trigger('click')
+      await flushPromises()
+      expect(read).toHaveBeenCalledExactlyOnceWith(task.id)
+      expect(confirm).not.toHaveBeenCalled()
+      await buttons('处理等待输入')[0].trigger('click')
+      await flushPromises()
+      const prompt = history.get('dialog')
+      expect(prompt.text()).toContain('VM 1001')
+      expect(prompt.text()).toContain('配置服务确认未收到连接信息')
+      expect(prompt.text()).toContain('释放这台资产的预留')
+      expect(prompt.text()).toContain('需要重新编辑连接')
+      expect(prompt.text()).toContain('只核对原任务')
+      await buttons('取消')[0].trigger('click')
+      await flushPromises()
+      expect(confirm).not.toHaveBeenCalled()
+      await buttons('处理等待输入')[0].trigger('click')
+      await flushPromises()
+      await buttons('核实并处理')[0].trigger('click')
+      await flushPromises()
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(task.id)
+      expect(submit).toHaveBeenCalledOnce()
+      expect(history.html()).not.toContain('private-fixture')
+      expect(buttons('处理等待输入')).toHaveLength(0)
+      if (received) {
+        expect(history.text()).toContain('连接更新已排队')
+        expect(history.text()).not.toContain('资产预留已释放')
+      } else {
+        expect(history.text()).toContain('资产预留已释放')
+        expect(history.text()).toContain('请重新编辑连接')
+      }
+    } finally {
+      history.unmount()
+    }
+  })
+
   it('filters operation history and reconciles only the matching original task', async () => {
     const task: AssetOperation = {
       id: 'original-operation', instance_id: instance.id, actor_name: '测试操作人',

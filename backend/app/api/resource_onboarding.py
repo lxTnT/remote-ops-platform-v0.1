@@ -793,6 +793,10 @@ def get_onboarding_operation(
                     stage=probe.get("stage"),
                     reason_code=probe.get("reason_code"),
                     credentials_received=probe.get("credentials_received"),
+                    confirmed_missing_input=(
+                        probe.get("action") == "status" and probe.get("ok") is True
+                        and probe.get("operation_id") == str(operation_id) and backend_reachable
+                    ),
                 )
                 session.commit()
             except AppError as error:

@@ -40,8 +40,16 @@ def version(value):
 def record_bytes(raw, connection):
     identity(connection)
     prefix = ("connection." + connection + ".").encode()
-    rows = [row.lstrip(b" \t\f") for row in raw.splitlines()
-            if row.lstrip(b" \t\f").startswith((prefix + b"protocol=", prefix + b"parameter."))]
+    rows = []
+    for row in re.split(rb"\r\n?|\n", raw):
+        line = row.lstrip(b" \t\f")
+        if not line or line.startswith((b"#", b"!")):
+            continue
+        key, separator, value = line.partition(b"=")
+        key = key.rstrip(b" \t\f")
+        require(separator and re.fullmatch(rb"connection\.[A-Za-z0-9._-]+", key))
+        if key == prefix + b"protocol" or key.startswith(prefix + b"parameter."):
+            rows.append(key + b"=" + value.lstrip(b" \t\f"))
     require(rows and len(rows) <= 8)
     return b"\n".join(rows) + b"\n"
 
@@ -254,15 +262,18 @@ def main(argv):
 
 
 def merged_catalog(store, raw):
+    from .c2_shared import catalog
     from .onboarding import _connection_values
     entries = store.index()
     records = []
-    for connection in re.findall(rb"(?m)^connection\.([a-zA-Z0-9._-]+)\.protocol=rdp\r?$", raw):
-        name = connection.decode("ascii")
+    original = catalog.parse_catalog_inventory(raw)
+    for name in original.records:
         data, operation = store.effective(raw, name)
         _connection_values(data, name, "TEST_DEDICATED_EXCEPTION")
         if operation:
             require(entries.pop(identity(name), None) == operation)
         records.append(data)
     require(records and not entries)
-    return b"".join(records)
+    output = b"".join(records)
+    require(catalog.parse_catalog_inventory(output).connection_ids == original.connection_ids)
+    return output
