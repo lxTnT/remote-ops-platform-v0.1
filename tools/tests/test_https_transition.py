@@ -134,7 +134,10 @@ def fixture(tmp_path, monkeypatch):
         )
         if facts.fail in ("unknown", "target_unknown"):
             result.update(status="UNKNOWN", phase="FILES_PUBLISHED", effect_completed=False)
-        if facts.fail != "unknown":
+        if facts.fail == "stage":
+            result.update(status="FAILED", phase="FAILED", current_published=False,
+                          effect_completed=False, external_effects_confirmed=False)
+        if facts.fail not in ("unknown", "stage"):
             assert app._publish_config_files(operation, "stage").status == "PASS"
             assert app._publish_config_files(operation, "publish").status == "PASS"
             app.store.publish(base_revision=op["base_revision"], revision=target)
@@ -176,7 +179,7 @@ def test_native_import_plan_apply_projection_keeps_other_fields_and_dynamic_moun
     assert [step for step, _ in branch.steps] == ["GATING", "APPLYING", "COMMITTED"]
 
 
-@pytest.mark.parametrize("fault", ["busy", "gate", "race", "health", "lost"])
+@pytest.mark.parametrize("fault", ["busy", "gate", "race", "health", "stage"])
 def test_known_failures_restore_original_origin_and_prior_service_state(fixture, fault):
     fixture.fail = fault
     with pytest.raises(ReleaseError, match="^HTTPS_APPLY_FAILED$"):
@@ -184,13 +187,37 @@ def test_known_failures_restore_original_origin_and_prior_service_state(fixture,
     assert not fixture.gate and fixture.path.read_bytes() == config(OLD)
     assert fixture.status == {fixture.tx.units[0]: "active", fixture.tx.units[1]: "inactive"}
     assert address_from_config(parse_env(fixture.app.version_root / ".env")) == OLD
-    if fault in ("lost", "health"):
+    if fault == "health":
         forward, back = fixture.issued
         assert forward["target_revision"] == back["base_revision"]
         assert forward["operation_id"] != back["operation_id"]
         assert fixture.app.store.current().revision == back["target_revision"]
     else:
-        assert not fixture.issued and fixture.app.store.current().revision == "base"
+        assert len(fixture.issued) == (1 if fault == "stage" else 0)
+        assert fixture.app.store.current().revision == "base"
+
+
+def test_lost_return_after_exact_commit_does_not_reissue(fixture):
+    fixture.fail = "lost"
+    fixture.execute()
+    op, = fixture.issued
+    assert fixture.app.store.current().revision == op["target_revision"]
+    assert fixture.path.read_bytes() == config(NEW)
+
+
+def test_unexpected_consumer_stops_before_gate_or_control(fixture, monkeypatch):
+    original = fixture.app.configplan
+
+    def drift(**kwargs):
+        result = original(**kwargs)
+        result["operation_plan"]["services"].append("guacamole")
+        return result
+
+    monkeypatch.setattr(fixture.app, "configplan", drift)
+    with pytest.raises(ReleaseError, match="^HTTPS_APPLY_FAILED$"):
+        fixture.execute()
+    assert not fixture.calls and not fixture.issued
+    assert fixture.app.store.current().revision == "base"
 
 
 @pytest.mark.parametrize("fault", ["unknown", "target_unknown"])

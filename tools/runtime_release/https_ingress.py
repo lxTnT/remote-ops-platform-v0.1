@@ -1,7 +1,6 @@
 """Fixed browser ingress. Never derive a command or an outbound URL from a draft."""
 
 import http.client
-import ipaddress
 import json
 import os
 import re
@@ -319,7 +318,13 @@ class DomainTransition:
             require(all(self.unit_state(u) == "inactive" for u in self.units))
             self.idle(drained=True)
 
-        self.app.apply(plan, before_effect=last_check)
+        try:
+            self.app.apply(plan, before_effect=last_check)
+        except Exception:
+            # The caller can lose the return after the final COMMITTED write.
+            # Confirm the same operation rather than issuing it a second time.
+            if not self._committed(op):
+                raise
         require(self._committed(op), "HTTPS_UNAVAILABLE")
 
     def _committed(self, op):
@@ -330,8 +335,30 @@ class DomainTransition:
         return (record.get("status") == record.get("phase") == "COMMITTED"
                 and record.get("effect_completed") is True and record.get("current_published") is True
                 and record.get("operation_id") == op["operation_id"]
-                and record.get("plan") == op
+                and canonical_bytes(record.get("plan")) == canonical_bytes(op)
                 and self.app.store.current().revision == op["target_revision"])
+
+    def _unchanged(self, op):
+        """A rejected stage can be un-gated only with proof of no live writes."""
+        meta = op["metadata"]
+        root = self.app.version_root
+        if (sha256(read_ordinary(root / ".env", private=True)) != meta["before_env_sha256"]
+                or sha256(read_ordinary(root / "docker-compose.yml")) != meta["before_compose_sha256"]):
+            return False
+        journal = self.app.engine._journal_path(op["operation_id"])
+        if not os.path.lexists(journal):
+            return True
+        record = read_private_json(journal)
+        # With no control drain, the engine can have no service side effect
+        # before publish. Keep the failed journal; never claim or replay it.
+        return (record.get("status") == record.get("phase") == "FAILED"
+                and record.get("operation_id") == op["operation_id"]
+                and canonical_bytes(record.get("plan")) == canonical_bytes(op)
+                and record.get("external_effects_confirmed") is False
+                and record.get("effect_completed") is False
+                and not record.get("current_published") and not record.get("service_action_intents")
+                and not record.get("resume_action")
+                and not os.path.lexists(journal.with_suffix("") / "service-calls"))
 
     def switch(self, old, new, current, target, checkpoint):
         old_host = current["host"]
@@ -349,6 +376,8 @@ class DomainTransition:
             forward = self.plan(target["host"])
             op = forward["operation_plan"]
             require(op["base_revision"] == base, "HTTPS_CONFLICT")
+            self._baseline(base)
+            self.idle(drained=False)
             self.original_units = {unit: self.unit_state(unit) for unit in self.units}
             publish(self.directory / (op["target_revision"] + ".services.json"),
                     canonical_bytes(self.original_units))
@@ -364,8 +393,8 @@ class DomainTransition:
             self._apply(forward, gate, current)
             self._baseline(op["target_revision"])
             checkpoint("COMMITTED", op)
-            self.services("start")
             self.nginx.verify_gate(old_host, current["fingerprint"])
+            self.services("start")
             self.nginx.replace(gate, new)
             self.nginx.verify(target["host"], target["fingerprint"])
         except Exception:
@@ -387,8 +416,7 @@ class DomainTransition:
                 self._baseline(reverse["operation_plan"]["target_revision"])
             else:
                 if issued:
-                    journal = self.app.engine._journal_path(op["operation_id"])
-                    require(not os.path.lexists(journal))
+                    require(self._unchanged(op))
                 self._baseline(base)
             if stopping:
                 self.services("start")
