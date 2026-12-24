@@ -108,6 +108,43 @@ def test_node_restart_recovers_on_original_request_only(lab, mode):
     assert peer.submissions == ["START"]
 
 
+@pytest.mark.parametrize("action", ["START", "SHUTDOWN"])
+def test_runtime_dynamic_binding_takes_precedence_over_empty_static_map(lab, monkeypatch, action):
+    from test_vm_power_worker import idle
+
+    db, ids, target, worker, peer = lab
+    peer.config = peer.config.model_copy(update={"dynamic_rdp": True, "rdp_endpoints": {}})
+    if action == "START":
+        stopped(lab)
+        wake(db, ids)
+    else:
+        enroll(db, ids)
+        idle(db, ids)
+    resolved = []
+
+    def endpoint(digest):
+        resolved.append(digest)
+        return ("192.0.2.8", 3389) if len(resolved) > 1 else None
+
+    monkeypatch.setattr("app.tasks.vm_power._current_rdp_endpoint", endpoint)
+    worker.tick(target)
+    assert peer.submissions == []
+    worker.tick(target)
+    assert peer.submissions == [action]
+    assert resolved == [peer.config.target_digest(target)] * 2
+
+
+def test_missing_static_binding_cannot_dispatch(lab):
+    db, ids, target, worker, peer = lab
+    peer.config = peer.config.model_copy(update={"dynamic_rdp": False, "rdp_endpoints": {}})
+    stopped(lab)
+    wake(db, ids)
+    worker.tick(target)
+    assert not peer.submissions
+    with db() as s:
+        assert s.get(VmPowerControl, ids.asset).last_error == "POWER_TARGET_MISMATCH"
+
+
 def test_always_on_and_manual_never_auto_shutdown(lab):
     db, ids, t, w, peer = lab
     for mode in ("ALWAYS_ON", "MANUAL"):

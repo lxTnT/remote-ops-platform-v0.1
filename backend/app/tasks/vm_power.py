@@ -360,9 +360,10 @@ class PowerWorker:
     def _check_binding(self, target: Target) -> None:
         self.provider.check_capability(target)
         config = self.provider.config
-        if config.dynamic_rdp and _current_rdp_endpoint(config.target_digest(target)) is None:
-            raise PowerError("POWER_RESPONSE_UNCONFIRMED")
-        if config.rdp_endpoints is not None and target.instance_id not in config.rdp_endpoints:
+        if config.dynamic_rdp:
+            if _current_rdp_endpoint(config.target_digest(target)) is None:
+                raise PowerError("POWER_RESPONSE_UNCONFIRMED")
+        elif config.rdp_endpoints is not None and target.instance_id not in config.rdp_endpoints:
             raise PowerError("POWER_TARGET_MISMATCH")
 
     def _fail_request(self, request_id: UUID) -> None:
