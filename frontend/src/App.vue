@@ -42,9 +42,9 @@ const authState = ref<
   'loading' | 'ready' | 'signed-out' | 'disabled' | 'forbidden' | 'error'
 >('loading')
 const authError = ref('')
-const loginUsername = ref('')
 const loginUsernameInput = ref<HTMLInputElement | null>(null)
-const loginPassword = ref('')
+const loginPasswordInput = ref<HTMLInputElement | null>(null)
+const loginPasswordVisible = ref(false)
 const localLoginSelected = ref(false)
 const loginOptionsOpen = ref(false)
 const authMethods = ref<AuthMethods>({
@@ -131,8 +131,13 @@ watch(route, () => {
   closeAccountMenu()
 })
 
+function clearLoginPassword() {
+  loginPasswordVisible.value = false
+  if (loginPasswordInput.value) loginPasswordInput.value.value = ''
+}
+
 function resetLoginCredentials() {
-  loginPassword.value = ''
+  clearLoginPassword()
   loginError.value = ''
 }
 async function switchLoginProvider() {
@@ -221,12 +226,13 @@ async function submitLogin() {
   if (loginSubmitting.value) return
   const provider = loginProvider.value
   const login = provider === 'LDAP' ? platformApi.loginDomain : platformApi.loginLocal
-  if (!login) return
+  if (!login || !loginUsernameInput.value || !loginPasswordInput.value) return
+  loginPasswordVisible.value = false
   loginSubmitting.value = true
   loginError.value = ''
   try {
-    await login(loginUsername.value, loginPassword.value)
-    loginPassword.value = ''
+    // Password managers can populate the native controls without an input event.
+    await login(loginUsernameInput.value.value, loginPasswordInput.value.value)
     await loadSession()
   } catch (error) {
     if (error instanceof ApiError && error.code === 'AUTHENTICATION_FAILED') {
@@ -246,7 +252,7 @@ async function submitLogin() {
       loginError.value = safeErrorMessage(error, '登录失败')
     }
   } finally {
-    loginPassword.value = ''
+    clearLoginPassword()
     loginSubmitting.value = false
   }
 }
@@ -537,33 +543,51 @@ onBeforeUnmount(() => {
               {{ loginProvider === 'LDAP' ? '可输入 Windows 短账号或完整域登录名。' : '使用已开通的本地账号登录。' }}
             </p>
             <form
+              id="login-form"
+              method="post"
+              autocomplete="on"
               class="environment-form"
               data-testid="login-form"
               :data-provider="loginProvider"
               @submit.prevent="submitLogin"
             >
-              <label class="full-width">
+              <label class="full-width" for="login-username">
                 用户名
                 <input
+                  id="login-username"
                   ref="loginUsernameInput"
-                  v-model="loginUsername"
+                  name="username"
                   type="text"
                   autocomplete="username"
+                  autocapitalize="none"
+                  spellcheck="false"
                   placeholder="请输入用户名"
                   required
                 />
               </label>
-              <label class="full-width">
-                密码
+              <div class="full-width login-password">
+                <label for="login-password">密码</label>
                 <input
-                  v-model="loginPassword"
-                  type="password"
-                  :autocomplete="
-                    loginProvider === 'LDAP' ? 'off' : 'current-password'
-                  "
+                  id="login-password"
+                  ref="loginPasswordInput"
+                  name="password"
+                  :type="loginPasswordVisible ? 'text' : 'password'"
+                  autocomplete="current-password"
+                  autocapitalize="none"
+                  autocorrect="off"
+                  spellcheck="false"
                   required
                 />
-              </label>
+                <button
+                  type="button"
+                  class="login-password-toggle"
+                  aria-controls="login-password"
+                  :disabled="loginSubmitting"
+                  @click="loginPasswordVisible = !loginPasswordVisible"
+                >
+                  {{ loginPasswordVisible ? '隐藏密码' : '显示密码' }}
+                </button>
+              </div>
               <p v-if="loginError" class="form-error full-width" role="alert">
                 {{ loginError }}
               </p>
@@ -1123,6 +1147,41 @@ onBeforeUnmount(() => {
 
 .login-submit {
   width: 100%;
+}
+
+.login-password {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.login-password input {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-top: 2px;
+}
+
+.login-password input::-ms-reveal {
+  display: none;
+}
+
+.login-password-toggle {
+  grid-column: 2;
+  grid-row: 1;
+  min-height: 32px;
+  padding: 4px 6px;
+  margin-right: -6px;
+  border: 0;
+  border-radius: var(--fe-control-radius);
+  background: transparent;
+  color: var(--fe-brand-strong);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.login-password-toggle:hover:not(:disabled) {
+  background: var(--fe-brand-soft);
 }
 
 .login-contact {

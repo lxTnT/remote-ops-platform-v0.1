@@ -76,6 +76,7 @@ from app.workspaces.assets import (
     WINDOWS_ASSET_INVENTORY_POOL_ID,
     ensure_windows_asset_inventory,
 )
+from app.workspaces.capacity import queue_progress
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
@@ -680,6 +681,11 @@ class WorkspaceWakeResponse(ApiModel):
     remote_environment_id: UUID
     state: Literal["STARTING", "CHECK_REQUIRED", "FAILED"]
     environment_name: str | None = None
+    stage: Literal["QUEUED", "RECLAIMING", "STARTING", "WAIT_RDP"] | None = None
+    ahead: int = 0
+    deadline_at: datetime | None = None
+    reason: str | None = None
+    cancellable: bool = False
 
 
 class WorkspaceLeaseListResponse(ApiModel):
@@ -2037,7 +2043,11 @@ def update_workspace_instance(
     if submitted_updates:
         from app.workspaces.wake_request import assert_power_edit_allowed
 
-        assert_power_edit_allowed(session, instance.id)
+        status_only = "status" in submitted_updates and all(
+            key == "status" or getattr(instance, key, None) == value
+            for key, value in submitted_updates.items()
+        )
+        assert_power_edit_allowed(session, instance.id, status_only=status_only)
     updates = {
         key: value
         for key, value in submitted_updates.items()
@@ -2079,12 +2089,21 @@ def update_workspace_instance(
             require_admission(instance)
         if instance.registration_source_marker is not None:
             from app.core.config import get_settings
-            from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
+            from app.workspaces.resource_evaluator import proxmox_snapshot_reason_codes
+            from app.workspaces.vm_power import power_admission, power_control
 
-            if instance.reuse_status != WorkspaceReuseStatus.READY or not proxmox_snapshot_is_safe(
+            reasons = proxmox_snapshot_reason_codes(
                 instance,
                 now=datetime.now(timezone.utc).replace(tzinfo=None),
                 max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+            )
+            managed_stop = (
+                status_only and instance.proxmox_status == ProxmoxStatus.STOPPED
+                and reasons == ("INSTANCE_PROXMOX_NOT_RUNNING",)
+                and power_admission(power_control(session, instance.id), instance) == "COLD"
+            )
+            if instance.reuse_status != WorkspaceReuseStatus.READY or (
+                reasons and not managed_stop
             ):
                 raise AppError(
                     "VM_EXTERNAL_STATUS_UNSAFE", "Resource is not ready to become available", 409
@@ -2336,12 +2355,40 @@ def create_lease(
         )
     except WakeQueued as pending:
         receipt = WorkspaceWakeResponse(
-            request_id=pending.request_id, remote_environment_id=environment_id, state="STARTING"
+            request_id=pending.request_id, remote_environment_id=environment_id, state="STARTING",
+            **queue_progress(session, pending.request_id),
         )
         return JSONResponse(
             receipt.model_dump(mode="json"), status_code=202, headers={"Cache-Control": "no-store"}
         )
     return _owner_lease_response(session, lease, user.id)
+
+
+@router.post("/workspace-wake-requests/{request_id}/cancel")
+def cancel_wake(
+    request_id: UUID, session: DBSession, user: CurrentUser, response: Response
+) -> dict[str, bool]:
+    from app.db.models import WorkspaceLeaseAcquisition
+    from app.workspaces.vm_power import audit_power, release_wake
+    from app.workspaces.wake_request import STARTING, WorkspaceWakeRequest
+
+    assert_new_activity_allowed(session)
+    record = session.scalar(select(WorkspaceLeaseAcquisition).where(
+        WorkspaceLeaseAcquisition.id == request_id, WorkspaceLeaseAcquisition.user_id == user.id
+    ).with_for_update().execution_options(populate_existing=True))
+    if record is None or record.lease_id or record.result_error_code != STARTING:
+        raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
+    request = session.get(WorkspaceWakeRequest, request_id)
+    if request is None:
+        raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
+    session.get(WorkspaceInstance, request.instance_id, with_for_update=True)
+    record.result_error_code, record.result_status_code = "WORKSPACE_WAKE_CANCELLED", 409
+    release_wake(session, request.instance_id, request_id)
+    audit_power(session, "WORKSPACE_WAKE_CANCELLED", request.instance_id, "SUCCESS",
+                {"request_id": str(request_id)}, user.id)
+    session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"cancelled": True}
 
 
 def _my_wake_requests(session: Session, user_id: UUID) -> list[WorkspaceWakeResponse]:
@@ -2384,6 +2431,7 @@ def _my_wake_requests(session: Session, user_id: UUID) -> list[WorkspaceWakeResp
         result.append(WorkspaceWakeResponse(
             request_id=request_id, remote_environment_id=environment_id,
             environment_name=name, state=state,
+            **(queue_progress(session, request_id) if code == STARTING else {}),
         ))
     return result
 
@@ -2887,8 +2935,8 @@ def guacamole_authorize(
         # A missing singleton is a fail-closed response for the extension.  A
         # fully migrated database always has the explicit global row.
         file_transfer_kill_switch_enabled=(
-            bool((session.get(FileTransferSetting, GLOBAL_SETTING_ID)).kill_switch_enabled)
-            if session.get(FileTransferSetting, GLOBAL_SETTING_ID) is not None
+            bool(global_setting.kill_switch_enabled)
+            if (global_setting := session.get(FileTransferSetting, GLOBAL_SETTING_ID)) is not None
             else True
         ),
     )

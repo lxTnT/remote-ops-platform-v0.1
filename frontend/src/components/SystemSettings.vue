@@ -7,6 +7,7 @@ import { navigate } from '@/router'
 import StatePanel from './StatePanel.vue'
 import WorkspaceDurationSettings from './WorkspaceDurationSettings.vue'
 import VmPowerPolicySettings from './VmPowerPolicySettings.vue'
+import VmCapacityPolicySettings from './VmCapacityPolicySettings.vue'
 
 const props = defineProps<{ api: PlatformApi; user: CurrentUser }>()
 const allowed = computed(
@@ -18,6 +19,7 @@ const allowed = computed(
 const integrations = ref<IntegrationSettings | null>(null)
 const error = ref('')
 const revision = ref(0)
+const idleMinutes = ref<number>()
 const testing = ref(false)
 const directoryResult = ref('')
 const directoryMessages = {
@@ -73,7 +75,8 @@ function observed(value: string | null) {
   <section v-else class="content-section settings-page" aria-labelledby="settings-title">
     <div class="section-heading"><h1 id="settings-title">系统设置</h1></div>
     <WorkspaceDurationSettings :key="user.id" :api="api" :user-id="user.id" />
-    <VmPowerPolicySettings v-if="api.getVmPowerPolicy" :key="'power-' + user.id" :api="api" />
+    <VmPowerPolicySettings v-if="api.getVmPowerPolicy" :key="'power-' + user.id" :api="api" @loaded="idleMinutes = $event" />
+    <VmCapacityPolicySettings v-if="api.getVmCapacity" :key="'capacity-' + user.id" :api="api" :idle-minutes="idleMinutes" />
     <section class="panel" aria-labelledby="integrations-heading">
       <div class="panel-heading">
         <h2 id="integrations-heading">接入摘要</h2>

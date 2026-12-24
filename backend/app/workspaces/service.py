@@ -1085,7 +1085,7 @@ def acquire_lease(
                 return completed
             if acquisition_record is None or acquisition_record.result_error_code != STARTING:
                 raise AppError(FAILED, "The wake request is no longer pending", 409)
-            if not wake_authorized(session, _wake.id, _wake.instance_id, now):
+            if not wake_authorized(session, _wake.id, _wake.instance_id, _now(), locked=True):
                 raise AppError(FAILED, "The wake request is no longer eligible", 409)
         elif acquisition_record is not None:
             if (
@@ -1280,6 +1280,8 @@ def acquire_lease(
                     or lease.file_download_enabled
                 ):
                     try:
+                        if lease.transfer_directory_name is None:
+                            raise ValueError("Missing transfer directory")
                         prepared_transfer_directory = prepare_lease_directory(
                             settings.file_transfer_directory_root,
                             lease.transfer_directory_name,
@@ -1426,33 +1428,64 @@ def acquire_lease(
         raise
 
 
-def fail_wake_acquisition(session: Session, request_id: UUID) -> None:
+def fail_wake_acquisition(
+    session: Session, request_id: UUID, *, expired_only: bool = False
+) -> None:
     """Persist the final outcome; retries and polling refer to the same application."""
-    from app.workspaces.vm_power import release_wake
+    from app.workspaces.capacity import PENDING, CapacityNode, queue_deadline
+    from app.workspaces.vm_power import VmPowerOperation, power_control, release_wake
 
+    # Closing an existing reservation must remain possible during maintenance.
+    lock_maintenance_fence(session)
     record = session.get(
         WorkspaceLeaseAcquisition, request_id, with_for_update=True, populate_existing=True
     )
     request = session.get(WorkspaceWakeRequest, request_id)
-    if record is not None and request is not None and record.lease_id is None:
+    if (
+        record is not None and request is not None and record.lease_id is None
+        and record.result_error_code == STARTING
+    ):
         session.get(WorkspaceInstance, request.instance_id, with_for_update=True)
-        if record.result_error_code != FAILED:
-            record.result_error_code, record.result_status_code = FAILED, 409
-            _audit(
-                session,
-                actor_user_id=record.user_id,
-                action="WORKSPACE_WAKE_FAILED",
-                object_type="WORKSPACE_INSTANCE",
-                object_id=request.instance_id,
-                summary={"request_id": str(request_id)},
+        control = power_control(session, request.instance_id, lock=True)
+        if expired_only and _now() < request.deadline_at:
+            if not control or control.wake_request_id != request_id:
+                session.rollback()
+                return
+            op = (
+                session.get(VmPowerOperation, control.operation_id)
+                if control.operation_id
+                else None
             )
+            if (
+                control.phase == "READY"
+                or (op and op.action == "START" and op.state in PENDING)
+                or _now() < queue_deadline(
+                    request, record.created_at, session.get(CapacityNode, control.node)
+                )
+            ):
+                session.rollback()
+                return
+        record.result_error_code, record.result_status_code = FAILED, 409
+        _audit(
+            session,
+            actor_user_id=record.user_id,
+            action="WORKSPACE_WAKE_FAILED",
+            object_type="WORKSPACE_INSTANCE",
+            object_id=request.instance_id,
+            summary={"request_id": str(request_id), "expired": expired_only},
+        )
         release_wake(session, request.instance_id, request_id)
     session.commit()
 
 
 def finalize_wake_acquisition(session: Session, request_id: UUID) -> None:
     """Issue the lease for the original owner after Windows and its RDP endpoint are ready."""
-    record = session.get(WorkspaceLeaseAcquisition, request_id)
+    lock_hospital_access(session)
+    if lock_maintenance_fence(session).phase != "IDLE":
+        fail_wake_acquisition(session, request_id)
+        return
+    record = session.get(WorkspaceLeaseAcquisition, request_id, with_for_update=True,
+                         populate_existing=True)
     request = session.get(WorkspaceWakeRequest, request_id)
     if record is None or request is None or record.lease_id or record.result_error_code != STARTING:
         session.rollback()

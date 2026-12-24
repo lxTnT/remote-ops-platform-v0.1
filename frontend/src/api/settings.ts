@@ -48,14 +48,68 @@ export interface VmPowerPolicy {
   revision: number
 }
 
+export type VmPowerMode = 'AUTO' | 'ALWAYS_ON' | 'MANUAL'
+
+export interface VmCapacityPolicy {
+  max_running: number
+  reserve_gib: number
+  reserve_percent: number
+  overhead_mib: number
+  cpu_pause: number
+  cpu_resume: number
+  cpu_seconds: number
+  storage_pause: number
+  storage_resume: number
+  pressure_idle_minutes: number
+  queue_minutes: number
+}
+
+export interface VmCapacityUpdate {
+  node: string
+  revision: number
+  policy: VmCapacityPolicy
+}
+
+export interface VmCapacityPoint {
+  bucket_at: string
+  running: number
+  cpu_percent: number
+  available_bytes: number
+  waiting: number
+}
+
+export interface VmCapacityNode extends VmCapacityUpdate {
+  sampled_at: string | null
+  metrics: {
+    running: number
+    external_running: number
+    total_bytes: number
+    available_bytes: number
+    reserve_bytes: number
+    committed_bytes: number
+    slots: number
+    cpu_percent: number
+    storage_percent: number | null
+    reason: string | null
+  } | null
+  waiting: number
+  idle: number
+  starting: number
+  in_use: number
+  history: VmCapacityPoint[]
+}
+
 export interface VmPowerAsset {
   enabled: boolean
+  mode?: VmPowerMode | null
+  enrolled?: boolean
+  exclusive?: boolean
   effective_status: 'ACTIVE' | 'DISABLED' | 'PENDING' | 'REVIEW'
   effective_reason:
     | 'WORKER_OR_TARGET_UNAVAILABLE' | 'TARGET_BINDING_CHANGED'
-    | 'DEDICATED_SCOPE_REQUIRED' | 'AWAITING_WORKER' | 'POWER_REVIEW_REQUIRED' | null
+    | 'DEDICATED_SCOPE_REQUIRED' | 'AWAITING_WORKER' | 'POWER_REVIEW_REQUIRED' | 'ASSET_MAINTENANCE' | null
   phase:
-    'ONLINE' | 'IDLE' | 'STOPPING' | 'PARKED' | 'STARTING' | 'READY' | 'REVIEW'
+    'ONLINE' | 'IDLE' | 'STOPPING' | 'PARKED' | 'DORMANT' | 'STARTING' | 'READY' | 'REVIEW'
   revision: number
   worker_available: boolean
   target_allowed: boolean
@@ -64,6 +118,8 @@ export interface VmPowerAsset {
 }
 
 export interface SettingsApi {
+  getVmCapacity?(signal?: AbortSignal): Promise<{ nodes: VmCapacityNode[] }>
+  updateVmCapacity?(input: VmCapacityUpdate, signal?: AbortSignal): Promise<VmCapacityNode>
   testDirectoryConnection?(signal?: AbortSignal): Promise<{
     status: 'OK' | 'NOT_CONFIGURED' | 'DIRECTORY_IDENTITY_FAILED' | 'DIRECTORY_PROFILE_FAILED' | 'UNAVAILABLE'
   }>
@@ -75,7 +131,7 @@ export interface SettingsApi {
   getVmPowerAsset?(id: string, signal?: AbortSignal): Promise<VmPowerAsset>
   updateVmPowerAsset?(
     id: string,
-    input: { enabled: boolean; revision: number },
+    input: { enabled: boolean; revision: number; mode: VmPowerMode; exclusive: boolean; confirm_enrollment: boolean },
     signal?: AbortSignal,
   ): Promise<VmPowerAsset>
   getIntegrationSettings?(signal?: AbortSignal): Promise<IntegrationSettings>

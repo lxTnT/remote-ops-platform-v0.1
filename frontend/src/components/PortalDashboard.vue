@@ -18,6 +18,7 @@ import { navigate, routePath, type Route } from '@/router'
 import OperatorWorkSummary from './OperatorWorkSummary.vue'
 import PageRefresh from './PageRefresh.vue'
 import WorkspaceOccupancyTrend from './WorkspaceOccupancyTrend.vue'
+import VmCapacityDashboard from './VmCapacityDashboard.vue'
 
 const props = defineProps<{
   api: PlatformApi &
@@ -257,6 +258,12 @@ onBeforeUnmount(() => currentRequest?.abort())
         </a>
       </section>
 
+      <VmCapacityDashboard
+        v-if="api.getVmCapacity"
+        :key="user.id"
+        :api="api"
+        :refresh-id="refreshId"
+      />
       <WorkspaceOccupancyTrend
         v-if="api.getAdminWorkspaceOccupancyTrend"
         :key="user.id"

@@ -5,13 +5,16 @@ import logging
 import signal
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.errors import AppError
+from app.auth.hospital_access import lock_hospital_access
 from app.db.models import (
     ProxmoxStatus,
     WorkspaceCollaboration,
@@ -21,6 +24,7 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import SessionLocal
+from app.proxmox import capacity
 from app.proxmox.power import (
     Action,
     PowerConfig,
@@ -28,9 +32,18 @@ from app.proxmox.power import (
     PowerProvider,
     PowerRejected,
     Target,
+    _current_rdp_endpoint,
     check_upid,
 )
 from app.proxmox.service import complete_locked_observation, reserve_locked_observation
+from app.tasks import vm_capacity as scheduler
+from app.workspaces.capacity import (
+    PENDING,
+    CapacityNode,
+    PowerEnrollment,
+    enrollment_matches,
+    queue_deadline,
+)
 from app.workspaces.onboarding import (
     _activity_reason,
     assert_new_activity_allowed,
@@ -46,10 +59,13 @@ from app.workspaces.vm_power import (
     power_control,
 )
 from app.workspaces.vm_snapshots import parked_origin, snapshot_operation, verified_parked_tasks
-from app.workspaces.wake_request import wake_authorized
+from app.workspaces.wake_request import WorkspaceWakeRequest, wake_authorized
 
 logger = logging.getLogger(__name__)
 TASK_TIMEOUT = timedelta(minutes=5)
+TRANSIENT = {"POWER_HTTP_ERROR", "POWER_RESPONSE_UNCONFIRMED", "POWER_CAPACITY_UNKNOWN"}
+if TYPE_CHECKING:
+    from app.tasks.vm_snapshots import SnapshotWorker
 
 
 def _locked(
@@ -91,7 +107,18 @@ def _available(session: Session, ctl: VmPowerControl, instance: WorkspaceInstanc
             select(WorkspaceCollaboration.id)
             .where(
                 WorkspaceCollaboration.instance_id == instance.id,
-                WorkspaceCollaboration.state != "closed",
+                or_(
+                    WorkspaceCollaboration.state != "closed",
+                    WorkspaceCollaboration.active_parent_id.is_not(None),
+                    WorkspaceCollaboration.release_after_close.is_(True),
+                    WorkspaceCollaboration.activated_at.is_not(None)
+                    & or_(
+                        WorkspaceCollaboration.close_runtime_generation.is_(None),
+                        WorkspaceCollaboration.close_witness_id.is_(None),
+                        WorkspaceCollaboration.stop_operation_id.is_(None),
+                        WorkspaceCollaboration.stop_generation.is_(None),
+                    ),
+                ),
             )
             .limit(1)
         )
@@ -140,7 +167,9 @@ class PowerWorker:
             return checked[1]
         try:
             self.provider.check_capability(target)
-        except PowerError:
+        except PowerError as exc:
+            if str(exc) in TRANSIENT:
+                raise
             verified = False
         else:
             verified = True
@@ -150,7 +179,11 @@ class PowerWorker:
     def tick(self, target: Target) -> None:
         """Process one target, without holding SQL locks during network IO."""
         digest = self.provider.config.target_digest(target)
-        verified = self._target_verified(target)
+        try:
+            verified = self._target_verified(target)
+        except PowerError:
+            # Do not discard a reservation or prevent tracking an issued task on a read outage.
+            verified = None
         with self.factory.begin() as db:
             asset, ctl = _locked(db, target)
             if snapshot_operation(db, target.instance_id, lock=True):
@@ -201,15 +234,41 @@ class PowerWorker:
             if not binding_changed and verified:
                 if ctl.capability_observed_at < now - timedelta(seconds=15):
                     ctl.capability_observed_at = now
-                if ctl.phase in {"ONLINE", "IDLE"}:
-                    scope = dedicated_scope(db, asset)
+                if ctl.phase in {"ONLINE", "IDLE", "DORMANT", "PARKED"}:
+                    scope = dedicated_scope(db, asset, staging=ctl.phase == "DORMANT")
+                    enrollment = db.get(PowerEnrollment, asset.id)
+                    if enrollment and not enrollment_matches(enrollment, digest, scope):
+                        ctl.enabled = False
+                        if scope is not None and scope != enrollment.environment_id:
+                            ctl.last_error = "POWER_SCOPE_CHANGED"
+                            ctl.phase = "REVIEW"
+                        if ctl.phase == "IDLE":
+                            ctl.phase, ctl.idle_due_at = "ONLINE", None
+                        return
+                    if ctl.phase != "PARKED":
+                        if (
+                            enrollment
+                            and asset.vm_power_enabled
+                            and not ctl.wake_request_id
+                            and asset.proxmox_status == ProxmoxStatus.STOPPED
+                        ):
+                            if ctl.operation_id:
+                                previous = db.get(VmPowerOperation, ctl.operation_id)
+                                if not previous or previous.state not in {"SUCCEEDED", "FAILED"}:
+                                    return
+                            ctl.phase, ctl.idle_due_at, ctl.operation_id = "DORMANT", None, None
+                        elif (
+                            ctl.phase == "DORMANT" and asset.proxmox_status == ProxmoxStatus.RUNNING
+                        ):
+                            ctl.phase = "ONLINE"
+                        ctl.enabled = asset.vm_power_enabled and scope is not None
                     if ctl.phase == "IDLE" and (
                         not asset.vm_power_enabled or scope != ctl.scope_environment_id
                     ):
                         ctl.phase, ctl.idle_due_at = "ONLINE", None
-                    ctl.scope_environment_id = scope
-                    ctl.enabled = asset.vm_power_enabled and scope is not None
-                elif ctl.phase == "PARKED":
+                    if ctl.phase != "PARKED":
+                        ctl.scope_environment_id = scope
+                if ctl.phase == "PARKED":
                     if asset.proxmox_status == ProxmoxStatus.RUNNING and ctl.operation_id:
                         parked = db.get(VmPowerOperation, ctl.operation_id)
                         if (
@@ -226,7 +285,7 @@ class PowerWorker:
                         and ctl.scope_environment_id is not None
                         and ctl.scope_environment_id == dedicated_scope(db, asset)
                     )
-            if not verified and not binding_changed:
+            if verified is False and not binding_changed:
                 # Expire the capability immediately. Track any submitted operation
                 # but require fresh permission and a new release for another shutdown.
                 ctl.capability_observed_at = min(
@@ -247,26 +306,38 @@ class PowerWorker:
                 if op
                 else (None, None, None, None)
             )
-            allow_new = asset.vm_power_enabled and ctl.enabled and verified and not binding_changed
-        if (
-            pending
-            and not allow_new
-            and not (
-                action == "START"
-                and state in {"ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN", "SUCCEEDED"}
+            allow_new = (
+                asset.vm_power_enabled
+                and ctl.enabled
+                and verified is not False
+                and not binding_changed
             )
-        ):
+            reclaim = scheduler.reclaim_request(db, target) if phase == "IDLE" else None
+            if phase == "STARTING" and pending and state not in PENDING:
+                from app.db.models import WorkspaceLeaseAcquisition
+
+                request = db.get(WorkspaceWakeRequest, pending)
+                record = db.get(WorkspaceLeaseAcquisition, pending)
+                if (
+                    not request
+                    or not record
+                    or now
+                    >= queue_deadline(request, record.created_at, db.get(CapacityNode, target.node))
+                    or not wake_authorized(db, pending, asset.id, now)
+                ):
+                    allow_new = False
+        if pending and not allow_new and not (action == "START" and state in PENDING):
             self._fail_request(pending)
             return
         if phase == "READY" and pending:
             # The API resumes READY with its current admission policy and transfer volume.
             return
-        if phase == "REVIEW" and pending:
+        if phase == "REVIEW" and pending and state != "UNKNOWN":
             self._fail_request(pending)
             return
         if binding_changed:
             return
-        awaiting_start = phase == "STARTING" and action == "SHUTDOWN" and state == "SUCCEEDED"
+        awaiting_start = phase == "STARTING" and pending and state == "SUCCEEDED"
         if (
             phase in {"STOPPING", "STARTING", "REVIEW"}
             and op_id
@@ -279,12 +350,21 @@ class PowerWorker:
             elif state == "ISSUING" and issued < now - timedelta(seconds=30):
                 self._set_error(target, op_id, "POWER_SUBMISSION_UNKNOWN", uncertain=True)
             return
-        if not allow_new:
+        if not allow_new or not verified:
             return
-        if phase == "IDLE" and due and due <= now:
-            self._prepare(target, digest, "SHUTDOWN")
+        if phase == "IDLE" and due and (due <= now or reclaim):
+            self._prepare(target, digest, "SHUTDOWN", reclaim if due > now else None)
         elif phase == "STARTING" and pending:
             self._prepare(target, digest, "START")
+
+    def _check_binding(self, target: Target) -> None:
+        self.provider.check_capability(target)
+        config = self.provider.config
+        if config.dynamic_rdp:
+            if _current_rdp_endpoint(config.target_digest(target)) is None:
+                raise PowerError("POWER_RESPONSE_UNCONFIRMED")
+        elif config.rdp_endpoints is not None and target.instance_id not in config.rdp_endpoints:
+            raise PowerError("POWER_TARGET_MISMATCH")
 
     def _fail_request(self, request_id: UUID) -> None:
         from app.workspaces.service import fail_wake_acquisition
@@ -340,11 +420,13 @@ class PowerWorker:
                 {"operation_id": str(operation_id)},
             )
 
-    def _prepare(self, target: Target, digest: str, action: Action) -> None:
+    def _prepare(
+        self, target: Target, digest: str, action: Action, reclaim: UUID | None = None
+    ) -> None:
         # Preflight can race a release, new reservation, rebind or maintenance.
         # Compare the original deadline/reservation again under the shared fence.
         with self.factory.begin() as db:
-            _, ctl = _locked(db, target)
+            asset, ctl = _locked(db, target)
             if ctl is None or snapshot_operation(db, target.instance_id, lock=True):
                 return
             original = (
@@ -362,13 +444,72 @@ class PowerWorker:
                 and previous.state in {"ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN"}
             ):
                 return
-            origin = parked_origin(db, ctl) if action == "START" else None
+            entry = db.get(PowerEnrollment, target.instance_id)
+            enrolled = bool(entry and enrollment_matches(entry, digest, dedicated_scope(db, asset)))
+            if entry and (not enrolled or (action == "SHUTDOWN" and entry.mode != "AUTO")):
+                return
+            enrollment_version = asset.vm_power_revision
+            node = scheduler.locked_node(db, target.node)
+            if not node.revision:
+                return
+            policy_revision = node.revision
+            waiting_target = None
+            if reclaim:
+                request = db.get(WorkspaceWakeRequest, reclaim)
+                if not request:
+                    return
+                waiting_target = next(
+                    (
+                        t
+                        for t in self.provider.config.targets
+                        if t.instance_id == request.instance_id and t.node == target.node
+                    ),
+                    None,
+                )
+                if not waiting_target:
+                    return
+            if action == "START" and (
+                not ctl.wake_request_id
+                or not node.revision
+                or not scheduler.turn(db, node, ctl.wake_request_id, utcnow())
+                or scheduler.start_busy(db, target.node)
+                or scheduler.restoring(db, target.node)
+            ):
+                return
+            origin = parked_origin(db, ctl) if action == "START" and not enrolled else None
             parked_upid = origin.task_upid if origin else None
             verified_tasks = verified_parked_tasks(db, origin) if origin else frozenset()
         reason = None
+        sample, pools, hard_limit = None, [], False
+        sampled = utcnow()
         try:
-            if action == "START" and not parked_upid:
+            if action == "START" and not parked_upid and not enrolled:
                 raise PowerError("POWER_PARK_PROVENANCE_LOST")
+            if waiting_target:
+                # A request can be cancelled, its disk can fill, or another VM can
+                # power off between selecting an idle desktop and shutting it down.
+                self._check_binding(waiting_target)
+                self.provider.verify_task_history(waiting_target, None)
+                desired = self.provider.state(waiting_target)
+                if desired.status != ProxmoxStatus.STOPPED:
+                    return
+                pools = capacity.target_pools(self.provider, waiting_target)
+                sampled = utcnow()
+                sample = capacity.sample_node(self.provider, waiting_target)
+                if (
+                    sample["qemu"].get(str(waiting_target.vm_id), {}).get("maxmem")
+                    != desired.memory_max_bytes
+                ):
+                    return
+                hard_limit = self.provider.can_start(waiting_target, desired)
+            self._check_binding(target)
+            if action == "START":
+                try:
+                    pools = capacity.target_pools(self.provider, target)
+                    sampled = utcnow()
+                    sample = capacity.sample_node(self.provider, target)
+                except PowerError:
+                    sample = None
             if verified_tasks:
                 self.provider.verify_task_history(
                     target, parked_upid, verified_snapshot_tasks=verified_tasks
@@ -379,19 +520,30 @@ class PowerWorker:
             if action == "START":
                 if snapshot.status != ProxmoxStatus.STOPPED:
                     raise PowerError("POWER_VM_STATE_CHANGED")
-                if not self.provider.can_start(target, snapshot):
-                    raise PowerError("POWER_CAPACITY_INSUFFICIENT")
+                if (
+                    sample
+                    and sample["qemu"].get(str(target.vm_id), {}).get("maxmem")
+                    != snapshot.memory_max_bytes
+                ):
+                    sample = None
+                hard_limit = self.provider.can_start(target, snapshot)
             elif snapshot.status != ProxmoxStatus.RUNNING:
                 raise PowerError("POWER_VM_STATE_CHANGED")
         except PowerError as exc:
             reason = str(exc)
+            if reclaim or (action == "SHUTDOWN" and reason in TRANSIENT):
+                return
         checked_at = time.monotonic()
         with self.factory.begin() as db:
+            if action == "START" or reclaim:
+                lock_hospital_access(db)
             asset, ctl = _locked(db, target)
             if (
                 not ctl
                 or not ctl.enabled
                 or not asset.vm_power_enabled
+                or asset.vm_power_revision != enrollment_version
+                or scheduler.locked_node(db, target.node).revision != policy_revision
                 or ctl.target_digest != digest
                 or (
                     ctl.phase,
@@ -405,7 +557,9 @@ class PowerWorker:
                 return
             now = utcnow()
             if action == "SHUTDOWN" and (
-                ctl.phase != "IDLE" or not ctl.idle_due_at or ctl.idle_due_at > now
+                ctl.phase != "IDLE"
+                or not ctl.idle_due_at
+                or (ctl.idle_due_at > now and not reclaim)
             ):
                 return
             if action == "START" and (ctl.phase != "STARTING" or not ctl.wake_request_id):
@@ -414,24 +568,38 @@ class PowerWorker:
                 return
             try:
                 _available(db, ctl, asset)
+                entry = db.get(PowerEnrollment, asset.id)
+                if enrolled and (
+                    not entry or not enrollment_matches(entry, digest, ctl.scope_environment_id)
+                ):
+                    return
+                if reclaim and (
+                    not waiting_target
+                    or not sample
+                    or not scheduler.can_reclaim(
+                        db,
+                        target,
+                        reclaim,
+                        now,
+                        waiting_target,
+                        self.provider.config.target_digest(waiting_target),
+                        sample,
+                        pools,
+                        sampled,
+                        hard_limit,
+                    )
+                ):
+                    return
                 if action == "START":
                     if ctl.wake_request_id is None or not wake_authorized(
-                        db, ctl.wake_request_id, asset.id, now
+                        db, ctl.wake_request_id, asset.id, now, locked=True
                     ):
-                        raise PowerError("POWER_REQUEST_NOT_AUTHORIZED")
-                    another = db.scalar(
-                        select(VmPowerOperation.id)
-                        .where(
-                            VmPowerOperation.node == target.node,
-                            VmPowerOperation.action == "START",
-                            VmPowerOperation.state.in_(
-                                ("ISSUING", "TRACKING", "WAIT_RDP", "UNKNOWN")
-                            ),
-                        )
-                        .limit(1)
-                        .with_for_update(read=True)
-                    )
-                    if another:
+                        return
+                    if reason in TRANSIENT:
+                        sample, reason = None, None
+                    if not reason and not scheduler.gate_start(
+                        db, target, ctl.wake_request_id, sample, pools, sampled, hard_limit
+                    ):
                         return
                 if reason:
                     raise PowerError(reason)
@@ -464,8 +632,13 @@ class PowerWorker:
                 "VM_POWER_DISPATCHED",
                 asset.id,
                 "SUCCESS",
-                {"operation_id": str(operation_id), "action": action},
+                {
+                    "operation_id": str(operation_id),
+                    "action": action,
+                    "pressure_reclaim": bool(reclaim),
+                },
             )
+            scheduler.record_change(db, target.node, operation_id, snapshot.memory_max_bytes)
         # Only this stack frame owns the one dispatch. Even a lost response cannot re-enter it.
         try:
             upid = self.provider.submit(target, action)
@@ -494,6 +667,8 @@ class PowerWorker:
             op = db.get(VmPowerOperation, op_id, with_for_update=True)
             if ctl and ctl.operation_id == op_id and op and op.state not in {"FAILED", "SUCCEEDED"}:
                 _review(db, ctl, reason, op, uncertain=uncertain)
+                if not uncertain:
+                    scheduler.record_change(db, target.node, op_id)
 
     def _observe(
         self,
@@ -554,10 +729,12 @@ class PowerWorker:
                 if not ready:
                     if utcnow() - issued_at > TASK_TIMEOUT:
                         _review(db, ctl, "POWER_RDP_NOT_READY", op)
+                        scheduler.record_change(db, target.node, op_id)
                     else:
                         op.state = "WAIT_RDP"
                     return
                 op.state, op.completed_at, op.error = "SUCCEEDED", utcnow(), None
+                scheduler.record_change(db, target.node, op_id)
                 if dedicated_scope(db, asset) != ctl.scope_environment_id:
                     _review(db, ctl, "POWER_SCOPE_CHANGED")
                     return
@@ -580,6 +757,57 @@ class PowerWorker:
         except PowerError as exc:
             if utcnow() - issued_at >= TASK_TIMEOUT:
                 self._set_error(target, op_id, str(exc), uncertain=True)
+
+
+def serve(worker: PowerWorker, snapshots: "SnapshotWorker", stopping: threading.Event) -> None:
+    """Bound fan-out, never run two iterations of a target concurrently.
+
+    Snapshot discovery and periodic aggregate sampling cannot consume the
+    power/reconciliation workers. State-changing paths use the SQL fence.
+    """
+    config = worker.provider.config
+    representatives = {t.node: t for t in config.targets}
+    scheduled: dict[tuple[str, str | UUID], Future[None]] = {}
+    due: dict[tuple[str, str | UUID], float] = {}
+    key: tuple[str, str | UUID]
+    with (
+        ThreadPoolExecutor(max_workers=4) as operations,
+        ThreadPoolExecutor(max_workers=3) as reports,
+        ThreadPoolExecutor(max_workers=2) as sampling,
+    ):
+        while not stopping.is_set():
+            now = time.monotonic()
+            for key, future in list(scheduled.items()):
+                if not future.done():
+                    continue
+                del scheduled[key]
+                try:
+                    future.result()
+                except (PowerError, AppError):
+                    logger.warning("Power target temporarily unavailable")
+                except Exception:
+                    logger.error("Power worker iteration failed")
+                due[key] = now + (10 if key[0] == "sample" else 2)
+            for node, target in representatives.items():
+                key = ("sample", node)
+                if key not in scheduled and due.get(key, 0) <= now:
+                    scheduled[key] = sampling.submit(
+                        scheduler.collect, worker.factory, worker.provider, target
+                    )
+            for target in config.targets:
+                for kind, executor, tick in (
+                    ("power", operations, worker.tick),
+                    ("snapshot", reports, snapshots.tick),
+                ):
+                    key = (kind, target.instance_id)
+                    if key not in scheduled and due.get(key, 0) <= now:
+                        scheduled[key] = executor.submit(tick, target)
+            if scheduled:
+                wait(scheduled.values(), timeout=0.5, return_when=FIRST_COMPLETED)
+            else:
+                stopping.wait(0.5)
+        for future in scheduled.values():
+            future.cancel()
 
 
 def main() -> None:
@@ -606,19 +834,7 @@ def main() -> None:
     stopping = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stopping.set())
-    while not stopping.is_set():
-        for target in config.targets:
-            if stopping.is_set():
-                break
-            try:
-                snapshots.tick(target)
-                worker.tick(target)
-            except (PowerError, AppError):
-                logger.warning("Power target temporarily unavailable")
-            except Exception:
-                # Avoid logging SQL parameters, catalog addresses, raw PVE replies or credentials.
-                logger.error("Power worker iteration failed")
-        stopping.wait(2)
+    serve(worker, snapshots, stopping)
 
 
 if __name__ == "__main__":

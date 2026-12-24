@@ -27,6 +27,7 @@ import {
   validCalendarDay,
 } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
+import WorkspaceWakeStatus from './WorkspaceWakeStatus.vue'
 import { estimatedServerTime, leaseRemaining } from '@/leaseRemaining'
 import { leaseStatusLabel, leaseStatusLabels } from '@/leaseStatusLabels'
 import { helpPath, navigate } from '@/router'
@@ -95,11 +96,12 @@ const historyLease = computed(() => scope.value === 'history'
   : undefined,
 )
 const wakeRequests = ref<WorkspaceWakeRequest[]>([])
-const wakeStatusLabels = {
-  STARTING: '正在启动 Windows，远程桌面就绪后可在此进入。',
-  CHECK_REQUIRED: 'Windows 启动超时，结果待核对，请联系管理员。',
-  FAILED: '工作空间启动未完成，请联系管理员核查。',
-} as const
+const wakeNotice = ref('')
+function wakeCancelled(id: string) {
+  wakeRequests.value = wakeRequests.value.filter(item => item.request_id !== id)
+  wakeNotice.value = '已取消本次工作空间申请。'
+  void load(0, 'manual', true)
+}
 const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
@@ -549,7 +551,7 @@ async function load(
     props.initialLeaseId === initialLeaseId
   activeLoadCount += 1
   requestInFlight.value = true
-  const hasVisibleLeases = leases.value.length > 0
+  const hasVisibleLeases = leases.value.length > 0 || (requestedScope === 'current' && wakeRequests.value.length > 0)
   if (!hasVisibleLeases) state.value = 'loading'
   else refreshing.value = true
   errorMessage.value = ''
@@ -1120,6 +1122,7 @@ watch(
     () => props.api, () => props.user.id, () => props.user.role, isActiveOperator],
   ([, , , api, owner, role, operator], [, , , previousApi, previousOwner, previousRole, previousOperator]) => {
     invalidateActionView()
+    wakeNotice.value = ''
     if (api !== previousApi || owner !== previousOwner || role !== previousRole || operator !== previousOperator) {
       if (mounted) startCollaboration()
       leases.value = []
@@ -1397,12 +1400,18 @@ onBeforeUnmount(() => {
       </p>
     </form>
 
-    <div v-if="!guestOnly && scope === 'current' && state === 'ready' && wakeRequests.length" role="status">
-      <p v-for="item in wakeRequests" :key="item.request_id" class="notice">
-        <strong>{{ item.environment_name }}</strong>
-        {{ wakeStatusLabels[item.state] }}
-      </p>
-    </div>
+    <template v-if="!guestOnly && scope === 'current'">
+      <p v-if="wakeNotice" role="status" class="notice">{{ wakeNotice }}</p>
+      <WorkspaceWakeStatus
+        v-for="item in wakeRequests"
+        :key="`${user.id}-${item.request_id}`"
+        :api="api"
+        :item="item"
+        :stale="freshnessIsStale"
+        @cancelled="wakeCancelled(item.request_id)"
+        @refresh="load(0, 'manual', true)"
+      />
+    </template>
     <StatePanel
       v-if="!guestOnly && state === 'loading'"
       :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"

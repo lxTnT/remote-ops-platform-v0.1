@@ -4,6 +4,7 @@ import type { SettingsApi, VmPowerPolicy } from '@/api/settings'
 import { safeErrorMessage } from '@/api/platform'
 
 const props = defineProps<{ api: SettingsApi }>()
+const emit = defineEmits<{ loaded: [idleMinutes: number] }>()
 const owner = new AbortController()
 const policy = ref<VmPowerPolicy | null>(null)
 const minutes = ref<number | string>('')
@@ -31,6 +32,7 @@ async function run(save: boolean) {
     if (owner.signal.aborted) return
     if (!result) throw new Error('Policy unavailable')
     policy.value = result
+    emit('loaded', result.idle_minutes)
     minutes.value = result.idle_minutes
     if (save) notice.value = '空闲等待时间已保存。'
   } catch (cause) {
@@ -57,7 +59,7 @@ onBeforeUnmount(() => owner.abort())
         重新载入
       </button>
     </div>
-    <p>此等待时间适用于自动启停已生效的 Windows 资产，从租约释放并清理完成后开始计时。可在资产编辑页逐台调整启停设置。</p>
+    <p>常规等待时间从租约释放并清理完成后开始计时。不能短于节点的资源紧张关机时间。可在 Windows 资产详情逐台调整电源模式。</p>
     <form class="filter-actions" @submit.prevent="run(true)">
       <label class="control-field">
         <span>空闲后关机等待时间（分钟）</span>

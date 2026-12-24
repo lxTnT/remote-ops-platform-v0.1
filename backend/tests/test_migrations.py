@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261222_0039"
+_BACKEND_HEAD = "20261224_0040"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -1986,8 +1986,8 @@ def test_access_info_migration_keeps_private_addresses_and_rejects_loss(tmp_path
             conn.execute(
                 text("ALTER TABLE remote_environments ADD COLUMN bastion_name VARCHAR(128)")
             )
-        command.upgrade(config, "head")
-        require_access_info_schema(inspect(engine), _BACKEND_HEAD)
+        command.upgrade(config, "20261222_0039")
+        require_access_info_schema(inspect(engine), "20261222_0039")
         with engine.connect() as conn:
             assert conn.execute(
                 text(
@@ -1999,12 +1999,58 @@ def test_access_info_migration_keeps_private_addresses_and_rejects_loss(tmp_path
         assert not set(ACCESS_COLUMNS).intersection(
             c["name"] for c in inspect(engine).get_columns("remote_environments")
         )
-        command.upgrade(config, "head")
+        command.upgrade(config, "20261222_0039")
         with engine.begin() as conn:
             conn.execute(text("UPDATE remote_environments SET bastion_name='example'"))
         with pytest.raises(RuntimeError, match="Retain published"):
             command.downgrade(config, previous)
+        _assert_migration_revision(engine, "20261222_0039")
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_capacity_migration_resumes_empty_partial_and_blocks_unsafe_rollback(tmp_path, monkeypatch):
+    from app.vm_capacity_schema import capacity_tables, require_vm_capacity_schema
+    from app.workspaces.capacity import CapacityNode
+
+    url = f"sqlite:///{(tmp_path / 'capacity.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = _alembic_config(url)
+    engine = create_engine(url)
+    previous = "20261222_0039"
+    try:
+        command.upgrade(config, previous)
+        _seed_terminal_migration_evidence(engine)
+        with engine.begin() as conn:
+            before = conn.execute(text("SELECT * FROM workspace_instances")).all()
+            CapacityNode.__table__.create(conn)
+        command.upgrade(config, "head")
+        require_vm_capacity_schema(inspect(engine), _BACKEND_HEAD)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT * FROM workspace_instances")).all() == before
+            for table in capacity_tables():
+                assert conn.scalar(text(f"SELECT COUNT(*) FROM {table}")) == 0
+        command.downgrade(config, previous)
+        assert not set(capacity_tables()).intersection(inspect(engine).get_table_names())
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO workspace_lease_acquisitions "
+                "(id,user_id,idempotency_key_hash,request_fingerprint,result_error_code) "
+                "SELECT randomblob(16),id,'key','request','WORKSPACE_STARTING' FROM users LIMIT 1"
+            ))
+        with pytest.raises(RuntimeError, match="VM_CAPACITY_DOWNGRADE_BUSY"):
+            command.downgrade(config, previous)
         _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE workspace_lease_acquisitions SET result_error_code='WORKSPACE_START_FAILED'"))
+            conn.execute(CapacityNode.__table__.insert().values(node="synthetic"))
+        with pytest.raises(RuntimeError, match="VM_CAPACITY_RETAIN_WITH_COMPATIBLE_RELEASE"):
+            command.downgrade(config, previous)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        require_vm_capacity_schema(inspect(engine), _BACKEND_HEAD)
     finally:
         engine.dispose()
         get_settings.cache_clear()

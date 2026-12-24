@@ -10,7 +10,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.errors import AppError
@@ -24,6 +24,7 @@ from app.db.models import (
 )
 from app.proxmox.provider import HttpProxmoxProvider, ProxmoxProvider
 from app.workspaces.service import (
+    fail_wake_acquisition,
     finalize_registered_release,
     finalize_wake_acquisition,
     registered_release_requires_api,
@@ -50,10 +51,13 @@ class WorkspaceFinalizer:
     def finish_wakes(self, stop: threading.Event) -> None:
         identifier = WorkspaceLeaseAcquisition.id
         query = (
-            select(identifier)
-            .join(VmPowerControl, VmPowerControl.wake_request_id == identifier)
+            select(identifier, VmPowerControl.phase)
+            .outerjoin(VmPowerControl, VmPowerControl.wake_request_id == identifier)
             .where(
-                VmPowerControl.phase == "READY",
+                or_(
+                    VmPowerControl.phase == "READY",
+                    WorkspaceLeaseAcquisition.created_at <= utcnow() - timedelta(minutes=1),
+                ),
                 WorkspaceLeaseAcquisition.result_error_code == STARTING,
                 WorkspaceLeaseAcquisition.lease_id.is_(None),
             )
@@ -62,14 +66,17 @@ class WorkspaceFinalizer:
             query = query.where(identifier > self.wake_after)
         limit = self.settings.workspace_release_finalize_batch_size
         with self.factory() as session:
-            ids = session.scalars(query.order_by(identifier).limit(limit)).all()
-        for request_id in ids:
+            ids = session.execute(query.order_by(identifier).limit(limit)).all()
+        for request_id, phase in ids:
             if stop.is_set():
                 return
             self.wake_after = request_id
             try:
                 with self.factory() as session:
-                    finalize_wake_acquisition(session, request_id)
+                    if phase == "READY":
+                        finalize_wake_acquisition(session, request_id)
+                    else:
+                        fail_wake_acquisition(session, request_id, expired_only=True)
             except Exception:
                 # Keep SQL parameters and file paths out of logs.
                 logger.warning("API wake finalization deferred for %s", request_id)

@@ -334,6 +334,36 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.emitted('acquired')).toBeUndefined()
     wrapper.unmount()
   })
+  it('follows queue progress in the modal and rechecks a cancellation race without creating a new lease', async () => {
+    const queued = {
+      request_id: leaseId, remote_environment_id: environment.id, state: 'STARTING',
+      stage: 'QUEUED', reason: 'MEMORY', ahead: 1, cancellable: true,
+    }
+    const api = apiWith({
+      acquireLease: vi.fn().mockResolvedValue(queued),
+      cancelWakeRequest: vi.fn().mockRejectedValue(new ApiError(409, 'POWER_QUEUE_CONFLICT', 'raw-error')),
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [], offset: 0, limit: 20, total: 0,
+        wake_requests: [{ ...queued, stage: 'WAIT_RDP', cancellable: false }],
+      }),
+    })
+    const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('合成排队验收')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前可用内存不足')
+    expect(wrapper.text()).toContain('前方还有 1 个申请')
+    expect(wrapper.find('form').exists()).toBe(false)
+    await wrapper.get('.wake-status button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在等待远程桌面就绪')
+    expect(wrapper.find('.wake-status button').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('raw-error')
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.launchLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 
   it('closes the request modal after the browser handoff succeeds', async () => {
     const api = apiWith()

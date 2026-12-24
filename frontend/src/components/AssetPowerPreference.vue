@@ -14,7 +14,7 @@ defineProps<{ disabled?: boolean }>()
       >
       自动启停此 Windows 虚拟机
     </label>
-    <p class="muted">满足托管条件后，租约释放并持续空闲时关机，下次申请时开机。需常开的资产请关闭此项。</p>
+    <p class="muted">满足托管条件后，租约释放并持续空闲时关机，下次申请时开机。需要常开的资产可在资产详情中选择“常开”模式。</p>
   </div>
 </template>
 

@@ -26,6 +26,7 @@ from runtime_release.schema_versions import (
     BACKEND_0037,
     BACKEND_0038,
     BACKEND_0039,
+    BACKEND_0040,
     GATEWAY_0003,
     GATEWAY_0004,
     require_schema_source_commit,
@@ -77,14 +78,41 @@ def test_release_supports_only_qualified_named_rule_upgrade_and_same_head():
 
 def test_release_material_derives_current_migration_graph():
     actual = {c["service"]: c for c in material._derive_db_schema_contract(ROOT)}
-    assert actual["backend"]["heads"] == [BACKEND_0039]
+    assert actual["backend"]["heads"] == [BACKEND_0040]
     assert actual["gateway"]["heads"] == [GATEWAY_0004]
     assert actual["backend"]["revisions"][BACKEND_0037] == BACKEND_0036
     assert _migration_graph(actual["backend"], BACKEND_0036, BACKEND_0037)
     assert actual["backend"]["revisions"][BACKEND_0038] == BACKEND_0037
     assert _migration_graph(actual["backend"], BACKEND_0037, BACKEND_0038)
     assert actual["backend"]["revisions"][BACKEND_0039] == BACKEND_0038
+    assert actual["backend"]["revisions"][BACKEND_0040] == BACKEND_0039
+    assert _migration_graph(actual["backend"], BACKEND_0039, BACKEND_0040)
     assert _migration_graph(actual["backend"], BACKEND_0038, BACKEND_0039)
+
+
+def test_capacity_requires_approved_source_and_retained_rollback():
+    source, target = heads(BACKEND_0039), heads(BACKEND_0040)
+    assert fe010_schema_mode(source, target, ["api"]) == "app_upgrade"
+    assert fe010_schema_mode(target, target, ["api"]) == "retained_rollback"
+    require_schema_source_commit(BACKEND_0039, BACKEND_0040, "fe8f36269811aa35f18091d90f3c62c0f1236e21")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0039, BACKEND_0040, "1" * 40)
+    for old, new in ((BACKEND_0038, BACKEND_0040), (BACKEND_0040, BACKEND_0039)):
+        with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+            fe010_schema_mode(heads(old), heads(new), ["api"])
+    with pytest.raises(ReleaseError, match="SCHEMA_TRANSITION_UNSUPPORTED"):
+        spec_schema_pair(specification(BACKEND_0039, BACKEND_0040, "app_upgrade", GATEWAY_0003))
+    native = object.__new__(NativeSchemaTransition)
+    native.source_head, native.target_head = BACKEND_0039, BACKEND_0040
+    assert native.data_projection_exclusions() == (
+        " AND TABLE_NAME NOT IN ('vm_capacity_nodes','vm_capacity_samples','vm_power_enrollments')"
+    )
+    native.source_head = BACKEND_0040
+    assert native.data_projection_exclusions() == ""
+    for raw in (b"1\n0\n0", b"0\n1\n0", b"0\n0\n1", b"0\n0"):
+        native.sql = lambda query: raw
+        with pytest.raises(ReleaseError, match="SCHEMA_CAPACITY_INITIAL_STATE_INVALID"):
+            native.assert_empty_capacity_state()
 
 
 def test_access_info_requires_approved_source_and_preserves_gateway():
@@ -148,8 +176,9 @@ def test_release_requires_graph_in_0037_material(monkeypatch, tmp_path):
         material.verify_release(tmp_path)
 
 
-def test_registration_prepare_accepts_named_rule_release(tmp_path, monkeypatch):
-    new = heads(BACKEND_0037)
+@pytest.mark.parametrize("head", [BACKEND_0037, BACKEND_0039, BACKEND_0040])
+def test_registration_prepare_accepts_named_rule_release(tmp_path, monkeypatch, head):
+    new = heads(head)
     material_record = {
         "required_db_schemas": [dict(service=role, **val) for role, val in new.items()]
     }
@@ -277,12 +306,14 @@ class NamedRuleInspector(Inspector):
     *[(BACKEND_0037, drift) for drift in (None, "named_rule", "legacy_snapshot")],
     *[(BACKEND_0038, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation")],
     *[(BACKEND_0039, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation", "access_info")],
+    *[(BACKEND_0040, drift) for drift in (None, "named_rule", "legacy_snapshot", "allocation", "access_info", "capacity", "primary")],
 ])
 def test_complete_preflight_preserves_prior_checks(
     mode, revision, drift, tmp_path, monkeypatch
 ):
     # Register the same independently declared models used by earlier full consumers.
     from app.integration_observation import BrowserCertificateObservation
+    from app.workspaces.capacity import CapacityNode, CapacitySample, PowerEnrollment
     from app.workspaces.vm_power import VmPowerControl
     from app.workspaces.wake_request import WorkspaceWakeRequest
 
@@ -290,11 +321,23 @@ def test_complete_preflight_preserves_prior_checks(
         model.__table__ is not None
         for model in (
             BrowserCertificateObservation,
+            CapacityNode,
+            CapacitySample,
+            PowerEnrollment,
             VmPowerControl,
             WorkspaceWakeRequest,
         )
     )
     inspector, connection = NamedRuleInspector(revision=revision), Connection()
+    if drift == "capacity":
+        del inspector.columns["vm_power_enrollments"]
+    if drift == "primary":
+        orig = inspector.get_pk_constraint
+        monkeypatch.setattr(
+            inspector, "get_pk_constraint",
+            lambda table: ({"constrained_columns": ["bucket_at", "node"]}
+                           if table == "vm_capacity_samples" else orig(table)),
+        )
     if drift == "named_rule":
         inspector.columns["hospital_access_grants"] = [
             c
@@ -328,6 +371,8 @@ def test_complete_preflight_preserves_prior_checks(
             "legacy_snapshot": "VM_SNAPSHOT_SCOPE_SCHEMA_INVALID",
             "allocation": "LEASE_ALLOCATION_SCHEMA_INVALID",
             "access_info": "ACCESS_INFO_SCHEMA_INVALID",
+            "capacity": "VM_CAPACITY_SCHEMA_INVALID",
+            "primary": "VM_CAPACITY_SCHEMA_INVALID",
         }[drift]
         assert code == 1 and reason in stderr and not marker.exists(), (stdout, stderr)
     else:
@@ -343,3 +388,5 @@ def test_complete_preflight_preserves_prior_checks(
             "hospital_access_grants",
         } <= inspector.visited
         assert marker.exists() == (mode == "service")
+        if revision == BACKEND_0040:
+            assert {"vm_capacity_nodes", "vm_capacity_samples", "vm_power_enrollments"} <= inspector.visited

@@ -24,6 +24,7 @@ from app.db.models import (
     uuid_column,
 )
 from app.db.types import UUIDBinary
+from app.workspaces.capacity import PowerEnrollment
 
 DEFAULT_IDLE_MINUTES = 30
 HEARTBEAT_SECONDS = 90
@@ -112,9 +113,13 @@ def set_asset_power_preference(
     instance.vm_power_enabled = enabled
     instance.vm_power_revision += 1
     ctl = power_control(session, instance.id, lock=True)
+    if not enabled:
+        entry = session.get(PowerEnrollment, instance.id, with_for_update=True)
+        if entry:
+            session.delete(entry)
     if ctl and not enabled:
         ctl.enabled = False
-        if ctl.phase == "IDLE":
+        if ctl.phase in {"IDLE", "DORMANT"}:
             ctl.phase, ctl.idle_due_at = "ONLINE", None
         elif ctl.phase == "REVIEW" and not ctl.wake_request_id:
             operation = (
@@ -141,7 +146,9 @@ def set_asset_power_preference(
     )
 
 
-def dedicated_scope(session: Session, instance: WorkspaceInstance) -> UUID | None:
+def dedicated_scope(
+    session: Session, instance: WorkspaceInstance, *, staging: bool = False
+) -> UUID | None:
     """Every link counts, including dormant hospitals that could later be enabled."""
     linked = select(RemoteEnvironmentAsset.remote_environment_id).where(
         RemoteEnvironmentAsset.workspace_instance_id == instance.id
@@ -155,7 +162,11 @@ def dedicated_scope(session: Session, instance: WorkspaceInstance) -> UUID | Non
             & RemoteEnvironment.asset_list_enabled.is_(False)
         )
     rows = session.scalars(select(RemoteEnvironment).where(or_(*clauses)).limit(2)).all()
-    if len(rows) != 1 or rows[0].status != RemoteEnvironmentStatus.ENABLED:
+    if len(rows) != 1 or not (
+        rows[0].status == RemoteEnvironmentStatus.ENABLED
+        or (staging and rows[0].asset_list_enabled
+            and rows[0].status == RemoteEnvironmentStatus.CONFIGURING)
+    ):
         return None
     env = rows[0]
     hospital = session.get(Hospital, env.hospital_id)
@@ -219,7 +230,7 @@ def power_admission(
         return "BLOCKED"
     if control.phase == "READY" and wake_request_id and control.wake_request_id == wake_request_id:
         return "WARM"
-    if control.phase in {"PARKED", "STOPPING"} and control.wake_request_id is None:
+    if control.phase in {"PARKED", "DORMANT", "STOPPING"} and control.wake_request_id is None:
         return "COLD"
     return "BLOCKED"
 
@@ -236,6 +247,9 @@ def mark_released(session: Session, instance: WorkspaceInstance, now: datetime) 
         and control.scope_environment_id is not None
         and control.scope_environment_id == dedicated_scope(session, instance)
     ):
+        enrollment = session.get(PowerEnrollment, instance.id)
+        if enrollment and enrollment.mode != "AUTO":
+            return
         policy = session.get(VmPowerPolicy, 1)
         control.phase = "IDLE"
         control.idle_due_at = now + timedelta(
@@ -257,7 +271,7 @@ def reserve_wake(
     if not control or power_admission(control, instance) != "COLD":
         raise AppError("WORKSPACE_BUSY", "The workspace is no longer available", 409)
     control.wake_request_id = request_id
-    if control.phase == "PARKED":
+    if control.phase in {"PARKED", "DORMANT"}:
         control.phase = "STARTING"
 
 
@@ -272,6 +286,8 @@ def release_wake(session: Session, instance_id: UUID, request_id: UUID) -> None:
         )
         if operation and operation.action == "SHUTDOWN" and operation.state == "SUCCEEDED":
             control.phase = "PARKED"
+        elif not operation or operation.state in {"SUCCEEDED", "FAILED"}:
+            control.phase = "DORMANT" if control.enabled else "ONLINE"
     if control.phase == "READY":
         control.phase = "ONLINE"
         instance = session.get(WorkspaceInstance, instance_id)

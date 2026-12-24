@@ -51,7 +51,9 @@ class WakeQueued(Exception):
         self.request_id = request_id
 
 
-def assert_power_edit_allowed(session: Session, instance_id: UUID) -> None:
+def assert_power_edit_allowed(
+    session: Session, instance_id: UUID, *, status_only: bool = False
+) -> None:
     """Called after the asset lock; an operation must finish before changing its target."""
     from app.workspaces.vm_snapshots import snapshot_operation
 
@@ -60,14 +62,17 @@ def assert_power_edit_allowed(session: Session, instance_id: UUID) -> None:
     control = power_control(session, instance_id, lock=True)
     if control and (
         control.wake_request_id
-        or control.phase in {"STOPPING", "PARKED", "STARTING", "READY", "REVIEW"}
+        or control.phase in {"STOPPING", "STARTING", "READY", "REVIEW"}
+        or (control.phase == "PARKED" and not status_only)
     ):
         raise AppError(
             "INSTANCE_POWER_OPERATION", "Managed power operation requires resolution", 409
         )
 
 
-def wake_authorized(session: Session, request_id: UUID, instance_id: UUID, now: datetime) -> bool:
+def wake_authorized(
+    session: Session, request_id: UUID, instance_id: UUID, now: datetime, *, locked: bool = False
+) -> bool:
     """Re-check the original person and target, never an owner supplied by the browser."""
     row = session.execute(
         select(WorkspaceWakeRequest, WorkspaceLeaseAcquisition.user_id)
@@ -100,7 +105,7 @@ def wake_authorized(session: Session, request_id: UUID, instance_id: UUID, now: 
     if not asset_is_member(session, env, instance):
         return False
     try:
-        require_hospital_access(session, user_id, env.hospital_id)
+        require_hospital_access(session, user_id, env.hospital_id, locked=locked)
     except AppError as exc:
         if exc.code == "HOSPITAL_ACCESS_DENIED":
             return False

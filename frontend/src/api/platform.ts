@@ -938,6 +938,11 @@ export interface WorkspaceWakeRequest {
   remote_environment_id: string
   environment_name?: string | null
   state: 'STARTING' | 'CHECK_REQUIRED' | 'FAILED'
+  stage?: 'QUEUED' | 'RECLAIMING' | 'STARTING' | 'WAIT_RDP' | null
+  reason?: string | null
+  ahead?: number | null
+  deadline_at?: string | null
+  cancellable?: boolean
 }
 
 export interface LeaseAcquireInput {
@@ -1502,6 +1507,7 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     environmentId: string,
     input: LeaseAcquireInput,
   ): Promise<WorkspaceLease | WorkspaceWakeRequest>
+  cancelWakeRequest?(requestId: string, signal?: AbortSignal): Promise<{ cancelled: boolean }>
   listMyLeases(
     offset?: number,
     limit?: number,
@@ -1556,6 +1562,12 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     }),
   getVmPowerPolicy: (signal) =>
     request('/api/v1/admin/settings/vm-power', { signal, cache: 'no-store' }),
+  getVmCapacity: (signal) =>
+    request('/api/v1/admin/settings/vm-capacity', { signal, cache: 'no-store' }),
+  updateVmCapacity: (input, signal) =>
+    request('/api/v1/admin/settings/vm-capacity', {
+      method: 'PUT', body: JSON.stringify(input), signal,
+    }),
   updateVmPowerPolicy: (input, signal) =>
     request('/api/v1/admin/settings/vm-power', { method: 'PUT', body: JSON.stringify(input), signal }),
   getVmPowerAsset: (id, signal) =>
@@ -1975,6 +1987,10 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
+  cancelWakeRequest: (requestId, signal) =>
+    request(`/api/v1/workspace-wake-requests/${encodeURIComponent(requestId)}/cancel`, {
+      method: 'POST', signal,
+    }),
   listMyLeases: (
     offset = 0,
     limit = 50,
@@ -2339,6 +2355,11 @@ export function safeErrorMessage(error: unknown, fallback: string): string {
   if (error.status === 401) return '登录状态已失效，请重新登录。'
   if (error.status === 403) return '当前账号无权执行此操作。'
   if (error.status === 404) return '请求的资源不存在或已不可用。'
+  if (error.code === 'POWER_POLICY_CONFLICT') return '配置已变更或观测已过期，请重新载入后核对。'
+  if (error.code === 'POWER_ENROLLMENT_REQUIRED') return '请先确认此资产的托管条件。'
+  if (error.code === 'POWER_TARGET_BUSY') return '资产尚未空闲或有任务未结束，暂时不能纳管。'
+  if (error.code === 'POWER_SCOPE_CHANGED') return '托管范围或虚拟机身份已变化，请刷新并核对资产。'
+  if (error.code === 'POWER_QUEUE_CONFLICT') return '申请状态已变化，请在“我的会话”核对是否已取得租约。'
   if (error.status === 409) return '当前状态发生变化，请刷新后重试。'
   if (error.status === 422) return '提交的信息不符合要求，请检查后重试。'
   if (error.status === 429) return '请求过于频繁，请稍后重试。'

@@ -16,6 +16,7 @@ from app.db.models import (
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    ResourceOnboardingOperation,
     VmSnapshotOperation,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
@@ -40,6 +41,7 @@ def _factory() -> sessionmaker[Session]:
             WorkspaceInstance.__table__,
             VmPowerControl.__table__,
             VmSnapshotOperation.__table__,
+            ResourceOnboardingOperation.__table__,
         ],
     )
     return sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
@@ -109,6 +111,7 @@ def _dispose_factory(factory: sessionmaker[Session]) -> None:
             Hospital.__table__,
             VmPowerControl.__table__,
             VmSnapshotOperation.__table__,
+            ResourceOnboardingOperation.__table__,
         ],
     )
     factory.kw["bind"].dispose()
@@ -117,7 +120,7 @@ def _dispose_factory(factory: sessionmaker[Session]) -> None:
 def test_mixed_pool_summary_separates_confirmed_unknown_and_unavailable(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -230,7 +233,7 @@ def test_summary_priority_keeps_environment_gates_and_reuse_busy_out_of_confirme
 ) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -314,7 +317,7 @@ def test_summary_priority_keeps_environment_gates_and_reuse_busy_out_of_confirme
 def test_binding_changed_marker_keeps_old_snapshot_pending_until_new_result(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -398,7 +401,7 @@ def test_binding_changed_marker_keeps_old_snapshot_pending_until_new_result(monk
 def test_all_stale_members_are_unknown_and_never_confirmed(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -451,7 +454,7 @@ def test_persistent_non_running_states_are_exactly_unavailable(
 ) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -490,7 +493,7 @@ def test_persistent_non_running_states_are_exactly_unavailable(
 def test_disabled_environment_wins_over_member_observation_states(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -527,7 +530,7 @@ def test_disabled_environment_wins_over_member_observation_states(monkeypatch) -
 def test_empty_pool_is_exact_zero_and_configuration_error(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -568,7 +571,7 @@ def test_fresh_running_member_with_active_fact_is_busy_and_unavailable(monkeypat
             )
             monkeypatch.setattr(
                 "app.workspaces.resource_evaluator._active_instance_ids",
-                lambda _session, _instance_ids: {instances[0].id},
+                lambda _session, _instance_ids, *, for_update: {instances[0].id},
             )
             evaluation = evaluate_remote_environment(
                 session,
@@ -595,7 +598,7 @@ def test_fresh_running_member_with_active_fact_is_busy_and_unavailable(monkeypat
 def test_future_snapshot_is_pending_update_and_not_confirmed(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -655,7 +658,7 @@ def test_legacy_nullable_occupancy_capacity_fields_remain_nullable() -> None:
 def test_generation_zero_legacy_observation_times_fall_back_to_snapshot(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.workspaces.resource_evaluator._active_instance_ids",
-        lambda _session, _instance_ids: set(),
+        lambda _session, _instance_ids, *, for_update: set(),
     )
     factory = _factory()
     now = datetime(2026, 9, 12, 12, 0, 0)

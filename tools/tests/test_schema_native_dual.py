@@ -22,7 +22,7 @@ from runtime_release.schema_native import (
     NativeSchemaTransition,
     PAIRED_INTERRUPT_WORKERS,
 )
-from runtime_release.schema_versions import BACKEND_0027
+from runtime_release.schema_versions import BACKEND_0027, BACKEND_0040
 
 
 @pytest.fixture
@@ -279,12 +279,13 @@ def test_confirm_gateway_after_lost_reply_binds_original_container_epoch(pair, m
         gateway.confirm_migration()
 
 
-def test_retained_rollback_preserves_fe010_fields_and_never_issues_ddl(pair):
+@pytest.mark.parametrize("head", [FE010_BACKEND_HEAD, BACKEND_0040])
+def test_retained_rollback_preserves_fe010_fields_and_never_issues_ddl(pair, head):
     assert "workspace_collaborations" in pair.data_projection_exclusions()
     assert "gateway_collaborations" in pair.gateway().data_projection_exclusions()
     pair.spec["mode"] = "retained_rollback"
-    pair.source_head = FE010_BACKEND_HEAD
-    pair.spec["source"]["head"] = FE010_BACKEND_HEAD
+    pair.source_head = pair.target_head = head
+    pair.spec["source"]["head"] = pair.spec["target"]["head"] = head
     pair.spec["gateway"]["source"]["head"] = FE010_GATEWAY_HEAD
     gateway = pair.gateway()
     assert pair.data_projection_exclusions() == gateway.data_projection_exclusions() == ""

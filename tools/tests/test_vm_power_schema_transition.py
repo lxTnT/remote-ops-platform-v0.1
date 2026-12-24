@@ -1,5 +1,6 @@
 """Exercise the exact upgrade pair, new table projection and external-effect maintenance gates."""
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from runtime_release.schema_versions import (
     BACKEND_0034,
     BACKEND_0035,
     BACKEND_0036,
+    BACKEND_0039,
+    BACKEND_0040,
     GATEWAY_0004,
     require_schema_source_commit,
     spec_schema_pair,
@@ -109,10 +112,11 @@ def test_upgrade_pair_retains_policies_and_existing_tables():
             assert not exclude
 
 
+@pytest.mark.parametrize("head", [BACKEND_0033, BACKEND_0039, BACKEND_0040])
 @pytest.mark.parametrize("busy", [None, "controls", "operations", "acquisitions"])
-def test_retained_power_operations_cannot_slip_past_activity_gate(busy):
+def test_retained_power_operations_cannot_slip_past_activity_gate(busy, head):
     native = object.__new__(NativeSchemaTransition)
-    native.source_head = BACKEND_0033
+    native.source_head = head
 
     def read(sql):
         checks = sql.strip(";").split(";")
@@ -138,6 +142,58 @@ def test_retained_power_operations_cannot_slip_past_activity_gate(busy):
             native.assert_no_activity()
     else:
         native.assert_no_activity()
+
+
+def test_dormant_only_counts_as_idle_on_0040_after_verified_enrollment_and_worker_drain():
+    native = object.__new__(NativeSchemaTransition)
+    native.source_head = BACKEND_0039
+    native.target_head = BACKEND_0040
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE vm_power_controls(instance_id, phase, operation_id, wake_request_id, idle_due_at,
+            target_digest, scope_environment_id, enabled, capability_observed_at);
+        INSERT INTO vm_power_controls VALUES(1,'DORMANT',NULL,NULL,NULL,'fixture',2,1,0);
+        CREATE TABLE vm_power_enrollments(instance_id, target_digest, environment_id, mode, exclusive);
+        INSERT INTO vm_power_enrollments VALUES(1,'fixture',2,'AUTO',1);
+    """)
+    actual = BACKEND_0039
+
+    def read(sql):
+        if sql.startswith("SELECT version_num"):
+            return actual.encode()
+        counts = []
+        for statement in sql.strip(";").split(";"):
+            if "FROM vm_power_controls" in statement:
+                check = statement.replace("BINARY ", "").replace("UTC_TIMESTAMP(6)-INTERVAL 90 SECOND", "10")
+                counts.append(str(db.execute(check).fetchone()[0]))
+            else:
+                counts.append("0")
+        return "\n".join(counts).encode()
+
+    native.sql = read
+    with pytest.raises(ReleaseError, match="SCHEMA_WRITER_ACTIVITY_PRESENT"):
+        native.assert_no_activity()
+    actual = BACKEND_0040
+    native.assert_no_activity()
+    native.source_head = BACKEND_0040
+    native.assert_no_activity()
+    for mutation in (
+        "UPDATE vm_power_controls SET operation_id=3",
+        "UPDATE vm_power_controls SET wake_request_id=3",
+        "UPDATE vm_power_controls SET idle_due_at=3",
+        "UPDATE vm_power_controls SET capability_observed_at=20",
+        "UPDATE vm_power_enrollments SET target_digest='other'",
+        "UPDATE vm_power_enrollments SET environment_id=3",
+        "UPDATE vm_power_enrollments SET exclusive=0",
+        "DELETE FROM vm_power_enrollments",
+    ):
+        db.execute("SAVEPOINT fixture")
+        db.execute(mutation)
+        with pytest.raises(ReleaseError, match="SCHEMA_WRITER_ACTIVITY_PRESENT"):
+            native.assert_no_activity()
+        db.execute("ROLLBACK TO fixture")
+        db.execute("RELEASE fixture")
+    db.close()
 
 
 def test_recovered_upgrade_checks_activity_against_actual_head():
@@ -170,25 +226,30 @@ def test_new_power_configuration_must_start_empty():
         native.assert_empty_power_state()
 
 
-@pytest.mark.parametrize("kind", ["power", "snapshot"])
+@pytest.mark.parametrize("kind", ["power", "snapshot", "capacity"])
 @pytest.mark.parametrize("drift", [None, "columns", "indexes", "parents", "table"])
 def test_native_power_layout_compares_migration_metadata(kind, drift):
+    from app.workspaces.capacity import CapacityNode, CapacitySample, PowerEnrollment
+
     snapshot = kind == "snapshot"
+    capacity = kind == "capacity"
     models = (VmSnapshotCapability, VmSnapshotOperation) if snapshot else (
         VmPowerPolicy, VmPowerControl, VmPowerOperation, WorkspaceWakeRequest
     )
+    if capacity:
+        models = (CapacityNode, CapacitySample, PowerEnrollment)
     inspector = Inspector()
     tables, columns, indexes, parents = [], [], [], []
     for model in models:
         table = model.__table__.name
         tables.append(table)
         for c in inspector.get_columns(table):
-            kind = c["type"].compile(dialect=inspector.bind.dialect).lower()
+            column_type = c["type"].compile(dialect=inspector.bind.dialect).lower()
             columns.append(
                 [
                     table,
                     c["name"],
-                    "int" if kind == "integer" else kind,
+                    "int" if column_type == "integer" else column_type,
                     "YES" if c["nullable"] else "NO",
                     "<NULL>",
                 ]
@@ -219,7 +280,10 @@ def test_native_power_layout_compares_migration_metadata(kind, drift):
     elif drift == "indexes":
         indexes[-1][-1] = "4"
     elif drift == "parents":
-        parents[-1][-1] = "0"
+        if capacity:
+            parents.append(["vm_power_enrollments", "instance_id", "workspace_instances", "id", "1", "1"])
+        else:
+            parents[-1][-1] = "0"
     elif drift == "table":
         tables.pop()
     native = object.__new__(NativeSchemaTransition)
@@ -231,14 +295,18 @@ def test_native_power_layout_compares_migration_metadata(kind, drift):
     }
 
     def read(query):
-        assert ("vm_snapshot_operations" if snapshot else "vm_power_operations") in query
+        table_name = {"power": "vm_power_operations", "snapshot": "vm_snapshot_operations",
+                      "capacity": "vm_capacity_nodes"}[kind]
+        assert table_name in query
+        if capacity and "EXTRA<>''" in query:
+            return b"0"
         (data,) = [rows for name, rows in fixtures.items() if name in query]
         return "\n".join("\t".join(r) for r in data).encode()
 
     native.sql = read
-    validate = native._validate_snapshot_layout if snapshot else native._validate_power_layout
+    validate = getattr(native, f"_validate_{kind}_layout")
     if drift:
-        with pytest.raises(ReleaseError, match="VM_SNAPSHOT_SCHEMA_INVALID" if snapshot else "VM_POWER_SCHEMA_INVALID"):
+        with pytest.raises(ReleaseError, match=f"VM_{kind.upper()}_SCHEMA_INVALID"):
             validate()
     else:
         validate()

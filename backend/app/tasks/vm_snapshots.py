@@ -168,6 +168,12 @@ class SnapshotWorker:
             current = self._live_operation(db, target, op.id)
             if current is None or current.state != "QUEUED":
                 return
+            if action == "RESTORE":
+                from app.tasks.vm_capacity import record_change, start_busy
+
+                if start_busy(db, target.node):
+                    return
+                record_change(db, target.node)
             try:
                 self._business_ready(db, target, current)
                 if not actor_allowed(db, current.actor_id):
