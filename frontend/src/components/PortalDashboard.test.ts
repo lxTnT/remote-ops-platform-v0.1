@@ -92,6 +92,30 @@ function renderDashboard(
 }
 
 describe('PortalDashboard', () => {
+  it('isolates certificate reminders to administrators and links to the HTTPS settings tab', async () => {
+    const { api } = setupData()
+    const getHttpsSettings = vi.fn().mockResolvedValueOnce({
+      current: {
+        observed_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 6 * 86_400_000).toISOString(),
+        checks: [],
+      },
+    }).mockRejectedValueOnce(new Error('unavailable'))
+    api.getHttpsSettings = getHttpsSettings
+    const wrapper = renderDashboard(api, operator)
+    await flushPromises()
+    expect(getHttpsSettings).not.toHaveBeenCalled()
+    await wrapper.setProps({ user: admin })
+    await flushPromises()
+    const warning = wrapper.get('.attention-panel .urgent')
+    expect(warning.text()).toContain('紧急')
+    expect(warning.attributes('href')).toBe('/admin/settings?section=https')
+    await wrapper.get('header button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.attention-panel .uncertain').text()).toContain('状态待核实')
+    expect(wrapper.text()).toContain('当前租约')
+    wrapper.unmount()
+  })
   it('uses the authorized hospital total for operators and skips administrative queries', async () => {
     const { api, mock } = setupData()
     const wrapper = renderDashboard(api, operator)

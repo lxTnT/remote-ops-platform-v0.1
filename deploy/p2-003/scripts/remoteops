@@ -60,6 +60,8 @@ try:
         runtime_modules=tuple(name for name in runtime_modules if name!='off_worker')
     elif version['static_materials_profile']=='flat-v2-asset-store-v1':
         runtime_modules+=('asset_store',)
+    elif version['static_materials_profile']=='flat-v2-https-v1':
+        runtime_modules+=('asset_store','https_store','https_ingress','https_service')
     elif version['static_materials_profile'] not in ('flat-v2-off-worker-v1', 'flat-v2-vm-power-v1'):
         reject()
     dependencies += ['scripts/runtime_release/'+name+'.py' for name in runtime_modules]
@@ -85,6 +87,9 @@ class VerifiedFinder(importlib.abc.MetaPathFinder):
             if fullname not in sources:raise ImportError('unregistered runtime dependency')
             return importlib.util.spec_from_loader(fullname,VerifiedLoader(),is_package=fullname=='runtime_release')
 sys.meta_path.insert(0,VerifiedFinder())
+if len(sys.argv)>1 and sys.argv[1]=='https':
+    from runtime_release.https_service import main as https_main
+    raise SystemExit(https_main(root,sys.argv[2:]))
 if len(sys.argv)>1 and sys.argv[1]=='asset-store':
     from runtime_release.asset_store import main as asset_main
     raise SystemExit(asset_main(sys.argv[2:]))

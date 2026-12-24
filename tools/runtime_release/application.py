@@ -116,6 +116,7 @@ LEGACY_WINDOW_FILE = "legacy-maintenance-window.json"
 LEGACY_ACCEPTANCE_FILE = "legacy-acceptance.json"
 LEGACY_SOURCE_COMMIT = "1ff539a5d7bf2404860ec3a9ddf094932f763e8a"
 ASSET_STORE_PROFILE = "flat-v2-asset-store-v1"
+ASSET_STORE_PROFILES = (ASSET_STORE_PROFILE, "flat-v2-https-v1")
 
 
 def _asset_store_roles(roles, project, *, enabled):
@@ -1550,7 +1551,7 @@ class RuntimeApplication:
             )
             planned_roles = _asset_store_roles(
                 planned_roles, target_values.get("COMPOSE_PROJECT_NAME"),
-                enabled=material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE,
+                enabled=material.version_record.get("static_materials_profile") in ASSET_STORE_PROFILES,
             )
             draft = replace(
                 draft,
@@ -2413,7 +2414,7 @@ class RuntimeApplication:
         )
         roles = _asset_store_roles(
             roles, values.get("COMPOSE_PROJECT_NAME"),
-            enabled=material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE,
+            enabled=material.version_record.get("static_materials_profile") in ASSET_STORE_PROFILES,
         )
         revision = ConfigRevision.from_values(
             target['revision'], self.environment, source, values,
@@ -4134,7 +4135,7 @@ class RuntimeApplication:
 
     def _require_asset_store_transition(self, source, target, material, services):
         """Validate again under the deployment mutex before any transition effect."""
-        enabled = material.version_record.get("static_materials_profile") == ASSET_STORE_PROFILE
+        enabled = material.version_record.get("static_materials_profile") in ASSET_STORE_PROFILES
         previous = False
         if source is not None and source.source.material_digest is None:
             guacamole = source.role_values.get("guacamole")
@@ -4153,7 +4154,7 @@ class RuntimeApplication:
             if (record.get("source_commit") != source.source.source_commit
                     or sha256(canonical_bytes(record)) != source.source.material_digest):
                 _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
-            previous = record.get("static_materials_profile") == ASSET_STORE_PROFILE
+            previous = record.get("static_materials_profile") in ASSET_STORE_PROFILES
         if not enabled and not previous:
             return
         from .asset_store import AssetStore, merged_catalog

@@ -77,6 +77,11 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
     "LOGIN": ("AUTH_LOGIN", "AUTH_LOGIN_FAILED", "AUTH_LOGIN_STARTED", "AUTH_LOGOUT"),
     "PASSWORD": ("AUTH_PASSWORD_CHANGED", "USER_PASSWORD_RESET"),
     "OPERATION": (
+        "HTTPS_DRAFT",
+        "HTTPS_CHECK",
+        "HTTPS_DISCARD",
+        "HTTPS_RESTORE",
+        "HTTPS_APPLY",
         "USER_CREATED",
         "USER_UPDATED",
         "USER_UNLOCKED",

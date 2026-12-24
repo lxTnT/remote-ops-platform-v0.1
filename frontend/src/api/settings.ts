@@ -117,7 +117,46 @@ export interface VmPowerAsset {
   last_error: string | null
 }
 
+export interface HttpsEntry {
+  version: string
+  host: string
+  observed_at: string | null
+  expires_at: string | null
+  issuer: string | null
+  subject: string | null
+  fingerprint: string | null
+  domains: string[]
+  dns: 'MATCH' | 'MISMATCH' | 'UNKNOWN' | 'IP'
+  checks: string[]
+  created_at: string | null
+}
+
+export interface HttpsView {
+  revision: string
+  current: HttpsEntry
+  draft: HttpsEntry | null
+  history: HttpsEntry[]
+  presets: string[]
+  can_apply: boolean
+  block_reason: string | null
+  operation: string | null
+}
+
+export type HttpsDraft = { host: string; certificate_pem?: string } & (
+  | { key_mode: 'CURRENT' }
+  | { key_mode: 'UPLOAD'; private_key_pem: string }
+  | { key_mode: 'PRESET'; preset: string }
+)
+export type HttpsChange = { revision: string } & (
+  | { action: 'check' | 'discard' }
+  | { action: 'restore'; version: string }
+  | { action: 'apply'; confirm_host: string }
+  | ({ action: 'draft' } & HttpsDraft)
+)
+
 export interface SettingsApi {
+  getHttpsSettings?(signal?: AbortSignal): Promise<HttpsView>
+  changeHttpsSettings?(change: HttpsChange, signal?: AbortSignal): Promise<HttpsView>
   getVmCapacity?(signal?: AbortSignal): Promise<{ nodes: VmCapacityNode[] }>
   updateVmCapacity?(input: VmCapacityUpdate, signal?: AbortSignal): Promise<VmCapacityNode>
   testDirectoryConnection?(signal?: AbortSignal): Promise<{

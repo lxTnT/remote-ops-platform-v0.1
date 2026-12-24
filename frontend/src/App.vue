@@ -760,6 +760,7 @@ onBeforeUnmount(() => {
           :key="user.id"
           :api="platformApi"
           :user="user"
+          :show-https="route.showHttps"
         />
         <SyncAdmin
           v-else-if="user && route.name === 'sync'"
