@@ -317,6 +317,97 @@ def committed_rows():
     return first, second
 
 
+def _mixed_history():
+    """Three denied pairs, four rejected transfers and a committed disconnect."""
+    delivered, disconnect = committed_rows()
+    history = [disconnect]
+    for i in range(3):
+        denied = rows()
+        for j, item in enumerate(denied):
+            body = json.loads(item["body"])
+            body["event_id"] = str(UUID(int=100 + 2 * i + j))
+            body["guacamole_session_id"] = str(UUID(int=200 + i))
+            body["lease_id"] = str(UUID(int=300 + i))
+            body["launch_reference"] = f"fixture-launch-{i}"
+            item.update(
+                event_id=UUID(body["event_id"]).hex,
+                session_id=body["guacamole_session_id"],
+                lease_id=UUID(body["lease_id"]).hex,
+                launch_reference=body["launch_reference"],
+                event_key="|".join((item["event_type"], body["lease_id"],
+                                    body["launch_reference"], body["guacamole_session_id"])),
+                body=json.dumps(body, sort_keys=True, separators=(",", ":")),
+            )
+            item["body_sha256"] = sha256(item["body"].encode())
+        denied[1]["predecessor"] = denied[0]["event_key"]
+        history.extend(denied)
+    for i in range(4):
+        item = rejected_start()
+        transfer_id = f"transfer-{i}"
+        body = json.loads(item["body"])
+        body["transfer_id"] = transfer_id
+        item["event_id"] = UUID(int=400 + i).hex
+        item["event_key"] = f"transfer-v2|{item['session_id']}|{transfer_id}|STARTED"
+        item["body"] = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        item["body_sha256"] = sha256(item["body"].encode())
+        history.append(item)
+    return encoded([delivered]), encoded(history)
+
+
+@pytest.mark.parametrize("mode,actual", [
+    ("app_upgrade", "20261222_0039"),
+    ("app_upgrade", "20261224_0040"),
+    ("retained_rollback", "20261224_0040"),
+])
+def test_capacity_cutover_requires_all_eleven_history_records(mode, actual, monkeypatch):
+    from runtime_release.schema_native import BACKEND_0039, BACKEND_0040, FE010_GATEWAY_HEAD
+
+    delivered, history = _mixed_history()
+    gateway = object.__new__(NativeGatewaySchemaTransition)
+    retained = mode == "retained_rollback"
+    gateway.parent = SimpleNamespace(
+        retained_rollback=retained, retains_gateway_schema=True,
+        source_head=BACKEND_0040 if retained else BACKEND_0039, target_head=BACKEND_0040,
+        sql=lambda statement: actual.encode(), spec={"mode": mode},
+    )
+    checks = []
+    flags = {"fail_at": None}
+
+    def verify(kind):
+        checks.append(kind)
+        return len(checks) != flags["fail_at"]
+
+    def check_closed(body, ids, **kwargs):
+        if kwargs.get("committed_disconnect"):
+            return verify("disconnect")
+        assert kwargs["transfer"]
+        return verify("transfer")
+
+    def gateway_counts(query):
+        assert "gateway_collaboration_transports" in query
+        return b"11\n" + b"0\n" * 7
+
+    monkeypatch.setattr(gateway, "sql", gateway_counts)
+    monkeypatch.setattr(gateway, "schema", lambda: {"head": FE010_GATEWAY_HEAD})
+    monkeypatch.setattr(gateway, "_delivered_predecessor", lambda _: delivered)
+    monkeypatch.setattr(gateway, "_dormant_outbox_rows", lambda: history)
+    monkeypatch.setattr(gateway, "_dormant_authorizations_closed", lambda *_: verify("pair"))
+    monkeypatch.setattr(gateway, "_closed_history", check_closed)
+    monkeypatch.setattr(gateway, "_dormant_tunnel_retired", lambda _: verify("physical"))
+    gateway.assert_no_activity()
+    assert checks == ["disconnect"] + ["pair"] * 3 + ["transfer"] * 4 + ["physical"]
+    for pos in (1, 5, 8, 9):
+        checks.clear()
+        flags["fail_at"] = pos
+        with pytest.raises(ReleaseError, match="SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT"):
+            gateway.assert_no_activity()
+    flags["fail_at"] = None
+    changed = iter([history, b"\n".join(history.splitlines()[:-1])])
+    monkeypatch.setattr(gateway, "_dormant_outbox_rows", lambda: next(changed))
+    with pytest.raises(ReleaseError, match="SCHEMA_GATEWAY_WRITER_ACTIVITY_PRESENT"):
+        gateway.assert_no_activity()
+
+
 @pytest.mark.parametrize(("index", "field", "value"), [
     (0, "status", "CANCELLED"), (0, "delivered_idle", 0), (0, "attempts", 2),
     (0, "error_code", "CONTROL_API_UNAVAILABLE"), (0, "body_sha256", "a" * 64),
@@ -336,7 +427,7 @@ def test_disconnect_requires_exact_delivery_and_canonical_payloads(index, field,
 
 
 def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatch):
-    from runtime_release.schema_native import BACKEND_0038, BACKEND_0039
+    from runtime_release.schema_native import BACKEND_0038, BACKEND_0039, BACKEND_0040
 
     first, second = committed_rows()
     g = object.__new__(NativeGatewaySchemaTransition)
@@ -394,6 +485,18 @@ def test_disconnect_requires_terminal_proof_and_unchanged_predecessor(monkeypatc
     g.parent.retains_gateway_schema = True
     g.parent.spec = {"mode": "app_upgrade"}
     assert not verify()
+    g.parent.target_head = BACKEND_0040
+    assert not verify()
+    g.parent.source_head = BACKEND_0039
+    assert verify()
+    flags["physical"] = False
+    assert not verify()
+    flags["physical"] = True
+    g.parent.source_head = BACKEND_0040
+    g.parent.retained_rollback = True
+    g.parent.spec = {"mode": "retained_rollback"}
+    assert verify()
+    assert not verify(post=b"")
 
 
 def verify_with_bad_claim(verify, flags, bad):

@@ -29,6 +29,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.lease_allocation_schema import LEASE_ALLOCATION_REVISION
+from app.vm_capacity_schema import CAPACITY_REVISION
 
 if TYPE_CHECKING:
     from app.db.models import AccessGroup
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
 LEGACY_HEAD = "20261124_0029"
 GRANTS_HEAD = "20261125_0030"
 NAMED_RULES_HEAD = "20261204_0037"
+NAMED_GRANT_HEADS = frozenset(
+    {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION, ACCESS_INFO_REVISION, CAPACITY_REVISION}
+)
 GRANT_SCHEMA_HEADS = frozenset(
     {
         GRANTS_HEAD,
@@ -45,9 +49,7 @@ GRANT_SCHEMA_HEADS = frozenset(
         "20261127_0034",
         "20261127_0035",
         "20261127_0036",
-        NAMED_RULES_HEAD,
-        LEASE_ALLOCATION_REVISION,
-        ACCESS_INFO_REVISION,
+        *NAMED_GRANT_HEADS,
     }
 )
 GROUP_NAME = "迁移前运维访问范围"
@@ -197,7 +199,7 @@ def apply_legacy_scope(session: Session, *, expected_snapshot: str) -> dict[str,
         grants = [
             {"group_id": GROUP_ID, "hospital_id": hospital} for hospital in snapshot.hospital_ids
         ]
-        if head in {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION, ACCESS_INFO_REVISION}:
+        if head in NAMED_GRANT_HEADS:
             owner = default_rule_id(session, None, GROUP_ID, None, None)
             for grant in grants:
                 grant["rule_id"] = owner

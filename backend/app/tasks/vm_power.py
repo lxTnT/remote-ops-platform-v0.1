@@ -583,6 +583,12 @@ class PowerWorker:
 
 
 def main() -> None:
+    # Retained 0040 rollback only. Do not start the pre-capacity scheduler or
+    # snapshot dispatcher, even if an obsolete service unit is still enabled.
+    raise SystemExit("POWER_DISABLED_RETAINED_0040")
+
+
+def _legacy_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, type=argparse.FileType("rb"))
     parser.add_argument("--recover-operation", type=UUID)
