@@ -18,6 +18,7 @@ BACKEND_0036 = "20261127_0036"
 BACKEND_0037 = "20261204_0037"
 BACKEND_0038 = "20261208_0038"
 BACKEND_0039 = "20261222_0039"
+BACKEND_0040 = "20261224_0040"
 GATEWAY_0003 = "0003_fe01221_event_contract"
 GATEWAY_0004 = "0004_fe010_collaboration"
 FE010_SOURCE_COMMIT = "44b4bcb5bad470eba134d5ca0b964ca6c5c95711"
@@ -46,9 +47,10 @@ APP_UPGRADE_PAIRS = frozenset({
     (BACKEND_0036, BACKEND_0037),
     (BACKEND_0037, BACKEND_0038),
     (BACKEND_0038, BACKEND_0039),
+    (BACKEND_0039, BACKEND_0040),
 })
 RETAINED_SCHEMA_PAIRS = frozenset(
-    (head, head) for head in (BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039)
+    (head, head) for head in (BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040)
 )
 APPROVED_SCHEMA_PAIRS = frozenset(
     {
@@ -81,7 +83,7 @@ def spec_schema_pair(spec):
         if app_upgrade != (heads in APP_UPGRADE_PAIRS):
             raise ReleaseError("SCHEMA_TRANSITION_UNSUPPORTED")
         backend = heads if retained else schema_pair(*heads)
-        if backend[1] in {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+        if backend[1] in {BACKEND_0028, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
             gateway = spec["gateway"]
             if (
                 spec["version"] != 2
@@ -99,6 +101,7 @@ def spec_schema_pair(spec):
 def require_schema_source_commit(source_head, target_head, source_commit):
     """Check the precise source releases qualified for each reviewed upgrade."""
     allowed = {
+        (BACKEND_0039, BACKEND_0040): {"fe8f36269811aa35f18091d90f3c62c0f1236e21"},
         (BACKEND_0038, BACKEND_0039): {"e7bb874e1688962d20360afa53db33745d4e58fb"},
         (BACKEND_0037, BACKEND_0038): {"d6e72ee70593dda1cfb3ac93b0517b4d277a70d4"},
         (BACKEND_0036, BACKEND_0037): {"359472e5e2a6c890d0f822192e14206b5b6f9a39"},

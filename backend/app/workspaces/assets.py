@@ -278,6 +278,27 @@ def pending_asset_confirmations(
     }
 
 
+def _new_cold_asset(
+    session: Session, asset: WorkspaceInstance, environment: RemoteEnvironment,
+    now: datetime, max_age: int, lease_count: int,
+) -> bool:
+    """Preparation only; activation still needs an explicit power enrollment."""
+    from app.db.models import ProxmoxStatus, RemoteEnvironmentStatus
+    from app.workspaces.resource_evaluator import proxmox_snapshot_reason_codes
+    from app.workspaces.vm_power import dedicated_scope, matches, power_control, worker_online
+
+    if (lease_count or asset.proxmox_status != ProxmoxStatus.STOPPED
+            or environment.status != RemoteEnvironmentStatus.CONFIGURING
+            or not environment.asset_list_enabled or asset.reuse_verified_at
+            or dedicated_scope(session, asset, staging=True) != environment.id
+            or proxmox_snapshot_reason_codes(asset, now=now, max_age_seconds=max_age)
+            != ("INSTANCE_PROXMOX_NOT_RUNNING",)):
+        return False
+    ctl = power_control(session, asset.id, lock=True)
+    return bool(ctl and ctl.phase == "ONLINE" and not ctl.operation_id and not ctl.wake_request_id
+                and matches(ctl, asset) and worker_online(ctl, now))
+
+
 def confirm_prepared_assets(
     session: Session,
     environment: RemoteEnvironment,
@@ -303,7 +324,11 @@ def confirm_prepared_assets(
         if (
             item.reuse_status != WorkspaceReuseStatus.CLEANUP_REQUIRED
             or item.status != WorkspaceInstanceStatus.MAINTENANCE
-            or not proxmox_snapshot_is_safe(item, now=now, max_age_seconds=snapshot_max_age)
+            or not (
+                proxmox_snapshot_is_safe(item, now=now, max_age_seconds=snapshot_max_age)
+                or _new_cold_asset(session, item, environment, now, snapshot_max_age,
+                                   confirmations[item.id][1])
+            )
             or admission_reason(item, environment=environment) is not None
             or instance_has_active_facts(session, item.id, for_update=True)
             or (binding_hash(item), _lease_count(session, item.id)) != confirmations[item.id]

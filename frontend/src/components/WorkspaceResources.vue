@@ -4198,6 +4198,8 @@ onBeforeUnmount(() => {
           :asset-id="inventoryAssetDetail.id"
           :enabled="inventoryAssetDetail.vm_power_enabled"
           :revision="inventoryAssetDetail.vm_power_revision"
+          :maintenance="inventoryAssetDetail.status === 'MAINTENANCE'"
+          @saved="load(true)"
         />
         <button
           v-if="api.getVmSnapshots"
@@ -4487,10 +4489,13 @@ onBeforeUnmount(() => {
             </p></label
           >
           <AssetPowerPreference
-            v-if="api.getVmPowerAsset && (instanceMode === 'create' || typeof selectedInstance?.vm_power_enabled === 'boolean')"
+            v-if="api.getVmPowerAsset && (instanceMode === 'create' || (!api.getVmCapacity && typeof selectedInstance?.vm_power_enabled === 'boolean'))"
             v-model="instanceForm.powerEnabled"
             :disabled="instanceFormLocked || !instanceDetailReady"
           />
+          <p v-else-if="api.getVmCapacity && instanceMode === 'edit'" class="muted full-width">
+            请在「Windows 资产」点击资产名称，展开「电源管理」设置自动启停、常开或手动管理。
+          </p>
           <label for="instance-status"
             >状态<select
               id="instance-status"

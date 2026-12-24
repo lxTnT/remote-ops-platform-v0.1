@@ -21,6 +21,7 @@ BACKEND_SCHEMA_REVISIONS = frozenset(
         "20261204_0037",
         "20261208_0038",
         "20261222_0039",
+        "20261224_0040",
     }
 )
 _ONBOARDING_COLUMNS = {
@@ -86,6 +87,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
             "20261204_0037",
             "20261208_0038",
             "20261222_0039",
+            "20261224_0040",
         }:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
@@ -394,6 +396,7 @@ def require_backend_control_schema(
     from app.lease_allocation_schema import require_lease_allocation_schema
     from app.settings_schema import require_settings_schema
     from app.vm_power_schema import require_power_schema
+    from app.vm_capacity_schema import require_vm_capacity_schema
     from app.vm_snapshot_schema import require_snapshot_scope_schema, require_vm_snapshot_schema
 
     require_ldap_schema(inspector, connection, revision=revision)
@@ -404,3 +407,4 @@ def require_backend_control_schema(
     require_hospital_grant_rule_schema(inspector, revision)
     require_lease_allocation_schema(inspector, revision)
     require_access_info_schema(inspector, revision)
+    require_vm_capacity_schema(inspector, revision)

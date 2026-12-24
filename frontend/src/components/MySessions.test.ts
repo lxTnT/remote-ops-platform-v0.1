@@ -107,6 +107,27 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
+  it('lets the owner cancel a queued application and refreshes without submitting a second one', async () => {
+    const empty = { items: [], total: 0, offset: 0, limit: 20, wake_requests: [] }
+    const list = vi.fn().mockResolvedValueOnce({ ...empty, wake_requests: [{
+      request_id: 'wake-one', environment_name: '演示医院环境', state: 'STARTING', stage: 'QUEUED',
+      ahead: 2, reason: 'COUNT', deadline_at: '2026-08-11T01:00:00Z', cancellable: true,
+    }] }).mockResolvedValue(empty)
+    const cancel = vi.fn().mockResolvedValue({ cancelled: true })
+    const api = apiWith({ listMyLeases: list, cancelWakeRequest: cancel })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前运行数量已达上限')
+    expect(wrapper.text()).toContain('前方还有 2 个申请')
+    expect(wrapper.text()).toContain('排队截止')
+    await wrapper.get('.wake-status button').trigger('click')
+    await flushPromises()
+    expect(cancel).toHaveBeenCalledWith('wake-one', expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('已取消本次工作空间申请')
+    expect(wrapper.find('.wake-status').exists()).toBe(false)
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('shows a pending application after navigation and replaces it with the ready lease', async () => {
     const list = vi.fn().mockResolvedValueOnce({
       items: [], total: 0, offset: 0, limit: 20,

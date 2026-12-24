@@ -37,6 +37,7 @@ from app.db.models import (
 from app.proxmox.power import PowerConfig, PowerError, Target, check_upid
 from app.proxmox.provider import ProxmoxVmSnapshot
 from app.tasks.vm_power import PowerWorker
+from app.workspaces.capacity import CapacityNode, queue_progress
 from app.workspaces.vm_power import (
     VmPowerControl,
     VmPowerOperation,
@@ -58,6 +59,33 @@ class Peer:
         self.lose_reply = False
         self.ready = False
         self.capacity = True
+        self.pool_use = 10
+
+    def _request(self, path):
+        assert path.startswith("/access/permissions?")
+        return {"/vms": {"VM.Audit": 1}}
+
+    def _call(self, target, path):
+        if path == "status":
+            return {"memory": {"total": 220 << 30, "available": 100 << 30}, "cpu": 0.1}
+        if path == "qemu":
+            return [
+                {
+                    "vmid": t.vm_id,
+                    "maxmem": 128 << 20,
+                    "status": "running"
+                    if self.state(t).status == ProxmoxStatus.RUNNING
+                    else "stopped",
+                }
+                for t in self.config.targets
+            ]
+        if path == "lxc":
+            return []
+        if path == "storage":
+            return [{"storage": "test", "total": 100, "used": self.pool_use, "active": 1}]
+        if path == f"qemu/{target.vm_id}/config":
+            return {"scsi0": "test:volume", "smbios1": f"uuid={target.vm_uuid}"}
+        raise AssertionError(path)
 
     def state(self, t):
         return ProxmoxVmSnapshot(
@@ -113,6 +141,7 @@ def lab(tmp_path, monkeypatch):
     db = sessionmaker(engine)
     ids = SimpleNamespace(user=uuid4(), admin=uuid4(), hospital=uuid4(), env=uuid4(), asset=uuid4())
     with db.begin() as s:
+        s.add(CapacityNode(node="qa", revision=1))
         s.add_all(
             [
                 User(id=ids.user, name="test", role=UserRole.OPERATOR),
@@ -380,8 +409,13 @@ def test_idle_deadline_and_inflight_node_limit_are_durable(lab):
     peer.capacity = False
     w.tick(target)
     with db() as s:
-        assert s.get(VmPowerControl, ids.asset).last_error == "POWER_CAPACITY_INSUFFICIENT"
+        ctl = s.get(VmPowerControl, ids.asset)
+        assert ctl.phase == "STARTING" and not ctl.last_error
+        assert queue_progress(s, ctl.wake_request_id)["reason"] == "MEMORY"
     assert peer.submissions == ["SHUTDOWN"]
+    peer.capacity = True
+    PowerWorker(db, peer).tick(target)
+    assert peer.submissions == ["SHUTDOWN", "START"]
 
 
 def test_administrative_boundary_and_unregistered_worker(admin_context):

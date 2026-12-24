@@ -35,7 +35,7 @@ from .core import (
 from .config import HOSPITAL_ACCESS_KEY, HOSPITAL_ACCESS_ROLE_KEYS, STOCK_GUACD_IMAGE, parse_env
 from .schema_versions import (
     BACKEND_0024, BACKEND_0025, BACKEND_0026, BACKEND_0027, BACKEND_0029,
-    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, spec_schema_pair,
+    BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040, spec_schema_pair,
 )
 
 SOURCE_HEAD = "20261003_0024"
@@ -47,6 +47,32 @@ FE010_BACKEND_HEAD = "20261121_0028"
 FE010_GATEWAY_SOURCE = "0003_fe01221_event_contract"
 FE010_GATEWAY_HEAD = "0004_fe010_collaboration"
 HOSPITAL_ACCESS_TABLES = ("access_groups", "access_group_memberships", "hospital_access_grants")
+def capacity_tables() -> dict[str, dict[str, str]]:
+    return {
+        "vm_capacity_nodes": {
+            "node": "varchar(128)",
+            "revision": "int",
+            "policy": "json",
+            "observation": "json",
+            "sampled_at": "datetime(6)?",
+            "dispatch": "json",
+        },
+        "vm_capacity_samples": {
+            "node": "varchar(128)",
+            "bucket_at": "datetime(6)",
+            "metrics": "json",
+        },
+        "vm_power_enrollments": {
+            "instance_id": "binary(16)",
+            "mode": "varchar(16)",
+            "target_digest": "varchar(64)",
+            "environment_id": "binary(16)",
+            "confirmed_at": "datetime(6)",
+            "exclusive": "tinyint(1)",
+        },
+    }
+
+
 def power_schema_definition() -> tuple[
     dict[str, dict[str, str]], dict[str, dict[str, tuple[str, ...]]], dict[str, dict[str, str]]
 ]:
@@ -156,6 +182,7 @@ def snapshot_schema_definition() -> tuple[
 
 _SNAPSHOT_TABLE_SQL = "'vm_snapshot_capabilities','vm_snapshot_operations'"
 _POWER_TABLE_SQL = "'vm_power_policy','vm_power_controls','vm_power_operations','workspace_wake_requests'"
+_CAPACITY_TABLE_SQL = ",".join(f"'{name}'" for name in capacity_tables())
 _SETTINGS_TABLE_SQL = "'workspace_duration_policy','feishu_sync_schedule','browser_certificate_observations'"
 _HOSPITAL_ACCESS_TABLE_SQL = ",".join(f"'{table}'" for table in HOSPITAL_ACCESS_TABLES)
 _HOSPITAL_ACCESS_BASELINE_GROUP = uuid.uuid5(uuid.NAMESPACE_URL, "urn:remote-ops:legacy-hospital-access:v1")
@@ -790,23 +817,23 @@ class NativeSchemaTransition:
             return {"head": BACKEND_0024, "marker": None}
         if rows[0] in {
             BACKEND_0025, BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD,
-            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039,
+            BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040,
         } and rows[1:] == ["varchar(36)\tYES\t<NULL>"]:
             if rows[0] != BACKEND_0025:
                 self._validate_onboarding_schema(rows[0])
-            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_ldap_schema(revision=rows[0])
-            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_fe010_layout(
                     ("workspace_collaborations", "collaboration_pairing_codes",
                      "collaboration_recipient_confirmations", "collaboration_operations"),
                     (("workspace_instances", "collaboration_enabled"),
                      ("guacamole_launch_intents", "collaboration_tracking")),
                 )
-            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_asset_lists_layout()
-            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
-                self._validate_hospital_access_layout(named_rules=rows[0] in {BACKEND_0037, BACKEND_0038, BACKEND_0039})
+            if rows[0] in {BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
+                self._validate_hospital_access_layout(named_rules=rows[0] in {BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040})
             elif rows[0] == BACKEND_0029 and getattr(self, "target_head", None) == BACKEND_0030:
                 existing = self.sql(
                     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
@@ -814,20 +841,29 @@ class NativeSchemaTransition:
                 ).strip()
                 if existing != b"0":
                     fail("SCHEMA_HOSPITAL_ACCESS_SOURCE_LAYOUT_CHANGED")
-            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_settings_layout()
-            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_power_layout()
-            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_power_preferences()
-            if rows[0] in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_snapshot_layout()
-            if rows[0] in {BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_snapshot_scope()
-            if rows[0] in {BACKEND_0038, BACKEND_0039}:
+            if rows[0] in {BACKEND_0038, BACKEND_0039, BACKEND_0040}:
                 self._validate_lease_allocations()
-            if rows[0] == BACKEND_0039:
+            if rows[0] in {BACKEND_0039, BACKEND_0040}:
                 self._validate_access_info()
+            if rows[0] == BACKEND_0040:
+                self._validate_capacity_layout()
+            elif rows[0] == BACKEND_0039 and getattr(self, "target_head", None) == BACKEND_0040:
+                partial = self.sql(
+                    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                    "AND TABLE_NAME IN ('vm_capacity_nodes','vm_capacity_samples','vm_power_enrollments');"
+                )
+                if partial.strip() != b"0":
+                    fail("SCHEMA_CAPACITY_SOURCE_LAYOUT_CHANGED")
             if rows[0] == BACKEND_0036 and getattr(self, "target_head", None) == BACKEND_0037:
                 partial = self.sql(
                     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
@@ -837,6 +873,12 @@ class NativeSchemaTransition:
                     fail("SCHEMA_GRANT_RULE_SOURCE_LAYOUT_CHANGED")
             return {"head": rows[0], "marker": "nullable-varchar36-default-null"}
         fail("SCHEMA_STATE_UNEXPECTED")
+
+    def _validate_capacity_layout(self):
+        self._validate_vm_tables(
+            capacity_tables(), {}, {}, {}, _CAPACITY_TABLE_SQL, "VM_CAPACITY_SCHEMA_INVALID",
+            primary_keys={"vm_capacity_samples": ("node", "bucket_at")},
+        )
 
     def _validate_power_preferences(self):
         rows = self.sql(
@@ -898,7 +940,7 @@ class NativeSchemaTransition:
         columns, indexed, parents, uniques = snapshot_schema_definition()
         self._validate_vm_tables(columns, indexed, parents, uniques, _SNAPSHOT_TABLE_SQL, "VM_SNAPSHOT_SCHEMA_INVALID")
 
-    def _validate_vm_tables(self, columns, indexed, parents, uniques, table_names, error):
+    def _validate_vm_tables(self, columns, indexed, parents, uniques, table_names, error, *, primary_keys=None):
         table_filter = "TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + table_names + ")"
 
         def rows(query):
@@ -918,17 +960,24 @@ class NativeSchemaTransition:
         ]
         if sorted(observed) != sorted(expected):
             fail(error)
+        if primary_keys and self.sql(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + table_filter + " AND EXTRA<>'';"
+        ).strip() != b"0":
+            fail(error)
         indexes = {}
         for table, name, unique, seq, field, prefix in rows(
             "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,COALESCE(SUB_PART,'') "
             "FROM information_schema.STATISTICS WHERE " + table_filter
             + " ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX;"
         ):
+            if primary_keys and name != "PRIMARY":
+                fail(error)
             if name != "PRIMARY" and unique == "0" and name not in uniques.get(table, {}):
                 fail(error)
             indexes.setdefault((table, name), []).append((field, prefix, int(seq), unique))
         for table, fields in columns.items():
-            if indexes.get((table, "PRIMARY")) != [(next(iter(fields)), "", 1, "0")]:
+            keys = (primary_keys or {}).get(table, (next(iter(fields)),))
+            if indexes.get((table, "PRIMARY")) != [(col, "", i, "0") for i, col in enumerate(keys, 1)]:
                 fail(error)
             for name, names in uniques.get(table, {}).items():
                 if indexes.get((table, name)) != [(col, "", i, "0") for i, col in enumerate(names, 1)]:
@@ -1214,7 +1263,7 @@ class NativeSchemaTransition:
             "('resource_onboarding_operations','guacamole_maintenance_fence') "
             "ORDER BY TABLE_NAME,ORDINAL_POSITION;"
         ).decode().splitlines()
-        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+        if revision in {BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
             names["resource_onboarding_operations"].add("vm_power_enabled")
         columns = {table: {} for table in names}
         for line in raw:
@@ -1313,7 +1362,7 @@ class NativeSchemaTransition:
                 "ldap_identity_key": ("varchar(73)", "YES"),
             },
         }
-        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}:
+        if revision in {BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}:
             expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime(6)", "YES")
         raw = (
             self.sql(
@@ -1410,7 +1459,7 @@ class NativeSchemaTransition:
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id<>CONNECTION_ID()",
         ]
         if getattr(self, "source_head", SOURCE_HEAD) in {
-            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039,
+            BACKEND_0026, BACKEND_0027, FE010_BACKEND_HEAD, BACKEND_0029, BACKEND_0030, BACKEND_0031, BACKEND_0032, BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040,
         }:
             # Completed human RDP history must be retained, not cleared to
             # satisfy an upgrade guard. Consumed claims are safe only with
@@ -1425,24 +1474,37 @@ class NativeSchemaTransition:
                 "SELECT COUNT(*) FROM resource_onboarding_operations WHERE active_reservation=1",
                 "SELECT COUNT(*) FROM guacamole_maintenance_fence WHERE phase<>'IDLE' OR holder_operation_id IS NOT NULL",
             ])
-        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039} or (
-            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode()}
+        if getattr(self, "source_head", SOURCE_HEAD) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040} or (
+            getattr(self, "target_head", None) in {BACKEND_0033, BACKEND_0034, BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0033.encode(), BACKEND_0034.encode(), BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode(), BACKEND_0040.encode()}
         ):
             # A release may keep a known parked VM, but cannot overtake a dispatched
             # command or a reservation still waiting for its original lease.
+            # A host restart can also leave an explicitly enrolled 0040 desktop
+            # dormant. Never treat that new phase as idle on a 0039 source.
+            dormant = ""
+            if getattr(self, "source_head", None) == BACKEND_0040 or (
+                getattr(self, "target_head", None) == BACKEND_0040
+                and self.sql("SELECT version_num FROM alembic_version;").splitlines() == [BACKEND_0040.encode()]
+            ):
+                dormant = (
+                    " AND NOT (BINARY c.phase='DORMANT' AND c.operation_id IS NULL AND c.idle_due_at IS NULL "
+                    "AND EXISTS (SELECT 1 FROM vm_power_enrollments e WHERE e.instance_id=c.instance_id "
+                    "AND BINARY e.target_digest=BINARY c.target_digest AND e.environment_id=c.scope_environment_id "
+                    "AND (BINARY e.mode='ALWAYS_ON' OR (BINARY e.mode='AUTO' AND e.exclusive=1))))"
+                )
             queries.extend([
-                "SELECT COUNT(*) FROM vm_power_controls WHERE wake_request_id IS NOT NULL "
-                "OR phase IS NULL OR BINARY phase NOT IN ('ONLINE','IDLE','PARKED') "
+                "SELECT COUNT(*) FROM vm_power_controls c WHERE wake_request_id IS NOT NULL "
+                "OR phase IS NULL OR (BINARY phase NOT IN ('ONLINE','IDLE','PARKED')" + dormant + ") "
                 "OR (enabled=1 AND capability_observed_at>=UTC_TIMESTAMP(6)-INTERVAL 90 SECOND)",
                 "SELECT COUNT(*) FROM vm_power_operations WHERE state IS NULL "
                 "OR BINARY state NOT IN ('SUCCEEDED','FAILED')",
                 "SELECT COUNT(*) FROM workspace_lease_acquisitions WHERE lease_id IS NULL "
                 "AND BINARY result_error_code='WORKSPACE_STARTING'",
             ])
-        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039} or (
-            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039}
-            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode()}
+        if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040} or (
+            getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040}
+            and self.sql("SELECT version_num FROM alembic_version;").strip() in {BACKEND_0035.encode(), BACKEND_0036.encode(), BACKEND_0037.encode(), BACKEND_0038.encode(), BACKEND_0039.encode(), BACKEND_0040.encode()}
         ):
             queries.append(
                 "SELECT COUNT(*) FROM vm_snapshot_operations WHERE active_instance_id IS NOT NULL "
@@ -1490,6 +1552,8 @@ class NativeSchemaTransition:
         if (source_head, self.target_head) == (BACKEND_0038, BACKEND_0039):
             return (" AND NOT (TABLE_NAME='remote_environments' "
                     "AND COLUMN_NAME IN ('access_bastion_url','access_vpn_entry','bastion_name'))")
+        if (source_head, self.target_head) == (BACKEND_0039, BACKEND_0040):
+            return " AND TABLE_NAME NOT IN ('vm_capacity_nodes','vm_capacity_samples','vm_power_enrollments')"
         if (source_head, self.target_head) == (BACKEND_0037, BACKEND_0038):
             return (" AND NOT (TABLE_NAME='workspace_leases' "
                     "AND COLUMN_NAME IN ('allocated_proxmox_vm_id','allocated_vm_name'))")
@@ -2583,6 +2647,10 @@ class NativeSchemaTransition:
                 if invalid.strip() != b"0":
                     fail("SCHEMA_GRANT_RULE_BACKFILL_INVALID")
             receipt["grant_rule_backfill_verified"] = True
+        if (self.source_head, self.target_head) == (BACKEND_0039, BACKEND_0040):
+            if known is None:
+                self.assert_empty_capacity_state()
+            receipt["capacity_initial_state"] = "EMPTY"
         if known is not None:
             receipt["confirmed_at_ns"] = known.get("confirmed_at_ns")
             if known != receipt or read_ordinary(output_path, private=True) != output:
@@ -2619,6 +2687,15 @@ class NativeSchemaTransition:
         counts = self.sql(";".join("SELECT COUNT(*) FROM " + name for name in tables) + ";")
         if counts.splitlines() != [b"0"] * len(tables):
             fail("SCHEMA_VM_POWER_INITIAL_STATE_INVALID")
+
+    def assert_empty_capacity_state(self):
+        counts = self.sql(
+            "SELECT COUNT(*) FROM vm_capacity_nodes;"
+            "SELECT COUNT(*) FROM vm_capacity_samples;"
+            "SELECT COUNT(*) FROM vm_power_enrollments;"
+        )
+        if counts.splitlines() != [b"0", b"0", b"0"]:
+            fail("SCHEMA_CAPACITY_INITIAL_STATE_INVALID")
 
     def assert_migrated_power_preferences(self):
         counts = self.sql(
@@ -2959,7 +3036,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             " OR event_id IN (" + event_ids + ")",
         ]
         app_head = self.parent.sql("SELECT version_num FROM alembic_version;").decode("ascii").splitlines()
-        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036], [BACKEND_0037], [BACKEND_0038], [BACKEND_0039]):
+        if app_head in ([FE010_BACKEND_HEAD], [BACKEND_0029], [BACKEND_0030], [BACKEND_0031], [BACKEND_0032], [BACKEND_0033], [BACKEND_0034], [BACKEND_0035], [BACKEND_0036], [BACKEND_0037], [BACKEND_0038], [BACKEND_0039], [BACKEND_0040]):
             backend.append(
                 "SELECT COUNT(*) FROM workspace_collaborations WHERE " + linked +
                 " OR BINARY original_tunnel_id=" + session
@@ -3210,17 +3287,17 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
 
     def _prove_retained_history(self, count):
         parent = getattr(self, "parent", None)
-        # 0039 adds only nullable environment metadata. Both heads retain the
-        # exact 0004 Gateway and the same receipt/lease/transfer contracts.
+        # 0039 adds nullable metadata, 0040 only new power tables. The Gateway
+        # and existing receipt/lease/transfer contracts are unchanged.
         source = getattr(parent, "source_head", BACKEND_0038)
         target = getattr(parent, "target_head", source)
         retained = getattr(parent, "retained_rollback", False) and source == target
         additive = (
-            (source, target) == (BACKEND_0038, BACKEND_0039)
+            (source, target) in {(BACKEND_0038, BACKEND_0039), (BACKEND_0039, BACKEND_0040)}
             and getattr(parent, "spec", {}).get("mode") == "app_upgrade"
             and getattr(parent, "retains_gateway_schema", False)
         )
-        if count > 64 or source not in {BACKEND_0038, BACKEND_0039} or not (retained or additive):
+        if count > 64 or source not in {BACKEND_0038, BACKEND_0039, BACKEND_0040} or not (retained or additive):
             return False
         actual = parent.sql("SELECT version_num FROM alembic_version;").splitlines()
         if actual not in ([source.encode()], [target.encode()]):
@@ -3231,7 +3308,7 @@ class NativeGatewaySchemaTransition(NativeSchemaTransition):
             return False
         pairs, transfers, disconnects = groups
         predecessors = {}
-        if disconnects and (not retained or source != BACKEND_0039):
+        if disconnects and source not in {BACKEND_0039, BACKEND_0040}:
             return False
         for key, line in disconnects:
             previous = self._delivered_predecessor(key)

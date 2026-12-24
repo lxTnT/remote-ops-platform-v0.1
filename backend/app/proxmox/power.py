@@ -355,7 +355,7 @@ class PowerProvider:
     def can_start(self, target: Target, snapshot: ProxmoxVmSnapshot) -> bool:
         node = self._call(target, "status")
         memory = node.get("memory", {}) if isinstance(node, dict) else {}
-        free = memory.get("free")
+        free = memory.get("available", memory.get("free"))
         required = snapshot.memory_max_bytes
         if type(free) is not int or type(required) is not int or required <= 0:
             raise PowerError("POWER_CAPACITY_UNKNOWN")

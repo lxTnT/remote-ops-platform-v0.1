@@ -714,8 +714,8 @@ def require_connection_update_target(
     control = power_control(session, instance.id, lock=True)
     if control and (
         control.wake_request_id is not None
-        or control.phase not in {"ONLINE", "IDLE", "PARKED"}
-        or (control.phase == "PARKED" and not matches(control, instance))
+        or control.phase not in {"ONLINE", "IDLE", "PARKED", "DORMANT"}
+        or (control.phase in {"PARKED", "DORMANT"} and not matches(control, instance))
     ):
         raise AppError("INSTANCE_POWER_OPERATION", "Managed power operation is pending", 409)
 

@@ -11,7 +11,9 @@ import {
   watch,
 } from 'vue'
 
-import type { PlatformApi, RemoteEnvironment, WorkspaceLease } from '@/api/platform'
+import type { PlatformApi, RemoteEnvironment, WorkspaceLease, WorkspaceWakeRequest } from '@/api/platform'
+import { createBoundedPolling } from '@/freshnessPolling'
+import WorkspaceWakeStatus from './WorkspaceWakeStatus.vue'
 import { validationField } from '@/api/validationField'
 import {
   desktopOperationBusyGuidance, desktopPopupGuidance, DesktopOperationBusy, isDesktopOperationBusy,
@@ -61,6 +63,7 @@ const emit = defineEmits<{
 type RequestState =
   | 'EDITING'
   | 'ACQUIRING'
+  | 'WAITING'
   | 'LEASE_ACQUIRED'
   | 'CONNECTING'
   | 'OPENED'
@@ -82,6 +85,35 @@ let pendingHandoff: DesktopHandoff | null = null
 const requestState = ref<RequestState>('EDITING')
 const popupBlocked = ref(false)
 const lease = ref<WorkspaceLease | null>(null)
+const wake = ref<WorkspaceWakeRequest | null>(null)
+let wakeRead: AbortController | undefined
+const wakePolling = createBoundedPolling({
+  isActive: () => wake.value?.state === 'STARTING',
+  intervalMs: () => 5_000,
+  refresh: async () => {
+    const pending = wake.value
+    if (!pending) return null
+    const owner = new AbortController()
+    wakeRead = owner
+    const page = await props.api.listMyLeases(0, 20, 'current', undefined, owner.signal)
+    if (owner.signal.aborted || pending.request_id !== wake.value?.request_id) return null
+    if (!Array.isArray(page.wake_requests)) return false
+    const current = page.wake_requests.find(item =>
+      item.request_id === pending.request_id && item.remote_environment_id === pending.remote_environment_id,
+    )
+    if (current) wake.value = current
+    // A missing request may also mean cancellation or lost access. Never infer a lease
+    // from the environment name or open a desktop without an explicit user action.
+    else goToSessions()
+    return true
+  },
+})
+const wakeStale = computed(() => wakePolling.stale.value)
+function stopWaiting() {
+  wakeRead?.abort()
+  wakePolling.stop()
+  wake.value = null
+}
 const errorMessage = ref('')
 const supportReport = ref<WorkspaceSupportReport | null>(null)
 const busyRejected = computed(() =>
@@ -114,6 +146,7 @@ const submitting = computed(
 
 const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
   ACQUIRING: '正在确认工作空间状态',
+  WAITING: '申请已提交，可关闭此窗口并在“我的会话”中查看进度。',
   LEASE_ACQUIRED: '租约已取得，正在准备远程桌面连接。',
   CONNECTING: '正在连接远程桌面，请稍候。',
   OPENED: '工作空间已在新标签页打开。',
@@ -125,7 +158,7 @@ const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
 const requestSteps = ['填写申请', '取得租约', '连接远程桌面', '完成或恢复']
 const requestStep = computed(() => {
   if (requestState.value === 'EDITING') return 1
-  if (requestState.value === 'ACQUIRING' || requestState.value === 'LEASE_ACQUIRED') return 2
+  if (['ACQUIRING', 'LEASE_ACQUIRED', 'WAITING'].includes(requestState.value)) return 2
   if (requestState.value === 'CONNECTING') return 3
   return 4
 })
@@ -205,7 +238,7 @@ async function connect(handoff: DesktopHandoff, mode: DesktopOpenMode): Promise<
 }
 
 async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
-  if (submitting.value || busyRejected.value || capacityBlocked.value) return
+  if (wake.value || submitting.value || busyRejected.value || capacityBlocked.value) return
   if (releaseConfirmOpen.value || (mode === 'current-page' && !popupBlocked.value)) return
   clearFailure()
   const reason = form.reason.trim()
@@ -250,8 +283,15 @@ async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
         recordFailure('acquire', undefined)
         return
       }
-      emit('close')
-      navigate({ name: 'sessions' })
+      if (!acquired.stage) {
+        goToSessionsAfterSubmit()
+        return
+      }
+      wake.value = acquired
+      requestState.value = 'WAITING'
+      wakePolling.start()
+      await nextTick()
+      dialog.value?.querySelector<HTMLElement>('[data-testid="wake-sessions"]')?.focus()
       return
     }
     if (
@@ -334,11 +374,17 @@ async function cancelReleaseConfirmation(): Promise<void> {
 
 function close(): void {
   if (releaseConfirmOpen.value || submitting.value) return
+  stopWaiting()
   emit('close')
 }
 
 function goToSessions(): void {
   if (releaseConfirmOpen.value || submitting.value) return
+  goToSessionsAfterSubmit()
+}
+
+function goToSessionsAfterSubmit(): void {
+  stopWaiting()
   emit('close')
   navigate({ name: 'sessions' })
 }
@@ -370,8 +416,9 @@ function handleDialogKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  [() => props.userId, () => props.environment.id, () => props.environment.hospital_id],
+  [() => props.api, () => props.userId, () => props.environment.id, () => props.environment.hospital_id],
   () => {
+    stopWaiting()
     requestRevision += 1
     pendingHandoff?.cancel()
     pendingHandoff = null
@@ -391,6 +438,7 @@ watch(
   { flush: 'sync' },
 )
 onBeforeUnmount(() => {
+  stopWaiting()
   requestRevision += 1
   pendingHandoff?.cancel()
 })
@@ -469,7 +517,24 @@ onMounted(async () => {
       <p v-if="production && requestState === 'EDITING'" class="notice warning-notice" role="note">
         {{ productionImpactWarning }}请核对使用原因和工单后再申请。
       </p>
-      <form class="environment-form" :inert="releaseConfirmOpen || undefined" @submit.prevent="submit()">
+      <div v-if="wake">
+        <WorkspaceWakeStatus
+          :api="api"
+          :item="wake"
+          :stale="wakeStale"
+          @cancelled="close"
+          @refresh="wakePolling.refreshManually()"
+        />
+        <p v-if="wakeStale" class="form-error" role="alert">
+          进度暂未更新，请刷新或前往“我的会话”核对。
+          <button class="link-button" type="button" @click="wakePolling.refreshManually()">刷新进度</button>
+        </p>
+        <div class="form-actions">
+          <button class="secondary-button" type="button" @click="close">关闭窗口</button>
+          <button class="primary-button" type="button" data-testid="wake-sessions" @click="goToSessions">前往我的会话</button>
+        </div>
+      </div>
+      <form v-else class="environment-form" :inert="releaseConfirmOpen || undefined" @submit.prevent="submit()">
         <div class="request-field full-width">
           <label :for="reasonId">使用原因（必填）</label>
           <textarea

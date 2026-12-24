@@ -21,6 +21,8 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    HospitalAccessGrant,
+    HospitalGrantRule,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     User,
@@ -59,7 +61,8 @@ def _new_directory_entry(session, *, active=True):
     return operator.id, hospital.id
 
 
-def test_scope_import_preserves_exact_legacy_sets_without_future_access(workspace_db):
+@pytest.mark.parametrize("head", [GRANTS_HEAD, "20261222_0039", "20261224_0040"])
+def test_scope_import_preserves_exact_legacy_sets_without_future_access(workspace_db, head):
     operator, admin, env, _, _ = _seed(workspace_db)
     with workspace_db() as session:
         _set_head(session, LEGACY_HEAD)
@@ -70,7 +73,7 @@ def test_scope_import_preserves_exact_legacy_sets_without_future_access(workspac
         with pytest.raises(AccessMigrationBlocked, match="ACCESS_BASELINE_MIGRATION_REQUIRED"):
             apply_legacy_scope(session, expected_snapshot=plan.sha256)
         session.rollback()
-        _set_head(session, GRANTS_HEAD)
+        _set_head(session, head)
         session.commit()
         result = apply_legacy_scope(session, expected_snapshot=plan.sha256)
         assert result == {"status": "IMPORTED", **plan.receipt()}
@@ -80,6 +83,12 @@ def test_scope_import_preserves_exact_legacy_sets_without_future_access(workspac
         )
         (audit,) = session.scalars(select(AuditLog).where(AuditLog.action == ACTION)).all()
         assert audit.object_id == GROUP_ID and audit.change_summary == plan.receipt()
+        if head != GRANTS_HEAD:
+            grant = session.scalars(select(HospitalAccessGrant)).one()
+            rule = session.scalars(select(HospitalGrantRule)).one()
+            assert grant.rule_id == rule.id
+            assert grant.group_id == rule.group_id == GROUP_ID
+            assert rule.is_default and grant.hospital_id == env.hospital_id
         assert session.scalar(
             select(hospital_grant_predicate(operator.id, env.hospital_id, utcnow()))
         )

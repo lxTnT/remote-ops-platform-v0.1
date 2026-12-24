@@ -68,7 +68,7 @@ def snapshot_asset(session: Session, instance_id: UUID, *, lock: bool = False) -
 def asset_block_reason(
     session: Session, asset: WorkspaceInstance, ctl: VmPowerControl, scope: SnapshotScope
 ) -> str | None:
-    if ctl.wake_request_id or ctl.phase not in {"ONLINE", "IDLE", "PARKED"}:
+    if ctl.wake_request_id or ctl.phase not in {"ONLINE", "IDLE", "PARKED", "DORMANT"}:
         return "SNAPSHOT_TARGET_BUSY"
     if ctl.phase == "PARKED" and not parked_origin(session, ctl):
         return "SNAPSHOT_TARGET_BUSY"
