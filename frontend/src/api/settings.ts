@@ -134,6 +134,15 @@ export interface HttpsEntry {
 export interface HttpsView {
   revision: string
   current: HttpsEntry
+  authority: {
+    subject: string | null
+    issuer: string | null
+    observed_at: string | null
+    expires_at: string | null
+    fingerprint: string | null
+    checks: string[]
+    certificate_pem: string
+  }
   draft: HttpsEntry | null
   history: HttpsEntry[]
   presets: string[]

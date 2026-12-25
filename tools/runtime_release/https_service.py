@@ -110,6 +110,7 @@ class Controller:
         return dict(revision=revision, current=current, draft=draft,
                     history=[self.store.entry(v) for v in state["history"]],
                     presets=self.store.presets()[:256], operation=state["pending"],
+                    authority=self.store.authority(),
                     can_apply=reason is None, block_reason=reason)
 
     def dispatch(self, request):

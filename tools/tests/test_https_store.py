@@ -98,6 +98,39 @@ def test_public_projection_ip_wildcard_and_retained_chain(store, lab):
     assert not (store.versions / copy["version"]).exists() and key.exists()
 
 
+def test_authority_reports_public_ca_without_private_material(store, lab):
+    authority = store.authority()
+    assert authority["subject"] == "anchor.test"
+    assert authority["issuer"] == "anchor.test"
+    assert authority["checks"] == []
+    assert authority["certificate_pem"] == lab.root.read_text()
+    assert len(authority["fingerprint"]) == 64
+    assert authority["expires_at"].endswith("Z")
+    assert "PRIVATE KEY" not in authority["certificate_pem"]
+
+
+def test_authority_rejects_non_ca_certificate(store, lab):
+    store.ca_file = lab.root.with_name("leaf.pem")
+    authority = store.authority()
+    assert authority["checks"] == ["INVALID_USAGE"]
+    assert authority["certificate_pem"] == lab.leaf
+
+
+def test_authority_rechecks_time_and_reports_unavailable(store, lab, monkeypatch):
+    now = https_store.time.time()
+    monkeypatch.setattr(https_store.time, "time", lambda: now + 7 * 86400)
+    assert "EXPIRED" in store.authority()["checks"]
+    monkeypatch.setattr(https_store.time, "time", lambda: now - 7 * 86400)
+    assert "NOT_YET_VALID" in store.authority()["checks"]
+    monkeypatch.setattr(https_store.time, "time", lambda: now)
+    store.ca_file = lab.root.with_name("missing.pem")
+    unavailable = store.authority()
+    assert unavailable == dict(
+        subject=None, issuer=None, observed_at=None, expires_at=None,
+        fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="",
+    )
+
+
 def test_no_trust_from_upload_or_missing_issuer(tmp_path, lab, store):
     no_trust = HttpsStore(tmp_path / "empty", openssl=lab.openssl)
     assert "CHAIN_INVALID" in no_trust.inspect(lab.host, lab.cert, lab.key)["checks"]

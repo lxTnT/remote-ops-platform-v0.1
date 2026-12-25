@@ -3,6 +3,7 @@
 Host interface:
     store = HttpsStore(root: Path, ca_file: Path | None = None, *, openssl="/usr/bin/openssl")
     store.presets() -> list[str]                     # root/presets/<alias>.key
+    store.authority() -> public pinned-CA projection and PEM
     store.inspect(host, cert_path, key_path, version="") -> Entry (dns=IP or UNKNOWN)
     store.save(payload, current_cert: Path, current_key: Path) -> Entry
     store.entry(version) -> Entry                    # revalidate stored version
@@ -280,6 +281,44 @@ class HttpsStore:
             dns="IP" if is_ip else "UNKNOWN", checks=checks, created_at=created,
         )
         return entry, parts[0][0] + chain, key
+
+    def authority(self):
+        """Return a bounded public projection, or an unavailable marker."""
+        self._prepare()
+        try:
+            _require(self.ca_file is not None and self.ca_file.is_absolute())
+            raw = _read(self.ca_file, MAX_CERT, public=True)
+            parts = _blocks(raw)
+            _require(len(parts) == 1)
+            with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                path = Path(folder) / "ca.pem"
+                _write(path, parts[0][0])
+                try:
+                    decoded = ssl._ssl._test_decode_cert(str(path))
+                except (ValueError, ssl.SSLError):
+                    decoded = None
+                now = time.time()
+                if decoded is None:
+                    return dict(subject=None, issuer=None, observed_at=None, expires_at=None,
+                                fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="")
+                expires = ssl.cert_time_to_seconds(decoded["notAfter"])
+                checks = []
+                if now >= expires:
+                    checks.append("EXPIRED")
+                if now < ssl.cert_time_to_seconds(decoded["notBefore"]):
+                    checks.append("NOT_YET_VALID")
+                text = self._run("x509", "-in", path, "-noout", "-text").decode("ascii", "replace")
+                if not re.search(r"(?is)Basic Constraints.{0,200}?CA\s*:\s*TRUE", text):
+                    checks.append("INVALID_USAGE")
+            return dict(
+                subject=_name(decoded["subject"]), issuer=_name(decoded["issuer"]),
+                observed_at=_utc(now), expires_at=_utc(expires),
+                fingerprint=sha256(parts[0][1]), checks=checks,
+                certificate_pem=parts[0][0].decode("ascii"),
+            )
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            return dict(subject=None, issuer=None, observed_at=None, expires_at=None,
+                        fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="")
 
     @_public
     def inspect(self, host, cert_path, key_path, version=""):

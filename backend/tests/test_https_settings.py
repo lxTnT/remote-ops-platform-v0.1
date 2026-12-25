@@ -42,6 +42,15 @@ def _view():
     return {
         "revision": REV,
         "current": _entry(),
+        "authority": {
+            "subject": "RemoteOps Internal CA",
+            "issuer": "RemoteOps Internal CA",
+            "observed_at": "2026-12-01T10:00:00Z",
+            "expires_at": "2036-12-01T10:00:00Z",
+            "fingerprint": "c" * 64,
+            "checks": [],
+            "certificate_pem": "-----BEGIN CERTIFICATE-----\npublic\n-----END CERTIFICATE-----\n",
+        },
         "draft": None,
         "history": [],
         "presets": ["ops-test"],

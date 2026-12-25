@@ -9,7 +9,12 @@ import type {
 import { ApiError } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import { navigate, routePath } from '@/router'
-import { httpsAddress, httpsMessage, validHttpsHost } from '@/httpsCertificate'
+import {
+  certificateStatus,
+  httpsAddress,
+  httpsMessage,
+  validHttpsHost,
+} from '@/httpsCertificate'
 import HttpsEntryDetails from './HttpsEntryDetails.vue'
 
 const props = defineProps<{ api: SettingsApi }>()
@@ -56,6 +61,19 @@ const canApply = computed(
 )
 const restoreEntry = computed(() =>
   view.value?.history.find((entry) => entry.version === restoreVersion.value),
+)
+const authority = computed(() => view.value?.authority)
+const authorityStatus = computed(() =>
+  authority.value
+    ? certificateStatus({
+        ...authority.value,
+        version: 'authority',
+        host: view.value?.current.host ?? '',
+        domains: [],
+        dns: 'IP',
+        created_at: null,
+      })
+    : null,
 )
 
 function closeEditor() {
@@ -263,6 +281,20 @@ function commitConfirmation() {
       version: restoreEntry.value.version,
     })
 }
+
+function downloadAuthority() {
+  if (!authority.value?.certificate_pem) return
+  const blob = new Blob([authority.value.certificate_pem], {
+    type: 'application/x-pem-file',
+  })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'RemoteOps-Internal-CA.pem'
+  link.rel = 'noopener'
+  link.click()
+  URL.revokeObjectURL(url)
+}
 </script>
 
 <template>
@@ -319,6 +351,75 @@ function commitConfirmation() {
               {{ draft ? '重新检测入口与草稿' : '检测访问状态' }}
             </button>
           </div>
+        </section>
+        <section class="panel authority" aria-label="受信任根证书">
+          <h3>受信任根证书</h3>
+          <template v-if="authority">
+            <div class="address">
+              <strong>{{ authority.subject || '根证书待核实' }}</strong>
+              <span
+                v-if="authorityStatus"
+                class="status-pill"
+                :class="`tone-${authorityStatus.tone}`"
+              >
+                {{ authorityStatus.label }}
+              </span>
+            </div>
+            <dl>
+              <div>
+                <dt>签发机构</dt>
+                <dd>{{ authority.issuer || '待核实' }}</dd>
+              </div>
+              <div>
+                <dt>到期时间</dt>
+                <dd>
+                  {{
+                    authority.expires_at
+                      ? formatApiDateTime(authority.expires_at)
+                      : '待核实'
+                  }}
+                </dd>
+              </div>
+              <div>
+                <dt>最近核验</dt>
+                <dd>
+                  {{
+                    authority.observed_at
+                      ? formatApiDateTime(authority.observed_at)
+                      : '暂无核验记录'
+                  }}
+                </dd>
+              </div>
+            </dl>
+            <details>
+              <summary>根证书详情</summary>
+              <dl>
+                <div>
+                  <dt>SHA-256 指纹</dt>
+                  <dd>{{ authority.fingerprint || '待核实' }}</dd>
+                </div>
+              </dl>
+            </details>
+            <ul v-if="authority.checks.length" class="form-error">
+              <li v-for="code in authority.checks" :key="code">
+                {{ httpsMessage(code) }}
+              </li>
+            </ul>
+            <div class="actions">
+              <button
+                type="button"
+                class="secondary-button"
+                :disabled="!authority.certificate_pem"
+                @click="downloadAuthority"
+              >
+                下载公开根证书
+              </button>
+            </div>
+            <p class="muted">
+              员工电脑只需安装一次公开根证书。服务器证书更新后无需重新安装。
+            </p>
+          </template>
+          <p v-else class="muted">根证书状态待核实。</p>
         </section>
         <section class="panel" aria-label="待生效配置">
           <h3>待生效配置</h3>

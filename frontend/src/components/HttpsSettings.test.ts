@@ -32,6 +32,15 @@ const domain = {
 const initial: HttpsView = {
   revision: '1'.repeat(64),
   current: entry,
+  authority: {
+    subject: 'RemoteOps Internal CA',
+    issuer: 'RemoteOps Internal CA',
+    observed_at: new Date(now).toISOString(),
+    expires_at: new Date(now + 3650 * day).toISOString(),
+    fingerprint: 'b'.repeat(64),
+    checks: [],
+    certificate_pem: '-----BEGIN CERTIFICATE-----\npublic\n-----END CERTIFICATE-----\n',
+  },
   draft: null,
   history: [old],
   presets: ['sample-1'],
@@ -117,6 +126,37 @@ describe('HTTPS 入口管理', () => {
     expect(certificateStatus({ ...entry, checks: ['DRIFT'] }).tone).toBe(
       'danger',
     )
+  })
+  it('shows the trusted root CA and only enables download for public material', async () => {
+    const { wrapper } = await setup()
+    expect(wrapper.get('.authority').text()).toContain(
+      'RemoteOps Internal CA',
+    )
+    expect(wrapper.get('.authority').text()).toContain('b'.repeat(64))
+    expect(button(wrapper, '下载公开根证书').attributes('disabled')).toBeUndefined()
+
+    const unavailable = {
+      ...initial,
+      authority: {
+        ...initial.authority,
+        subject: null,
+        issuer: null,
+        observed_at: null,
+        expires_at: null,
+        fingerprint: null,
+        checks: ['UNAVAILABLE'],
+        certificate_pem: '',
+      },
+    }
+    const unavailableWrapper = await setup(unavailable)
+    expect(unavailableWrapper.wrapper.get('.authority').text()).toContain(
+      '根证书待核实',
+    )
+    expect(
+      button(unavailableWrapper.wrapper, '下载公开根证书').attributes('disabled'),
+    ).toBeDefined()
+    unavailableWrapper.wrapper.unmount()
+    wrapper.unmount()
   })
   it('keeps original IP as current while pending DNS blocks activation', async () => {
     const { wrapper, write } = await setup()

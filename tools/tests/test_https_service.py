@@ -49,7 +49,10 @@ def test_no_publish_before_host_validation(ctrl, lab, monkeypatch):  # noqa: F81
     view = request(ctrl, "draft", state, host=lab.host, key_mode="UPLOAD",
                    certificate_pem=lab.cert.read_text(), private_key_pem=lab.key.read_text())
     assert view["current"]["host"] == IP and view["block_reason"] == "DOMAIN_PENDING"
-    assert all(word not in json.dumps(view) for word in ["PRIVATE", "BEGIN", str(lab.key)])
+    assert all(
+        word not in json.dumps(view["current"]) + json.dumps(view["draft"])
+        for word in ["PRIVATE", "BEGIN", str(lab.key)]
+    )
     with pytest.raises(ReleaseError, match="HTTPS_CONFLICT"):
         request(ctrl, "discard", state)
     monkeypatch.setattr(host, "lookup", lambda name, _: "IP" if name == IP else "MATCH")

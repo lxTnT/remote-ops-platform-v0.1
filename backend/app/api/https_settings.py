@@ -156,9 +156,20 @@ class Entry(StrictModel):
     created_at: Stamp | None
 
 
+class Authority(StrictModel):
+    subject: CommonName | None
+    issuer: CommonName | None
+    observed_at: Stamp | None
+    expires_at: Stamp | None
+    fingerprint: Revision | None
+    checks: list[Check] = Field(max_length=24)
+    certificate_pem: str = Field(default="", max_length=128 * 1024)
+
+
 class HttpsView(StrictModel):
     revision: Revision
     current: Entry
+    authority: Authority
     draft: Entry | None
     history: list[Entry] = Field(max_length=128)
     presets: list[Alias] = Field(max_length=256)
