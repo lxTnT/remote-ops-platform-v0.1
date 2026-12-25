@@ -63,18 +63,7 @@ const restoreEntry = computed(() =>
   view.value?.history.find((entry) => entry.version === restoreVersion.value),
 )
 const authority = computed(() => view.value?.authority)
-const authorityStatus = computed(() =>
-  authority.value
-    ? certificateStatus({
-        ...authority.value,
-        version: 'authority',
-        host: view.value?.current.host ?? '',
-        domains: [],
-        dns: 'IP',
-        created_at: null,
-      })
-    : null,
-)
+const authorityStatus = computed(() => certificateStatus(authority.value ?? null))
 
 function closeEditor() {
   editing.value = false
@@ -284,6 +273,11 @@ function commitConfirmation() {
 
 function downloadAuthority() {
   if (!authority.value?.certificate_pem) return
+  const status = certificateStatus(authority.value)
+  if (status.tone === 'danger' || status.tone === 'neutral') {
+    error.value = '根证书状态已变化，请重新载入后再下载。'
+    return
+  }
   const blob = new Blob([authority.value.certificate_pem], {
     type: 'application/x-pem-file',
   })
@@ -358,7 +352,6 @@ function downloadAuthority() {
             <div class="address">
               <strong>{{ authority.subject || '根证书待核实' }}</strong>
               <span
-                v-if="authorityStatus"
                 class="status-pill"
                 :class="`tone-${authorityStatus.tone}`"
               >

@@ -7,7 +7,7 @@ type CertificateStatus = {
 }
 
 export function certificateStatus(
-  entry: HttpsEntry | null,
+  entry: Pick<HttpsEntry, 'expires_at' | 'observed_at' | 'checks'> | null,
   now = Date.now(),
 ): CertificateStatus {
   const expires = entry?.expires_at && parseApiDateTime(entry.expires_at)

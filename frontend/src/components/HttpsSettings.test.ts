@@ -160,6 +160,31 @@ describe('HTTPS 入口管理', () => {
     unavailableWrapper.wrapper.unmount()
     wrapper.unmount()
   })
+  it('rechecks the root CA before an actual download click', async () => {
+    const createObjectURL = vi.fn(() => 'blob:fixture')
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = vi.fn()
+    })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const { wrapper } = await setup()
+    try {
+      await button(wrapper, '下载公开根证书').trigger('click')
+      expect(click).toHaveBeenCalledOnce()
+      expect(createObjectURL).toHaveBeenCalledOnce()
+
+      clock.mockReturnValue(now + 3651 * day)
+      await button(wrapper, '下载公开根证书').trigger('click')
+      expect(click).toHaveBeenCalledOnce()
+      expect(createObjectURL).toHaveBeenCalledOnce()
+      expect(wrapper.text()).toContain('根证书状态已变化，请重新载入后再下载。')
+    } finally {
+      wrapper.unmount()
+      clock.mockRestore()
+      click.mockRestore()
+    }
+  })
   it('keeps original IP as current while pending DNS blocks activation', async () => {
     const { wrapper, write } = await setup()
     write.mockResolvedValueOnce({
