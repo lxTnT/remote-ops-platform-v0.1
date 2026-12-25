@@ -88,6 +88,9 @@ _CONFIRM_RUNTIME_RELEASE_FILES = _LEGACY_RUNTIME_RELEASE_FILES + (
 _RUNTIME_RELEASE_FILES = _CONFIRM_RUNTIME_RELEASE_FILES + (
     "tools/runtime_release/artifact_proof.py", "tools/runtime_release/off_worker.py",
     "tools/runtime_release/asset_store.py",
+    "tools/runtime_release/https_store.py",
+    "tools/runtime_release/https_ingress.py",
+    "tools/runtime_release/https_service.py",
 )
 _LEGACY_DEPLOY_SCRIPT_FILES = (
     "deploy/p2-003/scripts/remoteops",
@@ -121,6 +124,7 @@ _DEPLOY_SCRIPT_FILES = _LEGACY_DEPLOY_SCRIPT_FILES + ("deploy/p2-003/scripts/vm-
 _DEPLOY_STATIC_FILES = (
     "deploy/vm-power/docker-compose.yml",
     "deploy/p2-003/systemd/remote-ops-vm-power@.service",
+    "deploy/p2-003/systemd/remote-ops-https.service",
     "deploy/p2-003/systemd/remote-ops-resource-onboarding.service",
     "deploy/p2-003/docker-compose.yml",
     "deploy/p2-003/.env.example",
@@ -156,8 +160,13 @@ _OFF_WORKER_STATIC_MATERIALS = _ARTIFACT_FIXED_STATIC_MATERIALS + ('scripts/runt
 _POWER_STATIC_MATERIALS = _OFF_WORKER_STATIC_MATERIALS + (
     "scripts/vm-power-service.py", "templates/vm-power-compose.yml", "systemd/remote-ops-vm-power@.service",
 )
-_STATIC_MATERIALS_PROFILE = 'flat-v2-asset-store-v1'
-_FIXED_STATIC_MATERIALS = _POWER_STATIC_MATERIALS + ("scripts/runtime_release/asset_store.py",)
+_ASSET_STATIC_MATERIALS = _POWER_STATIC_MATERIALS + ("scripts/runtime_release/asset_store.py",)
+_STATIC_MATERIALS_PROFILE = 'flat-v2-https-v1'
+_HTTPS_FILES = (
+    "scripts/runtime_release/https_store.py", "scripts/runtime_release/https_ingress.py",
+    "scripts/runtime_release/https_service.py", "systemd/remote-ops-https.service",
+)
+_FIXED_STATIC_MATERIALS = _ASSET_STATIC_MATERIALS + _HTTPS_FILES
 
 
 def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
@@ -172,6 +181,8 @@ def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
         return sorted(_OFF_WORKER_STATIC_MATERIALS)
     if record['static_materials_profile'] == 'flat-v2-vm-power-v1':
         return sorted(_POWER_STATIC_MATERIALS)
+    if record['static_materials_profile'] == 'flat-v2-asset-store-v1':
+        return sorted(_ASSET_STATIC_MATERIALS)
     if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")

@@ -105,7 +105,7 @@ Write-Output 'ACTUAL_FLAT_RECEIVER_PASS'
 class ConfirmMaterialClosureTests(unittest.TestCase):
     def legacy(self,record,rows):
         record.pop('static_materials_profile')
-        for relative in (CONFIRM,*SUPPORT,OFF,*POWER,'scripts/runtime_release/asset_store.py'):
+        for relative in (CONFIRM,*SUPPORT,OFF,*POWER,'scripts/runtime_release/asset_store.py',*material._HTTPS_FILES):
             for key in ('static_materials','static_material_roles'):record[key].remove(relative)
             rows.pop(relative);(self.root/relative).unlink(missing_ok=True)
         self.write_metadata(record,rows)
@@ -196,7 +196,7 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
         value=json.loads(result.stdout)
         self.assertTrue(value['confirm_module_loaded_from_package'])
         self.assertFalse(value['runtime_effects'])
-        self.assertEqual(value['registered_modules'],28)
+        self.assertEqual(value['registered_modules'],31)
 
     def test_bootstrap_legacy_registry_and_new_required_module(self):
         path=self.root/CONFIRM;original=path.read_bytes()
@@ -258,9 +258,9 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
 
     def test_off_profile_actual_assembly_and_all_old_exact_closures(self):
         record,rows=self.record(),self.manifest()
-        self.assertEqual(record['static_materials_profile'],'flat-v2-asset-store-v1')
+        self.assertEqual(record['static_materials_profile'],'flat-v2-https-v1')
         self.assertEqual((self.root/OFF).read_bytes(),(self.fixture.source_root/'tools/runtime_release/off_worker.py').read_bytes())
-        for profile,removed in [('flat-v2-asset-store-v1',()),('flat-v2-vm-power-v1',('scripts/runtime_release/asset_store.py',)),('flat-v2-off-worker-v1',POWER),('flat-v2-artifacts-v2',(OFF,)),
+        for profile,removed in [('flat-v2-https-v1',()),('flat-v2-asset-store-v1',material._HTTPS_FILES),('flat-v2-vm-power-v1',('scripts/runtime_release/asset_store.py',)),('flat-v2-off-worker-v1',POWER),('flat-v2-artifacts-v2',(OFF,)),
                 ('flat-v2-deploy-confirm-v1',SUPPORT)]:
             for relative in removed:
                 for key in ('static_materials','static_material_roles'):record[key].remove(relative)

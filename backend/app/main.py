@@ -23,6 +23,7 @@ from app.api.grant_rules import router as grant_rules_router
 from app.api.grant_scope import router as grant_scope_router
 from app.api.health import router as health_router
 from app.api.hospital_access_control import router as hospital_access_control_router
+from app.api.https_settings import router as https_settings_router
 from app.api.local_auth import router as local_auth_router
 from app.api.ops_health import router as ops_health_router
 from app.api.p2_003e_acceptance import router as p2_003e_acceptance_router
@@ -106,6 +107,7 @@ def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> Fa
     application.include_router(sync_router)
     application.include_router(feishu_sync_settings_router)
     application.include_router(settings_integrations_router)
+    application.include_router(https_settings_router)
     application.include_router(remote_environments_router)
     application.include_router(file_transfers_router)
     application.include_router(file_transfer_audit_router)

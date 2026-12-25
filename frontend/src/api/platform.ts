@@ -1542,6 +1542,12 @@ function adminAccessGroupPath(groupId: string): string {
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi = {
+  getHttpsSettings: (signal) =>
+    request('/api/v1/admin/settings/https', { signal, cache: 'no-store', redirect: 'error' }),
+  changeHttpsSettings: ({ action, ...payload }, signal) =>
+    request(`/api/v1/admin/settings/https/${action}`, {
+      method: 'POST', body: JSON.stringify(payload), signal, cache: 'no-store', redirect: 'error',
+    }),
   getWorkspaceDurationPolicy: (signal) =>
     request('/api/v1/workspace-duration-policy', { signal, cache: 'no-store' }),
   updateWorkspaceDurationPolicy: (input, signal) =>

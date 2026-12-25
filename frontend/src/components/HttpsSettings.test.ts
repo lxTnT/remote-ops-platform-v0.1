@@ -1,0 +1,298 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, platformApi, type PlatformApi } from '@/api/platform'
+import type { HttpsEntry, HttpsView, SettingsApi } from '@/api/settings'
+import { certificateStatus } from '@/httpsCertificate'
+import { parseRoute, routePath } from '@/router'
+import HttpsSettings from './HttpsSettings.vue'
+import SystemSettings from './SystemSettings.vue'
+
+const now = Date.now()
+const day = 86_400_000
+const entry: HttpsEntry = {
+  host: '192.0.2.18',
+  version: '1'.repeat(32),
+  subject: 'TLS demo',
+  issuer: 'Fixture CA',
+  fingerprint: 'a'.repeat(64),
+  observed_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60 * day).toISOString(),
+  domains: ['192.0.2.18'],
+  dns: 'IP',
+  checks: [],
+  created_at: null,
+}
+const old = { ...entry, version: '3'.repeat(32) }
+const domain = {
+  ...entry,
+  version: '2'.repeat(32),
+  host: 'desk.example.org',
+  dns: 'MATCH' as const,
+}
+const initial: HttpsView = {
+  revision: '1'.repeat(64),
+  current: entry,
+  draft: null,
+  history: [old],
+  presets: ['sample-1'],
+  can_apply: false,
+  block_reason: 'NO_DRAFT',
+  operation: null,
+}
+const ready = { ...initial, draft: domain, can_apply: true, block_reason: null }
+async function setup(data: HttpsView = initial) {
+  const read = vi.fn().mockResolvedValue(data)
+  const write = vi.fn().mockResolvedValue(data)
+  const api: SettingsApi = {
+    getHttpsSettings: read,
+    changeHttpsSettings: write,
+  }
+  const wrapper = mount(HttpsSettings, { props: { api } })
+  await flushPromises()
+  return { wrapper, read, write }
+}
+function button(wrapper: VueWrapper, text: string) {
+  return wrapper.findAll('button').find((b) => b.text() === text)!
+}
+function attach(
+  wrapper: VueWrapper,
+  index: number,
+  name: string,
+  content: string,
+) {
+  const input = wrapper.findAll('input[type=file]')[index]
+    .element as HTMLInputElement
+  Object.defineProperty(input, 'files', {
+    value: [{ name, size: content.length, text: async () => content }],
+  })
+}
+afterEach(() => vi.unstubAllGlobals())
+describe('HTTPS 入口管理', () => {
+  it('isolates the admin tab and preserves the route across reloads', async () => {
+    const read = vi.fn().mockResolvedValue(initial)
+    const user = {
+      id: 'test',
+      role: 'OPERATOR' as const,
+      name: 'demo',
+      status: 'ACTIVE' as const,
+    }
+    const wrapper = mount(SystemSettings, {
+      props: {
+        api: { getHttpsSettings: read } as unknown as PlatformApi,
+        user,
+        showHttps: true,
+      },
+    })
+    expect(read).not.toHaveBeenCalled()
+    await wrapper.setProps({ user: { ...user, role: 'ADMIN' } })
+    await flushPromises()
+    expect(read).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('https://192.0.2.18')
+    const route = { name: 'admin-settings' as const, showHttps: true }
+    expect(parseRoute(routePath(route))).toEqual(route)
+    await wrapper.setProps({
+      user: { ...user, role: 'ADMIN', password_change_required: true },
+    })
+    expect(wrapper.text()).not.toContain(entry.host)
+    wrapper.unmount()
+  })
+  it.each([
+    [31, '有效'],
+    [30, '即将到期'],
+    [14, '请续签'],
+    [7, '紧急'],
+    [0, '已过期'],
+    [-1, '已过期'],
+  ] as const)('checks %s days expiry threshold', (days, expected) => {
+    const actual = certificateStatus(
+      { ...entry, expires_at: new Date(now + day * days).toISOString() },
+      now,
+    )
+    expect(actual.label).toContain(expected)
+  })
+  it('distinguishes unavailable data from a valid certificate', () => {
+    expect(certificateStatus({ ...entry, observed_at: null }).label).toBe(
+      '状态待核实',
+    )
+    expect(certificateStatus({ ...entry, checks: ['DRIFT'] }).tone).toBe(
+      'danger',
+    )
+  })
+  it('keeps original IP as current while pending DNS blocks activation', async () => {
+    const { wrapper, write } = await setup()
+    write.mockResolvedValueOnce({
+      ...initial,
+      draft: { ...domain, dns: 'UNKNOWN', checks: ['DNS_PENDING'] },
+      block_reason: 'DOMAIN_PENDING',
+    })
+    await button(wrapper, '创建草稿').trigger('click')
+    const input = wrapper.get('.editor input[type=text]')
+    expect((input.element as HTMLInputElement).value).toBe(entry.host)
+    await input.setValue('https://desk.example.org:444')
+    await wrapper.get('.editor').trigger('submit')
+    expect(write).not.toHaveBeenCalled()
+    await input.setValue(domain.host)
+    await wrapper.get('select').setValue('PRESET')
+    await wrapper.findAll('select')[1].setValue('sample-1')
+    await wrapper.get('.editor').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[0][0]).toEqual({
+      action: 'draft',
+      revision: initial.revision,
+      host: domain.host,
+      key_mode: 'PRESET',
+      preset: 'sample-1',
+    })
+    expect(wrapper.get('.current').text()).toContain(entry.host)
+    expect(wrapper.text()).toContain('DNS 暂未解析')
+    expect(button(wrapper, '应用配置').attributes('disabled')).toBeDefined()
+    await button(wrapper, '重新检测入口与草稿').trigger('click')
+    expect(write.mock.calls[1][0]).toEqual({
+      action: 'check',
+      revision: initial.revision,
+    })
+    wrapper.unmount()
+  })
+  it('does not leak input or submit again after a stale draft', async () => {
+    vi.stubGlobal('isSecureContext', true)
+    const { wrapper, read, write } = await setup()
+    const secret =
+      '-----BEGIN PRIVATE KEY-----\nfixture-redacted\n-----END PRIVATE KEY-----'
+    const cert =
+      '-----BEGIN CERTIFICATE-----\nfixture-public\n-----END CERTIFICATE-----'
+    write.mockRejectedValueOnce(new ApiError(409, 'HTTPS_CONFLICT', secret))
+    await button(wrapper, '创建草稿').trigger('click')
+    await wrapper.get('select').setValue('UPLOAD')
+    attach(wrapper, 0, 'test.crt', cert)
+    attach(wrapper, 1, 'test.key', secret)
+    await wrapper.get('.editor').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[0][0]).toEqual({
+      action: 'draft',
+      host: entry.host,
+      key_mode: 'UPLOAD',
+      certificate_pem: cert,
+      private_key_pem: secret,
+      revision: initial.revision,
+    })
+    expect(wrapper.html()).not.toContain('fixture-redacted')
+    expect(wrapper.html()).not.toContain('fixture-public')
+    expect(wrapper.find('input[type=file]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('配置已被其他操作更新')
+    expect(button(wrapper, '创建草稿').attributes('disabled')).toBeDefined()
+    await button(wrapper, '重新载入').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(write).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+  it('blocks a private key upload from an insecure context', async () => {
+    vi.stubGlobal('isSecureContext', false)
+    const { wrapper, write } = await setup()
+    await button(wrapper, '创建草稿').trigger('click')
+    await wrapper.get('select').setValue('UPLOAD')
+    attach(wrapper, 1, 'sample.key', 'fixture')
+    await wrapper.get('.editor').trigger('submit')
+    expect(write).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('通过受信任的 HTTPS 入口访问')
+    wrapper.unmount()
+  })
+  it('rejects mixed private material in the certificate field before upload', async () => {
+    const { wrapper, write } = await setup()
+    await button(wrapper, '创建草稿').trigger('click')
+    attach(
+      wrapper,
+      0,
+      'combined.pem',
+      '-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----',
+    )
+    await wrapper.get('.editor').trigger('submit')
+    await flushPromises()
+    expect(write).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('请分别选择')
+    wrapper.unmount()
+  })
+  it('restores history into a draft and discards only after confirmation', async () => {
+    const { wrapper, write } = await setup()
+    write.mockResolvedValueOnce({
+      ...initial,
+      draft: old,
+      block_reason: 'VALIDATION_REQUIRED',
+    })
+    await button(wrapper, '恢复为草稿').trigger('click')
+    expect(write).not.toHaveBeenCalled()
+    await wrapper.get('.confirmation').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[0][0]).toEqual({
+      action: 'restore',
+      version: old.version,
+      revision: initial.revision,
+    })
+    await button(wrapper, '撤销草稿').trigger('click')
+    expect(write).toHaveBeenCalledOnce()
+    await wrapper.get('.confirmation').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[1][0]).toEqual({
+      action: 'discard',
+      revision: initial.revision,
+    })
+    expect(wrapper.text()).toContain('尚未创建草稿')
+    wrapper.unmount()
+  })
+  it('keeps publication pending until readback, without leaking a raw failure', async () => {
+    const { wrapper, write, read } = await setup(ready)
+    write.mockResolvedValueOnce({
+      ...ready,
+      block_reason: 'BUSY',
+      operation: '7'.repeat(32),
+      can_apply: false,
+    })
+    await button(wrapper, '应用配置').trigger('click')
+    await wrapper.get('.confirmation input').setValue('other.example.org')
+    await wrapper.get('.confirmation').trigger('submit')
+    expect(write).not.toHaveBeenCalled()
+    await wrapper.get('.confirmation input').setValue(domain.host)
+    await wrapper.get('.confirmation').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[0][0]).toEqual({
+      action: 'apply',
+      revision: ready.revision,
+      confirm_host: domain.host,
+    })
+    expect(wrapper.text()).toContain('已受理')
+    expect(wrapper.text()).not.toContain('入口已更新')
+    expect(wrapper.get('.current').text()).toContain(entry.host)
+    expect(button(wrapper, '应用配置').attributes('disabled')).toBeDefined()
+    read.mockRejectedValueOnce(new Error('SECRET'))
+    await button(wrapper, '重新载入').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('SECRET')
+    expect(wrapper.text()).not.toContain(entry.host)
+    wrapper.unmount()
+  })
+  it('sends sensitive changes only via non-redirecting JSON POST', async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => initial })
+    vi.stubGlobal('fetch', fetch)
+    await platformApi.changeHttpsSettings!({
+      action: 'draft',
+      revision: initial.revision,
+      key_mode: 'CURRENT',
+      host: entry.host,
+    })
+    const [path, init] = fetch.mock.calls[0]
+    expect(path).toBe('/api/v1/admin/settings/https/draft')
+    expect(init).toMatchObject({
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      redirect: 'error',
+    })
+    expect(JSON.parse(init.body)).toEqual({
+      revision: initial.revision,
+      key_mode: 'CURRENT',
+      host: entry.host,
+    })
+  })
+})

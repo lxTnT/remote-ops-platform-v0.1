@@ -126,6 +126,11 @@ const classifiedActions: Record<string, string> = {
   FILE_TRANSFER_AUDIT_EXPORTED: '导出文件传输审计',
   FEISHU_SYNC_INTERVAL_UPDATED: '调整飞书同步周期',
   WORKSPACE_DURATION_POLICY_UPDATED: '更新工作空间时长策略',
+  HTTPS_DRAFT: '保存访问与证书草稿',
+  HTTPS_CHECK: '核验 HTTPS 入口与证书',
+  HTTPS_DISCARD: '撤销访问与证书草稿',
+  HTTPS_RESTORE: '从历史证书恢复草稿',
+  HTTPS_APPLY: '申请应用访问与证书配置',
   FEISHU_SYNC_REQUESTED: '请求飞书同步',
 }
 const loginActionCodes = [
@@ -181,6 +186,7 @@ const directoryReasons: Record<string, string> = {
 }
 
 const objectTypeLabels: Record<string, string> = {
+  HTTPS_SETTINGS: '访问与证书',
   WORKSPACE_LEASE: '工作空间租约',
   WORKSPACE_INSTANCE: '工作空间实例',
   REMOTE_ENVIRONMENT: '远程环境',

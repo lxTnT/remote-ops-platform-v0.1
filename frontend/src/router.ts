@@ -17,7 +17,7 @@ export type Route =
   | { name: 'admin-access'; userId?: string; groupId?: string }
   | { name: 'admin-dashboard'; initialLeaseId?: string; showTransferSettings?: boolean }
   | { name: 'admin-ops-health'; showLeaseReleases?: boolean }
-  | { name: 'admin-settings' }
+  | { name: 'admin-settings'; showHttps?: boolean }
   | {
       name: 'admin-audit'
       auditView?: AuditView
@@ -82,7 +82,11 @@ export function parseRoute(
       ? { name: 'admin-ops-health', showLeaseReleases: true }
       : { name: 'admin-ops-health' }
   }
-  if (normalized === '/admin/settings') return { name: 'admin-settings' }
+  if (normalized === '/admin/settings') {
+    return new URLSearchParams(queryString).get('section') === 'https'
+      ? { name: 'admin-settings', showHttps: true }
+      : { name: 'admin-settings' }
+  }
   if (normalized === '/admin/workspaces') {
     const params = new URLSearchParams(queryString)
     const initialLeaseId = params.get('lease_id')
@@ -215,7 +219,7 @@ export function routePath(route: Route): string {
     case 'admin-ops-health':
       return route.showLeaseReleases ? '/admin/ops-health?section=release' : '/admin/ops-health'
     case 'admin-settings':
-      return '/admin/settings'
+      return route.showHttps ? '/admin/settings?section=https' : '/admin/settings'
     case 'admin-audit':
       return auditPath(route)
     case 'admin-resources':

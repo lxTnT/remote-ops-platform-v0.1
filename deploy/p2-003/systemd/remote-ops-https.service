@@ -1,0 +1,22 @@
+[Unit]
+Description=RemoteOps browser certificate inventory and draft service
+After=docker.service nginx.service remote-ops-resource-onboarding.service
+Wants=docker.service nginx.service remote-ops-resource-onboarding.service
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+ExecStart=@RUNTIME_ROOT@/scripts/remoteops https serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+LimitCORE=0
+ReadWritePaths=/var/lib/remote-ops-pki/browser-ingress/managed /run/remote-ops-onboarding
+
+[Install]
+WantedBy=multi-user.target

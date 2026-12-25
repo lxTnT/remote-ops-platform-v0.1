@@ -13,6 +13,7 @@ import {
   type PlatformApi,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { certificateStatus } from '@/httpsCertificate'
 import { navigate, routePath, type Route } from '@/router'
 
 import OperatorWorkSummary from './OperatorWorkSummary.vue'
@@ -41,6 +42,8 @@ const hospitalTotal = ref<number | null>(null)
 const workspace = ref<AdminWorkspaceSummary | null>(null)
 const health = ref<OpsHealthSummary | null>(null)
 const attention = ref<AdminAttention | null>(null)
+const certificate = ref<ReturnType<typeof certificateStatus> | null>(null)
+const httpsRoute = { name: 'admin-settings', showHttps: true } as const
 const loading = ref(false)
 const problem = ref('')
 const refreshId = ref(0)
@@ -161,6 +164,7 @@ async function refresh(): Promise<void> {
   workspace.value = null
   health.value = null
   attention.value = null
+  certificate.value = null
   loading.value = canView.value
   if (!canView.value) return
   const request = new AbortController()
@@ -174,6 +178,14 @@ async function refresh(): Promise<void> {
       )
       if (!request.signal.aborted) hospitalTotal.value = page.total
       return
+    }
+    // Certificate reads must not hold up the other dashboard sections.
+    if (api.getHttpsSettings && !props.user.password_change_required) {
+      void api.getHttpsSettings(request.signal).then(result => {
+        if (!request.signal.aborted) certificate.value = certificateStatus(result.current)
+      }).catch(() => {
+        if (!request.signal.aborted) certificate.value = certificateStatus(null)
+      })
     }
     const [workspaces, system, alerts] = await Promise.allSettled([
       api.getAdminWorkspaceSummary(),
@@ -246,7 +258,17 @@ onBeforeUnmount(() => currentRequest?.abort())
 
       <section v-if="!loading && api.getAdminAttention" class="attention-panel panel" aria-label="待处理异常">
         <h2>待处理异常</h2>
-        <span v-if="!issues.length" class="muted">当前没有待处理异常</span>
+        <a
+          v-if="certificate && certificate.tone !== 'success'"
+          :href="routePath(httpsRoute)"
+          :class="{ urgent: certificate.tone === 'danger', uncertain: certificate.tone === 'neutral' }"
+          @click.left.exact.prevent="navigate(httpsRoute)"
+        >
+          HTTPS 证书 <strong>{{ certificate.label }}</strong><span aria-hidden="true">→</span>
+        </a>
+        <span v-else-if="!issues.length" class="muted">
+          {{ api.getHttpsSettings && !certificate ? '正在核对证书…' : '当前没有待处理异常' }}
+        </span>
         <a
           v-for="issue in issues"
           :key="issue.label"
@@ -353,6 +375,10 @@ onBeforeUnmount(() => currentRequest?.abort())
   text-decoration: none;
 }
 .attention-panel a:hover { text-decoration: underline; }
+.attention-panel a.urgent {
+  color: var(--tone-danger-fg);
+  background: var(--tone-danger-bg);
+}
 .attention-panel a.uncertain {
   color: var(--fe-muted);
   background: var(--fe-surface-soft);
