@@ -28,7 +28,8 @@ export function certificateStatus(
   if (days <= 7) return { tone: 'danger', label: `紧急 · 剩 ${days} 天` }
   if (days <= 14) return { tone: 'warning', label: `请续签 · 剩 ${days} 天` }
   if (days <= 30) return { tone: 'warning', label: `即将到期 · 剩 ${days} 天` }
-  return { tone: 'success', label: `有效 · 剩 ${days} 天` }
+  if (days <= 90) return { tone: 'success', label: `有效 · 剩 ${days} 天` }
+  return { tone: 'success', label: `长期有效 · 剩 ${days} 天` }
 }
 
 export function httpsAddress(host: string) {
