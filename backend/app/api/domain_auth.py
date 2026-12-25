@@ -26,6 +26,8 @@ from app.api.auth import (
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
+from app.api.security_audit import mark_attempt, source_ip
+from app.api.text_input import SingleLine
 from app.auth.admin_guard import lock_admin_guard
 from app.auth.directory import (
     Directory,
@@ -56,20 +58,20 @@ CONFIG = Annotated[Settings, Depends(get_settings)]
 
 class Login(ApiModel):
     model_config = ConfigDict(extra="forbid")
-    username: str = Field(min_length=1, max_length=320)
+    username: SingleLine = Field(min_length=1, max_length=320)
     password: SecretStr
 
 
 class Lookup(ApiModel):
     model_config = ConfigDict(extra="forbid")
-    username: str = Field(min_length=1, max_length=320)
+    username: SingleLine = Field(min_length=1, max_length=320)
 
 
 class Enroll(ApiModel):
     model_config = ConfigDict(extra="forbid")
     directory_id: UUID
     object_guid: UUID
-    name: str = Field(min_length=1, max_length=255)
+    name: SingleLine = Field(min_length=1, max_length=255)
     role: UserRole = UserRole.OPERATOR
 
 
@@ -114,8 +116,7 @@ def _reserve_attempt(
 
 
 def source_allowed(session: Session, request: Request) -> bool:
-    # Only ASGI transport metadata. No X-Forwarded-For/Real-IP parsing here.
-    peer = request.client.host if request.client else "unknown"
+    peer = source_ip(request) or "unknown"
     return _reserve_attempt(session, "ldap-source:" + peer, limit=30, seconds=60)
 
 
@@ -451,6 +452,7 @@ def login(
     payload: Login, request: Request, response: Response, session: DB, settings: CONFIG
 ) -> dict[str, object]:
     try:
+        mark_attempt(request, "ldap", payload.username)
         if not password_valid(payload.password.get_secret_value()):
             raise failure(session, request, "invalid_input")
         if configuration(settings) is None:

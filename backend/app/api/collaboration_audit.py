@@ -14,6 +14,7 @@ from app.api.admin_workspaces import _utc_query_time
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import SearchName, SearchPage, body_only
 from app.api.schema import ApiModel
 from app.api.workspaces import require_guacamole_control
 from app.db.models import (
@@ -175,6 +176,25 @@ def record_guest_joined(
         ))
     session.commit()
     return {"acknowledged": True}
+
+
+class CollaborationSearch(SearchPage):
+    owner: SearchName | None = None
+    guest: SearchName | None = None
+    hospital_name: SearchName | None = None
+    environment_name: SearchName | None = None
+    asset: SearchName | None = None
+    invited_from: datetime | None = None
+    invited_to: datetime | None = None
+    status: Status | None = None
+
+
+@router.post("/admin/collaboration-audit/search", dependencies=[Depends(body_only)])
+def search_collaborations(
+    session: Annotated[Session, Depends(get_db)], admin: Annotated[User, Depends(require_admin)],
+    response: Response, filters: CollaborationSearch,
+) -> CollaborationAuditPage:
+    return list_collaboration_audit(session, admin, response, **filters.model_dump())
 
 
 @router.get("/admin/collaboration-audit", response_model=CollaborationAuditPage)

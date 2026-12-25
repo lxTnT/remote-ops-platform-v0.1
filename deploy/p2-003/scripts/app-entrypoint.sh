@@ -5,8 +5,26 @@ set -euo pipefail
 load_database_and_feishu_runtime_env
 
 if [[ "${1:-}" == "uvicorn" ]]; then
-  # Rate limits use the transport peer, never a client-supplied forwarding header.
+  # The only published API port is bound to host loopback. Docker proxies
+  # host connections through this container's default bridge gateway.
   export FORWARDED_ALLOW_IPS=""
+  set -- "$@" --no-proxy-headers --no-access-log
+  if [[ "${APP_ENVIRONMENT:-}" == controlled* ]]; then
+    APP_TRUSTED_PROXY_IP="$(python - <<'PY'
+import ipaddress
+from pathlib import Path
+
+routes = (line.split() for line in Path('/proc/net/route').read_text().splitlines()[1:])
+gateway, = [row[2] for row in routes if row[1] == row[7] == '00000000'
+            and int(row[3], 16) & 3 == 3]
+peer = ipaddress.IPv4Address(bytes.fromhex(gateway)[::-1])
+if peer.is_unspecified or peer.is_loopback or peer.is_multicast:
+    raise SystemExit("Invalid host proxy")
+print(peer)
+PY
+)"
+    export APP_TRUSTED_PROXY_IP
+  fi
   if [[ "${APP_LDAP_ENABLED:-false}" == "true" ]]; then
     # Validate files/dependency closure only. Startup never contacts the directory.
     python -m app.auth.directory_check --check-config

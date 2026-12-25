@@ -9,6 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.security_audit import audit_denial
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,7 +46,9 @@ def _safe_validation_details(
 
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
-    async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
+    def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
+        if exc.status_code in (403, 404):
+            audit_denial(_request, exc.code)
         return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)

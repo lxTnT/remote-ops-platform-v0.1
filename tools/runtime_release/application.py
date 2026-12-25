@@ -116,7 +116,8 @@ LEGACY_WINDOW_FILE = "legacy-maintenance-window.json"
 LEGACY_ACCEPTANCE_FILE = "legacy-acceptance.json"
 LEGACY_SOURCE_COMMIT = "1ff539a5d7bf2404860ec3a9ddf094932f763e8a"
 ASSET_STORE_PROFILE = "flat-v2-asset-store-v1"
-ASSET_STORE_PROFILES = (ASSET_STORE_PROFILE, "flat-v2-https-v1")
+SEALED_PROFILE = "flat-v2-sealed-v1"
+ASSET_STORE_PROFILES = (ASSET_STORE_PROFILE, "flat-v2-https-v1", SEALED_PROFILE)
 
 
 def _asset_store_roles(roles, project, *, enabled):
@@ -4136,6 +4137,8 @@ class RuntimeApplication:
     def _require_asset_store_transition(self, source, target, material, services):
         """Validate again under the deployment mutex before any transition effect."""
         enabled = material.version_record.get("static_materials_profile") in ASSET_STORE_PROFILES
+        sealed = material.version_record.get("static_materials_profile") == SEALED_PROFILE
+        was_sealed = False
         previous = False
         if source is not None and source.source.material_digest is None:
             guacamole = source.role_values.get("guacamole")
@@ -4155,14 +4158,15 @@ class RuntimeApplication:
                     or sha256(canonical_bytes(record)) != source.source.material_digest):
                 _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
             previous = record.get("static_materials_profile") in ASSET_STORE_PROFILES
+            was_sealed = record.get("static_materials_profile") == SEALED_PROFILE
         if not enabled and not previous:
             return
-        from .asset_store import AssetStore, merged_catalog
+        from .asset_store import AssetStore, merged_catalog, plain_base_catalog
 
         project = self._project_for_revision(target)
         if source is not None and self._project_for_revision(source) != project:
             _fail("DEPLOY_ASSET_PROJECT_INVALID")
-        if previous != enabled and "guacamole" not in services:
+        if (previous != enabled or sealed != was_sealed) and "guacamole" not in services:
             _fail("DEPLOY_ASSET_SERVICE_REQUIRED")
         for revision, dynamic in ((source, previous), (target, enabled)):
             if revision is not None and _asset_store_roles(
@@ -4174,14 +4178,20 @@ class RuntimeApplication:
             start = store.index()
             target_path, target_raw = self._asset_catalog(target)
             if enabled:
-                effective_target = merged_catalog(store, target_raw)
+                effective_target = merged_catalog(store, target_raw, sealed=sealed)
             else:
                 effective_target = target_raw
-            if start:
+            if start or (source is not None and (sealed or was_sealed)):
                 if source is None:
                     _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
                 source_path, source_raw = self._asset_catalog(source)
-                effective_source = merged_catalog(store, source_raw)
+                effective_source = merged_catalog(store, source_raw, sealed=was_sealed)
+                if sealed and not was_sealed:
+                    from .asset_store import verify_migration
+                    verify_migration(store, source_raw, target_raw)
+                if was_sealed and not sealed and (target_path == source_path or
+                        plain_base_catalog(store, target_raw) != effective_source):
+                    _fail("DEPLOY_ASSET_ROLLBACK_EXPORT_REQUIRED")
                 if not previous and source_raw != effective_source:
                     _fail("DEPLOY_ASSET_SOURCE_UNVERIFIED")
                 if not enabled and (target_path == source_path or target_raw != effective_source):

@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.api.auth import domain_access_pending, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import UserSearch, body_only
 from app.api.schema import ApiModel
 from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.auth.grant_change import GrantAction, GrantChangePreview, GrantWindow, grant_change_impact
@@ -413,6 +414,15 @@ def _duplicate_flush(session: Session, code: str, message: str) -> None:
         if sqlite_name == "SQLITE_CONSTRAINT_UNIQUE" or (args and args[0] == 1062):
             raise AppError(code, message, 409) from exc
         raise
+
+
+class GroupSearch(UserSearch):
+    group_id: UUID | None = None
+
+
+@router.post("/access-groups/search", dependencies=[Depends(body_only)])
+def search_groups(session: DBSession, admin: AdminUser, filters: GroupSearch) -> AccessGroupPage:
+    return list_groups(session, admin, **filters.model_dump())
 
 
 @router.get("/access-groups", response_model=AccessGroupPage)

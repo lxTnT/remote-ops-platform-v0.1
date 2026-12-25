@@ -18,6 +18,7 @@ import {
   writeFavoriteHospitals,
 } from '@/favoriteHospitals'
 import { createBoundedPolling } from '@/freshnessPolling'
+import { readFilters, writeFilters } from '@/privateFilters'
 import { navigate, routePath } from '@/router'
 import { statusTone } from '@/statusTone'
 
@@ -113,7 +114,7 @@ function parsePageSize(value: string | null): PageSize {
 
 function readUrlState(): void {
   if (typeof window === 'undefined') return
-  const params = new URLSearchParams(window.location.search)
+  const params = readFilters(props.user.id)
   scope.value = params.get('view') === 'favorites' ? 'favorites' : 'all'
   query.value = params.get('q') ?? ''
   const status = params.get('remote_status') as DirectoryRemoteStatus | null
@@ -138,10 +139,8 @@ function writeUrlState(page: DirectoryPage, push: boolean): void {
   if (props.user.role === 'ADMIN' && page.status) params.set('remote_status', page.status)
   if (page.offset > 0) params.set('offset', String(page.offset))
   if (page.limit !== firstPage.limit) params.set('limit', String(page.limit))
-  const search = params.toString()
-  const target = search ? `?${search}` : ''
-  if (window.location.search !== target) {
-    window.history[push ? 'pushState' : 'replaceState']({}, '', `/${target}`)
+  if (readFilters(props.user.id).toString() !== params.toString()) {
+    writeFilters('/', params, props.user.id, push)
   }
 }
 

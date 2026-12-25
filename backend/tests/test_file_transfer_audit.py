@@ -334,10 +334,11 @@ def test_export_matches_filtered_list_beyond_one_page_without_leaking_metadata(
     }
     with _client(factory, admin=admin) as client:
         pages = [
-            client.get(ROUTE, params={**filters, "offset": n, "limit": 1}).json() for n in range(3)
+            client.post(ROUTE + "/search", json={**filters, "offset": n, "limit": 1}).json()
+            for n in range(3)
         ]
         assert all(page["total"] == 3 for page in pages)
-        response = client.post(EXPORT_ROUTE, params=filters)
+        response = client.post(EXPORT_ROUTE + "/search", json=filters)
         rows = _quoted_rows(response)
         assert rows[0] == CSV_HEADERS
         assert rows[1:] == [

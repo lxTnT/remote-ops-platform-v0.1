@@ -156,6 +156,73 @@ def _isolated_nginx(path, port):
             assert client.connect_ex((LOOPBACK, port)) != 0
 
 
+def test_safe_ingress_does_not_persist_url_or_forward_spoofed_peer():
+    import http.client
+    import http.server
+    import threading
+
+    seen = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.headers["X-Real-IP"], self.headers["X-Forwarded-For"]))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="remoteops-edge-") as folder:
+        path = Path(folder)
+        with socket.socket() as free:
+            free.bind((LOOPBACK, 0))
+            port = free.getsockname()[1]
+        _issue_pair(path)
+        template = (Path(__file__).parents[2] / "deploy/p2-003/nginx/remote-ops-p2-003.conf.template").read_text()
+        proxy = template[template.index("map $http_upgrade"):].replace(
+            "listen 443 ssl http2;", f"listen {LOOPBACK}:{port} ssl;"
+        ).replace("/var/log/nginx/remote-ops.access.log", "logs/safe.log").replace(
+            "/dev/null", "NUL"
+        )
+        with http.server.HTTPServer((LOOPBACK, 0), Upstream) as backend:
+            for key, value in {
+                "REMOTE_OPS_BROWSER_SERVER_NAME": LOOPBACK,
+                "REMOTE_OPS_BROWSER_TLS_CERT_FILE": (path / "first.pem").as_posix(),
+                "REMOTE_OPS_BROWSER_TLS_KEY_FILE": (path / "first.key").as_posix(),
+                "REMOTE_OPS_INTERNAL_CA_FILE": (path / "ca.crt").as_posix(),
+                "API_BIND_PORT": backend.server_port, "GATEWAY_BIND_PORT": backend.server_port,
+                "GUACAMOLE_BIND_PORT": backend.server_port, "FRONTEND_BIND_PORT": backend.server_port,
+            }.items():
+                proxy = proxy.replace("__" + key + "__", str(value))
+            base = _config(port, path / "first.pem", path / "first.key").decode()
+            # Include a health response for the isolated server readiness check.
+            proxy = proxy.replace("location = /api/health {", 'location = /api/health { return 200 \'{"status":"ok"}\';')
+            (path / "nginx.conf").write_text(base.split("    server {")[0] + proxy + "\n}\n")
+            thread = threading.Thread(target=backend.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with _isolated_nginx(path, port):
+                    for route, status in (("/guacamole/PRIVATE?token=PRIVATE", 200),
+                                          ("/p2-003e/acceptance", 404)):
+                        conn = http.client.HTTPSConnection(
+                            LOOPBACK, port, timeout=5,
+                            context=ssl.create_default_context(cafile=str(path / "ca.crt")))
+                        conn.request("GET", route, headers={"X-Forwarded-For": "192.0.2.1",
+                                                            "X-Real-IP": "192.0.2.1",
+                                                            "Referer": "https://example.test/PRIVATE"})
+                        response = conn.getresponse()
+                        assert response.status == status
+                        response.read()
+                        conn.close()
+            finally:
+                backend.shutdown()
+                thread.join(timeout=3)
+        assert seen == [(LOOPBACK, LOOPBACK)]
+        logs = (path / "logs/safe.log").read_text()
+        assert "route=desktop status=200" in logs and "route=disabled status=404" in logs
+        assert not any(b"PRIVATE" in f.read_bytes() for f in (path / "logs").glob("*.log"))
+
+
 def test_real_rotation_and_both_rollback_paths():
     from runtime_release.https_ingress import Nginx
 

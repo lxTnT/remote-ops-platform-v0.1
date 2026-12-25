@@ -248,6 +248,15 @@ async function submit(mode: DesktopOpenMode = 'new-tab'): Promise<void> {
       reportMissingReason()
       return
     }
+    // Match the API before opening a tab, including pasted invisible characters.
+    if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(form.reason.replace(/[\r\n]/gu, ''))) {
+      showFieldError('reason', '使用原因含有不可用的控制字符，请删除后重试。')
+      return
+    }
+    if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(form.ticketNo)) {
+      showFieldError('ticket_no', '工单号须为单行文本，请删除换行或控制字符。')
+      return
+    }
   }
   if (isDesktopOperationBusy()) {
     popupBlocked.value = false

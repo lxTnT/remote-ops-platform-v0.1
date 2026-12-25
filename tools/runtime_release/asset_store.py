@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import os
 import re
@@ -19,6 +20,7 @@ INDEX_AAD = b"remoteops-index-v1"
 STORE_MOUNT = "/run/remote-ops/assets"
 KEY_MOUNT = "/run/secrets/remote_ops_asset_key"
 LIMIT = 2 * 1024 * 1024
+SEALED = b"remoteops-sealed-v1."
 
 
 def require(valid):
@@ -195,8 +197,47 @@ class AssetStore:
         require(data == record_bytes(data, connection))
         return data
 
-    def effective(self, raw, connection):
+    def _base_aad(self, connection):
+        return ("remoteops-base-v1:" + identity(connection)).encode()
+
+    @staticmethod
+    def _public_record(record, connection, password):
+        """Keep routing and certificate policy visible to inventory and readiness."""
+        prefix = ("connection." + connection + ".parameter.").encode()
+        private = {prefix + field: SEALED for field in (b"username", b"domain")}
+        private[prefix + b"password"] = password
+        rows = []
+        for line in record.split(b"\n"):
+            key = line.partition(b"=")[0]
+            rows.append(key + b"=" + private[key] if key in private else line)
+        return b"\n".join(rows)
+
+    def seal_record(self, record, connection):
+        from .onboarding import _connection_values
+        require(record == record_bytes(record, connection))
+        _connection_values(record, connection, "TEST_DEDICATED_EXCEPTION")
+        encrypted = seal(self._key(), record, self._base_aad(connection))
+        return self._public_record(record, connection, SEALED + base64.b64encode(encrypted))
+
+    def base_record(self, raw, connection, *, sealed=None):
         original = record_bytes(raw, connection)
+        prefix = ("connection." + connection + ".parameter.password=").encode()
+        values = [line[len(prefix):] for line in original.split(b"\n") if line.startswith(prefix)]
+        require(len(values) == 1)
+        value = values[0]
+        if not value.startswith(SEALED):
+            require(sealed is False or (sealed is None and not self.production))
+            return original
+        require(sealed is not False)
+        ciphertext = base64.b64decode(value[len(SEALED):], validate=True)
+        require(value == SEALED + base64.b64encode(ciphertext))
+        data = unseal(self._key(), ciphertext, self._base_aad(connection))
+        require(data == record_bytes(data, connection))
+        require(self._public_record(data, connection, value) == original)
+        return data
+
+    def effective(self, raw, connection, *, sealed=None):
+        original = self.base_record(raw, connection, sealed=sealed)
         operation = self.index().get(identity(connection))
         if not operation:
             return original, None
@@ -228,7 +269,7 @@ class AssetStore:
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="remoteops asset-store")
-    parser.add_argument("action", choices=("initialize", "verify", "export-rollback"))
+    parser.add_argument("action", choices=("initialize", "verify", "seal-catalog", "export-rollback"))
     parser.add_argument("--project", required=True)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--output", type=Path)
@@ -245,15 +286,27 @@ def main(argv):
             if args.action == "verify":
                 raw = read_ordinary(args.catalog, private=True)
                 before = store.index()
-                merged_catalog(store, raw)
+                merged_catalog(store, raw, sealed=True)
                 require(before == store.index() and raw == read_ordinary(args.catalog, private=True))
             else:
                 with store.writer():
                     raw = read_ordinary(args.catalog, private=True)
-                    merged = merged_catalog(store, raw)
                     require(args.output and args.output.is_absolute())
                     store._check(args.output.parent, 0o700, directory=True)
-                    _publish(args.output, merged, shared=False)
+                    require(args.catalog.resolve() == args.catalog and args.output != args.catalog)
+                    before = store.index()
+                    if args.action == "seal-catalog":
+                        if args.output.exists():
+                            result = read_ordinary(args.output, private=True)
+                        else:
+                            result = seal_catalog(store, raw)
+                        verify_migration(store, raw, result)
+                    else:
+                        result = merged_catalog(store, raw, sealed=True)
+                    require(before == store.index() and raw == read_ordinary(args.catalog, private=True))
+                    if not args.output.exists():
+                        _publish(args.output, result, shared=False)
+                    require(read_ordinary(args.output, private=True) == result)
         print("ASSET_STORE_READY")
         return 0
     except (OSError, ValueError, ReleaseError):
@@ -261,14 +314,44 @@ def main(argv):
         return 1
 
 
-def merged_catalog(store, raw):
+def seal_catalog(store, raw):
+    """Build a new catalog without copying free-form comments or staging plaintext."""
+    from .c2_shared import catalog
+    require(0 < len(raw) <= LIMIT)
+    names = catalog.parse_catalog_inventory(raw).records
+    result = b"".join(store.seal_record(store.base_record(raw, name, sealed=False), name)
+                      for name in names)
+    verify_migration(store, raw, result)
+    return result
+
+
+def verify_migration(store, raw, candidate):
+    from .c2_shared import catalog
+    require(0 < len(raw) <= LIMIT and 0 < len(candidate) <= LIMIT)
+    names = catalog.parse_catalog_inventory(raw).records
+    require(list(catalog.parse_catalog_inventory(candidate).records) == list(names))
+    require(candidate == b"".join(record_bytes(candidate, name) for name in names))
+    for name in names:
+        require(store.base_record(raw, name, sealed=False)
+                == store.base_record(candidate, name, sealed=True))
+    require(merged_catalog(store, raw, sealed=False) == merged_catalog(store, candidate, sealed=True))
+
+
+def plain_base_catalog(store, raw):
+    from .c2_shared import catalog
+    return b"".join(store.base_record(raw, name, sealed=False)
+                    for name in catalog.parse_catalog_inventory(raw).records)
+
+
+def merged_catalog(store, raw, *, sealed=None):
     from .c2_shared import catalog
     from .onboarding import _connection_values
+    require(0 < len(raw) <= LIMIT)
     entries = store.index()
     records = []
     original = catalog.parse_catalog_inventory(raw)
     for name in original.records:
-        data, operation = store.effective(raw, name)
+        data, operation = store.effective(raw, name, sealed=sealed)
         _connection_values(data, name, "TEST_DEDICATED_EXCEPTION")
         if operation:
             require(entries.pop(identity(name), None) == operation)

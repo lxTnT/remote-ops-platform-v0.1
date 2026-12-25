@@ -101,9 +101,10 @@ describe('administrator environment options API', () => {
       limit: 50,
     })
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
-      '/api/v1/admin/remote-environment-options?ids=environment-a&ids=environment-a&ids=environment-b&offset=0&limit=50',
-    )
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/admin/remote-environment-options/search')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      ids: ['environment-a', 'environment-a', 'environment-b'], offset: 0, limit: 50,
+    })
   })
 })
 
@@ -117,10 +118,11 @@ describe('administrator user search API', () => {
       q: '甲 & 乙', pendingOnly: true, activeOperatorsOnly: true, userId: 'stable-id', offset: 20, limit: 20,
     }, signal)
     const url = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost')
-    expect(url.pathname).toBe('/api/v1/admin/access-users')
-    expect(Object.fromEntries(url.searchParams)).toEqual({
-      q: '甲 & 乙', pending_only: 'true', active_operators_only: 'true', user_id: 'stable-id',
-      offset: '20', limit: '20',
+    expect(url.pathname).toBe('/api/v1/admin/access-users/search')
+    expect(url.search).toBe('')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      q: '甲 & 乙', pending_only: true, active_operators_only: true, user_id: 'stable-id',
+      offset: 20, limit: 20,
     })
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ signal, credentials: 'include' })
     expect(result).toEqual(page)
@@ -150,8 +152,13 @@ describe('administrator file transfer audit CSV', () => {
     const signal = new AbortController().signal
     await expect(platformApi.exportAdminFileTransferAudit!(applied, signal)).resolves.toBe(csv)
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/admin/file-transfer-audit/export?started_from=2026-08-11T00%3A00%3A00Z&started_to=2026-08-12T00%3A00%3A00Z&hospital_name=%E8%84%B1%E6%95%8F%25%E5%8C%BB%E9%99%A2',
-      expect.objectContaining({ method: 'POST', credentials: 'include', headers: { Accept: 'text/csv' }, signal }),
+      '/api/v1/admin/file-transfer-audit/export/search',
+      expect.objectContaining({
+        method: 'POST', credentials: 'include', signal, redirect: 'error',
+        headers: { Accept: 'text/csv', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ started_from: applied.started_from, started_to: applied.started_to,
+          hospital_name: applied.hospital_name }),
+      }),
     )
     expect(parseJson).not.toHaveBeenCalled()
   })
@@ -585,9 +592,11 @@ describe('platform API session handling', () => {
     })
 
     const requestUrl = String(fetchMock.mock.calls[0]?.[0])
-    expect(requestUrl).toContain('q=')
-    expect(requestUrl).toContain('offset=20')
-    expect(requestUrl).not.toContain('region=')
+    expect(requestUrl).toBe('/api/v1/hospitals/search')
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'POST', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error',
+    })
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ q: '脱敏关键词', offset: 20, limit: 20 })
     expect(page.total).toBe(41)
   })
 
@@ -605,10 +614,11 @@ describe('platform API session handling', () => {
 
     await platformApi.listHospitals({ hospitalIds, q: '合成', offset: 20 })
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://synthetic.invalid')
-    expect(url.pathname).toBe('/api/v1/hospitals')
-    expect(url.searchParams.getAll('hospital_id')).toEqual(hospitalIds)
-    expect(url.searchParams.get('q')).toBe('合成')
-    expect(url.searchParams.get('offset')).toBe('20')
+    expect(url.pathname).toBe('/api/v1/hospitals/search')
+    expect(url.search).toBe('')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+      hospital_id: hospitalIds, q: '合成', offset: 20,
+    })
     await expect(platformApi.listHospitals({ hospitalIds: [] })).resolves.toEqual({
       items: [],
       offset: 0,
@@ -672,18 +682,11 @@ describe('platform API session handling', () => {
     expect(environments.total).toBe(50)
     expect(environments.offset).toBe(10)
     expect(environments.limit).toBe(10)
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      'name=%E8%84%B1%E6%95%8F%E7%8E%AF%E5%A2%83',
-    )
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('status=ENABLED')
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      'summary_state=AVAILABLE',
-    )
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      'summary_sort=CAPACITY',
-    )
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=10')
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('limit=10')
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/remote-environments/search')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      name: '脱敏环境', status: 'ENABLED', summary_state: 'AVAILABLE',
+      summary_sort: 'CAPACITY', offset: 10, limit: 10, include_freshness: true,
+    })
     await platformApi.listRemoteEnvironments!({ limit: 1 })
     expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain('summary_state')
     expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain('summary_sort')
@@ -953,9 +956,7 @@ describe('platform API session handling', () => {
     const history = new URL(fetchMock.mock.calls[0]?.[0], 'http://localhost')
     expect(history.searchParams.get('ended_at_from')).toBe('2026-08-01T00:00:00+08:00')
     expect(history.searchParams.get('ended_at_before')).toBe('2026-08-02T00:00:00+08:00')
-    const dashboard = new URL(fetchMock.mock.calls[1]?.[0], 'http://localhost')
-    expect(dashboard.searchParams.get('sort')).toBe('due_desc')
-    expect(dashboard.searchParams.get('offset')).toBe('20')
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject({ sort: 'due_desc', offset: 20 })
   })
 
   it('notifies the app when any child request receives an expired session', async () => {
@@ -1064,25 +1065,21 @@ describe('platform API session handling', () => {
     await platformApi.reconnectBrowserSession('stable-attempt-redacted')
 
     const workspaceQuery = String(fetchMock.mock.calls[0]?.[0])
-    expect(workspaceQuery).toContain('/api/v1/admin/workspace-leases?')
-    expect(workspaceQuery).toContain('hospital_id=hospital-redacted')
-    expect(workspaceQuery).toContain('user_id=user-redacted')
-    expect(workspaceQuery).toContain(
-      'started_from=2026-08-11T00%3A00%3A00.000Z',
-    )
-    expect(workspaceQuery).toContain('started_to=2026-08-11T04%3A00%3A00.000Z')
-    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
-      'actor_user_id=actor-redacted',
-    )
-    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
-      'object_id=object-redacted',
-    )
+    expect(workspaceQuery).toBe('/api/v1/admin/workspace-leases/search')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+      hospital_id: 'hospital-redacted', user_id: 'user-redacted',
+      started_from: '2026-08-11T00:00:00.000Z', started_to: '2026-08-11T04:00:00.000Z',
+    })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/admin/audit-logs/search')
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject({
+      actor_user_id: 'actor-redacted', object_id: 'object-redacted',
+    })
     expect(
       JSON.parse((fetchMock.mock.calls[2]?.[1] as RequestInit).body as string),
     ).toEqual({ reconnect_attempt_id: 'stable-attempt-redacted' })
   })
 
-  it('sends the exact admin lease ID and includes history in a bounded GET', async () => {
+  it('sends the exact admin lease ID and includes history in a bounded search', async () => {
     const leaseId = 'aaaaaaaa-1111-2222-3333-444444444444'
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -1100,14 +1097,15 @@ describe('platform API session handling', () => {
 
     const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     const url = new URL(path, 'http://localhost')
-    expect(url.pathname).toBe('/api/v1/admin/workspace-leases')
-    expect(Object.fromEntries(url.searchParams)).toEqual({
+    expect(url.pathname).toBe('/api/v1/admin/workspace-leases/search')
+    expect(url.search).toBe('')
+    expect(JSON.parse(String(init.body))).toEqual({
       lease_id: leaseId,
-      current_only: 'false',
-      offset: '0',
-      limit: '1',
+      current_only: false,
+      offset: 0,
+      limit: 1,
     })
-    expect(init.method ?? 'GET').toBe('GET')
+    expect(init.method).toBe('POST')
   })
 
   it('sends classified audit scope and paginates the exact read-only timeline request', async () => {
@@ -1122,11 +1120,10 @@ describe('platform API session handling', () => {
     await platformApi.listAdminAuditLogs({ category: 'PASSWORD' })
     await platformApi.getAdminLeaseAuditTimeline?.('lease-redacted', { offset: 20, limit: 20 })
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('scope=history')
-    const search = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://example.test').searchParams
-    expect(search.get('hospital_name')).toBe('示例 医院')
-    expect(search.has('hospital_id')).toBe(false)
-    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('category=PASSWORD')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      scope: 'history', hospital_name: '示例 医院', limit: 20, offset: 0,
+    })
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject({ category: 'PASSWORD' })
     const [path, init] = fetchMock.mock.calls[2] as [string, RequestInit]
     expect(path).toBe('/api/v1/admin/workspace-leases/lease-redacted/audit-timeline?offset=20&limit=20')
     expect(init.method ?? 'GET').toBe('GET')
@@ -1138,9 +1135,10 @@ describe('platform API session handling', () => {
     await platformApi.listLeaseOptions?.({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:20})
     await platformApi.listAdminWorkspaceLeases({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
     const urls=fetchMock.mock.calls.map(call=>new URL(String(call[0]),'https://example.test'))
-    expect(urls[0]!.pathname).toBe('/api/v1/admin/workspace-lease-options')
-    expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:'20'})
-    expect(Object.fromEntries(urls[1]!.searchParams)).toMatchObject({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
+    expect(urls[0]!.pathname).toBe('/api/v1/admin/workspace-lease-options/search')
+    expect(urls.every(url => !url.search)).toBe(true)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({kind:'asset',scope:'history',hospital_id:'hospital',remote_environment_id:'environment',q:'VM 103',offset:20})
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject({user_name:'demo',environment_name:'示例环境',asset:'VM 103'})
   })
 
   it('sends user disconnect as a separate idempotent lease command', async () => {

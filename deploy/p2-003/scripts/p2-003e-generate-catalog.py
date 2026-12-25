@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Interactively generate a Java-properties-safe company-only RDP catalog.
 
-No credential or target is accepted on the command line.  Values are escaped
-for java.util.Properties.load(InputStream), written atomically with mode 0600,
-and never printed.
+No credential or target is accepted on the command line. The project key seals
+each Java properties record before the first write, including on upsert.
 """
 
 from __future__ import annotations
@@ -137,7 +136,7 @@ def _write_atomic(output: Path, rows: list[str]) -> None:
             pass
 
 
-def write_catalog(output: Path, records: list[CatalogRecord], *, mode: str = "create") -> None:
+def write_catalog(output: Path, records: list[CatalogRecord], *, store, mode: str = "create") -> None:
     """Atomically create or upsert multiple records without printing values."""
 
     if not records or len({record.connection_id for record in records}) != len(records):
@@ -151,16 +150,27 @@ def write_catalog(output: Path, records: list[CatalogRecord], *, mode: str = "cr
     else:
         if not output.is_file():
             fail("catalog to upsert is missing")
-        existing = output.read_text(encoding="iso-8859-1").splitlines()
+        from runtime_release.asset_store import merged_catalog, identity
+        from runtime_release.core import read_ordinary
+        original = read_ordinary(output, private=True)
+        merged_catalog(store, original, sealed=True)
+        if any(identity(record.connection_id) in store.index() for record in records):
+            fail("use the asset editor for a published override")
+        existing = original.decode("iso-8859-1").splitlines()
         prefixes = tuple(f"connection.{record.connection_id}." for record in records)
         rows = [
             line
             for line in existing
-            if not any(line.strip().startswith(prefix) for prefix in prefixes)
+            if not any(line.strip().startswith((prefix + "parameter.", prefix + "protocol="))
+                       for prefix in prefixes)
         ]
         rows = [line for line in rows if line.strip() and not line.lstrip().startswith(("#", "!"))]
     for record in records:
-        rows.extend(_record_rows(record))
+        plain = ("\n".join(_record_rows(record)) + "\n").encode("iso-8859-1")
+        sealed = store.seal_record(plain, record.connection_id)
+        if store.base_record(sealed, record.connection_id, sealed=True) != plain:
+            fail("credential consistency check failed")
+        rows.extend(sealed.decode("iso-8859-1").splitlines())
     _write_atomic(output, rows)
 
 
@@ -200,11 +210,22 @@ def _prompt_record() -> CatalogRecord:
     )
 
 
+def _open_store(project: str):
+    scripts = Path(__file__).resolve().parent
+    sys.path.insert(0, str(scripts if (scripts / "runtime_release").is_dir()
+                           else scripts.parents[2] / "tools"))
+    from runtime_release.asset_store import AssetStore
+    return AssetStore(project)
+
+
 def main() -> int:
-    if len(sys.argv) not in {2, 3} or (len(sys.argv) == 3 and sys.argv[2] != "--upsert"):
-        fail("usage: p2-003e-generate-catalog.py OUTPUT_FILE [--upsert]")
-    output = Path(sys.argv[1]).expanduser().resolve()
-    mode = "upsert" if len(sys.argv) == 3 else "create"
+    if (len(sys.argv) not in {4, 5} or sys.argv[2] != "--project"
+            or (len(sys.argv) == 5 and sys.argv[4] != "--upsert")):
+        fail("usage: p2-003e-generate-catalog.py OUTPUT_FILE --project PROJECT [--upsert]")
+    output = Path(sys.argv[1]).expanduser().absolute()
+    if output.resolve() != output:
+        fail("invalid output path")
+    mode = "upsert" if len(sys.argv) == 5 else "create"
     count = 1
     if mode == "upsert":
         try:
@@ -213,7 +234,14 @@ def main() -> int:
             fail("connection count is invalid")
         if count < 1 or count > 100:
             fail("connection count is invalid")
-    write_catalog(output, [_prompt_record() for _ in range(count)], mode=mode)
+    try:
+        store = _open_store(sys.argv[3])
+        store.index()
+        records = [_prompt_record() for _ in range(count)]
+        with store.writer():
+            write_catalog(output, records, store=store, mode=mode)
+    except (OSError, RuntimeError, ImportError, ValueError):
+        fail("protected catalog unavailable")
     print("RESULT: PASS")
     print("CHECK: java-properties-safe-catalog-created")
     return 0

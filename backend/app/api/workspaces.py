@@ -18,8 +18,11 @@ from app.api.asset_operations import router as asset_operations_router
 from app.api.auth import get_current_user, get_invitation_auth, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import PrivateFilters, body_only
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.api.security_audit import source_ip as _source_ip
 from app.api.sync import hospital_detail_visibility
+from app.api.text_input import FreeText, SingleLine, check_text
 from app.auth.hospital_access import (
     hospital_access_enforced,
     hospital_scope_filter,
@@ -198,7 +201,7 @@ def _utc_day_end(day: date) -> datetime:
 def _normalize_optional_config(value: Any) -> Any:
     if not isinstance(value, str):
         return value
-    normalized = value.strip()
+    normalized = check_text(value).strip()
     return normalized or None
 
 
@@ -283,9 +286,9 @@ class WorkspaceInstanceAdminListResponse(ApiModel):
 class WorkspacePoolCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=255)
+    name: SingleLine = Field(min_length=1, max_length=255)
     pool_type: Literal["SHARED"] = "SHARED"
-    compatibility_key: str | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: SingleLine | None = Field(default=None, min_length=1, max_length=255)
     enabled: bool = False
 
     @field_validator("name")
@@ -310,8 +313,8 @@ class WorkspacePoolCreate(ApiModel):
 class WorkspacePoolPatch(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    compatibility_key: str | None = Field(default=None, max_length=255)
+    name: SingleLine | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: SingleLine | None = Field(default=None, max_length=255)
     enabled: bool | None = None
     fill_missing_compatibility: bool = False
 
@@ -345,7 +348,7 @@ class WorkspacePoolPatch(ApiModel):
 class WorkspaceReuseVerificationRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
     confirmed: bool = False
 
     @field_validator("idempotency_key")
@@ -369,13 +372,13 @@ class WorkspaceInstanceCreate(ApiModel):
     vm_power_enabled: bool = Field(default=True, strict=True)
     pool_id: UUID | None = None
     dedicated_environment_id: UUID | None = None
-    proxmox_node: str = Field(min_length=1, max_length=128)
+    proxmox_node: SingleLine = Field(min_length=1, max_length=128)
     proxmox_vm_id: int = Field(ge=0)
-    vm_name: str | None = Field(default=None, min_length=1, max_length=255)
-    compatibility_key: str | None = Field(default=None, max_length=255)
+    vm_name: SingleLine | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: SingleLine | None = Field(default=None, max_length=255)
     pool_config_version: str | None = Field(default=None, min_length=64, max_length=64)
-    vm_ip: str | None = Field(default=None, max_length=45)
-    guacamole_connection_id: str = Field(min_length=1, max_length=255)
+    vm_ip: SingleLine | None = Field(default=None, max_length=45)
+    guacamole_connection_id: SingleLine = Field(min_length=1, max_length=255)
     pve_selection_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
     rdp_source_version_marker: UUID
     status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.MAINTENANCE
@@ -434,12 +437,12 @@ class WorkspaceInstancePatch(ApiModel):
     vm_power_revision: int | None = Field(default=None, ge=0, strict=True)
     pool_id: UUID | None = None
     dedicated_environment_id: UUID | None = None
-    proxmox_node: str | None = Field(default=None, min_length=1, max_length=128)
+    proxmox_node: SingleLine | None = Field(default=None, min_length=1, max_length=128)
     proxmox_vm_id: int | None = Field(default=None, ge=0)
-    vm_name: str | None = Field(default=None, min_length=1, max_length=255)
-    compatibility_key: str | None = Field(default=None, max_length=255)
-    vm_ip: str | None = Field(default=None, max_length=45)
-    guacamole_connection_id: str | None = Field(default=None, max_length=255)
+    vm_name: SingleLine | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: SingleLine | None = Field(default=None, max_length=255)
+    vm_ip: SingleLine | None = Field(default=None, max_length=45)
+    guacamole_connection_id: SingleLine | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
     # Old clients can still send the former flag. It has no effect.
     collaboration_enabled: bool | None = Field(default=None, json_schema_extra={"deprecated": True})
@@ -475,13 +478,13 @@ class WorkspaceInstancePatch(ApiModel):
 class WorkspaceRebindRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
     expected_binding_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
     rdp_source_version_marker: UUID
     pve_selection_marker: str = Field(pattern=r"^[0-9a-f]{64}$")
-    proxmox_node: str = Field(min_length=1, max_length=128)
+    proxmox_node: SingleLine = Field(min_length=1, max_length=128)
     proxmox_vm_id: int = Field(ge=0)
-    guacamole_connection_id: str = Field(min_length=1, max_length=255)
+    guacamole_connection_id: SingleLine = Field(min_length=1, max_length=255)
 
     @field_validator("idempotency_key")
     @classmethod
@@ -566,9 +569,9 @@ class _LeaseDurationRequest(ApiModel):
 
 
 class LeaseAcquireRequest(_LeaseDurationRequest):
-    idempotency_key: str = Field(min_length=1, max_length=128)
-    reason: str = Field(min_length=1, max_length=500)
-    ticket_no: str | None = Field(default=None, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
+    reason: FreeText = Field(min_length=1, max_length=500)
+    ticket_no: SingleLine | None = Field(default=None, max_length=128)
 
     @field_validator("idempotency_key")
     @classmethod
@@ -588,7 +591,7 @@ class LeaseAcquireRequest(_LeaseDurationRequest):
 
 
 class LeaseRenewRequest(_LeaseDurationRequest):
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
     expected_end_at: datetime | None = None
 
     @field_validator("idempotency_key")
@@ -603,7 +606,7 @@ class LeaseRenewRequest(_LeaseDurationRequest):
 class LeaseDisconnectRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
 
     @field_validator("idempotency_key")
     @classmethod
@@ -617,7 +620,7 @@ class LeaseDisconnectRequest(ApiModel):
 class ForceReleaseRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    reason: str = Field(min_length=1, max_length=500)
+    reason: FreeText = Field(min_length=1, max_length=500)
     confirmed: bool = False
 
     @field_validator("reason")
@@ -734,7 +737,7 @@ class GuacamoleDisconnectResponse(ApiModel):
 class GuacamoleLaunchRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
 
     @field_validator("idempotency_key")
     @classmethod
@@ -936,10 +939,6 @@ class GuacamoleCommitResponse(ApiModel):
     launch_reference: str
     status: str
     expires_at: datetime
-
-
-def _source_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
 
 
 def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse:
@@ -1692,6 +1691,18 @@ def registration_pve_instances(
             for x in values[offset : offset + limit]
         ],
     )
+
+
+class RdpSearch(PrivateFilters):
+    proxmox_node: str = Field(min_length=1, max_length=128)
+    proxmox_vm_id: int = Field(ge=0, le=2**31 - 1)
+
+
+@router.post("/admin/workspace-registration/rdp-options/search", dependencies=[Depends(body_only)])
+def search_rdp_options(
+    session: DBSession, admin: AdminUser, response: Response, filters: RdpSearch
+) -> RegistrationRdpOptionsResponse:
+    return registration_rdp_options(session, admin, response, **filters.model_dump())
 
 
 @router.get(

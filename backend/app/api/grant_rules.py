@@ -34,6 +34,7 @@ from app.api.admin_access import (
 )
 from app.api.errors import AppError, error_response
 from app.api.grant_scope import GrantSubject, Token
+from app.api.private_search import UserSearch, body_only
 from app.api.schema import ApiModel
 from app.auth.grant_change import GrantWindow
 from app.auth.grant_scope_impact import ScopeHospitalImpact, ScopeRuleEdit, scope_impact
@@ -196,6 +197,18 @@ def _summary(
         subject_name=subject_name,
         hospital_count=count,
     )
+
+
+class RuleSearch(UserSearch):
+    user_id: UUID | None = None
+    group_id: UUID | None = None
+
+
+@router.post("/search", dependencies=[Depends(body_only)])
+def search_rules(
+    session: DBSession, admin: AdminUser, filters: RuleSearch
+) -> AccessPage[RuleSummary]:
+    return list_rules(session, admin, **filters.model_dump())
 
 
 @router.get("", response_model=AccessPage[RuleSummary])

@@ -161,7 +161,7 @@ _POWER_STATIC_MATERIALS = _OFF_WORKER_STATIC_MATERIALS + (
     "scripts/vm-power-service.py", "templates/vm-power-compose.yml", "systemd/remote-ops-vm-power@.service",
 )
 _ASSET_STATIC_MATERIALS = _POWER_STATIC_MATERIALS + ("scripts/runtime_release/asset_store.py",)
-_STATIC_MATERIALS_PROFILE = 'flat-v2-https-v1'
+_STATIC_MATERIALS_PROFILE = 'flat-v2-sealed-v1'
 _HTTPS_FILES = (
     "scripts/runtime_release/https_store.py", "scripts/runtime_release/https_ingress.py",
     "scripts/runtime_release/https_service.py", "systemd/remote-ops-https.service",
@@ -183,7 +183,7 @@ def _expected_static_materials(record: Mapping[str, Any]) -> list[str]:
         return sorted(_POWER_STATIC_MATERIALS)
     if record['static_materials_profile'] == 'flat-v2-asset-store-v1':
         return sorted(_ASSET_STATIC_MATERIALS)
-    if record["static_materials_profile"] == _STATIC_MATERIALS_PROFILE:
+    if record["static_materials_profile"] in ('flat-v2-https-v1', _STATIC_MATERIALS_PROFILE):
         return sorted(_FIXED_STATIC_MATERIALS)
     _fail("VERSION_STATIC_MATERIALS_INVALID")
     raise AssertionError

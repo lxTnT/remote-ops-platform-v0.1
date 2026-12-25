@@ -119,7 +119,11 @@ def _exchange(server, request):
 
 @pytest.fixture
 def running_host(host, scope, tmp_path, monkeypatch):
-    from runtime_release import asset_store, c2_producer, config, core
+    # Load the real collaborators before installing host-only doubles. The
+    # onboarding module imports read_ordinary and parse_env by value.
+    from runtime_release import asset_store, c2_producer, config, core, onboarding
+
+    assert onboarding.read_ordinary is core.read_ordinary
 
     root = tmp_path / "opt/remote-ops-platform/release"
     registry = tmp_path / "etc/remote-ops/environments/test"

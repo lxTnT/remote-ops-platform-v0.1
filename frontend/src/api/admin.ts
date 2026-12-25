@@ -243,6 +243,7 @@ export interface AdminAuditLog {
   occurred_at: string
   object_name?: string | null
   auth_method?: 'LOCAL' | 'LDAP' | 'FEISHU' | null
+  login_ref?: string | null
   reason_code?: string | null
   detail_fields?: string[]
   access_operation_id?: string | null
@@ -282,6 +283,8 @@ type GrantRuleAuditState = {
 }
 
 export interface AdminAuditLogQuery {
+  keyword?: string
+  sort?: 'newest' | 'oldest'
   category?: AdminAuditCategory
   actor_user_id?: string
   action?: string
@@ -295,6 +298,7 @@ export interface AdminAuditLogQuery {
 }
 
 export interface AdminAuditLogPage {
+  result_counts?: Record<string, number>
   items: AdminAuditLog[]
   offset: number
   limit: number

@@ -12,6 +12,7 @@ from app.api.admin_access import AccessPage, AdminUser, DBSession, Limit, Offset
 from app.api.auth import domain_access_pending
 from app.api.errors import AppError
 from app.api.local_auth import UserResponse, account_response
+from app.api.private_search import UserSearch, body_only
 from app.api.schema import ApiModel
 from app.auth.hospital_access import (
     has_visible_granted_hospital,
@@ -39,6 +40,19 @@ router = APIRouter(prefix="/api/v1/admin", tags=["access"], dependencies=[Depend
 
 class AccessUser(UserResponse):
     access_pending: bool
+
+
+class AccessUserSearch(UserSearch):
+    user_id: UUID | None = None
+    pending_only: bool = False
+    active_operators_only: bool = False
+
+
+@router.post("/access-users/search", dependencies=[Depends(body_only)])
+def search_users(
+    session: DBSession, admin: AdminUser, filters: AccessUserSearch
+) -> AccessPage[AccessUser]:
+    return access_users(session, admin, **filters.model_dump())
 
 
 @router.get("/access-users", response_model=AccessPage[AccessUser])

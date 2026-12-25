@@ -56,6 +56,13 @@ class SameOriginWriteMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
         settings = get_settings()
+        if (settings.environment.startswith("controlled")
+                and request.url.path.startswith("/api/v1/")
+                and request.query_params.keys() & {
+                    "q", "keyword", "name", "hospital_name", "user_name", "environment_name",
+                    "operator_name", "owner", "guest", "asset", "proxmox_node",
+                }):
+            return error_response(422, "VALIDATION_ERROR", "Use the private search endpoint")
         if (
             settings.csrf_enabled
             and request.method in self.unsafe_methods
@@ -125,7 +132,10 @@ def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> Fa
     application.include_router(admin_workspaces_router)
     application.include_router(audit_timeline_router)
     application.include_router(task_audit_router)
-    application.include_router(p2_003e_acceptance_router)
+    # Older revisions may still carry the opt-in flag. Never expose the
+    # historical fixture, including its launch API, on a controlled site.
+    if not settings.environment.startswith("controlled"):
+        application.include_router(p2_003e_acceptance_router)
     application.include_router(proxmox_refresh_router)
     application.include_router(resource_onboarding_router)
     return application

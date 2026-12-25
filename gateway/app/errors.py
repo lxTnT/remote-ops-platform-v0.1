@@ -10,6 +10,18 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_server_error(record: logging.LogRecord) -> bool:
+    # ASGI may rethrow an error after the sanitized handler returns. Do not
+    # let the server's second handler print a request, SQL values or ticket.
+    if record.exc_info or record.exc_text or record.stack_info:
+        record.msg, record.args = "Gateway request failed", ()
+        record.exc_info = record.exc_text = record.stack_info = None
+    return True
+
+
+logging.getLogger("uvicorn.error").addFilter(_safe_server_error)
+
 SAFE_DIAGNOSTIC_REASONS = frozenset(
     {
         "TICKET_NOT_FOUND",

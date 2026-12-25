@@ -35,6 +35,7 @@ else
   export GATEWAY_EVENT_KEY="$(read_secret /run/secrets/event_key)"
 fi
 if [[ "${1:-}" == "uvicorn" ]]; then
+  set -- "$@" --no-proxy-headers --no-access-log
   export GATEWAY_EXTENSION_KEY="$(read_secret /run/secrets/extension_key)"
 fi
 

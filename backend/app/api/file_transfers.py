@@ -15,6 +15,7 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.api.security_audit import source_ip
 from app.api.workspaces import require_guacamole_event
 from app.auth.hospital_access import (
     hospital_access_enforced,
@@ -434,7 +435,7 @@ def update_file_transfer_settings(
     result = update_transfer_kill_switch(
         enabled=payload.kill_switch_enabled,
         actor_user_id=admin.id,
-        source_ip=request.client.host if request.client else None,
+        source_ip=source_ip(request),
     )
     _no_store(response)
     return FileTransferSettingResponse(
