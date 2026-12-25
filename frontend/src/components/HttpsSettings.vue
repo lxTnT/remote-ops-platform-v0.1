@@ -7,7 +7,7 @@ import type {
   SettingsApi,
 } from '@/api/settings'
 import { ApiError } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import { navigate, routePath } from '@/router'
 import {
   certificateStatus,
@@ -272,13 +272,14 @@ function commitConfirmation() {
 }
 
 function downloadAuthority() {
-  if (!authority.value?.certificate_pem) return
-  const status = certificateStatus(authority.value)
-  if (status.tone === 'danger' || status.tone === 'neutral') {
+  const root = authority.value
+  if (!root?.certificate_pem) return
+  const expires = root.expires_at && parseApiDateTime(root.expires_at)
+  if (!root.observed_at || root.checks.length || !expires || expires.getTime() <= Date.now()) {
     error.value = '根证书状态已变化，请重新载入后再下载。'
     return
   }
-  const blob = new Blob([authority.value.certificate_pem], {
+  const blob = new Blob([root.certificate_pem], {
     type: 'application/x-pem-file',
   })
   const url = URL.createObjectURL(blob)

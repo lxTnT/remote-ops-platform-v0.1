@@ -174,11 +174,18 @@ describe('HTTPS 入口管理', () => {
       expect(click).toHaveBeenCalledOnce()
       expect(createObjectURL).toHaveBeenCalledOnce()
 
-      clock.mockReturnValue(now + 3651 * day)
+      clock.mockReturnValue(now + 3649 * day)
       await button(wrapper, '下载公开根证书').trigger('click')
-      expect(click).toHaveBeenCalledOnce()
-      expect(createObjectURL).toHaveBeenCalledOnce()
-      expect(wrapper.text()).toContain('根证书状态已变化，请重新载入后再下载。')
+      expect(click).toHaveBeenCalledTimes(2)
+      expect(createObjectURL).toHaveBeenCalledTimes(2)
+
+      for (const days of [3650, 3651]) {
+        clock.mockReturnValue(now + days * day)
+        await button(wrapper, '下载公开根证书').trigger('click')
+        expect(click).toHaveBeenCalledTimes(2)
+        expect(createObjectURL).toHaveBeenCalledTimes(2)
+        expect(wrapper.text()).toContain('根证书状态已变化，请重新载入后再下载。')
+      }
     } finally {
       wrapper.unmount()
       clock.mockRestore()
