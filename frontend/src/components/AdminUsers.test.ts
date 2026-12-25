@@ -394,6 +394,8 @@ describe('AdminUsers', () => {
       q: '同名', pendingOnly: true, offset: 20, limit: 20,
     }, expect.any(AbortSignal))
     const originalState = window.history.state
+    expect(JSON.stringify(originalState)).not.toContain('同名')
+    expect(window.location.search).toBe('')
     expect(window.location.search).toBe('')
     const accessLink = wrapper.get('a[aria-label="查看 domain-one 的医院权限"]')
     expect(accessLink.attributes('href')).toContain(`user_id=${domain.id}`)

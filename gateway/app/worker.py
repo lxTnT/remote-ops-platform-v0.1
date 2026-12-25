@@ -50,9 +50,13 @@ def main() -> None:
         except Exception:
             # A malformed row or transient database/provider fault must not
             # terminate the supervisor-managed worker process.
-            logger.exception("gateway event worker iteration failed")
+            logger.error("gateway event worker iteration failed")
         time.sleep(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.error("gateway worker stopped unexpectedly")
+        raise SystemExit(1) from None

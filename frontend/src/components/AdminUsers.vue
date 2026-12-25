@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
 import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import { readFilters, writeFilters } from '@/privateFilters'
 
 import {
   ApiError,
@@ -306,13 +307,16 @@ function validateUsername(username: string): string {
 }
 
 function restoredQuery(): UserListQuery {
+  if (window.location.pathname !== '/admin/users') return firstPage
+  const params = readFilters(props.user.id)
   const saved = window.history.state?.adminUsersList
+  const q = params.get('q') ?? ''
   if (
-    window.location.pathname === '/admin/users' && saved?.ownerId === props.user.id &&
-    typeof saved.q === 'string' && saved.q.length <= 128 && typeof saved.pendingOnly === 'boolean' &&
+    saved?.ownerId === props.user.id && saved.hasQuery === Boolean(q) &&
+    q.length <= 128 && typeof saved.pendingOnly === 'boolean' &&
     Number.isInteger(saved.offset) && saved.offset >= 0 && saved.offset <= 100_000
   ) {
-    return { q: saved.q, pendingOnly: saved.pendingOnly, offset: saved.offset }
+    return { q, pendingOnly: saved.pendingOnly, offset: saved.offset }
   }
   return firstPage
 }
@@ -347,9 +351,11 @@ async function load(query: UserListQuery = applied.value): Promise<void> {
     total.value = page.total
     applied.value = { ...query, offset: page.total ? page.offset : 0 }
     if (window.location.pathname === '/admin/users') {
+      const { q, pendingOnly, offset } = applied.value
+      writeFilters('/admin/users', new URLSearchParams(q ? { q } : {}), props.user.id, false)
       window.history.replaceState({
         ...window.history.state,
-        adminUsersList: { ...applied.value, ownerId: props.user.id },
+        adminUsersList: { pendingOnly, offset, hasQuery: Boolean(q), ownerId: props.user.id },
       }, '')
     }
     state.value = 'ready'
