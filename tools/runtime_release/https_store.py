@@ -307,16 +307,21 @@ class HttpsStore:
                     checks.append("EXPIRED")
                 if now < ssl.cert_time_to_seconds(decoded["notBefore"]):
                     checks.append("NOT_YET_VALID")
-                text = self._run("x509", "-in", path, "-noout", "-text").decode("ascii", "replace")
-                if not re.search(r"(?is)Basic Constraints.{0,200}?CA\s*:\s*TRUE", text):
+                text = self._run("x509", "-in", path, "-noout", "-ext", "basicConstraints")
+                if (
+                    b"CA:TRUE" not in text
+                    or decoded["subject"] != decoded["issuer"]
+                    or not self._run("verify", "-trusted", path, "-check_ss_sig", "-no_check_time",
+                                     "-auth_level", "2", path, check=False)
+                ):
                     checks.append("INVALID_USAGE")
             return dict(
                 subject=_name(decoded["subject"]), issuer=_name(decoded["issuer"]),
                 observed_at=_utc(now), expires_at=_utc(expires),
                 fingerprint=sha256(parts[0][1]), checks=checks,
-                certificate_pem=parts[0][0].decode("ascii"),
+                certificate_pem=parts[0][0].decode("ascii") if not checks else "",
             )
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        except (ReleaseError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             return dict(subject=None, issuer=None, observed_at=None, expires_at=None,
                         fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="")
 

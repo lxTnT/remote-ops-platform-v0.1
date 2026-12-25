@@ -109,26 +109,28 @@ def test_authority_reports_public_ca_without_private_material(store, lab):
     assert "PRIVATE KEY" not in authority["certificate_pem"]
 
 
-def test_authority_rejects_non_ca_certificate(store, lab):
-    store.ca_file = lab.root.with_name("leaf.pem")
+@pytest.mark.parametrize("name", ["leaf.pem", "middle.pem"])
+def test_authority_rejects_leaf_or_intermediate_as_a_root(store, lab, name):
+    store.ca_file = lab.root.with_name(name)
     authority = store.authority()
     assert authority["checks"] == ["INVALID_USAGE"]
-    assert authority["certificate_pem"] == lab.leaf
+    assert not authority["certificate_pem"]
 
 
 def test_authority_rechecks_time_and_reports_unavailable(store, lab, monkeypatch):
     now = https_store.time.time()
     monkeypatch.setattr(https_store.time, "time", lambda: now + 7 * 86400)
-    assert "EXPIRED" in store.authority()["checks"]
+    expired = store.authority()
+    assert "EXPIRED" in expired["checks"] and not expired["certificate_pem"]
     monkeypatch.setattr(https_store.time, "time", lambda: now - 7 * 86400)
     assert "NOT_YET_VALID" in store.authority()["checks"]
     monkeypatch.setattr(https_store.time, "time", lambda: now)
-    store.ca_file = lab.root.with_name("missing.pem")
-    unavailable = store.authority()
-    assert unavailable == dict(
-        subject=None, issuer=None, observed_at=None, expires_at=None,
-        fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="",
-    )
+    for wrong_file in (lab.root.with_name("missing.pem"), lab.key, lab.cert):
+        store.ca_file = wrong_file
+        assert store.authority() == dict(
+            subject=None, issuer=None, observed_at=None, expires_at=None,
+            fingerprint=None, checks=["UNAVAILABLE"], certificate_pem="",
+        )
 
 
 def test_no_trust_from_upload_or_missing_issuer(tmp_path, lab, store):

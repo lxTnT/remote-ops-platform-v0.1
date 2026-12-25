@@ -290,7 +290,7 @@ function downloadAuthority() {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = 'RemoteOps-Internal-CA.pem'
+  link.download = 'RemoteOps-Internal-CA.crt'
   link.rel = 'noopener'
   link.click()
   URL.revokeObjectURL(url)
@@ -402,7 +402,7 @@ function downloadAuthority() {
             </details>
             <ul v-if="authority.checks.length" class="form-error">
               <li v-for="code in authority.checks" :key="code">
-                {{ httpsMessage(code) }}
+                {{ code === 'INVALID_USAGE' ? '此文件不是可用的根证书。' : httpsMessage(code) }}
               </li>
             </ul>
             <div class="actions">
@@ -416,7 +416,7 @@ function downloadAuthority() {
               </button>
             </div>
             <p class="muted">
-              员工电脑只需安装一次公开根证书。服务器证书更新后无需重新安装。
+              服务器证书继续由同一个根 CA 签发时，员工电脑可沿用已安装的根证书。
             </p>
           </template>
           <p v-else class="muted">根证书状态待核实。</p>
