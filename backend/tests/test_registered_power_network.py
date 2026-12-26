@@ -247,6 +247,45 @@ def test_guest_address_overrides_host_only_and_rechecks_private_port(worker):
     assert worker.calls == [("10.1.1.42", 3391)]
 
 
+def test_new_warm_reservation_wins_during_shutdown_preflight(lab, monkeypatch):
+    from app.workspaces.network_wait import reserve_network
+    from app.workspaces.vm_power import release_wake
+
+    db, ids, t, w, peer = lab
+    idle(db, ids)
+    key = uuid4()
+    with db.begin() as s:
+        s.get(WorkspaceInstance, ids.asset).registration_source_marker = str(uuid4())
+        s.add(_network(t))
+        due = s.get(VmPowerControl, ids.asset).idle_due_at
+
+    def reserve_during_external_check(target, parked):
+        with db.begin() as other:
+            asset = other.get(WorkspaceInstance, ids.asset, with_for_update=True)
+            reserve_network(other, asset, key, utcnow(), cold=False)
+
+    prior = peer._call
+    monkeypatch.setattr(peer, "_call", lambda target, path: (
+        {"smbios1": "uuid=" + str(t.vm_uuid), "net0": "virtio=" + MAC}
+        if path.endswith("config?current=1") else prior(target, path)
+    ))
+    monkeypatch.setattr(peer, "verify_task_history", reserve_during_external_check)
+    w.tick(t)
+    assert not peer.submissions
+    with db.begin() as s:
+        assert s.get(AssetNetwork, ids.asset).reservation == key
+        control = s.get(VmPowerControl, ids.asset)
+        assert (control.phase, control.idle_due_at) == ("IDLE", due)
+        assert not control.last_error and not control.operation_id
+        release_wake(s, ids.asset, key)
+    with db() as s:
+        control = s.get(VmPowerControl, ids.asset)
+        assert (control.phase, control.idle_due_at) == ("IDLE", due)
+    monkeypatch.setattr(peer, "verify_task_history", lambda *_: None)
+    w.tick(t)
+    assert peer.submissions == ["SHUTDOWN"]
+
+
 def test_snapshot_check_uses_guest_address_or_keeps_recovery_pending(snapshot_lab, monkeypatch):
     t = snapshot_lab
     sid, _ = request(t)

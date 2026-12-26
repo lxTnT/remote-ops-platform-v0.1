@@ -442,7 +442,10 @@ def test_unknown_power_retains_original_task_but_releases_user_at_five_minutes(w
         assert db.get(VmPowerOperation, op_id).state == "UNKNOWN"
 
 
-def test_warm_cancel_preserves_original_timer(workspace_db):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_warm_reservation_only_cancels_original_timer_after_commit(
+    workspace_db, monkeypatch, cancel
+):
     user, _, env, item = seed_managed(workspace_db, "IDLE")
     due = utcnow() + timedelta(minutes=8)
     with workspace_db.begin() as db:
@@ -451,10 +454,16 @@ def test_warm_cancel_preserves_original_timer(workspace_db):
         auto(db, item)
     with _client(workspace_db, user=user) as client:
         key = UUID(request(client, env, "timer").json()["request_id"])
-        assert client.post(f"/api/v1/workspace-wake-requests/{key}/cancel").status_code == 200
+        if cancel:
+            assert client.post(f"/api/v1/workspace-wake-requests/{key}/cancel").status_code == 200
+        else:
+            monkeypatch.setattr(network_wait, "inspect_address", lambda *_: observation())
+            with workspace_db() as db:
+                finalize_wake_acquisition(db, key)
+                assert db.scalar(select(WorkspaceLease)).workspace_instance_id == item.id
     with workspace_db() as db:
         ctl = db.get(VmPowerControl, item.id)
-        assert ctl.phase == "IDLE" and ctl.idle_due_at == due
+        assert (ctl.phase, ctl.idle_due_at) == (("IDLE", due) if cancel else ("ONLINE", None))
         assert not db.get(AssetNetwork, item.id).reservation
 
 

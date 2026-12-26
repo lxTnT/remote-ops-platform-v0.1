@@ -708,15 +708,17 @@ class PowerWorker:
                 return
             if snapshot_operation(db, target.instance_id, lock=True):
                 return
+            # A new warm reservation wins over both timer- and capacity-driven
+            # shutdown. It is normal contention, not a failed power operation.
+            network = db.get(AssetNetwork, asset.id, with_for_update=True, populate_existing=True)
+            if action == "SHUTDOWN" and network and network.reservation:
+                return
+            if not _registered_binding(asset, network, target):
+                return
+            if (network.revision if network else None) != policy_version:
+                return
             try:
                 _available(db, ctl, asset, action)
-                network = db.get(
-                    AssetNetwork, asset.id, with_for_update=True, populate_existing=True
-                )
-                if not _registered_binding(asset, network, target):
-                    return
-                if (network.revision if network else None) != policy_version:
-                    return
                 if action == "SHUTDOWN":
                     current_origin = (
                         _recovery_origin(db, ctl, target, network, now) if network else None
