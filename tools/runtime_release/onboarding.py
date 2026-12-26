@@ -354,6 +354,20 @@ def _property_value(encoded: str) -> str:
         raise OnboardingEffectUnknown("SOURCE_CHANGED") from None
 
 
+def _rdp_negotiation(address: str, port: int) -> bool:
+    """Read only the X.224 security selection. No cookies, credentials or RDP session."""
+    try:
+        with socket.create_connection((address, port), timeout=1.5) as channel:
+            channel.sendall(bytes.fromhex("030000130ee00000000000010008000b000000"))
+            with channel.makefile("rb") as stream:
+                packet = stream.read(19)
+                return (len(packet) == 19 and packet[:6] == bytes.fromhex("030000130ed0")
+                        and packet[11] == 2 and packet[13:15] == b"\x08\x00"
+                        and int.from_bytes(packet[15:], "little") in (2, 8))
+    except OSError:
+        return False
+
+
 def _connection_values(raw: bytes, connection_id: str, policy: str) -> dict[str, Any]:
     fields: dict[str, str] = {}
     seen: set[str] = set()
@@ -1849,6 +1863,40 @@ class ProductionOnboardingAdapter:
             raise
         except (OSError, ReleaseError, AttributeError, TypeError, ValueError, KeyError, subprocess.TimeoutExpired):
             raise OnboardingEffectUnknown("HOST_UNAVAILABLE") from None
+
+    def network_result(self, request: Mapping[str, Any], store: JobStore) -> str:
+        """The API never chooses the port or the approved address segment."""
+        target = {**request, "instance_id": request["operation_id"]}
+        current = self._current_catalog_path()
+        projected = self.connection_projection(target, store, base=current)
+        try:
+            candidate = ipaddress.IPv4Address(request["observed_ipv4"])
+            base = ipaddress.IPv4Address(projected["hostname"])
+            net = ipaddress.ip_network((base, 24), strict=False)
+            if (str(candidate) != request["observed_ipv4"] or candidate not in net
+                    or candidate in (net.broadcast_address, net.network_address)
+                    or not any(candidate in ipaddress.ip_network(block) for block in
+                               ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+                return "ADDRESS_INVALID"
+        except (TypeError, ValueError):
+            return "ADDRESS_INVALID"
+        source = _C2_SOURCE.active_source(self._current_revision_values()["APP_REGISTRATION_SOURCE_JSON"], True)
+        raw = read_ordinary(current[0], expected_uid=0 if store.require_root else None, private=True)
+        if sha256(raw) != current[1] or not self.asset_store:
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        index = self.asset_store.index()
+        for item in source.declared:
+            cid = item["connection_id"]
+            effective = self.asset_store.effective(raw, cid)[0]
+            profile = _connection_values(effective, cid, item["certificate_policy"])
+            if cid == target["connection_id"]:
+                if profile != {k: v for k, v in projected.items() if k != "revision"}:
+                    raise OnboardingEffectUnknown("SOURCE_CHANGED")
+            elif profile["hostname"] == str(candidate):
+                return "ADDRESS_CONFLICT"
+        if current != self._current_catalog_path() or index != self.asset_store.index():
+            raise OnboardingEffectUnknown("SOURCE_CHANGED")
+        return "READY" if _rdp_negotiation(str(candidate), projected["port"]) else "RDP_NOT_READY"
 
     def _target_policy(self, operation: Mapping[str, Any], trusted: Mapping[str, Any]) -> dict[str, Any]:
         mode = operation.get("mode")
@@ -3967,6 +4015,13 @@ class OnboardingHostService:
                     )
             return result
         assert operation_id is not None
+        if action == "network":
+            check = getattr(self.adapter, "network_result", None)
+            if not callable(check):
+                raise OnboardingSecurityError("HOST_UNAVAILABLE")
+            result = check(request, self.store)
+            return {"version": PROTOCOL_VERSION, "action": action, "operation_id": operation_id,
+                    "ok": True, "result": result}
         if action == "connection":
             projection = getattr(self.adapter, "connection_projection", None)
             if not callable(projection):

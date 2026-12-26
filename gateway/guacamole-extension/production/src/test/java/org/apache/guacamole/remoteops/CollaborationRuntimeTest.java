@@ -380,6 +380,85 @@ public class CollaborationRuntimeTest {
     }
 
     @Test(timeout = 10000)
+    public void everyOpenUsesFreshHostAndNeverRetriesTheCatalogOnResolutionFailure() throws Exception {
+        TestGateway gateway = new TestGateway();
+        gateway.normalRedeem = new RedeemResult("ordinary", UUID.randomUUID(), "normal-launch",
+                "RECONNECT", Instant.now().plusSeconds(30));
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            guacd.captureAddress = true;
+            GuacamoleConfiguration settings = guacd.configuration();
+            String text = "connection.ordinary.protocol=rdp\n"
+                    + "connection.ordinary.parameter.guacd-host="
+                    + settings.getParameter("guacd-host") + "\n"
+                    + "connection.ordinary.parameter.guacd-port="
+                    + settings.getParameter("guacd-port") + "\n"
+                    + "connection.ordinary.parameter.hostname=old.invalid\n"
+                    + "connection.ordinary.parameter.username=operator\n"
+                    + "connection.ordinary.parameter.port=3390\n"
+                    + "connection.ordinary.parameter.security=nla\n";
+            ConnectionCatalog catalog = ConnectionCatalog.from(new ByteArrayInputStream(
+                    text.getBytes(StandardCharsets.UTF_8)));
+            ProductionAuthenticationProvider provider = new ProductionAuthenticationProvider(
+                    gateway, catalog, "ticket", "session", false);
+            UserContext user = provider.getUserContext(provider.authenticateUser(credentials()));
+            org.apache.guacamole.net.auth.Connection connection =
+                    user.getConnectionDirectory().get("ordinary");
+            for (String host : new String[]{"172.22.41.11", "172.22.41.53", ""}) {
+                gateway.address = host;
+                GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                        Collections.singletonMap("hostname", "untrusted.invalid"));
+                Connected peer = guacd.nextConnection();
+                try {
+                    assertEquals("rdp", peer.selected);
+                    assertEquals(Arrays.asList(host.isEmpty() ? "old.invalid" : host,
+                            "3390", "operator", "nla"), peer.parameters);
+                }
+                finally {
+                    tunnel.close();
+                }
+                assertTrue(peer.closed.await(2, TimeUnit.SECONDS));
+            }
+            gateway.address = null;
+            assertThrows(GuacamoleException.class, () -> connection.connect(
+                    new GuacamoleClientInformation(), Collections.emptyMap()));
+            assertEquals(4, gateway.addressReads.get());
+            assertEquals(3, guacd.accepted.get());
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void missingAddressConfirmsNeverOpenedForTrackedOwner() throws Exception {
+        TestGateway gateway = new TestGateway();
+        LeaseDrivePolicy policy = new LeaseDrivePolicy(false, false,
+                LeaseDrivePolicy.DEFAULT_DRIVE_NAME, null, true);
+        gateway.normalRedeem = new RedeemResult("ordinary", UUID.randomUUID(), "normal-launch",
+                "INITIAL_REDEEM", Instant.now().plusSeconds(30), policy, true, true);
+        gateway.address = null;
+        gateway.command = new CollaborationWire.Command(
+                null, null, null, null, 0, "none", null, DENIED, Collections.emptyList());
+        try (GuacdFixture guacd = new GuacdFixture()) {
+            GuacamoleConfiguration settings = guacd.configuration();
+            String text = "connection.ordinary.protocol=rdp\n"
+                    + "connection.ordinary.parameter.guacd-host="
+                    + settings.getParameter("guacd-host") + "\n"
+                    + "connection.ordinary.parameter.guacd-port="
+                    + settings.getParameter("guacd-port") + "\n"
+                    + "connection.ordinary.parameter.hostname=old.invalid\n";
+            ConnectionCatalog catalog = ConnectionCatalog.from(new ByteArrayInputStream(
+                    text.getBytes(StandardCharsets.UTF_8)));
+            ProductionAuthenticationProvider provider = new ProductionAuthenticationProvider(
+                    gateway, catalog, "ticket", "session", true);
+            UserContext user = provider.getUserContext(provider.authenticateUser(credentials()));
+            assertThrows(GuacamoleException.class, () -> user.getConnectionDirectory()
+                    .get("ordinary").connect(new GuacamoleClientInformation(), Collections.emptyMap()));
+            assertEquals("ordinary-end", gateway.terminalOrder.poll(3, TimeUnit.SECONDS));
+            assertEquals("never_opened", gateway.closedProof);
+            assertEquals(1, gateway.addressReads.get());
+            assertEquals(0, guacd.accepted.get());
+        }
+    }
+
+    @Test(timeout = 10000)
     public void unrelatedLegacyReconnectDoesNotTouchCollaborationEndpoints() throws Exception {
         TestGateway gateway = new TestGateway();
         gateway.normalRedeem = new RedeemResult("ordinary", UUID.randomUUID(), "normal-launch",
@@ -836,7 +915,8 @@ public class CollaborationRuntimeTest {
     }
 
     private static final class TestGateway implements ExtensionGateway {
-        final UUID original = UUID.randomUUID();
+        UUID original = UUID.randomUUID();
+        volatile String closedProof;
         final UUID anchor = UUID.randomUUID();
         final UUID collaboration = UUID.randomUUID();
         final UUID lease = UUID.randomUUID();
@@ -854,11 +934,29 @@ public class CollaborationRuntimeTest {
         private volatile UUID openedTransport;
         private volatile boolean failOrdinaryEnd;
         private RedeemResult normalRedeem;
+        private String address = "";
+        private final AtomicInteger addressReads = new AtomicInteger();
         private UUID runtime;
         volatile CollaborationWire.Command command;
 
         @Override
+        public String guestEndpoint(CookieClaims cookies, UUID leaseId, String connectionId,
+                String catalogDigest, String launchReference) throws Exception {
+            assertEquals(normalRedeem.getLeaseId(), leaseId);
+            assertEquals(normalRedeem.getLaunchReference(), launchReference);
+            assertEquals(normalRedeem.getConnectionId(), connectionId);
+            assertNotNull(cookies);
+            assertTrue(catalogDigest.matches("[0-9a-f]{64}"));
+            addressReads.incrementAndGet();
+            if (address == null)
+                throw new java.io.IOException("synthetic unavailable");
+            return address;
+        }
+
+        @Override
         public void collaborationOrdinaryOpen(CookieClaims cookies, UUID runtime, UUID transport) {
+            if (normalRedeem != null && normalRedeem.isCollaborationTracking())
+                original = transport;
             assertEquals(original, transport);
             this.runtime = runtime;
         }
@@ -869,6 +967,7 @@ public class CollaborationRuntimeTest {
             assertEquals(original, transport);
             if (failOrdinaryEnd)
                 throw new java.io.IOException("synthetic ordinary-end outage");
+            closedProof = kind;
             terminalOrder.add("ordinary-end");
         }
 
@@ -994,6 +1093,8 @@ public class CollaborationRuntimeTest {
         volatile GuacamoleInstruction retirementReply;
         volatile boolean holdJoinedFrames;
         volatile boolean supportsSharedDrive;
+        volatile boolean captureAddress;
+        final AtomicInteger accepted = new AtomicInteger();
         private final ServerSocket listener = new ServerSocket(0, 10, InetAddress.getLoopbackAddress());
         private final ExecutorService workers = Executors.newCachedThreadPool(task -> {
             Thread thread = new Thread(task, "loopback-guacd");
@@ -1006,6 +1107,7 @@ public class CollaborationRuntimeTest {
                 while (!listener.isClosed()) {
                     try {
                         Socket client = listener.accept();
+                        accepted.incrementAndGet();
                         workers.execute(() -> handshake(client));
                     }
                     catch (java.io.IOException ignored) {
@@ -1047,7 +1149,9 @@ public class CollaborationRuntimeTest {
                     observedSelections.add(selected);
                     return;
                 }
-                writer.writeInstruction(supportsSharedDrive
+                writer.writeInstruction(captureAddress
+                        ? new GuacamoleInstruction("args", "hostname", "port", "username", "security")
+                        : supportsSharedDrive
                         ? new GuacamoleInstruction("args", "read-only", "disable-paste",
                                 "enable-drive", CollaborationGuacdSocket.SHARED_DRIVE_ARGUMENT)
                         : new GuacamoleInstruction("args", "read-only", "disable-paste",

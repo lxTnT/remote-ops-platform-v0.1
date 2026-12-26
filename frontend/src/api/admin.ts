@@ -35,6 +35,7 @@ export interface AdminWorkspaceOccupancyTrend {
 }
 
 export interface AdminAttention {
+  network?: number
   unavailable: number
   operations: number
   power: number

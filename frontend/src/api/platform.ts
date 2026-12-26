@@ -424,7 +424,20 @@ export interface AssetActivity {
   power_phase: string | null
 }
 
+export interface AssetNetwork {
+  mode: 'AUTO' | 'MANUAL'
+  state: string
+  ipv4: string | null
+  subnet?: string | null
+  observed_at: string | null
+  revision: number
+  failures: number
+  agent_enabled: boolean | null
+  reason: string | null
+}
+
 export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  network?: AssetNetwork | null
   activity?: AssetActivity
   vm_power_enabled?: boolean
   vm_power_revision?: number
@@ -938,7 +951,9 @@ export interface WorkspaceWakeRequest {
   remote_environment_id: string
   environment_name?: string | null
   state: 'STARTING' | 'CHECK_REQUIRED' | 'FAILED'
-  stage?: 'QUEUED' | 'RECLAIMING' | 'STARTING' | 'WAIT_RDP' | null
+  stage?: 'QUEUED' | 'RECLAIMING' | 'STARTING' | 'WAIT_AGENT' | 'WAIT_DHCP' | 'WAIT_RDP' | 'SWITCHING' | null
+  network_reason?: string | null
+  switched?: boolean
   reason?: string | null
   ahead?: number | null
   deadline_at?: string | null
@@ -1450,6 +1465,9 @@ export interface PlatformApi extends SettingsApi, SnapshotApi {
     limit?: number
   }): Promise<ApiCollection<WorkspacePool>>
   listWindowsAssets?(): Promise<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>
+  discoverAssetNetwork?(node: string, vmId: number, signal?: AbortSignal): Promise<AssetNetwork>
+  checkAssetNetwork?(id: string, signal?: AbortSignal): Promise<AssetNetwork>
+  updateAssetNetwork?(id: string, input: Pick<AssetNetwork, 'mode' | 'revision'>): Promise<AssetNetwork>
   listAssetOperations?(query: {
     status?: AssetOperationStatus
     instanceId?: string
@@ -1846,6 +1864,21 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request<{ items: WorkspaceInstanceAdmin[]; inventory_pool_id: string }>(
       '/api/v1/admin/windows-assets',
       { cache: 'no-store' },
+    ),
+  discoverAssetNetwork: (node, vmId, signal) =>
+    request<AssetNetwork>(
+      pathWithQuery('/api/v1/admin/workspace-network/discover', { node, vm_id: vmId }),
+      { signal, cache: 'no-store' },
+    ),
+  checkAssetNetwork: (id, signal) =>
+    request<AssetNetwork>(
+      `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/network/check`,
+      { method: 'POST', signal, cache: 'no-store' },
+    ),
+  updateAssetNetwork: (id, input) =>
+    request<AssetNetwork>(
+      `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}/network`,
+      { method: 'PUT', body: JSON.stringify({ mode: input.mode, revision: input.revision }), cache: 'no-store' },
     ),
   listAssetOperations: (query) =>
     request<AssetOperationPage>(

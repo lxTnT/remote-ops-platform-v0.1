@@ -661,6 +661,11 @@ def require_connection_update_target(
     operation: ResourceOnboardingOperation | None = None,
 ) -> None:
     from app.workspaces.vm_power import matches, power_control
+    from app.workspaces.network import AssetNetwork
+
+    net = session.get(AssetNetwork, instance.id, with_for_update=True, populate_existing=True)
+    if net and net.reservation:
+        raise _app_error("RESOURCE_ONBOARDING_IN_PROGRESS")
 
     if not instance.guacamole_connection_id or (
         (instance.pool_id is None) == (instance.dedicated_environment_id is None)

@@ -64,7 +64,7 @@ function setupData() {
       .mockResolvedValue({ items: [], total: 12, offset: 0, limit: 1 }),
     getAdminWorkspaceSummary: vi.fn().mockResolvedValue(summary),
     getOpsHealth: vi.fn().mockResolvedValue(health),
-    getAdminAttention: vi.fn().mockResolvedValue({ release_timeouts: 0, operations: 0, power: 0, unavailable: 0 }),
+    getAdminAttention: vi.fn().mockResolvedValue({ release_timeouts: 0, operations: 0, power: 0, network: 0, unavailable: 0 }),
     getAdminWorkspaceOccupancyTrend: vi
       .fn()
       .mockResolvedValue({ as_of: health.server_time, days: [] }),
@@ -157,7 +157,7 @@ describe('PortalDashboard', () => {
 
   it('links to matching asset filters and keeps missing readings distinct from zero', async () => {
     const { api, mock } = setupData()
-    mock.getAdminAttention.mockResolvedValueOnce({ release_timeouts: 1, operations: 2, power: 3, unavailable: 4 })
+    mock.getAdminAttention.mockResolvedValueOnce({ release_timeouts: 1, operations: 2, power: 3, network: 2, unavailable: 4 })
       .mockRejectedValueOnce(new Error('offline'))
     mock.getOpsHealth.mockResolvedValueOnce({ ...health, transfer: { ...health.transfer, capacity_status: 'BLOCKED' } })
     const wrapper = renderDashboard(api, admin)
@@ -166,6 +166,7 @@ describe('PortalDashboard', () => {
     expect(alerts.findAll('a').map(link => link.attributes('href'))).toEqual([
       '/admin/ops-health?section=release', '/admin/resources?section=unavailable',
       '/admin/resources?section=operations', '/admin/resources?section=power',
+      '/admin/resources?section=network',
       '/admin/workspaces?section=transfer',
     ])
     await wrapper.get('header button').trigger('click')

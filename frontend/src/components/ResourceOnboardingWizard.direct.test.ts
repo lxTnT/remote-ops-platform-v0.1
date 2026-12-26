@@ -23,6 +23,10 @@ const environment = {
   status: 'DISABLED',
   workspace_policy: 'DEDICATED',
 }
+const detected = {
+  mode: 'AUTO', state: 'READY', revision: 1, ipv4: '192.0.2.111',
+  observed_at: '2026-10-01T01:02:00Z', failures: 0, reason: null, agent_enabled: true,
+}
 
 function transport(failFirstOptions = false) {
   let failuresRemaining = failFirstOptions ? 1 : 0
@@ -32,6 +36,21 @@ function transport(failFirstOptions = false) {
       let body: unknown
       let status = 200
       switch (url.pathname) {
+        case '/api/v1/admin/workspace-network/discover':
+          expect(url.searchParams.get('node')).toBe(vm.node)
+          expect(url.searchParams.get('vm_id')).toBe(String(vm.vm_id))
+          body = detected
+          break
+        case '/api/v1/admin/workspace-instances/instance-redacted':
+          body = { id: 'instance-redacted', workspace_instance_id: 'instance-redacted',
+            status: 'MAINTENANCE', proxmox_node: vm.node, proxmox_vm_id: vm.vm_id,
+            network: { ...detected, mode: 'MANUAL', revision: 0, state: 'MANUAL', ipv4: null } }
+          break
+        case '/api/v1/admin/workspace-instances/instance-redacted/network':
+          expect(init?.method).toBe('PUT')
+          expect(JSON.parse(String(init?.body))).toEqual({ mode: 'AUTO', revision: 0 })
+          body = detected
+          break
         case '/api/v1/admin/resource-onboarding/capabilities':
           body = {
             available: true,
@@ -156,9 +175,13 @@ describe('ResourceOnboardingWizard real API contract', () => {
       await wrapper
         .get('[data-testid="onboarding-environment"]')
         .setValue(environment.id)
-      await wrapper
-        .get('[data-testid="onboarding-hostname"]')
-        .setValue('192.0.2.111')
+      await flushPromises()
+      expect(wrapper.get<HTMLInputElement>('[data-testid="address-auto"]').element.checked).toBe(true)
+      expect(wrapper.text()).toContain('当前 IPv4：192.0.2.111')
+      if (retry) {
+        await wrapper.get('[data-testid="address-manual"]').setValue()
+        await wrapper.get('[data-testid="onboarding-hostname"]').setValue('192.0.2.111')
+      }
       await wrapper.get('[data-testid="onboarding-port"]').setValue('3389')
       await wrapper
         .get('[data-testid="onboarding-username"]')
@@ -199,6 +222,9 @@ describe('ResourceOnboardingWizard real API contract', () => {
         },
       })
       expect(wrapper.text()).toContain('已登记为维护')
+      const modes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')
+      expect(modes).toHaveLength(retry ? 0 : 1)
+      if (!retry) expect(wrapper.text()).toContain('已确认地址模式：自动获取')
       expect(wrapper.text()).not.toContain('synthetic-only-password')
       expect(wrapper.find('input[type="password"]').exists()).toBe(false)
       wrapper.unmount()

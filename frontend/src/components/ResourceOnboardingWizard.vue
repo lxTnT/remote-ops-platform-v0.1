@@ -13,6 +13,7 @@ import {
 import {
   ApiError,
   type AssetConnection,
+  type AssetNetwork,
   type CurrentUser,
   type PlatformApi,
   type RegistrationRdpOption,
@@ -29,6 +30,7 @@ import {
   getEffectiveResourceOnboardingCertificatePolicy,
 } from '@/api/platform'
 import { createUuid } from '@/uuid'
+import { networkCodeHint, networkHint, verifiedIPv4 } from '@/assetNetwork'
 import AssetPowerPreference from './AssetPowerPreference.vue'
 import { connectionUpdateLabels, inputNotReceivedMessage } from './connectionUpdate'
 
@@ -74,6 +76,7 @@ type ApprovedRegistration = {
   connectionId: string
   poolId: string
   powerEnabled?: boolean
+  autoAddress: boolean
 }
 
 const registrationBlockedMessages: Record<string, string> = {
@@ -252,6 +255,95 @@ const showCredentialForm = computed(
 const selectedVm = computed(() =>
   registrationVms.value.find((vm) => vm.selection_marker === form.vmMarker),
 )
+const addressMode = ref<AssetNetwork['mode']>('MANUAL')
+const preview = ref<AssetNetwork | null>(null)
+const checkingAddress = ref(false)
+const previewError = ref('')
+const modeResult = ref<'saved' | 'unknown' | null>(null)
+const networkError = ref('')
+const savingMode = ref(false)
+let discovery: AbortController | undefined
+const editing = computed(() => wizardMode.value === 'CREDENTIAL_UPDATE')
+const showAddressChoice = computed(() =>
+  Boolean(props.api.discoverAssetNetwork && props.api.updateAssetNetwork &&
+    (editing.value
+      ? selectedInstance.value?.network && connection.value
+      : selectedVm.value && (showCredentialForm.value || assetResolution.value?.kind === 'USE_APPROVED'))))
+const autoAddress = computed(() => showAddressChoice.value && addressMode.value === 'AUTO')
+const changedMode = computed(() =>
+  editing.value && showAddressChoice.value && addressMode.value !== selectedInstance.value?.network?.mode)
+const previewAddress = computed(() => verifiedIPv4(preview.value))
+// A credential-only update on an automatic asset never replaces its stored
+// baseline host, even if the VM is offline or its DHCP address has changed.
+const needsAddress = computed(() => autoAddress.value && (!editing.value || changedMode.value))
+const addressBlocked = computed(() => needsAddress.value && (!previewAddress.value || checkingAddress.value))
+const awaitingMode = computed(() =>
+  operation.value && !operationIsTerminal.value && (operation.value.mode === 'CREATE'
+    ? autoAddress.value : Boolean(selectedInstance.value?.network &&
+      addressMode.value !== selectedInstance.value.network.mode)))
+function clearPreview() {
+  discovery?.abort()
+  discovery = undefined
+  preview.value = null
+  checkingAddress.value = false
+  previewError.value = ''
+}
+async function discoverAddress() {
+  clearPreview()
+  if (!isAdmin.value || !autoAddress.value || !props.api.discoverAssetNetwork) return
+  const asset = selectedInstance.value
+  const vm = selectedVm.value
+  const node = asset?.proxmox_node ?? vm?.node
+  const id = asset?.proxmox_vm_id ?? vm?.vm_id
+  if (!node || !id) return
+  const owner = new AbortController()
+  discovery = owner
+  checkingAddress.value = true
+  try {
+    const result = await props.api.discoverAssetNetwork(node, id, owner.signal)
+    if (owner.signal.aborted) return
+    preview.value = result
+    if (!previewAddress.value) previewError.value = result.state === 'READY'
+      ? '未能核对唯一的管理地址。请重新检测。' : networkHint(result)
+  } catch {
+    if (!owner.signal.aborted) previewError.value = '无法自动获取地址，请检查虚拟机和 Guest Agent 后重新检测。'
+  } finally {
+    if (discovery === owner) checkingAddress.value = false
+  }
+}
+watch([autoAddress, selectedVm, selectedInstance], () => {
+  if (autoAddress.value && wizardOpen.value && wizardStep.value === 'FORM') void discoverAddress()
+  else clearPreview()
+}, { flush: 'post' })
+watch(addressMode, mode => {
+  if (!editing.value || !connection.value) return
+  // Auto-managed hosts may no longer own the original static address.
+  form.hostname = mode === 'MANUAL' && selectedInstance.value?.network?.mode === 'AUTO'
+    ? '' : connection.value.hostname
+  clearFormErrors()
+}, { flush: 'sync' })
+
+async function setMode(id: string, mode: AssetNetwork['mode'], revision: number) {
+  if (!props.api.updateAssetNetwork || !id || !Number.isSafeInteger(revision) || revision < 0)
+    throw new Error('Network revision missing')
+  const network = await props.api.updateAssetNetwork(id, { mode, revision })
+  if (network.mode !== mode || network.revision !== revision + 1 ||
+      (mode === 'AUTO' && !verifiedIPv4(network))) throw new Error('Network setting not confirmed')
+}
+
+async function enableAfterRegistration(id: string, vm: RegistrationVm, isCurrent: () => boolean, known?: WorkspaceInstanceAdmin) {
+  const asset = known?.network ? known : await props.api.getAdminWorkspaceInstance?.(id)
+  if (!isCurrent() || !asset || asset.id !== id || !existingAssetAtVm(asset, vm) ||
+      !asset.network || asset.status !== 'MAINTENANCE') throw new Error('Asset changed')
+  if (asset.network.mode === 'AUTO' && verifiedIPv4(asset.network)) return
+  await setMode(id, 'AUTO', asset.network.revision)
+}
+
+const unconfirmedMode = '资产已登记，但自动获取地址尚未确认。请保留维护状态，在「编辑连接」核对地址模式后再分配，无需重复登记。'
+function networkErrorHint(error: unknown): string {
+  return error instanceof ApiError ? networkCodeHint(error.code) : ''
+}
+
 function approvedRegistrationKey(vm: RegistrationVm): string {
   return JSON.stringify([props.user.id, vm.node, vm.vm_id])
 }
@@ -264,6 +356,9 @@ const pendingApprovedRegistration = computed(() => {
 watch(
   () => form.vmMarker,
   () => {
+    clearPreview()
+    modeResult.value = null
+    if (!editing.value) addressMode.value = 'AUTO'
     if (!unifiedRegistration.value) return
     clearCredentialFields()
     form.hostname = ''
@@ -398,6 +493,7 @@ function showConnectionOperations(): void {
 }
 
 function closeWizard(): void {
+  clearPreview()
   if (wizardMode.value === 'CREDENTIAL_UPDATE' && wizardStep.value === 'RESULT'
     && operation.value?.status !== 'COMPLETED' && isAdmin.value) emit('connection-changed')
   formOptionsRevision += 1
@@ -436,6 +532,11 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = instance ?? null
+  clearPreview()
+  modeResult.value = null
+  networkError.value = ''
+  savingMode.value = false
+  addressMode.value = mode === 'CREATE' ? 'AUTO' : instance?.network?.mode ?? 'MANUAL'
   checkingOperation.value = false
   connection.value = null
   connectionBlocked.value = ''
@@ -494,6 +595,10 @@ function setFieldError(field: string, message: string): void {
 
 function validateForm(requireInventory = true): boolean {
   clearFormErrors()
+  if (addressBlocked.value) {
+    formError.value = '请先核对自动获取的地址，或明确选择手动指定。'
+    return false
+  }
   let valid = true
   if (wizardMode.value === 'CREATE') {
     if (
@@ -529,7 +634,7 @@ function validateForm(requireInventory = true): boolean {
       valid = false
     }
   }
-  const hostname = form.hostname.trim()
+  const hostname = needsAddress.value ? previewAddress.value ?? '' : form.hostname.trim()
   if (
     !hostname ||
     hasControlCharacters(hostname) ||
@@ -594,7 +699,8 @@ const changedFields = computed(() => {
   const current = connection.value
   if (!current) return []
   const fields = []
-  if (form.hostname.trim() !== current.hostname) fields.push('主机地址')
+  if (changedMode.value) fields.push('地址获取方式')
+  if (!autoAddress.value && form.hostname.trim() !== current.hostname) fields.push('主机地址')
   if (Number(form.port) !== current.port) fields.push('端口')
   if (editedIdentity(form.username, current.username) !== current.username) fields.push('用户名')
   if (editedIdentity(form.domain, current.domain ?? '') !== (current.domain ?? '')) {
@@ -623,7 +729,7 @@ function createPayload(): ResourceOnboardingCreateInput {
     dedicated_environment_id:
       form.assignmentType === 'DEDICATED' ? form.dedicatedEnvironmentId : null,
     credentials: {
-      hostname: form.hostname.trim(),
+      hostname: autoAddress.value ? previewAddress.value! : form.hostname.trim(),
       port: Number(form.port),
       username: form.username.trim(),
       password: form.password,
@@ -650,7 +756,7 @@ function updatePayload(): ResourceOnboardingUpdateInput {
     username_action: username === current.username ? 'KEEP' : 'SET',
     domain_action: domain === (current.domain ?? '') ? 'KEEP' : domain ? 'SET' : 'CLEAR',
   }
-  if (form.hostname.trim() !== current.hostname) credentials.hostname = form.hostname.trim()
+  if (!autoAddress.value && form.hostname.trim() !== current.hostname) credentials.hostname = form.hostname.trim()
   if (Number(form.port) !== current.port) credentials.port = Number(form.port)
   if (credentials.username_action === 'SET') credentials.username = username
   if (credentials.domain_action === 'SET') credentials.domain = domain
@@ -1009,11 +1115,25 @@ function existingAssetAtVm(
   )
 }
 
-function finishApprovedRegistration(
+async function finishApprovedRegistration(
   instance: WorkspaceInstanceAdmin,
-  vm: RegistrationVm,
-): void {
+  expected: ApprovedRegistration,
+): Promise<void> {
+  const vm = expected.vm
   pendingApprovedRegistrations.delete(approvedRegistrationKey(vm))
+  if (expected.autoAddress) {
+    const isCurrent = currentAssetSelection()
+    try {
+      await enableAfterRegistration(instance.id, vm, isCurrent, instance)
+    } catch (error) {
+      if (!isCurrent()) return
+      assetResolution.value = { kind: 'REGISTERED', assetId: instance.id }
+      formError.value = unconfirmedMode + networkErrorHint(error)
+      emit('connection-changed')
+      return
+    }
+    if (!isCurrent()) return
+  }
   closeWizard()
   emit('asset-registered', selectedAssetReference(instance.id, vm))
 }
@@ -1060,7 +1180,7 @@ async function confirmApprovedRegistration(
         matchingApprovedAsset(existing, expected) &&
         response.inventory_pool_id === expected.poolId
       ) {
-        finishApprovedRegistration(existing, expected.vm)
+        await finishApprovedRegistration(existing, expected)
       } else {
         pendingApprovedRegistrations.delete(
           approvedRegistrationKey(expected.vm),
@@ -1106,6 +1226,7 @@ async function registerApprovedAsset(): Promise<void> {
     resolution?.kind !== 'USE_APPROVED' ||
     !create ||
     !isAdmin.value ||
+    addressBlocked.value ||
     submitting.value ||
     pendingApprovedRegistration.value
   )
@@ -1127,6 +1248,7 @@ async function registerApprovedAsset(): Promise<void> {
       vm,
       connectionId: resolution.option.connection_id,
       poolId: prepared.id,
+      autoAddress: autoAddress.value,
       powerEnabled: props.api.getVmPowerAsset ? form.powerEnabled : undefined,
     }
     const result = await create({
@@ -1143,7 +1265,7 @@ async function registerApprovedAsset(): Promise<void> {
     })
     if (!result || !matchingApprovedAsset(result, expected))
       throw new Error('unexpected registration response')
-    if (isCurrent()) finishApprovedRegistration(result, vm)
+    if (isCurrent()) await finishApprovedRegistration(result, expected)
   } catch (error) {
     if (
       expected &&
@@ -1211,6 +1333,37 @@ function isUnknownSubmitError(error: unknown): boolean {
   )
 }
 
+async function finishNetworkMode(next: ResourceOnboardingOperation) {
+  const isCurrent = currentOperationRequest(next.id)
+  savingMode.value = true
+  try {
+    if (next.mode === 'CREATE') {
+      const vm = selectedVm.value
+      if (!vm || next.operation_key !== operationKey.value ||
+          next.proxmox_node !== vm.node || next.proxmox_vm_id !== vm.vm_id ||
+          (next.pve_selection_marker != null && next.pve_selection_marker !== vm.selection_marker) ||
+          !next.result_instance_id)
+        throw new Error('Unexpected registration')
+      await enableAfterRegistration(next.result_instance_id, vm, isCurrent)
+    } else {
+      const asset = selectedInstance.value
+      if (!asset?.network || asset.id !== next.instance_id) throw new Error('Asset changed')
+      await setMode(asset.id, addressMode.value, asset.network.revision)
+    }
+    if (isCurrent()) modeResult.value = 'saved'
+  } catch (error) {
+    if (isCurrent()) {
+      networkError.value = networkErrorHint(error)
+      modeResult.value = 'unknown'
+    }
+  } finally {
+    if (isCurrent()) {
+      savingMode.value = false
+      emit('completed', next)
+    }
+  }
+}
+
 function schedulePoll(next: ResourceOnboardingOperation): void {
   clearPoll()
   if (
@@ -1220,7 +1373,11 @@ function schedulePoll(next: ResourceOnboardingOperation): void {
   ) {
     if (next.status === 'COMPLETED' && !reportedCompletions.has(next.id)) {
       reportedCompletions.add(next.id)
-      emit('completed', next)
+      if ((next.mode === 'CREATE' && autoAddress.value) ||
+          (next.mode === 'CREDENTIAL_UPDATE' && addressMode.value !== selectedInstance.value?.network?.mode &&
+           selectedInstance.value?.network && props.api.updateAssetNetwork)) {
+        void finishNetworkMode(next)
+      } else emit('completed', next)
     }
     return
   }
@@ -1318,6 +1475,27 @@ async function submitOperation(): Promise<void> {
   }
   if (operation.value && !operationCanResendCredentials.value) return
   if (!operation.value && !validateForm()) return
+  if (changedMode.value && changedFields.value.length === 1 && selectedInstance.value?.network) {
+    const asset = selectedInstance.value
+    const isCurrent = currentOperationRequest()
+    submitting.value = true
+    try {
+      await setMode(asset.id, addressMode.value, selectedInstance.value.network.revision)
+      if (isCurrent()) {
+        closeWizard()
+        emit('connection-changed')
+      }
+    } catch (error) {
+      if (!isCurrent()) return
+      clearCredentialFields()
+      wizardStep.value = 'FORM'
+      connectionBlocked.value = networkErrorHint(error) || '地址模式尚未确认。请刷新资产列表，核对原设置后再操作。'
+      emit('connection-changed')
+    } finally {
+      if (isCurrent() || !wizardOpen.value) submitting.value = false
+    }
+    return
+  }
   const createOperation = props.api.createResourceOnboardingOperation
   if (!createOperation) {
     operationError.value = '当前暂时无法登记资产。请刷新后重试。'
@@ -1399,6 +1577,7 @@ onBeforeUnmount(() => {
   assetResolutionRevision += 1
   operationRevision += 1
   clearPoll()
+  clearPreview()
   clearCredentialFields()
 })
 
@@ -1497,7 +1676,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           class="icon-button"
           type="button"
           aria-label="关闭"
-          :disabled="submitting"
+          :disabled="submitting || savingMode"
           @click="closeWizard"
         >
           ×
@@ -1723,8 +1902,44 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           <p v-else class="muted">仅更新平台保存的连接信息，不会修改 Windows 账号。自动启停请在资产设置中调整。</p>
         </template>
 
+          <fieldset v-if="showAddressChoice" class="network-mode full-width" :disabled="submitting || !!pendingApprovedRegistration">
+            <legend>地址获取方式</legend>
+            <div class="network-options">
+              <label>
+                <input v-model="addressMode" type="radio" name="address-mode" value="AUTO" data-testid="address-auto" />
+                自动获取（推荐）
+              </label>
+              <label>
+                <input v-model="addressMode" type="radio" name="address-mode" value="MANUAL" data-testid="address-manual" />
+                手动指定
+              </label>
+            </div>
+            <template v-if="autoAddress">
+              <div class="network-options">
+                <span v-if="checkingAddress" role="status">正在通过 Guest Agent 读取地址…</span>
+                <strong v-else-if="previewAddress" role="status">当前 IPv4：{{ previewAddress }}</strong>
+                <span v-else class="form-error" role="alert">{{ previewError || '尚未核对地址' }}</span>
+                <button
+                  type="button"
+                  class="secondary-button compact-button"
+                  :disabled="checkingAddress"
+                  data-testid="discover-address"
+                  @click="discoverAddress"
+                >
+                  重新检测
+                </button>
+              </div>
+              <p v-if="selectedInstance?.network?.subnet || preview?.subnet" class="muted">
+                允许网段：{{ selectedInstance?.network?.subnet || preview?.subnet }}
+              </p>
+              <p class="muted">通过 Guest Agent 核对管理网卡。连接时重新获取，失败时不会使用历史地址。</p>
+              <p v-if="!editing" class="muted">登记后会核对并启用自动获取。请保持窗口打开，直至地址模式确认完成。</p>
+            </template>
+            <p v-else-if="assetResolution?.kind === 'USE_APPROVED'" class="muted">沿用已获准 RDP 连接中的地址。</p>
+            <p v-else class="muted">请确认固定地址确实属于这台虚拟机。地址改变后需要手动更新。</p>
+          </fieldset>
           <template v-if="showCredentialForm">
-            <label for="onboarding-hostname"
+            <label v-if="!autoAddress" for="onboarding-hostname"
               >主机地址
               <input
                 id="onboarding-hostname"
@@ -1850,7 +2065,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             class="primary-button"
             type="button"
             data-testid="onboarding-register-approved"
-            :disabled="submitting"
+            :disabled="submitting || addressBlocked"
             @click="registerApprovedAsset"
           >
             {{ submitting ? '登记中…' : '登记资产' }}
@@ -1862,6 +2077,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             data-testid="review-onboarding"
             :disabled="
               submitting ||
+              addressBlocked ||
               loadingFormOptions ||
               (inventoryRegistration && !unifiedRegistration && !inventoryPool)
             "
@@ -1907,9 +2123,13 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <dt>自动启停</dt>
               <dd>{{ form.powerEnabled ? '开启' : '关闭' }}</dd>
             </div>
-            <div>
+            <div v-if="showAddressChoice">
+              <dt>地址获取方式</dt>
+              <dd>{{ autoAddress ? '自动获取（Guest Agent）' : '手动指定' }}</dd>
+            </div>
+            <div v-if="!autoAddress || previewAddress">
               <dt>主机地址</dt>
-              <dd>{{ form.hostname.trim() }}</dd>
+              <dd>{{ autoAddress ? previewAddress : form.hostname.trim() }}</dd>
             </div>
             <div>
               <dt>端口</dt>
@@ -1933,6 +2153,9 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
         </p>
         <p v-else class="notice">
           提交后后台会按状态推进；当前会话繁忙时显示等待，不会强制断开或自动试探密码。
+        </p>
+        <p v-if="changedMode && changedFields.length > 1" class="muted">
+          先保存连接信息，再应用地址模式。请保持此窗口打开，并核对两项结果。
         </p>
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
         <div class="form-actions">
@@ -1959,7 +2182,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
       <section v-else class="onboarding-result" data-testid="onboarding-result">
         <div v-if="operation" class="onboarding-operation-status">
           <p class="eyebrow">操作状态</p>
-          <h3 role="status">{{ currentStatusLabel }}</h3>
+          <h3 role="status">{{ savingMode ? '正在核对地址模式' : modeResult === 'unknown' ? '地址模式待核对' : currentStatusLabel }}</h3>
           <p class="muted">
             阶段：{{ currentStageLabel }}
           </p>
@@ -1993,7 +2216,13 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <dd>{{ operation.result_instance_id }}</dd>
             </div>
           </dl>
-          <p v-if="connectionNotice" class="notice">{{ connectionNotice }}</p>
+          <p v-if="savingMode" class="notice" role="status">正在核对并保存地址模式，请保持窗口打开。</p>
+          <p v-else-if="modeResult === 'unknown'" class="form-error" role="alert">
+            {{ operation.mode === 'CREATE' ? unconfirmedMode : '连接配置已保存，但地址模式尚未确认。请刷新资产列表核对，勿重复提交。' }}
+            {{ networkError }}
+          </p>
+          <p v-else-if="modeResult === 'saved'" class="notice" role="status">已确认地址模式：{{ addressMode === 'AUTO' ? '自动获取' : '手动指定' }}。</p>
+          <p v-else-if="connectionNotice" class="notice">{{ connectionNotice }}</p>
           <p v-else-if="operation.status === 'WAITING_FOR_IDLE'" class="notice">
             当前有活动会话，后台会等待空闲后继续；不会强制断开。
           </p>
@@ -2017,6 +2246,9 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           <p v-else-if="operation.status === 'NEEDS_ATTENTION'" class="notice">
             效果暂时无法确认。只能确认原操作，页面不会重新发布或盲目显示成功。
           </p>
+          <p v-if="awaitingMode" class="notice warning-notice" role="status">
+            地址模式将在原任务完成后另行保存。若提前关闭页面，请在「编辑连接」核对地址模式，切勿重复登记。
+          </p>
           <p v-if="operationError" class="form-error" role="alert">
             {{ operationError }}
           </p>
@@ -2034,6 +2266,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               v-if="completedInventoryAssetId"
               class="primary-button"
               type="button"
+              :disabled="savingMode"
               data-testid="view-onboarded-asset"
               @click="openCompletedInventoryAsset"
             >
@@ -2076,6 +2309,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               class="secondary-button"
               type="button"
               data-testid="close-onboarding-result"
+              :disabled="savingMode"
               @click="closeWizard"
             >
               关闭
@@ -2139,6 +2373,25 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
 </template>
 
 <style scoped>
+.network-mode {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--fe-border);
+  border-radius: 8px;
+}
+.network-options,
+.network-options label {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+.network-options label { gap: 6px; cursor: pointer; }
+.network-options input { width: 16px; height: 16px; }
+.network-mode p { margin: 0; }
 .edit-connection > p {
   margin: 0;
   overflow-wrap: anywhere;

@@ -74,7 +74,7 @@ def require_power_schema(inspector: Inspector, revision: str) -> None:
         "20261204_0037",
         "20261208_0038",
         "20261222_0039",
-        "20261224_0040",
+        "20261224_0040", "20261226_0041",
     }:
         return
     from sqlalchemy.dialects import mysql, sqlite

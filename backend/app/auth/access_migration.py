@@ -29,7 +29,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.lease_allocation_schema import LEASE_ALLOCATION_REVISION
-from app.vm_capacity_schema import CAPACITY_REVISION
+from app.vm_capacity_schema import CAPACITY_REVISION, NETWORK_REVISION
 
 if TYPE_CHECKING:
     from app.db.models import AccessGroup
@@ -38,7 +38,7 @@ LEGACY_HEAD = "20261124_0029"
 GRANTS_HEAD = "20261125_0030"
 NAMED_RULES_HEAD = "20261204_0037"
 NAMED_GRANT_HEADS = frozenset(
-    {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION, ACCESS_INFO_REVISION, CAPACITY_REVISION}
+    {NAMED_RULES_HEAD, LEASE_ALLOCATION_REVISION, ACCESS_INFO_REVISION, CAPACITY_REVISION, NETWORK_REVISION}
 )
 GRANT_SCHEMA_HEADS = frozenset(
     {

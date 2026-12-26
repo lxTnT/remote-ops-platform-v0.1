@@ -76,6 +76,10 @@ const profile = {
   hostname: 'desktop.example.test', port: 3389, username: 'fixture', domain: 'DEMO',
   revision: 'd'.repeat(64),
 }
+const network = {
+  mode: 'AUTO' as const, state: 'READY', ipv4: '192.0.2.20', failures: 0, agent_enabled: true,
+  observed_at: '2026-11-10T10:00:00Z', revision: 8, reason: null,
+}
 
 function updateResult(input: ResourceOnboardingUpdateInput) {
   return operation({
@@ -246,6 +250,98 @@ describe('Unified Windows asset registration', () => {
     await wrapper.get('[data-testid="onboarding-vm"]').setValue(selectionMarker)
     await flushPromises()
   }
+
+  it('does not submit an unverified or stale address, and reports a failed mode change after confirmed registration', async () => {
+    const discoverAssetNetwork = vi.fn()
+      .mockResolvedValueOnce({ ...network, state: 'WAIT_DHCP', reason: 'DHCP_PENDING' })
+      .mockResolvedValueOnce(network)
+    const updateAssetNetwork = vi.fn().mockRejectedValue(new Error('sensitive'))
+    const { api, wrapper } = mountInventory(options, {
+      discoverAssetNetwork, updateAssetNetwork,
+      createWorkspaceInstance: vi.fn().mockResolvedValue({ ...asset, network: { ...network, mode: 'MANUAL' } }),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    expect(wrapper.text()).toContain('暂未取得有效 IPv4')
+    expect(wrapper.text()).not.toContain(network.ipv4)
+    expect(wrapper.get('[data-testid="onboarding-register-approved"]').attributes('disabled')).toBeDefined()
+    expect(api.createWorkspaceInstance).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="discover-address"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(network.ipv4)
+    await wrapper.get('[data-testid="onboarding-register-approved"]').trigger('click')
+    await flushPromises()
+    expect(api.createWorkspaceInstance).toHaveBeenCalledOnce()
+    expect(updateAssetNetwork).toHaveBeenCalledExactlyOnceWith(asset.id, { mode: 'AUTO', revision: 8 })
+    expect(wrapper.text()).toContain('自动获取地址尚未确认')
+    expect(wrapper.text()).not.toContain('sensitive')
+    expect(wrapper.find('[data-testid="onboarding-register-approved"]').exists()).toBe(false)
+    expect(wrapper.emitted('asset-registered')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('changes only the address mode without resubmitting credentials', async () => {
+    const api = apiWith({
+      discoverAssetNetwork: vi.fn().mockResolvedValue(network),
+      updateAssetNetwork: vi.fn().mockResolvedValue(network),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [asset] } })
+    await flushPromises()
+    await wrapper.vm.openUpdateWizard({ ...asset, network: { ...network, mode: 'MANUAL', revision: 7 } })
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="address-manual"]').element.checked).toBe(true)
+    expect(api.discoverAssetNetwork).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="address-auto"]').setValue()
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('地址获取方式')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(api.updateAssetNetwork).toHaveBeenCalledExactlyOnceWith(asset.id, { mode: 'AUTO', revision: 7 })
+    expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    expect(wrapper.emitted('connection-changed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('does not reuse a previous VM address when the next discovery fails', async () => {
+    const second = { ...vm, vm_id: 902, selection_marker: 'c'.repeat(64) }
+    let finish!: (value: typeof network) => void
+    const discover = vi.fn()
+      .mockImplementationOnce(() => new Promise<typeof network>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ ...network, state: 'STALE' })
+    const { wrapper } = mountInventory(options, {
+      listRegistrationVms: vi.fn().mockResolvedValue({ availability: 'AVAILABLE', items: [vm, second] }),
+      discoverAssetNetwork: discover, updateAssetNetwork: vi.fn(),
+    })
+    await openCreate(wrapper)
+    await selectVm(wrapper)
+    await selectVm(wrapper, second.selection_marker)
+    finish(network)
+    await flushPromises()
+    expect(discover.mock.calls[0][2].aborted).toBe(true)
+    expect(wrapper.text()).not.toContain(network.ipv4)
+    expect(wrapper.get('[data-testid="onboarding-register-approved"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('never prefills an old host when switching an automatic asset to manual address mode', async () => {
+    const api = apiWith({
+      discoverAssetNetwork: vi.fn().mockResolvedValue({ ...network, state: 'OFFLINE', reason: 'VM_OFFLINE' }),
+      updateAssetNetwork: vi.fn(),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [asset] } })
+    await flushPromises()
+    await wrapper.vm.openUpdateWizard({ ...asset, network })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="onboarding-hostname"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="address-manual"]').setValue()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="onboarding-hostname"]').element.value).toBe('')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('请输入主机地址')
+    expect(api.updateAssetNetwork).not.toHaveBeenCalled()
+    expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 
   it('opens the exact existing asset even if the connection source is unavailable', async () => {
     const { api, wrapper } = mountInventory({

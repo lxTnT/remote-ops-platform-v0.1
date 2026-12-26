@@ -42,6 +42,7 @@ from app.db.models import (
     WorkspaceReuseStatus,
 )
 from app.workspaces.vm_power import VmPowerControl, power_admission
+from app.workspaces.network import AssetNetwork, blocked as network_blocked
 
 
 class ResourceComputedState(str, Enum):
@@ -840,7 +841,9 @@ def evaluate_remote_environments(
             VmPowerControl,
             VmSnapshotOperation.id,
             ResourceOnboardingOperation.instance_id,
+            AssetNetwork,
         )
+        .outerjoin(AssetNetwork, AssetNetwork.instance_id == WorkspaceInstance.id)
         .outerjoin(
             VmSnapshotOperation, VmSnapshotOperation.active_instance_id == WorkspaceInstance.id
         )
@@ -856,12 +859,16 @@ def evaluate_remote_environments(
     if for_update:
         instance_query = instance_query.with_for_update().execution_options(populate_existing=True)
     rows = session.execute(instance_query).all()
-    instances = [instance for instance, _, _, _ in rows]
+    instances = [instance for instance, _, _, _, _ in rows]
     instances_by_id = {instance.id: instance for instance in instances}
-    controls = {instance.id: control for instance, control, _, _ in rows if control is not None}
+    controls = {instance.id: control for instance, control, _, _, _ in rows if control is not None}
     active_instance_ids = _active_instance_ids(session, instances_by_id, for_update=for_update)
-    active_instance_ids.update(reserved for _, _, _, reserved in rows if reserved is not None)
-    snapshot_assets = {instance.id for instance, _, op_id, _ in rows if op_id is not None}
+    active_instance_ids.update(reserved for _, _, _, reserved, _ in rows if reserved is not None)
+    active_instance_ids.update(
+        asset.id for asset, _, _, _, net in rows
+        if network_blocked(net, asset, wake_request_id, now or _now())
+    )
+    snapshot_assets = {instance.id for instance, _, op_id, _, _ in rows if op_id is not None}
     modern_members: dict[UUID, list[WorkspaceInstance]] = {}
     for environment_id, instance_id in membership_rows:
         if instance := instances_by_id.get(instance_id):

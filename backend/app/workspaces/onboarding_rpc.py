@@ -87,6 +87,12 @@ def _validate_response(
     expected_operation_id = str(operation_id) if operation_id is not None else None
     if response.get("operation_id") != expected_operation_id:
         raise OnboardingRpcError("PROTOCOL_INVALID")
+    if action == "network":
+        if operation_id is None or set(response) != {
+            "version", "action", "operation_id", "ok", "result"
+        } or response["result"] not in ("READY", "RDP_NOT_READY", "ADDRESS_INVALID", "ADDRESS_CONFLICT"):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        return response
     if action == "connection":
         if operation_id is None or set(response) != {
             "version", "action", "operation_id", "ok", "hostname", "port",
@@ -236,6 +242,12 @@ class OnboardingRpcClient:
             },
         )
 
+    def network(self, instance_id: UUID, connection: str, node: str, vm_id: int, ipv4: str) -> str:
+        return str(self._request("network", instance_id, target={
+            "connection_id": connection, "proxmox_node": node, "proxmox_vm_id": vm_id,
+            "observed_ipv4": ipv4,
+        })["result"])
+
     def status(self, operation_id: UUID) -> dict[str, Any]:
         return self._request("status", operation_id)
 
@@ -266,7 +278,7 @@ class OnboardingRpcClient:
             if credentials is None:
                 raise OnboardingRpcError("PROTOCOL_INVALID")
             payload["credentials"] = dict(credentials)
-        elif action == "connection" and target is not None:
+        elif action in ("connection", "network") and target is not None:
             payload.update(target)
         expected = RPC_REQUEST_FIELDS[action]
         if set(payload) != set(expected):

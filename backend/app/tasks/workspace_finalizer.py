@@ -30,6 +30,8 @@ from app.workspaces.service import (
     registered_release_requires_api,
 )
 from app.workspaces.vm_power import VmPowerControl
+from app.workspaces.network import NetworkWait
+from app.workspaces.network_wait import recover_one
 from app.workspaces.vm_snapshots import change_snapshot, snapshot_asset, snapshot_operation
 from app.workspaces.wake_request import STARTING
 
@@ -51,11 +53,13 @@ class WorkspaceFinalizer:
     def finish_wakes(self, stop: threading.Event) -> None:
         identifier = WorkspaceLeaseAcquisition.id
         query = (
-            select(identifier, VmPowerControl.phase)
+            select(identifier, VmPowerControl.phase, NetworkWait.cold)
             .outerjoin(VmPowerControl, VmPowerControl.wake_request_id == identifier)
+            .outerjoin(NetworkWait, NetworkWait.request_id == identifier)
             .where(
                 or_(
                     VmPowerControl.phase == "READY",
+                    NetworkWait.cold.is_(False),
                     WorkspaceLeaseAcquisition.created_at <= utcnow() - timedelta(minutes=1),
                 ),
                 WorkspaceLeaseAcquisition.result_error_code == STARTING,
@@ -67,13 +71,13 @@ class WorkspaceFinalizer:
         limit = self.settings.workspace_release_finalize_batch_size
         with self.factory() as session:
             ids = session.execute(query.order_by(identifier).limit(limit)).all()
-        for request_id, phase in ids:
+        for request_id, phase, cold in ids:
             if stop.is_set():
                 return
             self.wake_after = request_id
             try:
                 with self.factory() as session:
-                    if phase == "READY":
+                    if phase == "READY" or cold is False:
                         finalize_wake_acquisition(session, request_id)
                     else:
                         fail_wake_acquisition(session, request_id, expired_only=True)
@@ -82,6 +86,11 @@ class WorkspaceFinalizer:
                 logger.warning("API wake finalization deferred for %s", request_id)
         if len(ids) < limit:
             self.wake_after = None
+
+    def recover_network(self, stop: threading.Event) -> None:
+        if not stop.is_set():
+            with self.factory() as session:
+                recover_one(session)
 
     def finish_releases(self, stop: threading.Event) -> None:
         identifier = WorkspaceLease.id
@@ -143,7 +152,8 @@ class WorkspaceFinalizer:
 
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():
-            for finish in (self.finish_wakes, self.finish_releases, self.expire_snapshot_queue):
+            for finish in (self.finish_wakes, self.finish_releases, self.expire_snapshot_queue,
+                           self.recover_network):
                 if stop.is_set():
                     return
                 try:

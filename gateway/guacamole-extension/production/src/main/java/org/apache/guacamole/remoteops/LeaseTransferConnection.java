@@ -35,10 +35,12 @@ public final class LeaseTransferConnection extends AbstractConnection {
 
     private final SocketFactory socketFactory;
     private final ProtocolFactory protocolFactory;
-    private final ExtensionGateway collaborationGateway;
-    private final CookieClaims collaborationCookies;
+    private final ExtensionGateway gateway;
+    private final CookieClaims cookies;
+    private final boolean trackCollaboration;
     private final LeaseTransferProtocol.Recipe productionTransfers;
     private final ConnectionCatalog catalog;
+    private final String launchReference;
     private final String approvedId;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private volatile Map<String, String> attributes = Collections.emptyMap();
@@ -78,7 +80,8 @@ public final class LeaseTransferConnection extends AbstractConnection {
             GuacamoleConfiguration configuration,
             ProtocolFactory protocolFactory,
             SocketFactory socketFactory) {
-        this(identifier, name, configuration, protocolFactory, socketFactory, null, null, null, null);
+        this(identifier, name, configuration, protocolFactory, socketFactory, null, null,
+                false, null, null, null);
     }
 
     LeaseTransferConnection(
@@ -89,12 +92,13 @@ public final class LeaseTransferConnection extends AbstractConnection {
             ExtensionGateway gateway,
             CookieClaims cookies,
             boolean trackCollaboration,
-            ConnectionCatalog catalog) {
+            ConnectionCatalog catalog,
+            String launchReference) {
         this(identifier, name, configuration, transport -> productionTransfers.create(gateway,
                 cookies, transport, null, productionTransfers.ownerId),
                 LeaseTransferConnection::openGuacdSocket,
-                trackCollaboration ? gateway : null, trackCollaboration ? cookies : null,
-                productionTransfers, catalog);
+                gateway, cookies, trackCollaboration,
+                productionTransfers, catalog, launchReference);
     }
 
     private LeaseTransferConnection(
@@ -103,10 +107,12 @@ public final class LeaseTransferConnection extends AbstractConnection {
             GuacamoleConfiguration configuration,
             ProtocolFactory protocolFactory,
             SocketFactory socketFactory,
-            ExtensionGateway collaborationGateway,
-            CookieClaims collaborationCookies,
+            ExtensionGateway gateway,
+            CookieClaims cookies,
+            boolean trackCollaboration,
             LeaseTransferProtocol.Recipe productionTransfers,
-            ConnectionCatalog catalog) {
+            ConnectionCatalog catalog,
+            String launchReference) {
         if (identifier == null || name == null || configuration == null || protocolFactory == null
                 || socketFactory == null)
             throw new IllegalArgumentException("lease transfer connection arguments are required");
@@ -120,10 +126,12 @@ public final class LeaseTransferConnection extends AbstractConnection {
         setConfiguration(new GuacamoleConfiguration(configuration));
         this.protocolFactory = protocolFactory;
         this.socketFactory = socketFactory;
-        this.collaborationGateway = collaborationGateway;
-        this.collaborationCookies = collaborationCookies;
+        this.gateway = gateway;
+        this.cookies = cookies;
+        this.trackCollaboration = trackCollaboration;
         this.productionTransfers = productionTransfers;
         this.catalog = catalog;
+        this.launchReference = launchReference;
         this.approvedId = identifier;
     }
 
@@ -162,15 +170,35 @@ public final class LeaseTransferConnection extends AbstractConnection {
     @Override
     public GuacamoleTunnel connect(GuacamoleClientInformation clientInformation,
             Map<String, String> tokens) throws GuacamoleException {
-        GuacamoleConfiguration selected = configurationForOpen();
         UUID guacamoleSessionId = UUID.randomUUID();
         GuacamoleClientInformation information = clientInformation == null
                 ? new GuacamoleClientInformation() : clientInformation;
-        CollaborationRuntime.Original original = collaborationCookies == null ? null
+        CollaborationRuntime.Original original = !trackCollaboration ? null
                 : CollaborationRuntime.INSTANCE.reserveOriginal(guacamoleSessionId,
-                        collaborationGateway, collaborationCookies, productionTransfers);
+                        gateway, cookies, productionTransfers);
         GuacamoleSocket socket = null;
         try {
+            GuacamoleConfiguration selected;
+            if (productionTransfers != null) {
+                // Never mutate the redeemed catalog or use a caller-supplied host.
+                // A failed lookup also retires a reserved collaboration transport.
+                String host;
+                try {
+                    host = gateway.guestEndpoint(cookies, productionTransfers.leaseId, approvedId,
+                            catalog.getDigest(), launchReference);
+                }
+                catch (Exception failure) {
+                    throw new GuacamoleException("RDP endpoint unavailable");
+                }
+                selected = new GuacamoleConfiguration(configurationForOpen());
+                if (host == null || !"rdp".equals(selected.getProtocol()))
+                    throw new GuacamoleException("RDP endpoint unavailable");
+                if (!host.isEmpty())
+                    selected.setParameter("hostname", host);
+            }
+            else {
+                selected = configurationForOpen();
+            }
             if (original == null) {
                 socket = socketFactory.open(selected);
                 socket = new ConfiguredGuacamoleSocket(socket, selected, information);

@@ -28,7 +28,7 @@ export type Route =
     }
   | {
       name: 'admin-resources'
-      initialAssetSection?: 'operations' | 'power' | 'unavailable'
+      initialAssetSection?: 'operations' | 'power' | 'unavailable' | 'network'
       initialHospitalId?: string
       initialEnvironmentId?: string
       initialAssetId?: string
@@ -130,7 +130,7 @@ export function parseRoute(
     }
     if (initialAssetId) return { name: 'admin-resources', initialAssetId }
     const section = params.get('section')
-    if (section === 'operations' || section === 'power' || section === 'unavailable') {
+    if (section === 'operations' || section === 'power' || section === 'unavailable' || section === 'network') {
       return { name: 'admin-resources', initialAssetSection: section }
     }
     return { name: 'admin-resources' }

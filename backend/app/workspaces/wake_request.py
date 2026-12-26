@@ -56,7 +56,11 @@ def assert_power_edit_allowed(
 ) -> None:
     """Called after the asset lock; an operation must finish before changing its target."""
     from app.workspaces.vm_snapshots import snapshot_operation
+    from app.workspaces.network import AssetNetwork
 
+    network = session.get(AssetNetwork, instance_id, with_for_update=True)
+    if network and network.reservation:
+        raise AppError("INSTANCE_POWER_OPERATION", "Network verification in progress", 409)
     if snapshot_operation(session, instance_id, lock=True):
         raise AppError("SNAPSHOT_IN_PROGRESS", "This asset has a pending snapshot operation", 409)
     control = power_control(session, instance_id, lock=True)

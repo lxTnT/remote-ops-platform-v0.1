@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ from pydantic import AnyHttpUrl, SecretStr
 from sqlalchemy import select, text
 
 from app.adapters import FakeGuacamoleAdapter
-from app.client import EventSendResult
+from app.client import ControlClient, EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import BrowserSessionRow, BrowserTicketRow, EventRow
@@ -511,7 +513,9 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
         headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
     )
     assert response.status_code == 200
+    assert response.json()["endpoint_contract"] == "live-v1"
     assert set(response.json()) == {
+        "endpoint_contract",
         "connection_id",
         "lease_id",
         "launch_reference",
@@ -525,6 +529,94 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
         "file_transfer_create_drive_path",
         "file_transfer_kill_switch_enabled",
     }
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_open_endpoint_requires_current_scope_and_does_not_cache(monkeypatch, reconnect):
+    service, store, _, lease_id, reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    if reconnect:
+        redirect = service.reconnect(
+            browser_cookie=redirect.browser_session, attempt_id=uuid4(), origin="https://ops.test"
+        )
+        service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    ticket = store.find_ticket(digest(redirect.ticket))
+    path = "/v1/extension/guest-endpoint"
+    client = TestClient(create_app(service.settings, configured_service=service))
+    header = {"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()}
+    body = {
+        "browser_ticket": redirect.ticket,
+        "browser_session": redirect.browser_session,
+        "request_id": str(uuid4()),
+        "connection_id": "workspace-connection-01",
+        "launch_reference": reference,
+        "lease_id": lease_id,
+        "catalog_digest": CATALOG_DIGEST,
+    }
+    calls = []
+    decision = {"mode": "AUTO", "hostname": "172.22.41.29"}
+    revoke = False
+
+    def upstream(request, timeout):
+        assert request.full_url == "https://api.test/api/v1/guacamole/guest-endpoint"
+        assert request.get_header("X-guacamole-control-key") == "control-secret-test-02"
+        assert timeout == 8
+        params = json.loads(request.data)
+        assert params == {
+            "request_id": body["request_id"],
+            "connection_id": body["connection_id"],
+            "lease_id": lease_id,
+            "catalog_digest": CATALOG_DIGEST,
+            "browser_session_digest": digest(redirect.browser_session),
+            "authorization_id": str(ticket.authorization_id),
+            "operation": "RECONNECT" if reconnect else "INITIAL_REDEEM",
+            "launch_reference": reference,
+        }
+        calls.append(params)
+        if revoke:
+            store.revoke_ticket(digest(redirect.ticket))
+        return io.BytesIO(json.dumps({
+            "request_id": params["request_id"], "lease_id": lease_id,
+            "connection_id": params["connection_id"],
+            "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=12)).isoformat(),
+            **decision,
+        }).encode())
+
+    monkeypatch.setattr(service, "control", ControlClient(service.settings, opener=upstream))
+    assert client.post(path, json=body).status_code == 401
+    for disagreement in (
+        {"hostname": "192.0.2.77"}, {"connection_id": "different"}, {"lease_id": str(uuid4())},
+        {"browser_session": "mismatch"}, {"catalog_digest": "f" * 64}, {"launch_reference": "old"},
+    ):
+        failed = client.post(path, json={**body, **disagreement}, headers=header)
+        assert failed.status_code in {409, 422}
+    assert not calls
+    service.settings.hospital_access_enforced = True
+    monkeypatch.setattr(service.control, "hospital_access_permitted", lambda **kwargs: False)
+    assert client.post(path, json=body, headers=header).status_code == 409
+    assert not calls
+    monkeypatch.setattr(service.control, "hospital_access_permitted", lambda **kwargs: True)
+    for mode, host in (("AUTO", "172.22.41.29"), ("AUTO", "172.22.41.77"), ("MANUAL", "")):
+        body["request_id"] = str(uuid4())
+        decision = {"mode": mode, "hostname": host}
+        response = client.post(path, json=body, headers=header)
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        assert response.json()["hostname"] == host and response.json()["mode"] == mode
+    assert len(calls) == 3
+    for invalid in (
+        {"hostname": "169.254.100.5"}, {"hostname": "192.0.2.29"}, {"mode": "MANUAL"},
+        {"hostname": ""}, {"request_id": str(uuid4())}, {"connection_id": "other"},
+        {"expires_at": "2000-01-01T00:00:00Z"}, {"port": 445},
+    ):
+        decision = {"mode": "AUTO", "hostname": "172.22.41.29", **invalid}
+        failed = client.post(path, json=body, headers=header)
+        assert failed.status_code in {409, 503} and "hostname" not in failed.text
+    decision = {"mode": "AUTO", "hostname": "172.22.41.29"}
+    revoke = True
+    assert client.post(path, json=body, headers=header).status_code == 409
 
 
 def test_extension_transfer_event_persists_only_filename_digest() -> None:
@@ -947,7 +1039,9 @@ def test_scoped_extension_redeem_and_live_poll_recheck_exact_launch(monkeypatch)
 
     def permission(*, lease_id, launch_reference, browser_session_digest, authorization_id,
                    ticket_digest):
-        calls.append((lease_id, launch_reference, browser_session_digest, authorization_id, ticket_digest))
+        calls.append(
+            (lease_id, launch_reference, browser_session_digest, authorization_id, ticket_digest)
+        )
         return permitted
 
     monkeypatch.setattr(control, "hospital_access_permitted", permission, raising=False)
@@ -957,7 +1051,8 @@ def test_scoped_extension_redeem_and_live_poll_recheck_exact_launch(monkeypatch)
     )
     service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
     service.extension_redeem(
-        raw_ticket=redirect.ticket, browser_session=redirect.browser_session, catalog_digest=CATALOG_DIGEST
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session,
+        catalog_digest=CATALOG_DIGEST,
     )
     session = {"raw_ticket": redirect.ticket, "browser_session": redirect.browser_session}
     assert service.extension_session_status(**session) == "ACTIVE"
@@ -966,8 +1061,8 @@ def test_scoped_extension_redeem_and_live_poll_recheck_exact_launch(monkeypatch)
     ticket = service.store.find_ticket(digest(redirect.ticket))
     assert ticket is not None and ticket.authorization_id is not None
     assert calls == [
-        (UUID(lease_id), launch_reference, digest(redirect.browser_session), ticket.authorization_id,
-         ticket.ticket_digest)
+        (UUID(lease_id), launch_reference, digest(redirect.browser_session),
+         ticket.authorization_id, ticket.ticket_digest)
     ] * 5
     with pytest.raises(GatewayError, match="Hospital access is unavailable"):
         service.redeem(

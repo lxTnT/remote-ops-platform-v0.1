@@ -198,6 +198,7 @@ def test_gateway_production_contract_uses_the_approved_ascii_drive_name() -> Non
         claim_expires_at=now,
     )
     redeem = ExtensionRedeemResponse(
+        endpoint_contract="live-v1",
         connection_id="connection-redacted",
         lease_id=uuid4(),
         launch_reference="launch-redacted",

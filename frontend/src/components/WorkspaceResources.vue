@@ -39,6 +39,8 @@ import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { helpPath, navigate } from '@/router'
 import AssetPowerManagement from './AssetPowerManagement.vue'
+import AssetNetworkStatus from './AssetNetworkStatus.vue'
+import { addressLabel, networkIssue, networkLabel } from '@/assetNetwork'
 import AssetOperationHistory from './AssetOperationHistory.vue'
 import { connectionUpdateLabels, connectionUpdateMessage, hasConnectionUpdate } from './connectionUpdate'
 import AssetPowerPreference from './AssetPowerPreference.vue'
@@ -61,7 +63,7 @@ const props = defineProps<{
   initialHospitalId?: string
   initialEnvironmentId?: string
   initialAssetId?: string
-  initialAssetSection?: 'operations' | 'unavailable' | 'power'
+  initialAssetSection?: 'operations' | 'unavailable' | 'power' | 'network'
 }>()
 
 type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
@@ -108,7 +110,7 @@ const onboardingWizard = ref<InstanceType<
 > | null>(null)
 const instances = ref<WorkspaceInstanceAdmin[]>([])
 const emptyAssetFilters = {
-  activity: '' as '' | 'unavailable' | 'power' | 'idle' | 'occupied' | 'wakeable' | 'shutdown',
+  activity: '' as '' | 'unavailable' | 'power' | 'idle' | 'occupied' | 'wakeable' | 'shutdown' | 'network',
   query: '',
   status: '' as WorkspaceInstanceStatus | '',
   assignment: '' as 'assigned' | 'unassigned' | '',
@@ -775,8 +777,10 @@ function assetLinkLabel(instance: WorkspaceInstanceAdmin): string {
   return isUnassignedAsset(instance) ? '未分配' : '关联待确认'
 }
 
-function activityMatches(activity: AssetActivity | undefined) {
+function activityMatches(instance: WorkspaceInstanceAdmin) {
   if (!assetFilters.activity) return true
+  if (assetFilters.activity === 'network') return networkIssue(instance.network)
+  const activity = instance.activity
   if (!activity) return false
   switch (assetFilters.activity) {
     case 'unavailable': return activity.unavailable
@@ -840,7 +844,7 @@ function assetFilterMatches(instance: WorkspaceInstanceAdmin) {
       ? 'assigned'
       : undefined
   return {
-    activity: activityMatches(instance.activity),
+    activity: activityMatches(instance),
     query: !query || instance.vm_name.normalize('NFKC').toLowerCase().includes(query) ||
       (vmNumber !== undefined && Number(vmNumber) === instance.proxmox_vm_id),
     status: !assetFilters.status || instance.status === assetFilters.status,
@@ -2980,7 +2984,7 @@ onMounted(() => {
 watch([() => props.initialAssetSection, () => props.user.id, isAdmin], ([section, , admin]) => {
   operationHistory.value = admin && section === 'operations' ? { issues: true } : undefined
   Object.assign(assetFilters, emptyAssetFilters)
-  if (admin && (section === 'power' || section === 'unavailable')) assetFilters.activity = section
+  if (admin && (section === 'power' || section === 'unavailable' || section === 'network')) assetFilters.activity = section
 }, { immediate: true })
 
 watch(
@@ -3831,6 +3835,7 @@ onBeforeUnmount(() => {
                 <option value="shutdown">待自动关机</option>
                 <option value="unavailable">已分配但不可申请</option>
                 <option value="power">自动启停异常</option>
+                <option value="network">资产网络异常</option>
               </select>
             </label>
             <label class="control-field">
@@ -4010,6 +4015,15 @@ onBeforeUnmount(() => {
                   <small class="muted resource-observed-at">
                     PVE观测：{{ formatDate(instance.proxmox_last_synced_at) }}
                   </small>
+                  <template v-if="isAdmin && inventoryPage && instance.network">
+                    <button
+                      type="button"
+                      class="link-button resource-observed-at"
+                      :class="{ 'asset-activity-warning': networkIssue(instance.network) }"
+                      @click="openAssetDetail(instance, $event)"
+                    >{{ instance.network.mode === 'AUTO' ? '自动 · ' : '' }}{{ networkLabel(instance.network) }}</button>
+                    <small v-if="instance.network.ipv4" class="muted resource-observed-at">{{ addressLabel(instance.network) }}</small>
+                  </template>
                 </td>
                 <td class="actions-cell" data-label="操作">
                   <button
@@ -4144,6 +4158,14 @@ onBeforeUnmount(() => {
         </div>
       </dl>
 
+      <AssetNetworkStatus
+        v-if="inventoryAssetDetail.network"
+        :key="[user.id, inventoryAssetDetail.id, inventoryAssetDetail.proxmox_node, inventoryAssetDetail.proxmox_vm_id].join(':')"
+        :asset-id="inventoryAssetDetail.id"
+        :network="inventoryAssetDetail.network"
+        :api="api"
+        @checked="inventoryAssetDetail.network = $event"
+      />
       <section class="asset-linked-environment-panel" aria-labelledby="asset-linked-environments-title">
         <h3 id="asset-linked-environments-title">关联环境</h3>
         <p v-if="!assetDetailEnvironmentIds.length" class="muted">{{ assetLinkLabel(inventoryAssetDetail) }}</p>

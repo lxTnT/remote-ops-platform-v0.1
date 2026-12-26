@@ -22,6 +22,8 @@ from app.schemas import (
     ConnectEvent,
     DisconnectEvent,
     ExtensionTransferEventRequest,
+    GuestEndpointRequest,
+    GuestEndpointResponse,
     Operation,
     TransferPolicyResponse,
     TransferStatusResponse,
@@ -170,6 +172,11 @@ class GatewayStore(Protocol):
 
 
 class ControlPort(Protocol):
+    def guest_endpoint(
+        self, *, request_id: UUID, lease_id: UUID, connection_id: str, launch_reference: str,
+        catalog_digest: str, browser_session_digest: str, authorization_id: UUID, operation: str,
+    ) -> GuestEndpointResponse: ...
+
     def hospital_access_permitted(
         self, *, lease_id: UUID, launch_reference: str, browser_session_digest: str,
         authorization_id: UUID, ticket_digest: str,
@@ -1017,6 +1024,49 @@ class GatewayService:
             file_transfer_create_drive_path=policy.file_transfer_create_drive_path,
             file_transfer_kill_switch_enabled=policy.file_transfer_kill_switch_enabled,
         )
+
+    def extension_guest_endpoint(self, payload: GuestEndpointRequest) -> GuestEndpointResponse:
+        """Re-read both bearer and lease bindings around the uncached PVE decision."""
+        def binding(*, check_access: bool = False) -> tuple[UUID, str, str, str]:
+            ticket, browser, launch = self._extension_context(
+                raw_ticket=payload.browser_ticket, browser_session=payload.browser_session
+            )
+            self._require_live_transfer_context(ticket=ticket, session=browser, launch=launch)
+            now = utcnow()
+            if (
+                ticket.authorization_id is None
+                or min(ticket.expires_at, browser.expires_at, launch.expires_at) <= now
+                or browser.launch_reference != launch.launch_reference
+                or launch.launch_reference != payload.launch_reference
+                or browser.lease_id != launch.lease_id
+                or launch.lease_id != payload.lease_id
+                or launch.connection_id != payload.connection_id
+                or (launch.catalog_digest is not None
+                    and launch.catalog_digest != payload.catalog_digest)
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Invalid open scope", 409)
+            if check_access:
+                self._require_hospital_access(launch, ticket, browser)
+            return (ticket.authorization_id, browser.session_digest,
+                    launch.launch_reference, ticket.operation)
+
+        scope = binding(check_access=True)
+        response = self.control.guest_endpoint(
+            request_id=payload.request_id, lease_id=payload.lease_id,
+            connection_id=payload.connection_id, catalog_digest=payload.catalog_digest,
+            authorization_id=scope[0], browser_session_digest=scope[1],
+            launch_reference=scope[2], operation=scope[3],
+        )
+        if (
+            not isinstance(response, GuestEndpointResponse)
+            or response.request_id != payload.request_id
+            or response.lease_id != payload.lease_id
+            or response.connection_id != payload.connection_id
+            or binding() != scope
+            or response.expires_at <= utcnow()
+        ):
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Invalid endpoint response", 409)
+        return response
 
     def extension_event(
         self,

@@ -388,6 +388,51 @@ describe('WorkspaceRequestModal', () => {
     wrapper.unmount()
   })
 
+  it('shows only safe network progress, retrying a failed reservation only on an explicit new submission', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const pending = {
+        request_id: leaseId, remote_environment_id: environment.id, state: 'STARTING',
+        stage: 'WAIT_AGENT', network_reason: 'AGENT_UNAVAILABLE',
+      }
+      const page = (fields: object) => ({
+        items: [], offset: 0, limit: 20, total: 0, wake_requests: [{ ...pending, ...fields }],
+      })
+      const api = apiWith({
+        acquireLease: vi.fn().mockResolvedValue(pending),
+        listMyLeases: vi.fn()
+          .mockResolvedValueOnce(page({ stage: 'WAIT_DHCP', network_reason: 'DHCP_PENDING' }))
+          .mockResolvedValueOnce(page({ stage: 'WAIT_RDP', switched: true }))
+          .mockResolvedValueOnce(page({ state: 'FAILED', network_reason: 'unsafe:192.0.2.12' })),
+      })
+      const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+      await flushPromises()
+      await wrapper.get('textarea').setValue('合成网络等待')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.text()).toContain('等待 Windows 网络服务响应')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(wrapper.text()).toContain('等待网络地址分配')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(wrapper.text()).toContain('已改用当前环境的另一台资产')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(wrapper.text()).not.toContain('192.0.2.12')
+      expect(wrapper.text()).not.toContain('申请已提交')
+      expect(wrapper.text()).toContain('网络未通过核对')
+      await wrapper.get('[data-testid="network-retry"]').trigger('click')
+      expect(api.acquireLease).toHaveBeenCalledOnce()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      const attempts = vi.mocked(api.acquireLease).mock.calls
+      expect(attempts).toHaveLength(2)
+      expect(attempts[1][1].idempotency_key).not.toBe(attempts[0][1].idempotency_key)
+      expect(api.launchLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('closes the request modal after the browser handoff succeeds', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {

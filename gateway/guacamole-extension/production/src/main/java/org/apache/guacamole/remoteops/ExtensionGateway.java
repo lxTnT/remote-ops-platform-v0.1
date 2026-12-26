@@ -9,6 +9,12 @@ public interface ExtensionGateway {
 
     String sessionStatus(String ticket, String browserSession) throws Exception;
 
+    /** Empty string is an explicit manual decision. An outage must never act like one. */
+    default String guestEndpoint(CookieClaims cookies, UUID leaseId, String connectionId,
+            String catalogDigest, String launchReference) throws Exception {
+        throw new UnsupportedOperationException("RDP endpoint decision unavailable");
+    }
+
     default CollaborationWire.Command collaborationPoll(UUID originalTunnel,
             UUID runtime) throws Exception {
         throw new UnsupportedOperationException("collaboration control unavailable");

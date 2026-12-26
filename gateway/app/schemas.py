@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from ipaddress import IPv4Address, IPv4Network
 from typing import Literal
 from uuid import UUID
 
@@ -173,7 +174,40 @@ class ExtensionRedeemRequest(StrictModel):
     catalog_digest: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class GuestEndpointRequest(ExtensionRedeemRequest):
+    request_id: UUID
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+    connection_id: str = Field(min_length=1, max_length=255)
+
+
+class GuestEndpointResponse(StrictModel):
+    request_id: UUID
+    lease_id: UUID
+    connection_id: str = Field(min_length=1, max_length=255)
+    mode: Literal["AUTO", "MANUAL"]
+    hostname: str
+    expires_at: datetime
+
+    @model_validator(mode="after")
+    def validate_address(self) -> GuestEndpointResponse:
+        if self.expires_at.tzinfo is None:
+            raise ValueError("missing endpoint deadline")
+        if self.mode == "MANUAL":
+            if self.hostname != "":
+                raise ValueError("unexpected manual host")
+        else:
+            ip = IPv4Address(self.hostname)
+            if str(ip) != self.hostname or not any(
+                ip in IPv4Network(block)
+                for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+            ):
+                raise ValueError("invalid guest host")
+        return self
+
+
 class ExtensionRedeemResponse(StrictModel):
+    endpoint_contract: Literal["live-v1"]
     connection_id: str = Field(min_length=1, max_length=255)
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)

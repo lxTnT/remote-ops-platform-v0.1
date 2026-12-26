@@ -5,7 +5,7 @@ from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only
 
 from app.api.admin_workspaces import _lease_select, _release_delivery, _snapshot_state
@@ -101,6 +101,7 @@ class OpsHealthResponse(ApiModel):
 
 
 class AttentionResponse(ApiModel):
+    network: int = 0
     unavailable: int
     operations: int
     power: int
@@ -122,7 +123,21 @@ def attention(
             func.coalesce(WorkspaceLease.last_activity_at, WorkspaceLease.started_at) <= cutoff,
         )
     )
-    return AttentionResponse(release_timeouts=timeouts or 0, **asset_issue_counts(session))
+    from app.workspaces.network import AssetNetwork
+    from app.db.models import ProxmoxStatus
+
+    count = session.scalar(select(func.count()).select_from(AssetNetwork)
+        .join(WorkspaceInstance, WorkspaceInstance.id == AssetNetwork.instance_id)
+        .where(AssetNetwork.mode == "AUTO", or_(
+            AssetNetwork.failures >= 3,
+            AssetNetwork.connection_id != WorkspaceInstance.guacamole_connection_id,
+            AssetNetwork.node != WorkspaceInstance.proxmox_node,
+            AssetNetwork.vm_id != WorkspaceInstance.proxmox_vm_id,
+            (AssetNetwork.reason.is_not(None)) & (AssetNetwork.reason != "VM_OFFLINE")
+            & (WorkspaceInstance.proxmox_status != ProxmoxStatus.STOPPED),
+        )))
+    return AttentionResponse(network=count or 0, release_timeouts=timeouts or 0,
+                             **asset_issue_counts(session))
 
 
 def _sync_health(session: Session) -> SyncHealth:

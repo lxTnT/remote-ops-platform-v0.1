@@ -20,17 +20,20 @@ from app.db.models import (
     WorkspaceCollaboration,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
+    WorkspaceLease,
     WorkspaceReuseStatus,
     utcnow,
 )
 from app.db.session import SessionLocal
 from app.proxmox import capacity
+from app.proxmox.guest_network import AddressError, identity
 from app.proxmox.power import (
     Action,
     PowerConfig,
     PowerError,
     PowerProvider,
     PowerRejected,
+    RegisteredTarget,
     Target,
     _current_rdp_endpoint,
     check_upid,
@@ -44,6 +47,7 @@ from app.workspaces.capacity import (
     enrollment_matches,
     queue_deadline,
 )
+from app.workspaces.network import AssetNetwork, Binding
 from app.workspaces.onboarding import (
     _activity_reason,
     assert_new_activity_allowed,
@@ -85,7 +89,9 @@ def _locked(
     return instance, power_control(session, target.instance_id, lock=True)
 
 
-def _available(session: Session, ctl: VmPowerControl, instance: WorkspaceInstance) -> None:
+def _available(
+    session: Session, ctl: VmPowerControl, instance: WorkspaceInstance, action: Action | None = None
+) -> None:
     assert_new_activity_allowed(
         session,
         target_instance_id=instance.id,
@@ -93,6 +99,24 @@ def _available(session: Session, ctl: VmPowerControl, instance: WorkspaceInstanc
         proxmox_vm_id=instance.proxmox_vm_id,
         connection_id=instance.guacamole_connection_id,
     )
+    network = session.get(AssetNetwork, instance.id, with_for_update=True, populate_existing=True)
+    if action is None:
+        # Capacity selection checks both the waiting desktop and possible victims.
+        # A DHCP grace period must never be shortened to satisfy another request.
+        if network and network.recovery_start:
+            raise PowerError("POWER_NETWORK_RESERVED")
+        action = "START" if ctl.phase == "STARTING" else "SHUTDOWN"
+    if network and (
+        (action == "SHUTDOWN" and network.reservation)
+        or (action == "START" and network.mode == "AUTO" and (
+            not network.reservation or network.reservation != ctl.wake_request_id
+            or network.failures >= 3
+            or (network.cooldown_until and network.cooldown_until > utcnow())
+        ))
+        or (network.reservation and network.reservation != ctl.wake_request_id)
+        or (network.mode == "AUTO" and not Binding.of(instance).matches(network))
+    ):
+        raise PowerError("POWER_NETWORK_RESERVED")
     if (
         not matches(ctl, instance)
         or ctl.scope_environment_id is None
@@ -127,6 +151,51 @@ def _available(session: Session, ctl: VmPowerControl, instance: WorkspaceInstanc
         raise PowerError("POWER_TARGET_BUSY")
 
 
+def _registered_binding(
+    asset: WorkspaceInstance, network: AssetNetwork | None, target: Target
+) -> bool:
+    if not isinstance(target, RegisteredTarget) and (not network or network.mode == "MANUAL"):
+        return True
+    return bool(
+        asset.registration_source_marker and network and network.mode == "AUTO"
+        and Binding.of(asset).matches(network)
+        and network.vm_uuid == target.vm_uuid and network.mac
+        and (not isinstance(target, RegisteredTarget) or network.mac == target.mac)
+        and (network.node, network.vm_id, network.connection_id)
+        == (target.node, target.vm_id, target.connection_id)
+    )
+
+
+def _recovery_origin(
+    db: Session, ctl: VmPowerControl, target: Target, network: AssetNetwork, now: datetime
+) -> str | None:
+    """Only the successful start of this unused desktop may justify network-timeout parking."""
+    if not network.recovery_start:
+        return None
+    if (
+        network.mode != "AUTO" or network.reservation or ctl.wake_request_id
+        or ctl.phase != "IDLE" or not ctl.idle_due_at or ctl.idle_due_at > now
+        or ctl.operation_id != network.recovery_start
+        or target.vm_uuid != network.vm_uuid
+    ):
+        raise PowerError("POWER_RECOVERY_PROVENANCE_LOST")
+    op = db.get(
+        VmPowerOperation, network.recovery_start, with_for_update=True, populate_existing=True
+    )
+    if (
+        not op or not op.task_upid or op.state != "SUCCEEDED" or op.action != "START"
+        or not op.completed_at or op.completed_at + timedelta(minutes=10) > now
+        or op.instance_id != target.instance_id or op.target_digest != ctl.target_digest
+        or op.node != target.node or op.vm_id != target.vm_id
+        or db.scalar(select(WorkspaceLease.id).where(
+            WorkspaceLease.workspace_instance_id == target.instance_id,
+            WorkspaceLease.started_at >= op.issued_at,
+        ).limit(1))
+    ):
+        raise PowerError("POWER_RECOVERY_PROVENANCE_LOST")
+    return op.task_upid
+
+
 def _review(
     session: Session,
     ctl: VmPowerControl,
@@ -159,21 +228,54 @@ class PowerWorker:
     def __init__(self, factory: sessionmaker[Session], provider: PowerProvider):
         self.factory = factory
         self.provider = provider
-        self._capability: dict[UUID, tuple[float, bool]] = {}
+        self._capability: dict[UUID, tuple[float, bool, Target]] = {}
+
+    def refresh_targets(self) -> tuple[Target, ...]:
+        """Join the private host's current declarations with the administrator's VM pins."""
+        config = self.provider.config
+        if not config.registration_digests:
+            return tuple(config.targets)
+        additions = []
+        with self.factory() as db:
+            rows = db.execute(
+                select(AssetNetwork, WorkspaceInstance)
+                .join(WorkspaceInstance, WorkspaceInstance.id == AssetNetwork.instance_id)
+                .where(
+                    AssetNetwork.mode == "AUTO", AssetNetwork.vm_uuid.is_not(None),
+                    AssetNetwork.mac.is_not(None),
+                    WorkspaceInstance.registration_source_marker.is_not(None),
+                )
+            )
+            for policy, asset in rows:
+                if not policy.vm_uuid or not policy.mac or not Binding.of(asset).matches(policy):
+                    continue
+                try:
+                    candidate = RegisteredTarget(
+                        instance_id=policy.instance_id, node=policy.node, vm_id=policy.vm_id,
+                        connection_id=policy.connection_id, vm_uuid=policy.vm_uuid, mac=policy.mac,
+                    )
+                except ValueError:
+                    continue
+                additions.append(candidate)
+        self.provider.refresh_registrations(additions)
+        return self.provider.live_targets()
 
     def _target_verified(self, target: Target) -> bool:
         checked = self._capability.get(target.instance_id)
-        if checked and time.monotonic() - checked[0] < 30:
+        if checked and checked[2] == target and time.monotonic() - checked[0] < 30:
             return checked[1]
         try:
-            self.provider.check_capability(target)
+            if isinstance(target, RegisteredTarget):
+                self._check_binding(target)
+            else:
+                self.provider.check_capability(target)
         except PowerError as exc:
             if str(exc) in TRANSIENT:
                 raise
             verified = False
         else:
             verified = True
-        self._capability[target.instance_id] = (time.monotonic(), verified)
+        self._capability[target.instance_id] = (time.monotonic(), verified, target)
         return verified
 
     def tick(self, target: Target) -> None:
@@ -188,11 +290,14 @@ class PowerWorker:
             asset, ctl = _locked(db, target)
             if snapshot_operation(db, target.instance_id, lock=True):
                 return
+            network = db.get(AssetNetwork, asset.id)
             compatible = (
                 asset.proxmox_node,
                 asset.proxmox_vm_id,
                 asset.guacamole_connection_id,
-            ) == (target.node, target.vm_id, target.connection_id)
+            ) == (target.node, target.vm_id, target.connection_id) and _registered_binding(
+                asset, network, target
+            )
             if (
                 compatible
                 and verified
@@ -215,7 +320,7 @@ class PowerWorker:
                     return
             now = utcnow()
             if ctl is None:
-                if not verified:
+                if not verified or not compatible:
                     return
                 scope = dedicated_scope(db, asset)
                 db.add(
@@ -227,7 +332,8 @@ class PowerWorker:
                         target_digest=digest,
                         capability_observed_at=now,
                         scope_environment_id=scope,
-                        enabled=asset.vm_power_enabled and scope is not None,
+                        enabled=asset.vm_power_enabled and scope is not None
+                        and not isinstance(target, RegisteredTarget),
                     )
                 )
                 return
@@ -237,6 +343,11 @@ class PowerWorker:
                 if ctl.phase in {"ONLINE", "IDLE", "DORMANT", "PARKED"}:
                     scope = dedicated_scope(db, asset, staging=ctl.phase == "DORMANT")
                     enrollment = db.get(PowerEnrollment, asset.id)
+                    if isinstance(target, RegisteredTarget) and enrollment is None:
+                        ctl.enabled = False
+                        if ctl.phase == "IDLE":
+                            ctl.phase, ctl.idle_due_at = "ONLINE", None
+                        return
                     if enrollment and not enrollment_matches(enrollment, digest, scope):
                         ctl.enabled = False
                         if scope is not None and scope != enrollment.environment_id:
@@ -358,13 +469,13 @@ class PowerWorker:
             self._prepare(target, digest, "START")
 
     def _check_binding(self, target: Target) -> None:
-        self.provider.check_capability(target)
         config = self.provider.config
         if config.dynamic_rdp:
-            if _current_rdp_endpoint(config.target_digest(target)) is None:
+            if _current_rdp_endpoint(config.endpoint_digest(target)) is None:
                 raise PowerError("POWER_RESPONSE_UNCONFIRMED")
         elif config.rdp_endpoints is not None and target.instance_id not in config.rdp_endpoints:
             raise PowerError("POWER_TARGET_MISMATCH")
+        self.provider.check_capability(target)
 
     def _fail_request(self, request_id: UUID) -> None:
         from app.workspaces.service import fail_wake_acquisition
@@ -374,12 +485,13 @@ class PowerWorker:
 
     def recover_task(self, operation_id: UUID, upid: str) -> None:
         """Attach only the original task found by an operator in PVE's task history."""
+        targets = self.refresh_targets()
         with self.factory() as db:
             operation = db.get(VmPowerOperation, operation_id)
             if operation is None or operation.state != "UNKNOWN":
                 raise PowerError("POWER_RECOVERY_NOT_REQUIRED")
             target = next(
-                (t for t in self.provider.config.targets if t.instance_id == operation.instance_id),
+                (t for t in targets if t.instance_id == operation.instance_id),
                 None,
             )
             if not target or self.provider.config.target_digest(target) != operation.target_digest:
@@ -448,6 +560,24 @@ class PowerWorker:
             enrolled = bool(entry and enrollment_matches(entry, digest, dedicated_scope(db, asset)))
             if entry and (not enrolled or (action == "SHUTDOWN" and entry.mode != "AUTO")):
                 return
+            network = db.get(AssetNetwork, asset.id, with_for_update=True)
+            if not _registered_binding(asset, network, target):
+                return
+            pin = network.mac if network and network.mode == "AUTO" else None
+            policy_version = network.revision if network else None
+            if isinstance(target, RegisteredTarget) and not enrolled:
+                return
+            recovery = None
+            if network and action == "SHUTDOWN":
+                if network.reservation or (network.recovery_start and (reclaim or not enrolled)):
+                    return
+                if network.recovery_start and (not ctl.idle_due_at or ctl.idle_due_at > utcnow()):
+                    return
+                try:
+                    recovery = _recovery_origin(db, ctl, target, network, utcnow())
+                except PowerError as exc:
+                    _review(db, ctl, str(exc))
+                    return
             enrollment_version = asset.vm_power_revision
             node = scheduler.locked_node(db, target.node)
             if not node.revision:
@@ -458,10 +588,13 @@ class PowerWorker:
                 request = db.get(WorkspaceWakeRequest, reclaim)
                 if not request:
                     return
+                live = (
+                    self.provider.live_targets() if self.provider.config.registration_digests
+                    else self.provider.config.targets
+                )
                 waiting_target = next(
                     (
-                        t
-                        for t in self.provider.config.targets
+                        t for t in live
                         if t.instance_id == request.instance_id and t.node == target.node
                     ),
                     None,
@@ -510,13 +643,22 @@ class PowerWorker:
                     sample = capacity.sample_node(self.provider, target)
                 except PowerError:
                     sample = None
-            if verified_tasks:
+            if recovery:
+                self.provider.verify_task_history(target, None, recovery_start=recovery)
+            elif verified_tasks:
                 self.provider.verify_task_history(
                     target, parked_upid, verified_snapshot_tasks=verified_tasks
                 )
             else:
                 self.provider.verify_task_history(target, parked_upid)
             snapshot = self.provider.state(target)
+            if pin and not isinstance(target, RegisteredTarget):
+                conf = self.provider._call(target, f"qemu/{target.vm_id}/config?current=1")
+                try:
+                    if not isinstance(conf, dict) or identity(conf) != (target.vm_uuid, pin):
+                        raise PowerError("POWER_TARGET_MISMATCH")
+                except AddressError:
+                    raise PowerError("POWER_TARGET_MISMATCH") from None
             if action == "START":
                 if snapshot.status != ProxmoxStatus.STOPPED:
                     raise PowerError("POWER_VM_STATE_CHANGED")
@@ -567,10 +709,24 @@ class PowerWorker:
             if snapshot_operation(db, target.instance_id, lock=True):
                 return
             try:
-                _available(db, ctl, asset)
+                _available(db, ctl, asset, action)
+                network = db.get(
+                    AssetNetwork, asset.id, with_for_update=True, populate_existing=True
+                )
+                if not _registered_binding(asset, network, target):
+                    return
+                if (network.revision if network else None) != policy_version:
+                    return
+                if action == "SHUTDOWN":
+                    current_origin = (
+                        _recovery_origin(db, ctl, target, network, now) if network else None
+                    )
+                    if current_origin != recovery:
+                        return
                 entry = db.get(PowerEnrollment, asset.id)
                 if enrolled and (
                     not entry or not enrollment_matches(entry, digest, ctl.scope_environment_id)
+                    or (action == "SHUTDOWN" and entry.mode != "AUTO")
                 ):
                     return
                 if reclaim and (
@@ -699,11 +855,15 @@ class PowerWorker:
                     trigger="ADMIN",
                     provider_identity=digest,
                 )
+                network = db.get(AssetNetwork, asset.id)
+                auto_network = bool(network and network.mode == "AUTO")
             snapshot = self.provider.state(target)
             expected = ProxmoxStatus.RUNNING if action == "START" else ProxmoxStatus.STOPPED
             if snapshot.status != expected:
                 raise PowerError("POWER_STATE_NOT_CONFIRMED")
-            ready = action != "START" or self.provider.rdp_ready(target)
+            # AUTO leases are not issued by this worker: the API checks the guest
+            # address and RDP readiness for the original reservation before renting.
+            ready = action != "START" or auto_network or self.provider.rdp_ready(target)
             with self.factory.begin() as db:
                 asset, ctl = _locked(db, target)
                 op = db.get(VmPowerOperation, op_id, with_for_update=True)
@@ -740,6 +900,9 @@ class PowerWorker:
                     return
                 ctl.last_error = None
                 if action == "SHUTDOWN":
+                    network = db.get(AssetNetwork, asset.id, with_for_update=True)
+                    if network:
+                        network.recovery_start = None
                     ctl.phase = "STARTING" if ctl.wake_request_id else "PARKED"
                 elif ctl.wake_request_id:
                     ctl.phase = "READY"
@@ -766,7 +929,9 @@ def serve(worker: PowerWorker, snapshots: "SnapshotWorker", stopping: threading.
     power/reconciliation workers. State-changing paths use the SQL fence.
     """
     config = worker.provider.config
-    representatives = {t.node: t for t in config.targets}
+    targets = tuple(config.targets)
+    representatives = {t.node: t for t in targets}
+    next_refresh = 0.0
     scheduled: dict[tuple[str, str | UUID], Future[None]] = {}
     due: dict[tuple[str, str | UUID], float] = {}
     key: tuple[str, str | UUID]
@@ -777,6 +942,15 @@ def serve(worker: PowerWorker, snapshots: "SnapshotWorker", stopping: threading.
     ):
         while not stopping.is_set():
             now = time.monotonic()
+            if config.registration_digests and now >= next_refresh:
+                next_refresh = now + 15
+                try:
+                    targets = worker.refresh_targets()
+                    representatives = {t.node: t for t in targets}
+                except Exception:
+                    # Existing issued operations still need reconciliation. Every
+                    # mutation revalidates the database and live host projection.
+                    logger.warning("Power registration view temporarily unavailable")
             for key, future in list(scheduled.items()):
                 if not future.done():
                     continue
@@ -794,11 +968,13 @@ def serve(worker: PowerWorker, snapshots: "SnapshotWorker", stopping: threading.
                     scheduled[key] = sampling.submit(
                         scheduler.collect, worker.factory, worker.provider, target
                     )
-            for target in config.targets:
+            for target in targets:
                 for kind, executor, tick in (
                     ("power", operations, worker.tick),
                     ("snapshot", reports, snapshots.tick),
                 ):
+                    if kind == "snapshot" and isinstance(target, RegisteredTarget):
+                        continue
                     key = (kind, target.instance_id)
                     if key not in scheduled and due.get(key, 0) <= now:
                         scheduled[key] = executor.submit(tick, target)

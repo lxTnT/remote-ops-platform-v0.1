@@ -59,17 +59,42 @@ def registered_snapshot_targets(values, api, targets):
     return set(registered_targets(values, api, targets, snapshots_only=True))
 
 
-def registered_targets(values, api, targets, *, snapshots_only=False):
+def live_registration(values, api):
     from runtime_release.c2_shared import source
 
     keys = ("APP_REGISTRATION_ENABLED", "APP_REGISTRATION_SOURCE_JSON")
     runtime = [item.split("=", 1) for item in api["Config"]["Env"] if item.split("=", 1)[0] in keys]
     if (len(runtime) != len(keys) or dict(runtime) != {k: values.get(k) for k in keys}
             or values.get(keys[0]) != "true"):
-        return {}
+        return None
     try:
-        active = source.active_source(values[keys[1]], True)
+        return source.active_source(values[keys[1]], True)
     except source.SourceError:
+        return None
+
+
+def supplemental_declarations(values, api, targets):
+    """Lookup keys for power only; no registration may shadow a pinned target."""
+    active = live_registration(values, api)
+    if active is None:
+        return {}
+    pinned = targets["targets"]
+    result = {}
+    for declared in active.declared:
+        node, vmid, cid = (declared["proxmox_node"], declared["proxmox_vm_id"],
+                           declared["connection_id"])
+        if any(item["vm_id"] == vmid or item["connection_id"] == cid for item in pinned):
+            continue
+        raw = json.dumps(["registered-power-v1", targets["base_url"].rstrip("/"), node, vmid, cid])
+        result[hashlib.sha256(raw.encode()).hexdigest()] = {
+            "node": node, "vm_id": vmid, "connection_id": cid,
+        }
+    return result
+
+
+def registered_targets(values, api, targets, *, snapshots_only=False):
+    active = live_registration(values, api)
+    if active is None:
         return {}
     allowed = {}
     for target in targets["targets"]:
@@ -112,7 +137,8 @@ def current_rdp_endpoints(values, targets, root, reader, *, store=None):
                 continue
             selected = store.effective(raw, connection)[0] if store else raw
             profile = _connection_values(selected, connection, policies[connection])
-            endpoints[str(UUID(target["instance_id"]))] = [profile["hostname"], profile["port"]]
+            key = str(UUID(target["instance_id"])) if "instance_id" in target else connection
+            endpoints[key] = [profile["hostname"], profile["port"]]
         return endpoints
     except ReleaseError:
         raise ValueError("WORKER_CATALOG_UNAVAILABLE") from None
@@ -164,11 +190,13 @@ class SnapshotAdmissionServer:
                                 value = self.endpoint(request[:-1].decode("ascii"))
                                 client.sendall(json.dumps(value).encode("ascii") + b"\n")
                         continue
-                    if not re.fullmatch(rb"[0-9a-f]{64}\n", request):
+                    if not re.fullmatch(rb"[0-9a-f]{64}[\n+]", request):
                         client.sendall(b"0")
                         continue
                     with self.lock():
-                        if self.stopping.is_set() or not self.check(request[:-1].decode("ascii")):
+                        digest = request[:-1].decode("ascii")
+                        allowed = (self.endpoint and self.endpoint(digest)) if request[-1:] == b"+" else self.check(digest)
+                        if self.stopping.is_set() or not allowed:
                             client.sendall(b"0")
                             continue
                         client.sendall(b"1")
@@ -281,22 +309,38 @@ def main(environment):
         store = AssetStore(project)
         store.index()
         def resolve_endpoint(digest):
+            from runtime_release.config import parse_env
+
             if read_private(active_path) != active or read_private(current_path) != current:
                 return None
             if read_private(target_path) != targets:
                 return None
+            published = parse_env((root / ".env").read_text())
+            if any(published.get(k) != env.get(k) for k in (
+                "APP_REGISTRATION_ENABLED", "APP_REGISTRATION_SOURCE_JSON",
+                "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
+            )):
+                return None
             actual = service(project, "api", root, timeout=2)
-            target = registered_targets(env, actual, targets).get(digest)
-            if actual["Id"] != api["Id"] or not target:
+            if (actual["Id"] != api["Id"] or actual["Image"] != api["Image"]
+                    or not actual["State"]["Running"]
+                    or actual["State"].get("Health", {}).get("Status") != "healthy"):
+                return None
+            target = (registered_targets(env, actual, targets).get(digest)
+                      or supplemental_declarations(env, actual, targets).get(digest))
+            if not target:
                 return None
             endpoints = current_rdp_endpoints(env, {"targets": [target]}, root, reader, store=store)
-            return endpoints.get(str(UUID(target["instance_id"])))
+            key = str(UUID(target["instance_id"])) if "instance_id" in target else target["connection_id"]
+            return endpoints.get(key)
         require(read_private(current_path) == current and read_private(target_path) == targets,
                 "WORKER_CONFIG_CHANGED")
         worker_config = Path(socket_dir) / "power.json"
         with worker_config.open("x", encoding="utf-8") as output:
             os.fchmod(output.fileno(), 0o600)
-            json.dump({**targets, "dynamic_rdp": True, "rdp_endpoints": {}}, output)
+            extra = sorted(supplemental_declarations(env, api, targets))
+            json.dump({**targets, "dynamic_rdp": True, "rdp_endpoints": {},
+                       "registration_digests": extra}, output)
         with SnapshotAdmissionServer(admission_socket, admission, lock=configuration_read_lock,
                                      endpoint=resolve_endpoint):
             return supervise(root, project, api, refresh, env, url, address, worker_config, token,
