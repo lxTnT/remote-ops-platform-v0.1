@@ -6,8 +6,10 @@ import ipaddress
 import json
 import re
 import ssl
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -126,8 +128,10 @@ def observe(
     state = fetch("status/current")
     if not isinstance(state, dict) or state.get("vmid") != vm_id or state.get("lock"):
         raise AddressError("IDENTITY_CHANGED")
-    if state.get("status") != "running" or state.get("qmpstatus", "running") != "running":
+    if state.get("status") == "stopped" and state.get("qmpstatus", "stopped") == "stopped":
         raise AddressError("VM_OFFLINE")
+    if state.get("status") != "running" or state.get("qmpstatus", "running") != "running":
+        raise AddressError("PVE_UNAVAILABLE")
     guest = fetch("agent/network-get-interfaces")
     if not isinstance(guest, dict):
         raise AddressError("AGENT_UNAVAILABLE")
@@ -143,7 +147,11 @@ def observe(
 
 
 def lookup(
-    settings: Any, node: str, vm_id: int, expected: tuple[UUID, str] | None = None
+    settings: Any,
+    node: str,
+    vm_id: int,
+    expected: tuple[UUID, str] | None = None,
+    deadline: float | None = None,
 ) -> GuestAddress:
     from app.proxmox.provider import ProxmoxProviderError, _safe_base_url
 
@@ -162,6 +170,8 @@ def lookup(
     except (OSError, ValueError, ProxmoxProviderError):
         raise AddressError("PVE_UNAVAILABLE") from None
 
+    until = min(time.monotonic() + 4, deadline if deadline is not None else float("inf"))
+
     def fetch(suffix: str) -> object:
         path = f"{url}/nodes/{quote(node, safe='')}/qemu/{vm_id}/{suffix}"
         req = Request(
@@ -172,16 +182,19 @@ def lookup(
             },
         )
         try:
-            with opener.open(req, timeout=4) as response:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise AddressError("PVE_UNAVAILABLE")
+            with opener.open(req, timeout=remaining) as response:
                 raw = response.read(2 * 1024 * 1024 + 1)
-                if len(raw) > 2 * 1024 * 1024:
+                if len(raw) > 2 * 1024 * 1024 or time.monotonic() >= until:
                     raise ValueError
                 return json.loads(raw)["data"]
         except HTTPError as exc:
             exc.close()
             if suffix.startswith("agent/") and exc.code == 500:
                 raise AddressError("AGENT_UNAVAILABLE") from None
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, HTTPException, ValueError, TypeError, KeyError, RecursionError):
             pass
         raise AddressError("PVE_UNAVAILABLE")
 

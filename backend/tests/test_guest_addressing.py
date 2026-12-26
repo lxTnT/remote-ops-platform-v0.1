@@ -3,7 +3,9 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError
+from starlette.responses import Response
 from test_workspace_leases import _client, _seed
 from test_workspace_leases import workspace_db as workspace_db
 from test_workspace_wake import request, seed_managed
@@ -24,8 +26,9 @@ from app.proxmox.guest_network import AddressError, GuestAddress, observe, selec
 from app.workspaces import network, network_wait
 from app.workspaces.network import AssetNetwork, NetworkWait, Observation, resolve_for_open
 from app.workspaces.resource_evaluator import evaluate_remote_environment
-from app.workspaces.service import finalize_wake_acquisition
+from app.workspaces.service import fail_wake_acquisition, finalize_wake_acquisition
 from app.workspaces.vm_power import VmPowerControl, VmPowerOperation
+from app.workspaces.wake_request import WorkspaceWakeRequest
 
 MAC = "02:00:00:00:00:11"
 HOST = "192.168.233.24"
@@ -289,7 +292,7 @@ def test_mode_admin_only_and_change_detected(workspace_db, monkeypatch):
         assert client.put(path, json={"mode": "MANUAL", "revision": 1}).json()["mode"] == "MANUAL"
 
 
-def test_management_subnet_change_rejected_before_host_probe(monkeypatch):
+def test_management_subnet_change_rejected_before_host_probe(monkeypatch, workspace_db):
     monkeypatch.setattr(
         network, "active_source", lambda *_: SimpleNamespace(permits=lambda *_: True)
     )
@@ -306,4 +309,197 @@ def test_management_subnet_change_rejected_before_host_probe(monkeypatch):
         mode="AUTO",
     )
     settings = SimpleNamespace(registration_source_json="fixture", registration_enabled=True)
-    assert network.inspect_address(binding, policy, settings).reason == "ADDRESS_INVALID"
+    with workspace_db() as db:
+        assert network.inspect_address(binding, policy, settings, db).reason == "ADDRESS_INVALID"
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_alternate_and_cancellation_holding_prior_request_snapshot(
+    workspace_db, monkeypatch, manual
+):
+    from app.api.workspaces import cancel_wake
+
+    user, _, env, a, b = _seed(workspace_db, pooled=True)
+    first, second = sorted((a, b), key=lambda x: x.id)
+    with workspace_db.begin() as db:
+        auto(db, first)
+        if not manual:
+            auto(db, second)
+    with _client(workspace_db, user=user) as client:
+        key = UUID(request(client, env, "alternate").json()["request_id"])
+    with workspace_db() as reader:
+        previous = reader.get(WorkspaceWakeRequest, key)
+        pending = reader.get(NetworkWait, key)
+        assert previous.instance_id == pending.instance_id == first.id
+        monkeypatch.setattr(
+            network_wait, "inspect_address", lambda *_: observation("ADDRESS_INVALID")
+        )
+        with workspace_db() as worker:
+            finalize_wake_acquisition(worker, key)
+            assert worker.get(WorkspaceWakeRequest, key).instance_id == second.id
+            if manual:
+                assert worker.scalar(select(WorkspaceLease)).workspace_instance_id == second.id
+                assert worker.get(NetworkWait, key).finished
+                return
+        assert previous.instance_id == first.id
+        assert cancel_wake(key, reader, user, Response())["cancelled"]
+    with workspace_db() as db:
+        assert not db.get(AssetNetwork, second.id).reservation
+        assert db.get(NetworkWait, key).finished
+        assert not db.scalar(select(WorkspaceLease))
+
+
+def test_ready_slot_failure_cleans_both_reservations(workspace_db, monkeypatch):
+    user, _, env, item = seed_managed(workspace_db, "PARKED")
+    with workspace_db.begin() as db:
+        auto(db, item)
+    with _client(workspace_db, user=user) as client:
+        key = UUID(request(client, env, "slot-failure").json()["request_id"])
+    with workspace_db.begin() as db:
+        db.get(WorkspaceInstance, item.id).proxmox_status = ProxmoxStatus.RUNNING
+        db.get(VmPowerControl, item.id).phase = "READY"
+    monkeypatch.setattr(network_wait, "inspect_address", lambda *_: observation())
+    with workspace_db() as db:
+
+        @event.listens_for(db, "before_flush")
+        def fail_slot(session, *_):
+            if any(isinstance(i, WorkspaceLeaseSlot) for i in session.new):
+                raise IntegrityError("fixture", {}, RuntimeError("slot write failure"))
+
+        finalize_wake_acquisition(db, key)
+    with workspace_db() as db:
+        assert db.get(WorkspaceLeaseAcquisition, key).result_error_code == "LEASE_STORAGE_ERROR"
+        assert not db.get(VmPowerControl, item.id).wake_request_id
+        assert not db.get(AssetNetwork, item.id).reservation
+        assert db.get(NetworkWait, key).finished
+        assert not db.scalar(select(WorkspaceLease))
+
+
+@pytest.mark.parametrize("prior,late", [(False, None), (False, "RDP_NOT_READY"), (True, None)])
+def test_persisted_first_address_deadline_survives_restart(workspace_db, monkeypatch, prior, late):
+    user, _, env, item, _ = _seed(workspace_db)
+    with workspace_db.begin() as db:
+        auto(db, item)
+    with _client(workspace_db, user=user) as client:
+        key = UUID(request(client, env, "clock").json()["request_id"])
+    clock = [utcnow()]
+    monkeypatch.setattr(network_wait, "utcnow", lambda: clock[0])
+    if prior:
+        with workspace_db() as db:
+            monkeypatch.setattr(
+                network_wait, "inspect_address", lambda *_: observation("RDP_NOT_READY")
+            )
+            finalize_wake_acquisition(db, key)
+            assert db.get(NetworkWait, key).address_seen
+    with workspace_db.begin() as db:
+        wait = db.get(NetworkWait, key)
+        wait.started_at = clock[0] - timedelta(seconds=179)
+        wait.due_at = clock[0]
+
+    def delayed(*_):
+        clock[0] += timedelta(seconds=2)
+        return observation(late)
+
+    monkeypatch.setattr(network_wait, "inspect_address", delayed)
+    with workspace_db() as db:
+        finalize_wake_acquisition(db, key)
+        assert bool(db.scalar(select(WorkspaceLease))) is prior
+        assert not db.get(AssetNetwork, item.id).reservation
+
+
+def test_unknown_power_retains_original_task_but_releases_user_at_five_minutes(workspace_db):
+    user, _, env, item = seed_managed(workspace_db, "PARKED")
+    with workspace_db.begin() as db:
+        auto(db, item)
+    with _client(workspace_db, user=user) as client:
+        key = UUID(request(client, env, "unknown").json()["request_id"])
+    op_id = uuid4()
+    with workspace_db.begin() as db:
+        ctl = db.get(VmPowerControl, item.id)
+        ctl.phase, ctl.operation_id = "REVIEW", op_id
+        db.get(WorkspaceLeaseAcquisition, key).created_at = utcnow() - timedelta(minutes=9)
+        db.add(
+            VmPowerOperation(
+                id=op_id,
+                instance_id=item.id,
+                node=ctl.node,
+                vm_id=ctl.vm_id,
+                target_digest=ctl.target_digest,
+                action="START",
+                state="UNKNOWN",
+                issued_at=utcnow() - timedelta(minutes=4),
+            )
+        )
+    with workspace_db() as db:
+        fail_wake_acquisition(db, key, expired_only=True)
+        assert db.get(AssetNetwork, item.id).reservation == key
+        db.get(VmPowerOperation, op_id).issued_at = utcnow() - timedelta(seconds=301)
+        db.commit()
+        fail_wake_acquisition(db, key, expired_only=True)
+        assert not db.get(AssetNetwork, item.id).reservation
+        ctl = db.get(VmPowerControl, item.id)
+        assert not ctl.wake_request_id and ctl.operation_id == op_id and ctl.phase == "REVIEW"
+        assert db.get(VmPowerOperation, op_id).state == "UNKNOWN"
+
+
+def test_warm_cancel_preserves_original_timer(workspace_db):
+    user, _, env, item = seed_managed(workspace_db, "IDLE")
+    due = utcnow() + timedelta(minutes=8)
+    with workspace_db.begin() as db:
+        db.get(WorkspaceInstance, item.id).proxmox_status = ProxmoxStatus.RUNNING
+        db.get(VmPowerControl, item.id).idle_due_at = due
+        auto(db, item)
+    with _client(workspace_db, user=user) as client:
+        key = UUID(request(client, env, "timer").json()["request_id"])
+        assert client.post(f"/api/v1/workspace-wake-requests/{key}/cancel").status_code == 200
+    with workspace_db() as db:
+        ctl = db.get(VmPowerControl, item.id)
+        assert ctl.phase == "IDLE" and ctl.idle_due_at == due
+        assert not db.get(AssetNetwork, item.id).reservation
+
+
+@pytest.mark.parametrize(
+    "peer_status", ["moved", "stopped", "live", "unconfirmed", "manual", "changed"]
+)
+def test_recycled_ip_requires_positive_peer_disproof_and_current_binding(
+    workspace_db, monkeypatch, peer_status
+):
+    _, _, _, a, b = _seed(workspace_db, pooled=True)
+    second_uuid, second_mac = uuid4(), "02:00:00:00:00:22"
+    with workspace_db.begin() as db:
+        auto(db, a)
+        if peer_status != "manual":
+            auto(db, b)
+            peer = db.get(AssetNetwork, b.id)
+            peer.vm_uuid, peer.mac, peer.ipv4 = second_uuid, second_mac, OTHER
+    monkeypatch.setattr(
+        network, "active_source", lambda *_: SimpleNamespace(permits=lambda *_: True)
+    )
+
+    def fake_lookup(settings, node, vm_id, expected, deadline):
+        if vm_id == a.proxmox_vm_id:
+            return GuestAddress(VM, MAC, OTHER)
+        assert expected == (second_uuid, second_mac)
+        if peer_status in {"stopped", "unconfirmed"}:
+            raise AddressError("VM_OFFLINE" if peer_status == "stopped" else "AGENT_UNAVAILABLE")
+        return GuestAddress(second_uuid, second_mac, OTHER if peer_status == "live" else HOST)
+
+    monkeypatch.setattr(network, "lookup", fake_lookup)
+
+    def check(*args, **_):
+        if len(args) == 5:
+            return "ADDRESS_CONFLICT", (b.guacamole_connection_id,)
+        assert args[-1] == (b.guacamole_connection_id,)
+        return "READY", ()
+
+    monkeypatch.setattr(network, "OnboardingRpcClient", lambda _: SimpleNamespace(network=check))
+    settings = SimpleNamespace(registration_source_json="fixture", registration_enabled=True)
+    with workspace_db() as db:
+        policy = db.get(AssetNetwork, a.id)
+        db.expunge(policy)
+        obs = network.inspect_address(network.Binding.of(a), policy, settings, db)
+        if peer_status == "changed":
+            with workspace_db.begin() as other:
+                other.get(AssetNetwork, b.id).revision += 1
+        issue = network.record(db, db.get(AssetNetwork, a.id), obs)
+        assert issue == (None if peer_status in {"moved", "stopped"} else "ADDRESS_CONFLICT")

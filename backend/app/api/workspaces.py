@@ -688,7 +688,9 @@ class WorkspaceWakeResponse(ApiModel):
     remote_environment_id: UUID
     state: Literal["STARTING", "CHECK_REQUIRED", "FAILED"]
     environment_name: str | None = None
-    stage: Literal["QUEUED", "RECLAIMING", "STARTING", "WAIT_RDP", "WAIT_AGENT", "WAIT_DHCP", "SWITCHING"] | None = None
+    stage: Literal[
+        "QUEUED", "RECLAIMING", "STARTING", "WAIT_RDP", "WAIT_AGENT", "WAIT_DHCP", "SWITCHING"
+    ] | None = None
     network_reason: str | None = None
     switched: bool = False
     ahead: int = 0
@@ -853,6 +855,7 @@ class GuacamoleDisconnectEvent(ApiModel):
 class GuacamoleAuthorizeRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    endpoint_contract: Literal["live-v1"] | None = None
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     redeem_attempt_id: UUID
@@ -934,6 +937,7 @@ class GuacamoleTransferStatusResponse(ApiModel):
 class GuacamoleCommitRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    endpoint_contract: Literal["live-v1"] | None = None
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     browser_session_digest: str = Field(pattern="^[0-9a-f]{64}$")
@@ -2402,8 +2406,13 @@ def cancel_wake(
     ).with_for_update().execution_options(populate_existing=True))
     if record is None or record.lease_id or record.result_error_code != STARTING:
         raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
-    request = session.get(WorkspaceWakeRequest, request_id)
-    if request is None:
+    from app.workspaces.network import NetworkWait
+
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
+    wait = session.get(NetworkWait, request_id, with_for_update=True, populate_existing=True)
+    if request is None or (wait and (wait.finished or wait.instance_id != request.instance_id)):
         raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
     session.get(WorkspaceInstance, request.instance_id, with_for_update=True)
     record.result_error_code, record.result_status_code = "WORKSPACE_WAKE_CANCELLED", 409
@@ -2928,6 +2937,7 @@ def guacamole_authorize(
 ) -> GuacamoleAuthorizeResponse:
     authorization_result: GuacamoleAuthorizationResult = authorize_launch_claim(
         session,
+        endpoint_contract=payload.endpoint_contract,
         lease_id=payload.lease_id,
         launch_reference=payload.launch_reference,
         redeem_attempt_id=payload.redeem_attempt_id,
@@ -3103,6 +3113,7 @@ def guacamole_commit(
 ) -> GuacamoleCommitResponse:
     result: GuacamoleAuthorizationResult = commit_launch_claim(
         session,
+        endpoint_contract=payload.endpoint_contract,
         authorization_id=authorization_id,
         lease_id=payload.lease_id,
         launch_reference=payload.launch_reference,

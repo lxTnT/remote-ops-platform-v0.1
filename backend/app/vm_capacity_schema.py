@@ -20,6 +20,7 @@ def network_tables() -> dict[str, dict[str, str]]:
         "vm_network_waits": {
             "request_id": "binary(16)", "instance_id": "binary(16)", "first_instance_id": "binary(16)",
             "started_at": "datetime(6)?", "due_at": "datetime(6)", "reason": "varchar(40)?",
+            "address_seen": "tinyint(1)", "budget_seconds": "int",
             "cold": "tinyint(1)", "finished": "tinyint(1)",
         },
     }

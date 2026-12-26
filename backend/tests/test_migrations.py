@@ -2046,6 +2046,17 @@ def test_capacity_migration_resumes_empty_partial_and_blocks_unsafe_rollback(tmp
         _assert_migration_revision(engine, _BACKEND_HEAD)
         with engine.begin() as conn:
             conn.execute(text("UPDATE workspace_lease_acquisitions SET result_error_code='WORKSPACE_START_FAILED'"))
+            conn.execute(text(
+                "INSERT INTO vm_network_waits "
+                "(request_id,instance_id,first_instance_id,due_at,address_seen,budget_seconds,cold,finished) "
+                "VALUES (randomblob(16),randomblob(16),randomblob(16),CURRENT_TIMESTAMP,0,300,0,1)"
+            ))
+        with pytest.raises(RuntimeError, match="VM_NETWORK_RETAIN_WITH_COMPATIBLE_RELEASE"):
+            command.downgrade(config, previous)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_network_waits")) == 1
+            conn.execute(text("DELETE FROM vm_network_waits"))
             conn.execute(CapacityNode.__table__.insert().values(node="synthetic"))
         with pytest.raises(RuntimeError, match="VM_CAPACITY_RETAIN_WITH_COMPATIBLE_RELEASE"):
             command.downgrade(config, previous)

@@ -780,6 +780,7 @@ def _execute_provider_launch(
     session.rollback()
     scope_error: AppError | None = None
     scope_enforced = hospital_access_enforced()
+    lease_state: WorkspaceLease | None
     if scope_enforced:
         lock_hospital_access(session)
         lease_state = _locked_lease(session, lease_id)
@@ -1167,6 +1168,28 @@ def _assert_ordinary_admission(session: Session, lease_id: UUID) -> None:
         raise AppError("COLLABORATION_CONNECTION_REQUIRED", "Use the collaboration connection", 409)
 
 
+def _require_endpoint_contract(
+    session: Session, lease: WorkspaceLease, endpoint_contract: str | None
+) -> None:
+    """An old Gateway/extension pair must never receive an AUTO handoff.
+
+    The Gateway advertises its live endpoint requirement on the authenticated
+    control channel, not from a browser field. Recheck before either idempotent
+    return, including a commit of a claim created on a different Gateway.
+    """
+    from app.workspaces.network import AssetNetwork
+
+    policy = session.get(
+        AssetNetwork, lease.workspace_instance_id, with_for_update=True, populate_existing=True
+    )
+    if policy is None or policy.mode == "MANUAL":
+        return
+    if policy.mode != "AUTO" or endpoint_contract != "live-v1":
+        raise AppError(
+            "GUACAMOLE_SESSION_CONFLICT", "Live desktop address contract required", 409
+        )
+
+
 def authorize_launch_claim(
     session: Session,
     *,
@@ -1174,6 +1197,7 @@ def authorize_launch_claim(
     launch_reference: str,
     redeem_attempt_id: UUID,
     operation: str,
+    endpoint_contract: str | None = None,
 ) -> GuacamoleAuthorizationResult:
     """Issue an API-owned one-time Gateway control claim.
 
@@ -1190,6 +1214,7 @@ def authorize_launch_claim(
     require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
+    _require_endpoint_contract(session, lease, endpoint_contract)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -1292,6 +1317,7 @@ def commit_launch_claim(
     lease_id: UUID,
     launch_reference: str,
     browser_session_digest: str,
+    endpoint_contract: str | None = None,
 ) -> GuacamoleAuthorizationResult:
     """Commit exactly one Gateway-created browser session digest."""
 
@@ -1301,6 +1327,7 @@ def commit_launch_claim(
     require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
+    _require_endpoint_contract(session, lease, endpoint_contract)
     environment = session.get(RemoteEnvironment, lease.remote_environment_id)
     if environment is not None and environment.asset_list_enabled:
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)

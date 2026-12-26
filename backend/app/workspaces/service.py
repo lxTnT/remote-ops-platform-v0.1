@@ -1335,6 +1335,10 @@ def acquire_lease(
                 ),
                 status_code,
             )
+            if _wake is not None:
+                from app.workspaces.vm_power import release_wake
+
+                release_wake(session, selected.id, _wake.id)
             acquisition_record.result_error_code = error.code
             acquisition_record.result_status_code = error.status_code
             _audit(
@@ -1460,7 +1464,9 @@ def fail_wake_acquisition(
     record = session.get(
         WorkspaceLeaseAcquisition, request_id, with_for_update=True, populate_existing=True
     )
-    request = session.get(WorkspaceWakeRequest, request_id)
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
     if (
         record is not None and request is not None and record.lease_id is None
         and record.result_error_code == STARTING
@@ -1476,13 +1482,21 @@ def fail_wake_acquisition(
                 if control.operation_id
                 else None
             )
-            if (
-                control.phase == "READY"
-                or (op and op.action == "START" and op.state in PENDING)
-                or _now() < queue_deadline(
+            if op and op.action == "START" and op.state in PENDING:
+                # A PVE task of unknown outcome remains under observation, independently
+                # of how long the person may wait for this application.
+                from app.workspaces.network import NetworkWait
+
+                wait = session.get(
+                    NetworkWait, request_id, with_for_update=True, populate_existing=True
+                )
+                limit = wait.budget_seconds if wait else 300
+                pending = _now() < op.issued_at + timedelta(seconds=limit)
+            else:
+                pending = control.phase == "READY" or _now() < queue_deadline(
                     request, record.created_at, session.get(CapacityNode, control.node)
                 )
-            ):
+            if pending:
                 session.rollback()
                 return
         record.result_error_code, record.result_status_code = FAILED, 409
@@ -1510,7 +1524,9 @@ def finalize_wake_acquisition(session: Session, request_id: UUID) -> None:
         return
     record = session.get(WorkspaceLeaseAcquisition, request_id, with_for_update=True,
                          populate_existing=True)
-    request = session.get(WorkspaceWakeRequest, request_id)
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
     if record is None or request is None or record.lease_id or record.result_error_code != STARTING:
         session.rollback()
         return

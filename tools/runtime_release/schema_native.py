@@ -61,6 +61,7 @@ def network_tables() -> dict[str, dict[str, str]]:
         "vm_network_waits": {
             "request_id": "binary(16)", "instance_id": "binary(16)", "first_instance_id": "binary(16)",
             "started_at": "datetime(6)?", "due_at": "datetime(6)", "reason": "varchar(40)?",
+            "address_seen": "tinyint(1)", "budget_seconds": "int",
             "cold": "tinyint(1)", "finished": "tinyint(1)",
         },
     }
@@ -1527,6 +1528,14 @@ class NativeSchemaTransition:
                 "OR BINARY state NOT IN ('SUCCEEDED','FAILED')",
                 "SELECT COUNT(*) FROM workspace_lease_acquisitions WHERE lease_id IS NULL "
                 "AND BINARY result_error_code='WORKSPACE_STARTING'",
+            ])
+        if getattr(self, "source_head", None) == BACKEND_0041 or (
+            getattr(self, "target_head", None) == BACKEND_0041
+            and self.sql("SELECT version_num FROM alembic_version;").strip() == BACKEND_0041.encode()
+        ):
+            queries.extend([
+                "SELECT COUNT(*) FROM vm_asset_networks WHERE reservation IS NOT NULL",
+                "SELECT COUNT(*) FROM vm_network_waits WHERE finished IS NULL OR finished<>1",
             ])
         if getattr(self, "source_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040, BACKEND_0041} or (
             getattr(self, "target_head", None) in {BACKEND_0035, BACKEND_0036, BACKEND_0037, BACKEND_0038, BACKEND_0039, BACKEND_0040, BACKEND_0041}

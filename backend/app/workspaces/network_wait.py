@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from math import ceil
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -16,6 +18,7 @@ from app.workspaces.network import (
     AssetNetwork,
     Binding,
     NetworkWait,
+    Observation,
     audit,
     inspect_address,
     network_state,
@@ -46,19 +49,39 @@ def reserve_network(
         if policy.reservation or not Binding.of(asset).matches(policy):
             raise AppError("WORKSPACE_BUSY", "Network reservation unavailable", 409)
         policy.reservation = key
-        if not cold:
-            cancel_idle(db, asset)
+        # The reservation itself blocks shutdown. Preserve the original IDLE
+        # timer until a real lease is committed.
         if wait is None:
             wait = NetworkWait(request_id=key, first_instance_id=asset.id)
             db.add(wait)
     if wait is not None:
+        if wait.started_at:
+            wait.budget_seconds -= max(0, ceil((now - wait.started_at).total_seconds()))
+        wait.address_seen = False
         wait.instance_id, wait.cold = asset.id, cold
         wait.started_at, wait.due_at = None if cold else now, now
         wait.finished = False
-        wait.reason = "AGENT_UNAVAILABLE" if policy and policy.mode == "AUTO" else None
+        wait.reason = None
 
 
-def progress(db: Session, key: UUID, pending: bool) -> dict:
+def clear_recovery(db: Session, asset: WorkspaceInstance, policy: AssetNetwork) -> None:
+    if not policy.recovery_start:
+        return
+    ctl = power_control(db, asset.id, lock=True)
+    if ctl and ctl.phase == "IDLE" and ctl.operation_id == policy.recovery_start:
+        from app.workspaces.vm_power import mark_released
+
+        cancel_idle(db, asset)
+        db.flush()
+        mark_released(db, asset, utcnow())
+    policy.recovery_start = None
+
+
+def _limit(wait: NetworkWait) -> int:
+    return wait.budget_seconds if wait.address_seen else min(180, wait.budget_seconds)
+
+
+def progress(db: Session, key: UUID, pending: bool) -> dict[str, Any]:
     from app.workspaces.capacity import queue_progress
 
     wait = db.get(NetworkWait, key)
@@ -70,7 +93,7 @@ def progress(db: Session, key: UUID, pending: bool) -> dict:
         stage = network_state(wait.reason)
         info.update(
             stage=stage if stage in ("WAIT_DHCP", "WAIT_RDP", "WAIT_AGENT") else "STARTING",
-            deadline_at=wait.started_at + timedelta(seconds=300 if stage == "WAIT_RDP" else 180),
+            deadline_at=wait.started_at + timedelta(seconds=_limit(wait)),
             cancellable=True,
         )
     if pending and info["switched"] and not wait.started_at and not info.get("stage"):
@@ -109,6 +132,10 @@ def _finish_failed(
         ):
             policy.recovery_start = op.id
             ctl.idle_due_at = policy.cooldown_until
+        else:
+            ctl.phase, ctl.idle_due_at = "ONLINE", None
+    elif wait.cold and ctl and ctl.phase == "IDLE":
+        ctl.phase, ctl.idle_due_at = "ONLINE", None
     audit(
         db,
         original,
@@ -119,7 +146,8 @@ def _finish_failed(
         request_id=str(req.id),
     )
     db.flush()
-    if wait.first_instance_id == original and now < req.deadline_at:
+    spent = ceil((now - wait.started_at).total_seconds()) if wait.started_at else 0
+    if wait.first_instance_id == original and now < req.deadline_at and spent < wait.budget_seconds:
         evaluation = evaluate_remote_environment(db, req.environment_id, for_update=True)
         if not evaluation.hard_error_code:
             for candidate in (*evaluation.safe_instance_ids, *evaluation.wakeable_instance_ids):
@@ -145,8 +173,11 @@ def _finish_failed(
                     request_id=str(req.id),
                 )
                 # A warm manual alternative must be acquired under these same locks.
-                if not cold and wait.reason is None:
-                    return True
+                if not cold:
+                    db.flush()
+                    alternate = db.get(AssetNetwork, candidate)
+                    if not alternate or alternate.mode == "MANUAL":
+                        return True
                 db.commit()
                 return False
     row.result_error_code, row.result_status_code = FAILED, 409
@@ -172,21 +203,40 @@ def prepare_network(db: Session, key: UUID) -> bool:
     instance_id = wait.instance_id
     asset = db.get(WorkspaceInstance, instance_id)
     policy = db.get(AssetNetwork, instance_id)
+    started = wait.started_at or now
     if wait.cold:
         ctl = power_control(db, instance_id)
         if not ctl or ctl.phase != "READY" or ctl.wake_request_id != key:
             db.rollback()
+            fail_wake_acquisition(db, key, expired_only=True)
             return False
+        op = db.get(VmPowerOperation, ctl.operation_id) if ctl.operation_id else None
+        if op and op.action == "START":
+            started = op.issued_at
     if not policy or policy.mode == "MANUAL":
-        return bool(wait.first_instance_id != instance_id and wait.cold)
+        if (
+            wait.first_instance_id != instance_id
+            and wait.cold
+            and now < started + timedelta(seconds=wait.budget_seconds)
+        ):
+            return True
+        db.rollback()
+        fail_wake_acquisition(db, key)
+        return False
     if not asset or policy.reservation != key:
         db.rollback()
         fail_wake_acquisition(db, key)
         return False
     binding, revision, due = Binding.of(asset), policy.revision, wait.due_at
+    until = started + timedelta(seconds=_limit(wait))
+    timeout_reason = wait.reason or "NETWORK_TIMEOUT"
     db.expunge(policy)
     db.rollback()
-    obs = inspect_address(binding, policy, get_settings())
+    obs = (
+        inspect_address(binding, policy, get_settings(), db)
+        if utcnow() < until
+        else Observation(now, None, timeout_reason)
+    )
     lock_hospital_access(db)
     if lock_maintenance_fence(db).phase != "IDLE":
         db.rollback()
@@ -225,18 +275,27 @@ def prepare_network(db: Session, key: UUID) -> bool:
     if wait.started_at is None:
         ctl = power_control(db, instance_id, lock=True)
         op = db.get(VmPowerOperation, ctl.operation_id) if ctl and ctl.operation_id else None
-        wait.started_at = op.issued_at if op and op.action == "START" else obs.at
+        wait.started_at = op.issued_at if op and op.action == "START" else started
     age = (now - wait.started_at).total_seconds()
+    expired = age >= _limit(wait)
+    if expired:
+        obs = Observation(now, None, timeout_reason)
     problem = record(db, policy, obs)
     wait.reason = problem
-    if (
-        age >= 300
-        or (age >= 180 and problem and problem != "RDP_NOT_READY")
-        or problem in ("ADDRESS_CONFLICT", "IDENTITY_CHANGED", "ADDRESS_INVALID", "AGENT_DISABLED")
+    if not expired and problem in (None, "RDP_NOT_READY"):
+        wait.address_seen = True
+    if expired or problem in (
+        "ADDRESS_CONFLICT",
+        "IDENTITY_CHANGED",
+        "ADDRESS_INVALID",
+        "AGENT_DISABLED",
     ):
         return _finish_failed(db, wait, req, row, policy, now, problem or "NETWORK_TIMEOUT")
     if problem:
-        wait.due_at = now + timedelta(seconds=retry_seconds(age))
+        wait.due_at = min(
+            now + timedelta(seconds=retry_seconds(age)),
+            wait.started_at + timedelta(seconds=_limit(wait)),
+        )
         db.commit()
         return False
     db.flush()
@@ -266,7 +325,7 @@ def recover_one(db: Session) -> None:
     binding = Binding.of(asset)
     db.expunge(policy)
     db.rollback()
-    obs = inspect_address(binding, policy, get_settings())
+    obs = inspect_address(binding, policy, get_settings(), db)
     if lock_maintenance_fence(db).phase != "IDLE":
         db.rollback()
         return
@@ -290,13 +349,6 @@ def recover_one(db: Session) -> None:
     if record(db, row, obs):
         row.retry_at = utcnow() + timedelta(seconds=30)
     else:
-        if row.recovery_start:
-            ctl = power_control(db, binding.instance_id, lock=True)
-            if ctl and ctl.phase == "IDLE" and ctl.operation_id == row.recovery_start:
-                from app.workspaces.vm_power import mark_released
-
-                cancel_idle(db, current)
-                mark_released(db, current, utcnow())
-            row.recovery_start = None
+        clear_recovery(db, current, row)
         audit(db, binding.instance_id, "VM_NETWORK_RECOVERED")
     db.commit()

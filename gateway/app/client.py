@@ -270,6 +270,7 @@ class ControlClient:
         operation: Operation,
     ) -> AuthorizeResponse:
         payload = {
+            "endpoint_contract": "live-v1",
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "redeem_attempt_id": str(redeem_attempt_id),
@@ -411,6 +412,7 @@ class ControlClient:
         browser_session_digest: str,
     ) -> CommitResponse:
         payload = {
+            "endpoint_contract": "live-v1",
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "browser_session_digest": browser_session_digest,

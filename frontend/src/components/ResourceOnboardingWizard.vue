@@ -262,6 +262,7 @@ const previewError = ref('')
 const modeResult = ref<'saved' | 'unknown' | null>(null)
 const networkError = ref('')
 const savingMode = ref(false)
+const confirmedManualHost = ref('')
 let discovery: AbortController | undefined
 const editing = computed(() => wizardMode.value === 'CREDENTIAL_UPDATE')
 const showAddressChoice = computed(() =>
@@ -277,6 +278,17 @@ const previewAddress = computed(() => verifiedIPv4(preview.value))
 // baseline host, even if the VM is offline or its DHCP address has changed.
 const needsAddress = computed(() => autoAddress.value && (!editing.value || changedMode.value))
 const addressBlocked = computed(() => needsAddress.value && (!previewAddress.value || checkingAddress.value))
+const connectionEdits = computed(() => {
+  const current = connection.value
+  return Boolean(current && (
+    Number(form.port) !== current.port || form.password ||
+    editedIdentity(form.username, current.username) !== current.username ||
+    editedIdentity(form.domain, current.domain ?? '') !== (current.domain ?? '')
+  ))
+})
+const lockMode = computed(() => editing.value && !changedMode.value && Boolean(
+  connectionEdits.value || (connection.value && form.hostname.trim() !== connection.value.hostname),
+))
 const awaitingMode = computed(() =>
   operation.value && !operationIsTerminal.value && (operation.value.mode === 'CREATE'
     ? autoAddress.value : Boolean(selectedInstance.value?.network &&
@@ -329,6 +341,14 @@ async function setMode(id: string, mode: AssetNetwork['mode'], revision: number)
   const network = await props.api.updateAssetNetwork(id, { mode, revision })
   if (network.mode !== mode || network.revision !== revision + 1 ||
       (mode === 'AUTO' && !verifiedIPv4(network))) throw new Error('Network setting not confirmed')
+}
+
+async function confirmManualTarget(asset: WorkspaceInstanceAdmin, isCurrent: () => boolean) {
+  const original = confirmedManualHost.value
+  if (!original || !validConnectionHost(original)) throw new Error('Manual host required')
+  const current = await props.api.getAssetConnection?.(asset.id)
+  if (!isCurrent() || current?.instance_id !== asset.id || !current.editable || current.hostname !== original)
+    throw new Error('Manual address changed')
 }
 
 async function enableAfterRegistration(id: string, vm: RegistrationVm, isCurrent: () => boolean, known?: WorkspaceInstanceAdmin) {
@@ -494,6 +514,7 @@ function showConnectionOperations(): void {
 
 function closeWizard(): void {
   clearPreview()
+  confirmedManualHost.value = ''
   if (wizardMode.value === 'CREDENTIAL_UPDATE' && wizardStep.value === 'RESULT'
     && operation.value?.status !== 'COMPLETED' && isAdmin.value) emit('connection-changed')
   formOptionsRevision += 1
@@ -532,6 +553,7 @@ function resetForm(mode: WizardMode, instance?: WorkspaceInstanceAdmin): void {
   operationKey.value = null
   unknownSubmitAvailable.value = false
   selectedInstance.value = instance ?? null
+  confirmedManualHost.value = ''
   clearPreview()
   modeResult.value = null
   networkError.value = ''
@@ -595,6 +617,10 @@ function setFieldError(field: string, message: string): void {
 
 function validateForm(requireInventory = true): boolean {
   clearFormErrors()
+  if (changedMode.value && connectionEdits.value) {
+    formError.value = '请先单独保存地址模式，再重新打开「编辑连接」修改账号、密码、域或端口。'
+    return false
+  }
   if (addressBlocked.value) {
     formError.value = '请先核对自动获取的地址，或明确选择手动指定。'
     return false
@@ -640,7 +666,7 @@ function validateForm(requireInventory = true): boolean {
     hasControlCharacters(hostname) ||
     hostname.includes('/') ||
     hostname.includes('\\') ||
-    (wizardMode.value === 'CREDENTIAL_UPDATE' && hostname !== connection.value?.hostname &&
+    (wizardMode.value === 'CREDENTIAL_UPDATE' && (hostname !== connection.value?.hostname || changedMode.value) &&
       !validConnectionHost(hostname))
   ) {
     setFieldError('hostname', '请输入主机地址（IP 或主机名），不要填写 URL、路径或端口。')
@@ -1347,8 +1373,10 @@ async function finishNetworkMode(next: ResourceOnboardingOperation) {
       await enableAfterRegistration(next.result_instance_id, vm, isCurrent)
     } else {
       const asset = selectedInstance.value
-      if (!asset?.network || asset.id !== next.instance_id) throw new Error('Asset changed')
-      await setMode(asset.id, addressMode.value, asset.network.revision)
+      if (!asset?.network || asset.id !== next.instance_id || addressMode.value !== 'MANUAL' ||
+          asset.network.mode !== 'AUTO') throw new Error('Asset changed')
+      await confirmManualTarget(asset, isCurrent)
+      await setMode(asset.id, 'MANUAL', asset.network.revision)
     }
     if (isCurrent()) modeResult.value = 'saved'
   } catch (error) {
@@ -1475,11 +1503,14 @@ async function submitOperation(): Promise<void> {
   }
   if (operation.value && !operationCanResendCredentials.value) return
   if (!operation.value && !validateForm()) return
-  if (changedMode.value && changedFields.value.length === 1 && selectedInstance.value?.network) {
+  if (changedMode.value && addressMode.value === 'MANUAL') confirmedManualHost.value = form.hostname.trim()
+  if (changedMode.value && (addressMode.value === 'AUTO' || changedFields.value.length === 1) &&
+      selectedInstance.value?.network) {
     const asset = selectedInstance.value
     const isCurrent = currentOperationRequest()
     submitting.value = true
     try {
+      if (addressMode.value === 'MANUAL') await confirmManualTarget(asset, isCurrent)
       await setMode(asset.id, addressMode.value, selectedInstance.value.network.revision)
       if (isCurrent()) {
         closeWizard()
@@ -1902,7 +1933,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           <p v-else class="muted">仅更新平台保存的连接信息，不会修改 Windows 账号。自动启停请在资产设置中调整。</p>
         </template>
 
-          <fieldset v-if="showAddressChoice" class="network-mode full-width" :disabled="submitting || !!pendingApprovedRegistration">
+          <fieldset v-if="showAddressChoice" class="network-mode full-width" :disabled="submitting || !!pendingApprovedRegistration || lockMode">
             <legend>地址获取方式</legend>
             <div class="network-options">
               <label>
@@ -1917,7 +1948,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
             <template v-if="autoAddress">
               <div class="network-options">
                 <span v-if="checkingAddress" role="status">正在通过 Guest Agent 读取地址…</span>
-                <strong v-else-if="previewAddress" role="status">当前 IPv4：{{ previewAddress }}</strong>
+                <strong v-else-if="previewAddress" role="status">预览 IPv4：{{ previewAddress }}</strong>
                 <span v-else class="form-error" role="alert">{{ previewError || '尚未核对地址' }}</span>
                 <button
                   type="button"
@@ -1929,14 +1960,15 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
                   重新检测
                 </button>
               </div>
-              <p v-if="selectedInstance?.network?.subnet || preview?.subnet" class="muted">
-                允许网段：{{ selectedInstance?.network?.subnet || preview?.subnet }}
-              </p>
-              <p class="muted">通过 Guest Agent 核对管理网卡。连接时重新获取，失败时不会使用历史地址。</p>
+              <p v-if="selectedInstance?.network?.subnet" class="muted">允许网段：{{ selectedInstance.network.subnet }}</p>
+              <p v-else-if="preview?.subnet" class="muted">预览网段：{{ preview.subnet }}</p>
+              <p class="muted">仅预览 Guest Agent 返回的管理地址。保存时才会核对绑定和地址冲突，连接时重新获取，不回退到历史地址。</p>
               <p v-if="!editing" class="muted">登记后会核对并启用自动获取。请保持窗口打开，直至地址模式确认完成。</p>
             </template>
             <p v-else-if="assetResolution?.kind === 'USE_APPROVED'" class="muted">沿用已获准 RDP 连接中的地址。</p>
             <p v-else class="muted">请确认固定地址确实属于这台虚拟机。地址改变后需要手动更新。</p>
+            <p v-if="lockMode" class="muted">如需切换地址模式，请先撤销未保存的连接修改。地址模式与凭据需分开保存。</p>
+            <p v-if="changedMode" class="muted">请先保存地址模式，再重新打开「编辑连接」修改凭据或端口。</p>
           </fieldset>
           <template v-if="showCredentialForm">
             <label v-if="!autoAddress" for="onboarding-hostname"
@@ -1958,6 +1990,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <input
                 id="onboarding-port"
                 v-model="form.port"
+                :disabled="changedMode"
                 data-testid="onboarding-port"
                 inputmode="numeric"
                 autocomplete="off"
@@ -1971,6 +2004,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <input
                 id="onboarding-username"
                 v-model="form.username"
+                :disabled="changedMode"
                 data-testid="onboarding-username"
                 maxlength="255"
                 :autocomplete="wizardMode === 'CREATE' ? 'username' : 'off'"
@@ -1984,6 +2018,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <input
                 id="onboarding-password"
                 v-model="form.password"
+                :disabled="changedMode"
                 data-testid="onboarding-password"
                 type="password"
                 autocomplete="new-password"
@@ -1997,6 +2032,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <input
                 id="onboarding-domain"
                 v-model="form.domain"
+                :disabled="changedMode"
                 data-testid="onboarding-domain"
                 maxlength="255"
                 autocomplete="off"
@@ -2128,7 +2164,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
               <dd>{{ autoAddress ? '自动获取（Guest Agent）' : '手动指定' }}</dd>
             </div>
             <div v-if="!autoAddress || previewAddress">
-              <dt>主机地址</dt>
+              <dt>{{ autoAddress ? '预览地址' : '主机地址' }}</dt>
               <dd>{{ autoAddress ? previewAddress : form.hostname.trim() }}</dd>
             </div>
             <div>
@@ -2155,7 +2191,7 @@ watch([() => props.user.id, isAdmin, () => props.api], () => {
           提交后后台会按状态推进；当前会话繁忙时显示等待，不会强制断开或自动试探密码。
         </p>
         <p v-if="changedMode && changedFields.length > 1" class="muted">
-          先保存连接信息，再应用地址模式。请保持此窗口打开，并核对两项结果。
+          先保存并核对你指定的固定地址，再切换为手动模式。请保持此窗口打开，并核对两项结果。
         </p>
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
         <div class="form-actions">

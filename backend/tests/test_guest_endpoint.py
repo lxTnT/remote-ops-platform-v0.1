@@ -29,6 +29,79 @@ PATH = "/api/v1/guacamole/guest-endpoint"
 HEADER = {"X-Guacamole-Control-Key": "synthetic-scoped-control-key"}
 
 
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize("mode", ["AUTO", "MANUAL", None])
+def test_launch_claim_contract_for_old_and_new_gateways(workspace_db, monkeypatch, reconnect, mode):
+    """Old clients omit the contract in both phases, including idempotent replays."""
+    monkeypatch.setenv("APP_GUACAMOLE_CONTROL_KEY", HEADER["X-Guacamole-Control-Key"])
+    get_settings.cache_clear()
+    operator, _, env, asset, _ = _seed(workspace_db)
+    with workspace_db.begin() as db:
+        db.add(HospitalAccessGrant(user_id=operator.id, hospital_id=env.hospital_id))
+        lease = WorkspaceLease(
+            user_id=operator.id, workspace_instance_id=asset.id, remote_environment_id=env.id,
+            status=WorkspaceLeaseStatus.DISCONNECTED if reconnect else WorkspaceLeaseStatus.LEASED,
+            reason="synthetic", expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        db.add(lease)
+        db.flush()
+        intent = GuacamoleLaunchIntent(
+            lease_id=lease.id, launch_reference=f"remote-launch:{uuid4()}",
+            connection_id=asset.guacamole_connection_id, idempotency_key_hash="f" * 64,
+            request_fingerprint="e" * 64, catalog_digest="a" * 64,
+            status=(GuacamoleLaunchIntentStatus.CONNECTED if reconnect
+                    else GuacamoleLaunchIntentStatus.PENDING),
+            expires_at=utcnow() + timedelta(minutes=2),
+        )
+        db.add(intent)
+        db.add(WorkspaceLeaseSlot(workspace_instance_id=asset.id, lease_id=lease.id))
+        if mode:
+            db.add(AssetNetwork(
+                instance_id=asset.id, node=asset.proxmox_node, vm_id=asset.proxmox_vm_id,
+                connection_id=asset.guacamole_connection_id, mode=mode,
+                vm_uuid=uuid4(), mac="02:00:00:00:00:01", subnet="172.22.41.0/24",
+            ))
+
+    def session():
+        with workspace_db() as db:
+            yield db
+
+    app = create_app()
+    app.dependency_overrides[get_db] = session
+    url = "/api/v1/guacamole/launch-authorizations"
+    base = {"lease_id": str(lease.id), "launch_reference": intent.launch_reference}
+    auth = dict(base, redeem_attempt_id=str(uuid4()),
+                operation="RECONNECT" if reconnect else "INITIAL_REDEEM")
+    commit = dict(base, browser_session_digest="1" * 64)
+    capability = {"endpoint_contract": "live-v1"}
+    try:
+        with TestClient(app) as client:
+            assert client.post(url, json=auth | capability).status_code == 401
+            if mode == "AUTO":
+                assert client.post(url, json=auth, headers=HEADER).status_code == 409
+                wrong = dict(auth, endpoint_contract="static")
+                assert client.post(url, json=wrong, headers=HEADER).status_code == 422
+                with workspace_db() as db:
+                    assert not db.query(GuacamoleLaunchClaim).count()
+            old_or_live = capability if mode == "AUTO" else {}
+            response = client.post(url, json=auth | old_or_live, headers=HEADER)
+            assert response.status_code == 200, response.text
+            authorization = response.json()["authorization_id"]
+            path = f"{url}/{authorization}/commit"
+            if mode == "AUTO":
+                assert client.post(url, json=auth, headers=HEADER).status_code == 409
+                assert client.post(path, json=commit, headers=HEADER).status_code == 409
+                with workspace_db() as db:
+                    assert db.query(GuacamoleLaunchClaim).one().state == "AUTHORIZED"
+            accepted = client.post(path, json=commit | old_or_live, headers=HEADER)
+            assert accepted.status_code == 200 and accepted.json()["status"] == "COMMITTED"
+            assert client.post(path, json=commit | capability, headers=HEADER).status_code == 200
+            if mode == "AUTO":
+                assert client.post(path, json=commit, headers=HEADER).status_code == 409
+    finally:
+        get_settings.cache_clear()
+
+
 @pytest.mark.parametrize("reconnect", [True, False])
 def test_live_open_claim_and_changing_guest(workspace_db, monkeypatch, reconnect):
     monkeypatch.setenv("APP_HOSPITAL_ACCESS_ENFORCED", "true")
@@ -105,7 +178,7 @@ def test_live_open_claim_and_changing_guest(workspace_db, monkeypatch, reconnect
             ))
         results = iter(["172.22.41.21", "172.22.41.33", None, "172.22.41.54"])
 
-        def lookup(binding, policy, settings):
+        def lookup(binding, policy, settings, session):
             assert binding.instance_id == asset.id
             address = next(results)
             if address is None:

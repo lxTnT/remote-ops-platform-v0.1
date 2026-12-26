@@ -295,6 +295,26 @@ public final class ProductionTunnelEventListenerTest {
         java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
         UUID lease = UUID.randomUUID();
         String digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        java.util.concurrent.atomic.AtomicInteger redeems = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/v1/extension/redeem", exchange -> {
+            int attempt = redeems.incrementAndGet();
+            // Same strict transfer envelope as before dynamic addressing. Neither an
+            // old Gateway nor an unknown endpoint contract may allow a catalog open.
+            String contract = attempt == 1 ? "" : attempt == 2
+                    ? "\"endpoint_contract\":\"static\"," : "\"endpoint_contract\":\"live-v1\",";
+            String payload = "{" + contract
+                    + "\"connection_id\":\"test\",\"lease_id\":\"" + lease + "\","
+                    + "\"launch_reference\":\"synthetic-launch\",\"operation\":\"INITIAL_REDEEM\","
+                    + "\"expires_at\":\"" + Instant.now().plusSeconds(60) + "\","
+                    + "\"file_upload_enabled\":false,\"file_download_enabled\":false,"
+                    + "\"file_transfer_label\":\"NO_FILE\",\"file_transfer_drive_name\":\"RemoteOps-Files\","
+                    + "\"file_transfer_drive_path\":null,\"file_transfer_create_drive_path\":true,"
+                    + "\"file_transfer_kill_switch_enabled\":false}";
+            byte[] reply = payload.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, reply.length);
+            exchange.getResponseBody().write(reply);
+            exchange.close();
+        });
         server.createContext("/v1/extension/guest-endpoint", exchange -> {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             int next;
@@ -327,6 +347,12 @@ public final class ProductionTunnelEventListenerTest {
             HttpGatewayClient gateway = new HttpGatewayClient(
                     "https://localhost:" + server.getAddress().getPort(),
                     "synthetic-key", clientContext, 1000);
+            for (int i = 0; i < 2; i++)
+                Assert.assertThrows(IllegalArgumentException.class,
+                        () -> gateway.redeem("opaque-ticket", "opaque-session", digest));
+            Assert.assertEquals("test", gateway.redeem(
+                    "opaque-ticket", "opaque-session", digest).getConnectionId());
+            Assert.assertEquals(3, redeems.get());
             CookieClaims cookies = CookieClaims.fromCredentials(credentials(),
                     RuntimeSettings.DEFAULT_TICKET_COOKIE, RuntimeSettings.DEFAULT_SESSION_COOKIE);
             Assert.assertEquals("172.22.41.11", gateway.guestEndpoint(

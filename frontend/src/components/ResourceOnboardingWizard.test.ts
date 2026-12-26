@@ -293,6 +293,10 @@ describe('Unified Windows asset registration', () => {
     expect(api.discoverAssetNetwork).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="address-auto"]').setValue()
     await flushPromises()
+    expect(wrapper.text()).toContain('仅预览')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="onboarding-password"]').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="onboarding-username"]').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="onboarding-port"]').element.disabled).toBe(true)
     await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('地址获取方式')
     await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
@@ -340,6 +344,40 @@ describe('Unified Windows asset registration', () => {
     expect(wrapper.text()).toContain('请输入主机地址')
     expect(api.updateAssetNetwork).not.toHaveBeenCalled()
     expect(api.createResourceOnboardingOperation).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([true, false])('requires a verified explicit host before turning off automatic mode (matched=%s)', async matched => {
+    const approvedHost = 'desktop-updated.example.test'
+    const read = vi.fn()
+      .mockResolvedValueOnce(profile)
+      .mockResolvedValueOnce({ ...profile, hostname: matched ? approvedHost : profile.hostname })
+    const update = vi.fn(async (input: ResourceOnboardingUpdateInput) => updateResult(input))
+    const api = apiWith({
+      getAssetConnection: read,
+      createResourceOnboardingOperation: update,
+      discoverAssetNetwork: vi.fn().mockResolvedValue(network),
+      updateAssetNetwork: vi.fn().mockResolvedValue({ ...network, mode: 'MANUAL', revision: 9 }),
+    })
+    const wrapper = mount(ResourceOnboardingWizard, { props: { api, user: admin, instances: [asset] } })
+    await flushPromises()
+    await wrapper.vm.openUpdateWizard({ ...asset, network })
+    await flushPromises()
+    await wrapper.get('[data-testid="address-manual"]').setValue()
+    await wrapper.get('[data-testid="onboarding-hostname"]').setValue(approvedHost)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(update).toHaveBeenCalledOnce()
+    expect(update.mock.calls[0][0].credentials.hostname).toBe(approvedHost)
+    if (matched) {
+      expect(api.updateAssetNetwork).toHaveBeenCalledExactlyOnceWith(asset.id, { mode: 'MANUAL', revision: 8 })
+      expect(wrapper.text()).toContain('已确认地址模式：手动指定')
+    } else {
+      expect(api.updateAssetNetwork).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('地址模式待核对')
+    }
     wrapper.unmount()
   })
 

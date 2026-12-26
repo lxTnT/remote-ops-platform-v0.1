@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import time
 from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
@@ -89,8 +90,17 @@ def _validate_response(
         raise OnboardingRpcError("PROTOCOL_INVALID")
     if action == "network":
         if operation_id is None or set(response) != {
-            "version", "action", "operation_id", "ok", "result"
-        } or response["result"] not in ("READY", "RDP_NOT_READY", "ADDRESS_INVALID", "ADDRESS_CONFLICT"):
+            "version", "action", "operation_id", "ok", "result", "peers"
+        } or response["result"] not in (
+            "READY", "RDP_NOT_READY", "ADDRESS_INVALID", "ADDRESS_CONFLICT"
+        ):
+            raise OnboardingRpcError("PROTOCOL_INVALID")
+        peers = response["peers"]
+        if (not isinstance(peers, list) or len(peers) > 64
+                or any(not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,255}", cid)
+                       for cid in peers)
+                or peers != sorted(set(peers))
+                or (peers and response["result"] != "ADDRESS_CONFLICT")):
             raise OnboardingRpcError("PROTOCOL_INVALID")
         return response
     if action == "connection":
@@ -242,11 +252,14 @@ class OnboardingRpcClient:
             },
         )
 
-    def network(self, instance_id: UUID, connection: str, node: str, vm_id: int, ipv4: str) -> str:
-        return str(self._request("network", instance_id, target={
+    def network(self, instance_id: UUID, connection: str, node: str, vm_id: int, ipv4: str,
+                verified: tuple[str, ...] = (), *, deadline: float) -> tuple[str, tuple[str, ...]]:
+        self._network_deadline = deadline
+        result = self._request("network", instance_id, target={
             "connection_id": connection, "proxmox_node": node, "proxmox_vm_id": vm_id,
-            "observed_ipv4": ipv4,
-        })["result"])
+            "observed_ipv4": ipv4, "verified_peers": list(verified),
+        })
+        return result["result"], tuple(result["peers"])
 
     def status(self, operation_id: UUID) -> dict[str, Any]:
         return self._request("status", operation_id)
@@ -298,11 +311,20 @@ class OnboardingRpcClient:
 
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
-                channel.settimeout(self._timeout)
+                def remaining() -> float:
+                    if action != "network":
+                        return self._timeout
+                    budget = min(self._timeout, self._network_deadline - time.monotonic())
+                    if budget <= 0:
+                        raise TimeoutError
+                    return budget
+
+                channel.settimeout(remaining())
                 channel.connect(self._socket_path)
                 channel.sendall(encoded)
                 received = bytearray()
                 while len(received) <= MAX_REQUEST_BYTES:
+                    channel.settimeout(remaining())
                     chunk = channel.recv(min(4096, MAX_REQUEST_BYTES + 1 - len(received)))
                     if not chunk:
                         break

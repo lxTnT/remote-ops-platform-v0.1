@@ -12,6 +12,7 @@ from app.api.auth import require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
+from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.core.config import Settings, get_settings
 from app.db.models import User, WorkspaceInstance, utcnow
 from app.proxmox.guest_network import AddressError, lookup, subnet
@@ -109,22 +110,52 @@ def discover_address(
 def change(
     db: Session, settings: Settings, actor: UUID, key: UUID, update: NetworkUpdate | None
 ) -> NetworkView:
+    try:
+        return _apply_change(db, settings, actor, key, update)
+    except AppError as exc:
+        # The verification can fail after row edits (e.g. a concurrent address
+        # change). Never commit partial policy changes alongside the rejection.
+        db.rollback()
+        if update and exc.status_code == 409:
+            audit(
+                db,
+                key,
+                "VM_NETWORK_MODE_CHANGED",
+                actor,
+                mode=update.mode,
+                revision=update.revision,
+                reason=exc.code.removeprefix("VM_NETWORK_"),
+            )
+            db.commit()
+        raise
+
+
+def _apply_change(
+    db: Session, settings: Settings, actor: UUID, key: UUID, update: NetworkUpdate | None
+) -> NetworkView:
+    from app.workspaces.network_wait import clear_recovery
+
     asset = db.get(WorkspaceInstance, key)
     if asset is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Asset unavailable", 404)
     binding = Binding.of(asset)
     policy = db.get(AssetNetwork, key)
     revision = policy.revision if policy else 0
-    if update and update.revision != revision:
-        raise AppError("VM_NETWORK_CHANGED", "Address policy changed", 409)
     if policy:
         db.expunge(policy)
     db.rollback()
     check = None
-    if not update or update.mode == "AUTO":
-        check = inspect_address(binding, policy, settings)
-        if update and check.reason:
-            raise AppError("VM_NETWORK_" + check.reason, "Network verification failed", 409)
+    if not update or (update.revision == revision and update.mode == "AUTO"):
+        check = inspect_address(binding, policy, settings, db)
+    # Read the latest role and status only after the PVE/host I/O completes.
+    # The shared guard serializes this write with administrator revocation.
+    lock_admin_guard(db)
+    require_locked_admin(db, actor)
+    if update and update.revision != revision:
+        raise AppError("VM_NETWORK_CHANGED", "Address policy changed", 409)
+    if update and update.mode == "AUTO" and (check is None or check.reason or not check.guest):
+        reason = (check.reason if check else None) or "PVE_UNAVAILABLE"
+        raise AppError("VM_NETWORK_" + reason, "Network verification failed", 409)
     assert_new_activity_allowed(
         db,
         target_instance_id=key,
@@ -160,20 +191,24 @@ def change(
         row.mode, row.revision = update.mode, revision + 1
         row.node, row.vm_id, row.connection_id = binding.node, binding.vm_id, binding.connection
         if update.mode == "AUTO" and check and check.guest:
-            if conflict(db, key, check.guest):
+            if conflict(db, key, check.guest, check.proofs):
                 raise AppError("VM_NETWORK_ADDRESS_CONFLICT", "Address in use", 409)
             row.vm_uuid, row.mac = check.guest.uuid, check.guest.mac
             row.subnet = subnet(check.guest.ipv4)
         else:
             row.vm_uuid = row.mac = row.subnet = row.ipv4 = None
             row.observed_at = row.agent_enabled = row.reason = None
-            row.retry_at = row.cooldown_until = row.recovery_start = None
+            row.retry_at = row.cooldown_until = None
             row.failures = 0
+            if row.recovery_start:
+                clear_recovery(db, asset, row)
         audit(db, key, "VM_NETWORK_MODE_CHANGED", actor, mode=update.mode, revision=row.revision)
     if check:
         problem = record(db, row, check, actor=actor)
         if update and problem:
             raise AppError("VM_NETWORK_" + problem, "Network verification failed", 409)
+        if not problem and check.guest and row.recovery_start:
+            clear_recovery(db, asset, row)
         if not update:
             audit(db, key, "VM_NETWORK_CHECK", actor, reason=problem)
     result = view(asset, row)

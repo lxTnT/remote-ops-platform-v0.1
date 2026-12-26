@@ -99,7 +99,7 @@ REASON_CODES = frozenset(
 RPC_REQUEST_FIELDS = {
     "network": frozenset({
         "version", "action", "operation_id", "connection_id", "proxmox_node", "proxmox_vm_id",
-        "observed_ipv4",
+        "observed_ipv4", "verified_peers",
     }),
     "connection": frozenset(
         {"version", "action", "operation_id", "connection_id", "proxmox_node", "proxmox_vm_id"}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -51,6 +52,8 @@ class NetworkWait(Base):
     instance_id: Mapped[UUID] = mapped_column(UUIDBinary())
     first_instance_id: Mapped[UUID] = mapped_column(UUIDBinary())
     started_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    address_seen: Mapped[bool] = mapped_column(Boolean, default=False)
+    budget_seconds: Mapped[int] = mapped_column(Integer, default=300)
     due_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6))
     reason: Mapped[str | None] = mapped_column(String(40))
     cold: Mapped[bool] = mapped_column(Boolean)
@@ -75,10 +78,18 @@ class Binding:
 
 
 @dataclass(frozen=True)
+class PeerProof:
+    binding: Binding
+    revision: int
+    observed_at: datetime | None
+
+
+@dataclass(frozen=True)
 class Observation:
     at: datetime
     guest: GuestAddress | None
     reason: str | None
+    proofs: tuple[PeerProof, ...] = ()
 
 
 def expected_identity(policy: AssetNetwork | None, binding: Binding) -> tuple[UUID, str] | None:
@@ -95,22 +106,82 @@ def expected_identity(policy: AssetNetwork | None, binding: Binding) -> tuple[UU
     return policy.vm_uuid, policy.mac
 
 
-def inspect_address(binding: Binding, policy: AssetNetwork | None, settings: Any) -> Observation:
+def _verify_peers(
+    db: Session,
+    binding: Binding,
+    guest: GuestAddress,
+    peers: tuple[str, ...],
+    settings: Any,
+    source: Any,
+    deadline: float,
+) -> tuple[PeerProof, ...]:
+    """A prior AUTO address is history only after live, identity-bound disproof."""
+    rows = db.execute(
+        select(AssetNetwork, WorkspaceInstance)
+        .join(WorkspaceInstance, WorkspaceInstance.id == AssetNetwork.instance_id)
+        .where(
+            AssetNetwork.instance_id != binding.instance_id,
+            AssetNetwork.mode == "AUTO",
+            (AssetNetwork.ipv4 == guest.ipv4) | AssetNetwork.connection_id.in_(peers),
+        )
+    ).all()
+    checks = []
+    try:
+        for row, asset in rows:
+            other = Binding.of(asset)
+            identity = expected_identity(row, other)
+            if (
+                row.reservation
+                or not identity
+                or not source.permits(other.node, other.vm_id, other.connection)
+                or guest.uuid == row.vm_uuid
+                or guest.mac == row.mac
+            ):
+                raise AddressError("ADDRESS_CONFLICT")
+            checks.append((PeerProof(other, row.revision, row.observed_at), identity))
+    finally:
+        db.rollback()
+    if set(peers) - {p.binding.connection for p, _ in checks}:
+        # A manual address or a declaration without a current AUTO binding cannot be superseded.
+        raise AddressError("ADDRESS_CONFLICT")
+    for proof, expected in checks:
+        try:
+            current = lookup(settings, proof.binding.node, proof.binding.vm_id, expected, deadline)
+        except AddressError as exc:
+            if exc.reason != "VM_OFFLINE":
+                raise AddressError("ADDRESS_CONFLICT") from None
+        else:
+            if current.ipv4 == guest.ipv4:
+                raise AddressError("ADDRESS_CONFLICT")
+    return tuple(proof for proof, _ in checks)
+
+
+def inspect_address(
+    binding: Binding, policy: AssetNetwork | None, settings: Any, db: Session
+) -> Observation:
     start = utcnow()
+    deadline = time.monotonic() + 6.5
     try:
         source = active_source(settings.registration_source_json, settings.registration_enabled)
         if not source.permits(binding.node, binding.vm_id, binding.connection):
             raise AddressError("IDENTITY_CHANGED")
         identity = expected_identity(policy, binding)
-        guest = lookup(settings, binding.node, binding.vm_id, identity)
+        guest = lookup(settings, binding.node, binding.vm_id, identity, deadline)
         if identity and policy and subnet(guest.ipv4) != policy.subnet:
             raise AddressError("ADDRESS_INVALID")
-        result = OnboardingRpcClient(settings).network(
-            binding.instance_id, binding.connection, binding.node, binding.vm_id, guest.ipv4
-        )
+        rpc = OnboardingRpcClient(settings)
+        target = (binding.instance_id, binding.connection, binding.node, binding.vm_id, guest.ipv4)
+        result, peers = rpc.network(*target, deadline=deadline)
+        if result == "ADDRESS_INVALID":
+            raise AddressError(result)
+        proofs = _verify_peers(db, binding, guest, peers, settings, source, deadline)
+        if peers:
+            result, _ = rpc.network(*target, peers, deadline=deadline)
+        if time.monotonic() >= deadline:
+            raise AddressError("PVE_UNAVAILABLE")
         if result != "READY":
             raise AddressError(result)
-        return Observation(start, guest, None)
+        return Observation(start, guest, None, proofs)
     except (OnboardingRpcError, SourceError):
         return Observation(start, None, "PVE_UNAVAILABLE")
     except AddressError as exc:
@@ -159,20 +230,46 @@ def audit(db: Session, key: UUID, action: str, actor: UUID | None = None, **fiel
     )
 
 
-def conflict(db: Session, instance_id: UUID, guest: GuestAddress) -> bool:
-    other = db.scalar(
-        select(AssetNetwork.instance_id)
+def conflict(
+    db: Session, instance_id: UUID, guest: GuestAddress, proofs: tuple[PeerProof, ...] = ()
+) -> bool:
+    from app.workspaces.onboarding import _activity_reason
+
+    verified = {p.binding.instance_id: p for p in proofs}
+    others = db.scalars(
+        select(AssetNetwork)
         .where(
             AssetNetwork.instance_id != instance_id,
             AssetNetwork.mode == "AUTO",
             (AssetNetwork.ipv4 == guest.ipv4)
             | (AssetNetwork.vm_uuid == guest.uuid)
-            | (AssetNetwork.mac == guest.mac),
+            | (AssetNetwork.mac == guest.mac)
+            | AssetNetwork.instance_id.in_(list(verified)),
         )
-        .limit(1)
         .with_for_update(read=True)
-    )
-    return other is not None
+        .execution_options(populate_existing=True)
+    ).all()
+    if len(others) != len(verified):
+        return True
+    for row in others:
+        proof = verified.get(row.instance_id)
+        asset = db.get(
+            WorkspaceInstance, row.instance_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            not proof
+            or not asset
+            or Binding.of(asset) != proof.binding
+            or not proof.binding.matches(row)
+            or row.vm_uuid == guest.uuid
+            or row.mac == guest.mac
+            or row.reservation
+            or row.revision != proof.revision
+            or row.observed_at != proof.observed_at
+            or _activity_reason(db, row.instance_id)
+        ):
+            return True
+    return False
 
 
 def record(
@@ -181,7 +278,7 @@ def record(
     if policy.observed_at and policy.observed_at > obs.at:
         return "IDENTITY_CHANGED"
     guest, problem = obs.guest, obs.reason
-    if guest and conflict(db, policy.instance_id, guest):
+    if guest and conflict(db, policy.instance_id, guest, obs.proofs):
         guest, problem = None, "ADDRESS_CONFLICT"
     previous = policy.reason
     policy.reason, policy.observed_at = problem, obs.at
@@ -234,7 +331,7 @@ def resolve_for_open(session: Session, instance_id: UUID) -> str | None:
     binding, revision = Binding.of(asset), policy.revision
     session.expunge(policy)
     session.rollback()
-    obs = inspect_address(binding, policy, get_settings())
+    obs = inspect_address(binding, policy, get_settings(), session)
     assert_new_activity_allowed(session, target_instance_id=instance_id)
     asset = session.get(
         WorkspaceInstance, instance_id, with_for_update=True, populate_existing=True

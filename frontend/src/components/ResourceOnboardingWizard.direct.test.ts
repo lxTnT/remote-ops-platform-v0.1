@@ -177,7 +177,7 @@ describe('ResourceOnboardingWizard real API contract', () => {
         .setValue(environment.id)
       await flushPromises()
       expect(wrapper.get<HTMLInputElement>('[data-testid="address-auto"]').element.checked).toBe(true)
-      expect(wrapper.text()).toContain('当前 IPv4：192.0.2.111')
+      expect(wrapper.text()).toContain('预览 IPv4：192.0.2.111')
       if (retry) {
         await wrapper.get('[data-testid="address-manual"]').setValue()
         await wrapper.get('[data-testid="onboarding-hostname"]').setValue('192.0.2.111')
