@@ -55,8 +55,9 @@ function transport(failFirstOptions = false) {
           expect(url.searchParams.get('limit')).toBe('100')
           body = []
           break
-        case '/api/v1/admin/remote-environment-options': {
-          const limit = Number(url.searchParams.get('limit'))
+        case '/api/v1/admin/remote-environment-options/search': {
+          expect(init?.method).toBe('POST')
+          const limit = Number(JSON.parse(String(init?.body)).limit)
           // Mirrors the actual route bound; a return to limit100 must fail this flow.
           if (limit < 1 || limit > 50 || failuresRemaining-- > 0) {
             status = 422
@@ -135,13 +136,11 @@ describe('ResourceOnboardingWizard real API contract', () => {
         String(url).includes('/admin/remote-environment-options'),
       )
       expect(optionCalls).toHaveLength(retry ? 2 : 1)
-      expect(
-        optionCalls.every(
-          ([url]) =>
-            String(url) ===
-            '/api/v1/admin/remote-environment-options?offset=0&limit=50',
-        ),
-      ).toBe(true)
+      expect(optionCalls.every(([url]) => String(url) === '/api/v1/admin/remote-environment-options/search')).toBe(true)
+      expect(optionCalls.every(([, init]) => {
+        const body = JSON.parse(String(init?.body))
+        return body.offset === 0 && body.limit === 50 && !('q' in body)
+      })).toBe(true)
       expect(wrapper.get('[data-testid="onboarding-vm"]').text()).toContain(
         vm.name,
       )
@@ -173,12 +172,12 @@ describe('ResourceOnboardingWizard real API contract', () => {
       )
       expect(wrapper.text()).not.toContain('synthetic-only-password')
       expect(
-        fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
+        fetchMock.mock.calls.filter(([url, init]) => init?.method === 'POST' && String(url) === '/api/v1/admin/resource-onboarding/operations'),
       ).toHaveLength(0)
       await wrapper.get('[data-testid="submit-onboarding"]').trigger('click')
       await flushPromises()
       const posts = fetchMock.mock.calls.filter(
-        ([, init]) => init?.method === 'POST',
+        ([url, init]) => init?.method === 'POST' && String(url) === '/api/v1/admin/resource-onboarding/operations',
       )
       expect(posts).toHaveLength(1)
       expect(posts[0]?.[0]).toBe('/api/v1/admin/resource-onboarding/operations')

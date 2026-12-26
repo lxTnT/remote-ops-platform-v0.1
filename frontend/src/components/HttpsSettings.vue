@@ -7,9 +7,14 @@ import type {
   SettingsApi,
 } from '@/api/settings'
 import { ApiError } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
-import { navigate, routePath } from '@/router'
-import { httpsAddress, httpsMessage, validHttpsHost } from '@/httpsCertificate'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { helpPath, navigate, routePath } from '@/router'
+import {
+  certificateStatus,
+  httpsAddress,
+  httpsMessage,
+  validHttpsHost,
+} from '@/httpsCertificate'
 import HttpsEntryDetails from './HttpsEntryDetails.vue'
 
 const props = defineProps<{ api: SettingsApi }>()
@@ -57,6 +62,16 @@ const canApply = computed(
 const restoreEntry = computed(() =>
   view.value?.history.find((entry) => entry.version === restoreVersion.value),
 )
+const authority = computed(() => view.value?.authority)
+const authorityStatus = computed(() => certificateStatus(authority.value ?? null))
+const canDownload = computed(() => {
+  const current = view.value?.current
+  const root = authority.value
+  return !!props.api.downloadWindowsCaPackage && !busy.value && !stale.value &&
+    !editing.value && !confirm.value && !view.value?.operation && current?.dns === 'IP' &&
+    [current, root].every((entry) => entry?.observed_at && entry.expires_at &&
+      entry.fingerprint && !entry.checks.length)
+})
 
 function closeEditor() {
   editing.value = false
@@ -263,6 +278,44 @@ function commitConfirmation() {
       version: restoreEntry.value.version,
     })
 }
+
+async function downloadAuthority() {
+  const root = authority.value
+  const settings = view.value
+  if (!canDownload.value || !root?.fingerprint || !settings || !props.api.downloadWindowsCaPackage)
+    return
+  if ([root, settings.current].some(({ expires_at }) => {
+    const expires = expires_at && parseApiDateTime(expires_at)
+    return !expires || expires.getTime() <= Date.now()
+  })) {
+    stale.value = true
+    error.value = '证书状态已变化，请重新载入后再下载。'
+    return
+  }
+  const signal = begin()
+  try {
+    const blob = await props.api.downloadWindowsCaPackage(settings.revision, root.fingerprint, signal)
+    if (signal.aborted) return
+    const url = URL.createObjectURL(blob)
+    try {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'RemoteOps-CA-Windows.zip'
+      link.click()
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  } catch (cause) {
+    if (!signal.aborted) {
+      stale.value = true
+      error.value = cause instanceof ApiError && cause.status === 409
+        ? '入口或根证书已更换，请重新载入并核对指纹。'
+        : '无法获取安装包，请重新载入并检查当前入口和根证书状态。'
+    }
+  } finally {
+    if (!signal.aborted) busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -319,6 +372,77 @@ function commitConfirmation() {
               {{ draft ? '重新检测入口与草稿' : '检测访问状态' }}
             </button>
           </div>
+        </section>
+        <section class="panel authority" aria-label="受信任根证书">
+          <h3>受信任根证书</h3>
+          <template v-if="authority">
+            <div class="address">
+              <strong>{{ authority.subject || '根证书待核实' }}</strong>
+              <span
+                class="status-pill"
+                :class="`tone-${authorityStatus.tone}`"
+              >
+                {{ authorityStatus.label }}
+              </span>
+            </div>
+            <dl>
+              <div>
+                <dt>签发机构</dt>
+                <dd>{{ authority.issuer || '待核实' }}</dd>
+              </div>
+              <div>
+                <dt>到期时间</dt>
+                <dd>
+                  {{
+                    authority.expires_at
+                      ? formatApiDateTime(authority.expires_at)
+                      : '待核实'
+                  }}
+                </dd>
+              </div>
+              <div>
+                <dt>最近核验</dt>
+                <dd>
+                  {{
+                    authority.observed_at
+                      ? formatApiDateTime(authority.observed_at)
+                      : '暂无核验记录'
+                  }}
+                </dd>
+              </div>
+            </dl>
+            <details>
+              <summary>根证书详情</summary>
+              <dl>
+                <div>
+                  <dt>SHA-256 指纹</dt>
+                  <dd>{{ authority.fingerprint?.toUpperCase() || '待核实' }}</dd>
+                </div>
+              </dl>
+            </details>
+            <ul v-if="authority.checks.length" class="form-error">
+              <li v-for="code in authority.checks" :key="code">
+                {{ code === 'INVALID_USAGE' ? '此文件不是可用的根证书。' : httpsMessage(code) }}
+              </li>
+            </ul>
+            <div class="actions">
+              <button
+                type="button"
+                class="secondary-button"
+                :disabled="!canDownload"
+                @click="downloadAuthority"
+              >
+                下载 Windows 证书安装包
+              </button>
+              <a :href="helpPath('browser-trust')" @click.left.exact.prevent="navigate({ name: 'help', chapterId: 'browser-trust' })">安装说明</a>
+            </div>
+            <p v-if="view.current.dns !== 'IP'" class="muted">安装包仅适用于固定 IP 入口。</p>
+            <p class="muted">
+              将 ZIP 发给员工，另行提供 SHA-256 指纹。请先全部解压，再双击「安装证书.cmd」。
+              同一根 CA 签发的服务器证书更新后无需重复安装。
+            </p>
+          </template>
+          <p v-else class="muted">根证书状态待核实。</p>
         </section>
         <section class="panel" aria-label="待生效配置">
           <h3>待生效配置</h3>

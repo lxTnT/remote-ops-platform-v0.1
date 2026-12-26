@@ -916,6 +916,7 @@ describe('AdminAudit', () => {
     expect(listAdminFileTransferAudit).toHaveBeenLastCalledWith(expect.objectContaining({
       hospital_name: '脱敏', status: 'CANCELLED', offset: 20,
     }))
+    expect(new URLSearchParams(window.location.search).has('hospital_name')).toBe(false)
     expect(listAdminAuditLogs).toHaveBeenCalledOnce()
     expect(wrapper.get('[data-testid="file-transfer-audit"]').text()).toContain('第 2 页')
 

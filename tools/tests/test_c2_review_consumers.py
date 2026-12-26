@@ -49,6 +49,7 @@ def test_default_factory_real_material_layout_and_strict_bound_source(tmp_path):
         revision = NS(
             source=identity,
             values=app._material_config_fields(material.version_record, target),
+            role_values={},
         )
         app._validate_target_layout(revision, target)
         app.store = NS(
@@ -94,13 +95,15 @@ def deployment(tmp_path, monkeypatch):
     base = NS(
         revision="base",
         values=dict(values),
-        source=NS(version_root=str(old), source_commit="a" * 40),
+        source=NS(version_root=str(old), source_commit="a" * 40, material_digest=None),
+        role_values={},
     )
     target = NS(
         revision="target",
         values=dict(values),
-        source=NS(version_root=str(new), source_commit="b" * 40),
+        source=NS(version_root=str(new), source_commit="b" * 40, material_digest=None),
         fingerprint="target",
+        role_values={},
     )
     env = config._render_env_text(
         {**values, config.CONTROLLED_CAPABILITY_KEY: "true"}
@@ -164,7 +167,7 @@ def deployment(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "runtime_release.schema_transition.material_schema",
-        lambda *_: (NS(), contracts),
+        lambda *_: (NS(version_record={}), contracts),
     )
     state = NS(enabled="false", reads=0)
 

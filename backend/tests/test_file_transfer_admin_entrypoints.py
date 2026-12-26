@@ -31,7 +31,7 @@ def entrypoint(monkeypatch):
         raise AssertionError("entrypoint must not open a business session")
 
     app.dependency_overrides[get_db] = forbidden_session
-    monkeypatch.setattr(cli, "SessionLocal", forbidden_session)
+    monkeypatch.setattr(cli, "_session_local", forbidden_session)
     calls = []
 
     def controller(**kwargs):

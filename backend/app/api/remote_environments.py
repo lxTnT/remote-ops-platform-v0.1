@@ -28,7 +28,10 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import SearchName, SearchPage, body_only
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.api.security_audit import source_ip as _source_ip
+from app.api.text_input import FreeText, SingleLine, check_text
 from app.auth.hospital_access import hospital_access_enforced, hospital_scope_filter
 from app.db.models import (
     AuditLog,
@@ -304,7 +307,7 @@ class AccessFields(BaseModel):
     @field_validator("access_vpn_entry", "access_bastion_url", "bastion_name", mode="before")
     @classmethod
     def trim_access(cls, value: object) -> object:
-        return (value.strip() or None) if isinstance(value, str) else value
+        return (check_text(value).strip() or None) if isinstance(value, str) else value
 
     @field_validator("access_vpn_entry", "access_bastion_url")
     @classmethod
@@ -326,18 +329,18 @@ class RemoteEnvironmentCreate(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
     hospital_id: UUID
-    name: str = Field(min_length=1, max_length=255)
+    name: SingleLine = Field(min_length=1, max_length=255)
     environment_type: EnvironmentType
-    vpn_vendor: str | None = Field(default=None, max_length=128)
-    vpn_auth_type: str | None = Field(default=None, max_length=128)
-    vpn_entry: str | None = Field(default=None, max_length=512)
-    bastion_url: str | None = Field(default=None, max_length=2048)
+    vpn_vendor: SingleLine | None = Field(default=None, max_length=128)
+    vpn_auth_type: SingleLine | None = Field(default=None, max_length=128)
+    vpn_entry: SingleLine | None = Field(default=None, max_length=512)
+    bastion_url: SingleLine | None = Field(default=None, max_length=2048)
     workspace_policy: WorkspacePolicy
     workspace_pool_id: UUID | None = None
     asset_ids: list[UUID] | None = Field(default=None, max_length=100)
     confirm_asset_cleanup: bool = False
     status: RemoteEnvironmentStatus
-    instructions: str | None = Field(default=None, max_length=2000)
+    instructions: FreeText | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool = True
     file_download_enabled: bool = False
 
@@ -353,18 +356,18 @@ class RemoteEnvironmentCreate(AccessFields):
 class RemoteEnvironmentPatch(AccessFields):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, min_length=1, max_length=255)
+    name: SingleLine | None = Field(default=None, min_length=1, max_length=255)
     environment_type: EnvironmentType | None = None
-    vpn_vendor: str | None = Field(default=None, max_length=128)
-    vpn_auth_type: str | None = Field(default=None, max_length=128)
-    vpn_entry: str | None = Field(default=None, max_length=512)
-    bastion_url: str | None = Field(default=None, max_length=2048)
+    vpn_vendor: SingleLine | None = Field(default=None, max_length=128)
+    vpn_auth_type: SingleLine | None = Field(default=None, max_length=128)
+    vpn_entry: SingleLine | None = Field(default=None, max_length=512)
+    bastion_url: SingleLine | None = Field(default=None, max_length=2048)
     workspace_policy: WorkspacePolicy | None = None
     workspace_pool_id: UUID | None = None
     asset_ids: list[UUID] | None = Field(default=None, max_length=100)
     confirm_asset_cleanup: bool = False
     status: RemoteEnvironmentStatus | None = None
-    instructions: str | None = Field(default=None, max_length=2000)
+    instructions: FreeText | None = Field(default=None, max_length=2000)
     file_upload_enabled: bool | None = None
     file_download_enabled: bool | None = None
 
@@ -389,10 +392,6 @@ class RemoteEnvironmentPatch(AccessFields):
             if field_name in self.model_fields_set and getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null")
         return self
-
-
-def _source_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
 
 
 def _evaluation_response(
@@ -1209,6 +1208,22 @@ def _visible_environment_query(
     return query.where(hospital_scope_filter(user.id, RemoteEnvironment.hospital_id, at=at))
 
 
+class EnvironmentSearch(SearchPage):
+    hospital_id: UUID | None = None
+    status: RemoteEnvironmentStatus | None = None
+    name: SearchName | None = None
+    summary_state: AvailabilitySummaryState | None = None
+    summary_sort: AvailabilitySummarySort | None = None
+    include_freshness: bool = False
+
+
+@router.post("/remote-environments/search", dependencies=[Depends(body_only)])
+def search_environments(
+    session: DBSession, user: CurrentUser, response: Response, filters: EnvironmentSearch
+) -> list[RemoteEnvironmentResponse] | RemoteEnvironmentListResponse:
+    return list_remote_environments(session, user, response, **filters.model_dump())
+
+
 @router.get(
     "/remote-environments",
     response_model=list[RemoteEnvironmentResponse] | RemoteEnvironmentListResponse,
@@ -1338,6 +1353,19 @@ def _escape_like_contains(value: str) -> str:
     """Escape SQL LIKE metacharacters while retaining literal contains search."""
 
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+class OptionSearch(SearchPage):
+    name: SearchName | None = None
+    ids: list[UUID] | None = Field(None, min_length=1, max_length=50)
+    limit: int = Field(20, ge=1, le=50)
+
+
+@router.post("/admin/remote-environment-options/search", dependencies=[Depends(body_only)])
+def search_options(
+    session: DBSession, admin: AdminUser, response: Response, filters: OptionSearch
+) -> RemoteEnvironmentOptionListResponse:
+    return list_admin_remote_environment_options(response, session, admin, **filters.model_dump())
 
 
 @router.get(

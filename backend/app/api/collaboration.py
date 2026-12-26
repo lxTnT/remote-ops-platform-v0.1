@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.api.auth import get_current_auth, get_invitation_auth
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import PrivateFilters, body_only
 from app.api.workspaces import require_guacamole_control
 from app.auth.hospital_access import hospital_access_enforced, hospital_scope_filter
 from app.collaboration import service
@@ -258,6 +259,17 @@ def invitation(
         recipient_user_id=payload.recipient_user_id,
     )
     return _operation_response(session, row, op, user.id)
+
+
+class RecipientSearch(PrivateFilters):
+    q: str = Field(min_length=2, max_length=80)
+
+
+@router.post("/leases/{lease_id}/collaboration/recipients/search", dependencies=[Depends(body_only)])
+def search_recipients(
+    lease_id: UUID, filters: RecipientSearch, response: Response, session: DBSession, actor: Operator
+) -> RecipientSearchResponse:
+    return recipient_search(lease_id, filters.q, response, session, actor)
 
 
 @router.get("/leases/{lease_id}/collaboration/recipients")

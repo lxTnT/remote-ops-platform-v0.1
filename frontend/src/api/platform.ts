@@ -1259,6 +1259,15 @@ function pathWithQuery(
   return `${path}${suffix ? `?${suffix}` : ''}`
 }
 
+type PrivateSearch = { path: string; filters: object }
+
+function searchBody(path: string, filters: object): PrivateSearch {
+  return {
+    path: `${path}/search`,
+    filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== '')),
+  }
+}
+
 async function readJson(response: Response): Promise<unknown> {
   try {
     return await response.json()
@@ -1268,9 +1277,20 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 async function requestResponse(
-  path: string,
+  target: string | PrivateSearch,
   init: RequestInit = {},
 ): Promise<Response> {
+  const path = typeof target === 'string' ? target : target.path
+  if (typeof target !== 'string') {
+    init = {
+      ...init,
+      method: 'POST',
+      body: JSON.stringify(target.filters),
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+    }
+  }
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...init,
     credentials: 'include',
@@ -1304,7 +1324,7 @@ async function requestResponse(
   return response
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string | PrivateSearch, init: RequestInit = {}): Promise<T> {
   return (await readJson(await requestResponse(path, init))) as T
 }
 
@@ -1544,6 +1564,15 @@ function adminAccessGroupPath(groupId: string): string {
 export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi = {
   getHttpsSettings: (signal) =>
     request('/api/v1/admin/settings/https', { signal, cache: 'no-store', redirect: 'error' }),
+  downloadWindowsCaPackage: async (revision, fingerprint, signal) => {
+    const response = await requestResponse('/api/v1/admin/settings/https/windows-package', {
+      signal, cache: 'no-store', redirect: 'error',
+      headers: { Accept: 'application/zip', 'If-Match': `"${revision}.${fingerprint}"` },
+    })
+    if (response.status !== 200 || response.headers.get('Content-Type') !== 'application/zip')
+      throw new ApiError(response.status, 'HTTPS_UNAVAILABLE', '证书安装包格式错误。')
+    return response.blob()
+  },
   changeHttpsSettings: ({ action, ...payload }, signal) =>
     request(`/api/v1/admin/settings/https/${action}`, {
       method: 'POST', body: JSON.stringify(payload), signal, cache: 'no-store', redirect: 'error',
@@ -1592,7 +1621,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     status: () => request('/api/v1/me/collaborations', { cache: 'no-store' }),
     pairingCode: () => collaborationPost('/api/v1/collaboration/pairing-codes', {}),
     searchRecipients: (leaseId, query) =>
-      request(`${collaborationLeasePath(leaseId)}/recipients?${new URLSearchParams({ q: query })}`),
+      request(searchBody(`${collaborationLeasePath(leaseId)}/recipients`, { q: query })),
     confirmRecipient: (leaseId, code) =>
       collaborationPost(`${collaborationLeasePath(leaseId)}/recipient-confirmations`, { code }),
     invite: (leaseId, confirmationId, key) =>
@@ -1668,7 +1697,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
   },
 
   listAccessUsers: (query, signal) =>
-    request<AccessUserPage>(pathWithQuery('/api/v1/admin/access-users', {
+    request<AccessUserPage>(searchBody('/api/v1/admin/access-users', {
       q: query.q,
       pending_only: query.pendingOnly,
       active_operators_only: query.activeOperatorsOnly,
@@ -1708,7 +1737,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     const limit = query.limit ?? 20
     if (query.hospitalIds?.length === 0) return { items: [], offset, limit, total: 0 }
     return request<HospitalPage>(
-      pathWithQuery('/api/v1/hospitals', {
+      searchBody('/api/v1/hospitals', {
         q: query.q,
         remote_status: query.remoteStatus,
         enabled: query.enabled,
@@ -1781,7 +1810,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   listRemoteEnvironments: (query = {}) =>
     request<RemoteEnvironment[] | RemoteEnvironmentCollectionEnvelope>(
-      pathWithQuery('/api/v1/remote-environments', {
+      searchBody('/api/v1/remote-environments', {
         hospital_id: query.hospitalId,
         name: query.name,
         status: query.status,
@@ -1795,7 +1824,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   listRemoteEnvironmentOptions: (query = {}) =>
     request<RemoteEnvironmentOptionPage>(
-      pathWithQuery('/api/v1/admin/remote-environment-options', {
+      searchBody('/api/v1/admin/remote-environment-options', {
         name: query.name,
         ids: query.ids,
         offset: query.offset ?? 0,
@@ -1890,7 +1919,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     ),
   listRegistrationRdpOptions: (node, vmId) =>
     request<RegistrationRdpOptions>(
-      pathWithQuery('/api/v1/admin/workspace-registration/rdp-options', {
+      searchBody('/api/v1/admin/workspace-registration/rdp-options', {
         proxmox_node: node,
         proxmox_vm_id: vmId,
       }),
@@ -2057,7 +2086,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     }),
 
   listAccessGroups: (query = {}, signal) =>
-    request(pathWithQuery(adminAccessGroupsPath, { ...query }), { signal }),
+    request(searchBody(adminAccessGroupsPath, { ...query }), { signal }),
 
   createAccessGroup: (input, signal) =>
     request(adminAccessGroupsPath, {
@@ -2095,7 +2124,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     request(pathWithQuery(adminHospitalGrantsPath, { ...query }), { signal }),
 
   listGrantRules: (query = {}, signal) =>
-    request(pathWithQuery('/api/v1/admin/grant-rules', { ...query }), { signal, cache: 'no-store' }),
+    request(searchBody('/api/v1/admin/grant-rules', { ...query }), { signal }),
   getGrantRule: (id, signal) =>
     request(`/api/v1/admin/grant-rules/${encodeURIComponent(id)}`, { signal, cache: 'no-store' }),
   previewGrantRule: (input, signal) =>
@@ -2194,10 +2223,10 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
     }),
 
   listLeaseOptions: (query, signal) =>
-    request<LeaseOptionPage>(pathWithQuery('/api/v1/admin/workspace-lease-options', { ...query }), { signal }),
+    request<LeaseOptionPage>(searchBody('/api/v1/admin/workspace-lease-options', { ...query }), { signal }),
   listAdminWorkspaceLeases: (query = {}, signal) =>
     request<AdminWorkspaceLeasePage>(
-      pathWithQuery('/api/v1/admin/workspace-leases', {
+      searchBody('/api/v1/admin/workspace-leases', {
         lease_id: query.lease_id,
         status: query.status,
         user_id: query.user_id,
@@ -2222,7 +2251,9 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   listAdminAuditLogs: (query = {}) =>
     request<AdminAuditLogPage>(
-      pathWithQuery('/api/v1/admin/audit-logs', {
+      searchBody('/api/v1/admin/audit-logs', {
+        keyword: query.keyword,
+        sort: query.sort,
         category: query.category,
         actor_user_id: query.actor_user_id,
         action: query.action,
@@ -2238,7 +2269,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   listAdminFileTransferAudit: (query = {}) =>
     request<AdminFileTransferAuditPage>(
-      pathWithQuery('/api/v1/admin/file-transfer-audit', {
+      searchBody('/api/v1/admin/file-transfer-audit', {
         ...fileTransferAuditParams(query),
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
@@ -2247,7 +2278,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   exportAdminFileTransferAudit: async (query, signal) => {
     const response = await requestResponse(
-      pathWithQuery(
+      searchBody(
         '/api/v1/admin/file-transfer-audit/export',
         fileTransferAuditParams(query),
       ),
@@ -2276,7 +2307,7 @@ export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi =
 
   listCollaborationAudit: (query) =>
     request<CollaborationAuditPage>(
-      pathWithQuery('/api/v1/admin/collaboration-audit', { ...query }),
+      searchBody('/api/v1/admin/collaboration-audit', { ...query }),
       { cache: 'no-store' },
     ),
 

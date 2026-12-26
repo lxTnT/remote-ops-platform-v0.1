@@ -1,27 +1,26 @@
 import json
 import logging
+import re
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, urlunsplit
+
+
+_PRIVATE = re.compile(
+    r"(?i)(?:https?://|/api/|/guacamole/|/v1/browser/|[?][^ ]*=|"
+    r"\b(?:bearer|basic)\s+|(?:cookie|authorization|password|token|secret)[\"']?\s*[:=])"
+)
 
 
 class RedactQueryFilter(logging.Filter):
-    """Remove OAuth query parameters from access-log record arguments."""
+    """Reject a whole unsafe message, including trailing parameters and context."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(self._redact(value) for value in record.args)
+        if _PRIVATE.search(record.getMessage()):
+            record.msg, record.args = "Sensitive diagnostic omitted", ()
+        if record.exc_info:
+            record.msg = f"Exception type={getattr(record.exc_info[0], '__name__', 'unknown')}"
+            record.args, record.exc_info = (), None
+        record.exc_text = record.stack_info = None
         return True
-
-    @staticmethod
-    def _redact(value: object) -> object:
-        if not isinstance(value, str) or "?" not in value:
-            return value
-        parsed = urlsplit(value)
-        if parsed.query:
-            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-        if value.startswith("/"):
-            return value.split("?", 1)[0]
-        return value
 
 
 class JsonFormatter(logging.Formatter):
@@ -33,7 +32,7 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = record.exc_info[0].__name__
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -45,3 +44,8 @@ def configure_logging(level: str) -> None:
     # The stdlib provider does not use httpx; suppress its client access lines
     # so tests and local tooling cannot echo OAuth query parameters.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Uvicorn uses a non-propagating logger; its default traceback otherwise
+    # renders the same exception again with SQL parameters and request data.
+    server = logging.getLogger("uvicorn.error")
+    if not any(isinstance(item, RedactQueryFilter) for item in server.filters):
+        server.addFilter(RedactQueryFilter())

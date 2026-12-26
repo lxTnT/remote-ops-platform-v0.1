@@ -1,4 +1,5 @@
 from functools import lru_cache
+from ipaddress import IPv4Address, IPv6Address
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
     auth_state_ttl_seconds: int = 600
     auth_session_ttl_seconds: int = 86_400
     auth_cookie_secure: bool = False
+    trusted_proxy_ip: IPv4Address | IPv6Address | None = None
     browser_transport_mode: BrowserTransportMode = "http"
     local_password_enabled: bool = True
     # Kept enabled for the existing Fake provider tests; controlled/company
@@ -153,6 +155,13 @@ class Settings(BaseSettings):
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),
     ]
+
+    @field_validator("trusted_proxy_ip", mode="before")
+    @classmethod
+    def parse_trusted_proxy_ip(cls, value: object) -> object:
+        if isinstance(value, str) and "%" in value:
+            raise ValueError("Expected a single proxy address without a zone")
+        return None if value == "" else value
 
     @field_validator("company_test_rdp_certificate_exception_enabled", mode="before")
     @classmethod

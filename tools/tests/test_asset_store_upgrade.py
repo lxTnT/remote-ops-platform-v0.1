@@ -15,7 +15,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from runtime_release import asset_store
-from runtime_release.application import ASSET_STORE_PROFILE, RuntimeApplication, _asset_store_roles
+from runtime_release.application import ASSET_STORE_PROFILE, SEALED_PROFILE, RuntimeApplication, _asset_store_roles
 from runtime_release.config import RoleSnapshot, SourceIdentity, VolumeReference
 from runtime_release.core import ReleaseError, canonical_bytes
 
@@ -44,10 +44,10 @@ def _private(path, raw):
     return path
 
 
-def _revision(root, dynamic, raw=BASE):
+def _revision(root, dynamic, raw=BASE, profile=None):
     root.mkdir()
     version = {
-        "static_materials_profile": ASSET_STORE_PROFILE if dynamic else "flat-v2-vm-power-v1",
+        "static_materials_profile": profile or (ASSET_STORE_PROFILE if dynamic else "flat-v2-vm-power-v1"),
         "source_commit": "a" * 40 if dynamic else "b" * 40,
     }
     _private(root / "VERSION.json", canonical_bytes(version))
@@ -84,6 +84,58 @@ def _publish(store, raw, previous=None):
     store.stage("demo", version, raw)
     store.publish("demo", previous, version)
     return version
+
+
+def test_sealed_transition_compares_base_and_effective_even_for_empty_index(tmp_path, store):
+    old = _revision(tmp_path / "old", True, profile="flat-v2-https-v1")
+    sealed = asset_store.seal_catalog(store, BASE)
+    new = _revision(tmp_path / "new", True, sealed, profile=SEALED_PROFILE)
+    _guard(old, new)
+    _guard(new, old)
+    with pytest.raises(ReleaseError, match="DEPLOY_ASSET_SERVICE_REQUIRED"):
+        _guard(old, new, services=("api",))
+    for invalid in (BASE, asset_store.seal_catalog(store, UPDATED),
+                    sealed.replace(b"test.invalid", b"other.invalid")):
+        _private(tmp_path / "new/catalog", invalid)
+        with pytest.raises(ReleaseError, match="DEPLOY_ASSET_"):
+            _guard(old, new)
+    _private(tmp_path / "new/catalog", sealed)
+    _publish(store, UPDATED)
+    _guard(old, new)
+    with pytest.raises(ReleaseError, match="DEPLOY_ASSET_ROLLBACK_EXPORT_REQUIRED"):
+        _guard(new, old)
+    _private(tmp_path / "old/catalog", asset_store.merged_catalog(store, sealed, sealed=True))
+    _guard(new, old)
+
+
+def test_actual_cli_migrates_replays_and_exports_latest_only(tmp_path, store, monkeypatch, capsys):
+    monkeypatch.setattr(asset_store.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(asset_store.os, "umask", lambda mode: None)
+    if sys.platform != "win32":
+        if tmp_path.stat().st_uid != 0:
+            pytest.skip("The deployed CLI requires root-owned private files")
+    old = _private(tmp_path / "before", BASE)
+    path = tmp_path / "sealed"
+    args = ["--project", PROJECT, "--catalog", str(old), "--output", str(path)]
+    assert asset_store.main(["seal-catalog", *args]) == 0
+    data = path.read_bytes()
+    assert b"placeholder" not in data and b"synthetic" not in data
+    assert asset_store.main(["seal-catalog", *args]) == 0
+    assert data == path.read_bytes()
+    assert asset_store.main(["verify", "--project", PROJECT, "--catalog", str(old)]) == 1
+    assert asset_store.main(["verify", "--project", PROJECT, "--catalog", str(path)]) == 0
+    _publish(store, UPDATED)
+    out = tmp_path / "export"
+    export = ["export-rollback", "--project", PROJECT, "--catalog", str(path), "--output", str(out)]
+    assert asset_store.main(export) == 0
+    assert out.read_bytes() == UPDATED
+    _private(out, BASE)
+    assert asset_store.main(export) == 1
+    assert out.read_bytes() == BASE
+    _private(old, UPDATED)
+    assert asset_store.main(["seal-catalog", *args]) == 1
+    assert data == path.read_bytes()
+    assert "placeholder" not in capsys.readouterr().out
 
 
 def test_asset_overlay_projects_only_fixed_read_only_mounts_and_round_trips():

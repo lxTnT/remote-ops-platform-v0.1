@@ -2,8 +2,13 @@
 # remoteops-ldap-direct-bind: netbios
 name: ${COMPOSE_PROJECT_NAME:-remote-ops-p2-003}
 
+x-bounded-logs: &bounded-logs
+  driver: json-file
+  options: {max-size: "20m", max-file: "5"}
+
 services:
   app-mysql:
+    logging: *bounded-logs
     image: mysql:8.4
     restart: unless-stopped
     environment:
@@ -27,6 +32,7 @@ services:
       start_period: 20s
 
   app-migrate:
+    logging: *bounded-logs
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
     environment:
@@ -47,6 +53,7 @@ services:
     command: ["alembic", "upgrade", "head"]
 
   api:
+    logging: *bounded-logs
     # LDAP environment and the required API-only file secrets are projected
     # by normal config prepare/apply. Disabled historical inputs mount neither.
     image: ${API_IMAGE:?set API_IMAGE}
@@ -131,6 +138,7 @@ services:
   # has no application Secret and no business/control-plane network access;
   # the host Nginx remains the only browser-facing origin.
   frontend:
+    logging: *bounded-logs
     image: ${FRONTEND_IMAGE:?set FRONTEND_IMAGE}
     restart: unless-stopped
     read_only: true
@@ -148,6 +156,7 @@ services:
       start_period: 5s
 
   sync-worker:
+    logging: *bounded-logs
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     environment:
@@ -185,6 +194,7 @@ services:
   # is intentionally interactive so that the one-time password is never put
   # in an environment variable, Compose file, shell history or API URL.
   admin-cli:
+    logging: *bounded-logs
     profiles: ["admin"]
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
@@ -216,6 +226,7 @@ services:
   # Profile-only, database read-only P2-003E readiness command.  It receives
   # neither Proxmox/Gateway keys nor any browser/Guacamole secret.
   p2-003e-readiness:
+    logging: *bounded-logs
     profiles: ["acceptance"]
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
@@ -241,6 +252,7 @@ services:
   # plus an audit row after the same checks pass.  It is intentionally separate
   # from the read-only precheck and receives no PVE/Gateway/browser secrets.
   p2-003e-readiness-gate:
+    logging: *bounded-logs
     profiles: ["acceptance"]
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
@@ -267,6 +279,7 @@ services:
   # path.  Its data lives only in tmpfs, receives no host port, and is not
   # attached to any production application network.
   p2-003e-empty-mysql:
+    logging: *bounded-logs
     profiles: ["validation"]
     image: mysql:8.4
     restart: "no"
@@ -287,6 +300,7 @@ services:
       start_period: 10s
 
   p2-003e-empty-validator:
+    logging: *bounded-logs
     profiles: ["validation"]
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
@@ -304,6 +318,7 @@ services:
     command: ["sh", "-ec", "alembic upgrade head && python -m app.cli p2-003e-empty-mysql84-probe"]
 
   revoke-worker:
+    logging: *bounded-logs
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     environment:
@@ -366,6 +381,7 @@ services:
   # proves the real PVE load and coverage.  This service deliberately carries
   # only the business DB and read-only Proxmox inputs.
   proxmox-refresh-worker:
+    logging: *bounded-logs
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     stop_grace_period: 5s
@@ -411,6 +427,7 @@ services:
       start_period: 45s
 
   gateway-db:
+    logging: *bounded-logs
     image: mysql:8.4
     restart: unless-stopped
     environment:
@@ -430,6 +447,7 @@ services:
       start_period: 20s
 
   gateway-migrate:
+    logging: *bounded-logs
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: "no"
     environment:
@@ -457,6 +475,7 @@ services:
     command: ["alembic", "upgrade", "head"]
 
   gateway:
+    logging: *bounded-logs
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: unless-stopped
     environment:
@@ -496,6 +515,7 @@ services:
       start_period: 15s
 
   gateway-worker:
+    logging: *bounded-logs
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: unless-stopped
     environment:
@@ -524,6 +544,7 @@ services:
     command: ["python", "-m", "app.worker"]
 
   guac-db:
+    logging: *bounded-logs
     image: mysql:8.4
     restart: unless-stopped
     environment:
@@ -543,6 +564,7 @@ services:
       start_period: 30s
 
   guac-schema:
+    logging: *bounded-logs
     image: guacamole/guacamole:1.6.0
     restart: "no"
     user: "0:0"
@@ -551,6 +573,7 @@ services:
     volumes: [guac-schema:/schema]
 
   guac-db-init:
+    logging: *bounded-logs
     image: mysql:8.4
     restart: "no"
     environment:
@@ -566,6 +589,7 @@ services:
     command: ["sh", "-ec", "if mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" -e \"SHOW TABLES LIKE 'guacamole_connection';\" | grep -q guacamole_connection; then exit 0; fi; mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" < /schema/initdb.sql"]
 
   guacd:
+    logging: *bounded-logs
     image: ${REMOTE_OPS_GUACD_IMAGE:-guacamole/guacd:1.6.0}
     restart: unless-stopped
     healthcheck:
@@ -578,6 +602,7 @@ services:
     security_opt: [no-new-privileges:true]
 
   guacamole:
+    logging: *bounded-logs
     image: guacamole/guacamole:1.6.0
     restart: unless-stopped
     # The official image supports MYSQL_PASSWORD_FILE, but local Compose

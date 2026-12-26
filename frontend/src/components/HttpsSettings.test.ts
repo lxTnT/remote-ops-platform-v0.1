@@ -32,6 +32,14 @@ const domain = {
 const initial: HttpsView = {
   revision: '1'.repeat(64),
   current: entry,
+  authority: {
+    subject: 'RemoteOps Internal CA',
+    issuer: 'RemoteOps Internal CA',
+    observed_at: new Date(now).toISOString(),
+    expires_at: new Date(now + 3650 * day).toISOString(),
+    fingerprint: 'b'.repeat(64),
+    checks: [],
+  },
   draft: null,
   history: [old],
   presets: ['sample-1'],
@@ -40,16 +48,19 @@ const initial: HttpsView = {
   operation: null,
 }
 const ready = { ...initial, draft: domain, can_apply: true, block_reason: null }
+const downloadLabel = '下载 Windows 证书安装包'
 async function setup(data: HttpsView = initial) {
   const read = vi.fn().mockResolvedValue(data)
   const write = vi.fn().mockResolvedValue(data)
+  const download = vi.fn().mockResolvedValue(new Blob(['fixture'], { type: 'application/zip' }))
   const api: SettingsApi = {
     getHttpsSettings: read,
     changeHttpsSettings: write,
+    downloadWindowsCaPackage: download,
   }
   const wrapper = mount(HttpsSettings, { props: { api } })
   await flushPromises()
-  return { wrapper, read, write }
+  return { wrapper, read, write, download }
 }
 function button(wrapper: VueWrapper, text: string) {
   return wrapper.findAll('button').find((b) => b.text() === text)!
@@ -97,9 +108,11 @@ describe('HTTPS 入口管理', () => {
     wrapper.unmount()
   })
   it.each([
-    [31, '有效'],
+    [91, '有效'],
+    [90, '请安排更新'],
+    [31, '请安排更新'],
     [30, '即将到期'],
-    [14, '请续签'],
+    [14, '即将到期'],
     [7, '紧急'],
     [0, '已过期'],
     [-1, '已过期'],
@@ -117,6 +130,104 @@ describe('HTTPS 入口管理', () => {
     expect(certificateStatus({ ...entry, checks: ['DRIFT'] }).tone).toBe(
       'danger',
     )
+  })
+  it('shows the trusted root CA and only enables download for public material', async () => {
+    const { wrapper } = await setup()
+    expect(wrapper.get('.authority').text()).toContain(
+      'RemoteOps Internal CA',
+    )
+    expect(wrapper.get('.authority').text()).toContain('B'.repeat(64))
+    expect(wrapper.get('.authority').findAll('button')).toHaveLength(1)
+    expect(wrapper.get('.authority a').attributes('href')).toBe('/help?chapter=browser-trust')
+    expect(button(wrapper, downloadLabel).attributes('disabled')).toBeUndefined()
+
+    const unavailable = {
+      ...initial,
+      authority: {
+        ...initial.authority,
+        subject: null,
+        issuer: null,
+        observed_at: null,
+        expires_at: null,
+        fingerprint: null,
+        checks: ['UNAVAILABLE'],
+      },
+    }
+    const unavailableWrapper = await setup(unavailable)
+    expect(unavailableWrapper.wrapper.get('.authority').text()).toContain(
+      '根证书待核实',
+    )
+    expect(
+      button(unavailableWrapper.wrapper, downloadLabel).attributes('disabled'),
+    ).toBeDefined()
+    unavailableWrapper.wrapper.unmount()
+    wrapper.unmount()
+  })
+  it('rechecks the root CA before an actual download click', async () => {
+    const createObjectURL = vi.fn(() => 'blob:fixture')
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = vi.fn()
+    })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const { wrapper, download } = await setup({
+      ...initial, current: { ...entry, expires_at: new Date(now + 3700 * day).toISOString() },
+    })
+    try {
+      await button(wrapper, downloadLabel).trigger('click')
+      await flushPromises()
+      expect(download).toHaveBeenCalledWith(initial.revision, initial.authority.fingerprint, expect.any(AbortSignal))
+      expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.instances[0]).toHaveProperty('download', 'RemoteOps-CA-Windows.zip')
+      expect(createObjectURL).toHaveBeenCalledOnce()
+
+      clock.mockReturnValue(now + 3649 * day)
+      await button(wrapper, downloadLabel).trigger('click')
+      await flushPromises()
+      expect(click).toHaveBeenCalledTimes(2)
+      expect(createObjectURL).toHaveBeenCalledTimes(2)
+
+      for (const days of [3650, 3651]) {
+        clock.mockReturnValue(now + days * day)
+        await button(wrapper, downloadLabel).trigger('click')
+        expect(click).toHaveBeenCalledTimes(2)
+        expect(createObjectURL).toHaveBeenCalledTimes(2)
+        expect(wrapper.text()).toContain('证书状态已变化，请重新载入后再下载。')
+      }
+    } finally {
+      wrapper.unmount()
+      clock.mockRestore()
+      click.mockRestore()
+    }
+  })
+  it('requires a new view after a certificate rotation and never replays the download', async () => {
+    const { wrapper, download } = await setup()
+    download.mockRejectedValueOnce(new ApiError(409, 'HTTPS_CONFLICT', 'SECRET'))
+    await button(wrapper, downloadLabel).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('重新载入并核对指纹')
+    expect(wrapper.text()).not.toContain('SECRET')
+    expect(button(wrapper, downloadLabel).attributes('disabled')).toBeDefined()
+    await button(wrapper, '重新载入').trigger('click')
+    await flushPromises()
+    expect(download).toHaveBeenCalledOnce()
+    expect(button(wrapper, downloadLabel).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('requests the selected certificate package without caching, redirects or HTML fallback', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('zip', { headers: { 'Content-Type': 'application/zip' } }))
+      .mockResolvedValueOnce(new Response('login', { headers: { 'Content-Type': 'text/html' } }))
+    vi.stubGlobal('fetch', fetch)
+    const download = () => platformApi.downloadWindowsCaPackage!(initial.revision, 'b'.repeat(64))
+    expect((await download()).type).toBe('application/zip')
+    expect(fetch).toHaveBeenCalledWith('/api/v1/admin/settings/https/windows-package',
+      expect.objectContaining({
+        cache: 'no-store', redirect: 'error', credentials: 'include',
+        headers: { Accept: 'application/zip', 'If-Match': `"${initial.revision}.${'b'.repeat(64)}"` },
+      }))
+    await expect(download()).rejects.toMatchObject({ code: 'HTTPS_UNAVAILABLE' })
   })
   it('keeps original IP as current while pending DNS blocks activation', async () => {
     const { wrapper, write } = await setup()

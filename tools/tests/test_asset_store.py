@@ -10,13 +10,13 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from runtime_release.asset_store import AssetStore, identity, merged_catalog, record_bytes
+from runtime_release.asset_store import AssetStore, identity, merged_catalog, record_bytes, seal_catalog
 from runtime_release.core import ReleaseError, sha256
 from runtime_release.onboarding import OnboardingEffectUnknown
 from test_onboarding_connection_edit import fixture
 
 
-def inventory(tmp_path):
+def inventory(tmp_path, *, protect=False):
     case = fixture(tmp_path)
     store = AssetStore("isolated", parent=tmp_path / "assets")
     store.initialize()
@@ -24,6 +24,8 @@ def inventory(tmp_path):
     case.assets = store
     original = record_bytes(case.raw, "imported")
     case.raw = original + original.replace(b"connection.imported.", b"connection.other.")
+    if protect:
+        case.raw = seal_catalog(store, case.raw)
     case.catalog.write_bytes(case.raw)
     case.state.loaded = sha256(case.raw)
     case.state.bindings.append({
@@ -91,6 +93,37 @@ def inventory(tmp_path):
     }
     assert case.host._dispatch(case.input)["accepted"]
     return case
+
+
+def test_encrypted_import_create_and_edit_across_restart(tmp_path):
+    case = inventory(tmp_path, protect=True)
+    before = case.before
+    assert before["username"].endswith("账号😀")
+    assert b"old-secret" not in case.raw
+    operation_id = str(uuid4())
+    credentials = dict(hostname="demo.invalid", port=3389, username="sample-user",
+                       password="sensitive-test", domain="EXAMPLE")
+    case.host.store.create_or_replay(operation_id, credentials)
+    persisted = case.host.store.load_job(operation_id)
+    assert not persisted.get("asset_edit")
+    assert case.host.store.load_credentials(operation_id) == credentials
+    assert case.host.store.create_or_replay(operation_id, credentials)[1] is True
+    candidate, name = case.adapter._write_candidate(
+        persisted, credentials, {"mode": "CREATE", "connection_id": "new"}
+    )
+    fresh = AssetStore("isolated", parent=tmp_path / "assets")
+    assert b"sensitive-test" in fresh.base_record(candidate.read_bytes(), name, sealed=True)
+    assert record_bytes(candidate.read_bytes(), "other") == record_bytes(case.raw, "other")
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert b"sensitive-test" not in path.read_bytes()
+            assert b"sample-user" not in path.read_bytes()
+    case.host._process(case.operation)
+    assert case.status == "COMPLETED"
+    assert b"changed-secret" in fresh.effective(case.raw, "imported", sealed=True)[0]
+    assert b"old-secret" in fresh.effective(case.raw, "other", sealed=True)[0]
+    with pytest.raises(ReleaseError):
+        fresh.effective(case.raw.replace(b"example.invalid", b"broken.invalid"), "imported", sealed=True)
 
 
 def test_asset_update_isolated_from_other_connections_and_exportable(tmp_path):

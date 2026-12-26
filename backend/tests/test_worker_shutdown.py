@@ -10,6 +10,26 @@ from pathlib import Path
 
 import pytest
 
+
+def test_sync_redacts_failures_while_retrying_and_stopping(monkeypatch, caplog):
+    from app.tasks import feishu_sync_scheduler as scheduler
+
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        raise ValueError("synthetic-sync-marker")
+
+    monkeypatch.setattr(scheduler, "POLL_SECONDS", 0)
+    monkeypatch.setattr(scheduler, "poll_feishu_schedule", fail)
+    assert scheduler.main() == 1
+    assert len(calls) == 2
+    assert caplog.text.count("scheduled Feishu sync failed") == 2
+    assert "synthetic-sync-marker" not in caplog.text
+
+
 CHILD = r'''
 import contextlib,sys,time
 from types import SimpleNamespace

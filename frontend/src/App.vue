@@ -33,6 +33,7 @@ import UserManual from '@/components/UserManual.vue'
 import { useInvitationBadge } from '@/invitationBadge'
 import { useLeaseExpiryWatch } from '@/leaseExpiryWatch'
 import { helpPath, navigate, routePath, useRouter } from '@/router'
+import { clearPrivateFilters } from '@/privateFilters'
 import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
 
@@ -210,6 +211,7 @@ async function loadSession() {
 function handleSessionExpired() {
   if (authState.value === 'signed-out') return
   authState.value = 'signed-out'
+  clearPrivateFilters()
   user.value = null
   localLoginSelected.value = false
   loginOptionsOpen.value = false

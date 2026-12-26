@@ -507,6 +507,45 @@ def test_admin_current_view_includes_orphan_sessions_without_double_counting_sta
         assert all_leases["total"] == 3
 
 
+def test_private_search_scope_counts_order_and_restricted_fields(admin_context) -> None:
+    factory, admin, operator = admin_context
+    endpoint = "/api/v1/admin/audit-logs/search"
+    with factory.begin() as session:
+        for index, result in enumerate(["SUCCESS", "FAILURE", "FAILURE"]):
+            session.add(AuditLog(
+                actor_user_id=operator.id, action="AUTH_LOGIN", object_type="USER",
+                result=result, object_id=operator.id, occurred_at=datetime(2025, 1, index + 1),
+                change_summary={"login_ref": "a" * 24 if index == 1 else "PRIVATE_MARKER"},
+            ))
+    with _client(factory, admin=admin) as client:
+        query = {"keyword": "OPERatOR", "category": "LOGIN", "limit": 1, "sort": "oldest"}
+        result = client.post(endpoint, json=query)
+        assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+        assert result.json()["result_counts"] == {"SUCCESS": 1, "FAILURE": 2}
+        assert result.json()["items"][0]["result"] == "SUCCESS"
+        for index, expected in [(1, "a" * 24), (2, None)]:
+            page = client.post(endpoint, json={**query, "offset": index})
+            assert "PRIVATE_MARKER" not in page.text
+            assert page.json()["items"][0]["login_ref"] == expected
+            assert page.json()["total"] == 3
+        assert client.post(endpoint, json={"keyword": "%_"}).json()["total"] == 0
+        assert client.post(endpoint, json={"keyword": "a\nb"}).status_code == 422
+        assert client.post(endpoint + "?q=test", json=query).status_code == 422
+        for path, body in [
+            ("hospitals", {"q": "脱敏"}), ("remote-environments", {"name": "脱敏"}),
+            ("admin/access-users", {"q": "operator"}), ("admin/access-groups", {"q": "name"}),
+            ("admin/grant-rules", {"q": "a"}), ("admin/workspace-leases", {"asset": "VM 100"}),
+            ("admin/remote-environment-options", {"name": "脱敏"}),
+            ("admin/workspace-lease-options", {"scope": "current", "kind": "asset", "q": "100"}),
+            ("admin/collaboration-audit", {"guest": "a"}),
+            ("admin/file-transfer-audit", {"operator_name": "a"}),
+        ]:
+            search = client.post(f"/api/v1/{path}/search", json=body)
+            assert search.status_code == 200, (path, search.text)
+    with _client(factory, admin=None, operator=operator) as client:
+        assert client.post(endpoint, json=query).status_code == 403
+
+
 def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_context) -> None:
     factory, admin, operator = admin_context
     with factory() as session:

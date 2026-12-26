@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.security_audit import source_ip
 from app.auth.hospital_access import has_visible_granted_hospital
 from app.auth.provider import (
     FeishuIdentity,
@@ -74,10 +75,6 @@ def _hash_secret(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _source_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
-
-
 def _audit(
     session: Session,
     request: Request,
@@ -94,6 +91,8 @@ def _audit(
     summary = {"provider": provider}
     if reason is not None:
         summary["reason"] = reason
+    if action == "AUTH_LOGIN" and result == "FAILURE" and hasattr(request.state, "login_ref"):
+        summary["login_ref"] = request.state.login_ref
     session.add(
         AuditLog(
             actor_user_id=actor_user_id,
@@ -101,7 +100,7 @@ def _audit(
             object_type="USER" if actor_user_id is not None else "AUTHENTICATION",
             object_id=object_id,
             result=result,
-            source_ip=_source_ip(request),
+            source_ip=source_ip(request),
             change_summary=summary,
         )
     )
@@ -469,6 +468,7 @@ def _current_user(
         auth_session.revoked_at = _now()
         session.commit()
         raise AppError("AUTH_USER_DISABLED", "Authentication failed", status_code=403)
+    request.state.security_actor = (session, user.id)
     if auth_session.provider == UserIdentityProvider.LDAP:
         from app.auth.domain_sessions import verify_domain_session
         verify_domain_session(session, request, auth_session, user)

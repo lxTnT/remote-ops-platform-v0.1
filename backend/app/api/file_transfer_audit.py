@@ -9,6 +9,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
+from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
@@ -17,6 +18,7 @@ from app.api.admin_workspaces import _utc_query_time
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import PrivateFilters, body_only
 from app.api.schema import ApiModel
 from app.db.models import (
     AuditLog,
@@ -113,6 +115,34 @@ class FileTransferAuditPage(ApiModel):
     total: int
     offset: int
     limit: int
+
+
+class TransferSearch(PrivateFilters):
+    started_from: datetime | None = None
+    started_to: datetime | None = None
+    hospital_name: str | None = Field(None, max_length=120)
+    operator_name: str | None = Field(None, max_length=120)
+    direction: TransferDirection | None = None
+    status: TransferStatus | None = None
+    lease_id: UUID | None = None
+
+
+class TransferPageSearch(TransferSearch):
+    offset: int = Field(0, ge=0, le=100_000)
+    limit: int = Field(20, ge=1, le=100)
+
+
+@router.post("/file-transfer-audit/search", dependencies=[Depends(body_only)])
+def search_transfers(
+    session: DBSession, admin: AdminUser, response: Response, filters: TransferPageSearch
+) -> FileTransferAuditPage:
+    criteria = _TransferFilters(**filters.model_dump(exclude={"offset", "limit"}))
+    return list_file_transfer_audit(session, admin, response, criteria, filters.offset, filters.limit)
+
+
+@router.post("/file-transfer-audit/export/search", dependencies=[Depends(body_only)])
+def export_transfers(session: DBSession, admin: AdminUser, filters: TransferSearch) -> Response:
+    return export_file_transfer_audit(session, admin, _TransferFilters(**filters.model_dump()))
 
 
 @dataclass(frozen=True)

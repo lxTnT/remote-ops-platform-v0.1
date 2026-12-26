@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The pinned image copies this template into a private CATALINA_BASE at
+# startup. Its default access valve records the complete tunnel request.
+# Remove only that valve; host ingress logs only a fixed route class.
+tomcat_xml=/usr/local/tomcat/conf/server.xml
+if [[ ! -f "$tomcat_xml" || -L "$tomcat_xml" ]]; then
+  echo 'remote-ops-guacamole-entrypoint: Tomcat logging template unavailable' >&2
+  exit 78
+fi
+if grep -q 'org.apache.catalina.valves.AccessLogValve' "$tomcat_xml"; then
+  sed -i '/<Valve className="org.apache.catalina.valves.AccessLogValve" directory="logs"$/,+2d' "$tomcat_xml"
+fi
+if grep -q 'AccessLogValve' "$tomcat_xml" || ! grep -q '</Server>' "$tomcat_xml"; then
+  echo 'remote-ops-guacamole-entrypoint: unexpected Tomcat logging configuration' >&2
+  exit 78
+fi
+
 # Guacamole 1.6.0 supports the MYSQL_PASSWORD_FILE environment-property
 # contract. Docker Compose may bind a local Secret with mode 0600 and root
 # ownership, so this tiny wrapper deliberately starts as root, copies all

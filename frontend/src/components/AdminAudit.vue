@@ -10,6 +10,7 @@ import type {
 } from '@/api/admin'
 import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
+import { readFilters, writeFilters } from '@/privateFilters'
 import { navigateToDashboardPreservingSearch, type AuditView } from '@/router'
 import { auditViewGroups } from '@/routeMetadata'
 import AccessPagination from './AccessPagination.vue'
@@ -30,6 +31,9 @@ const maxOffset = 100_000
 const offset = ref(0)
 const logs = ref<AdminAuditLog[]>([])
 const total = ref(0)
+const keyword = ref('')
+const sort = ref<'newest' | 'oldest'>('newest')
+const resultCounts = ref<Record<string, number>>({})
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const action = ref('')
@@ -48,7 +52,7 @@ const timelineLeaseId = ref('')
 const auditSearch = ref('')
 const hasAppliedFilters = computed(() => {
   const params = new URLSearchParams(auditSearch.value)
-  return ['action', 'result', 'object_type', 'actor_user_id', 'object_id', 'occurred_from', 'occurred_to']
+  return ['keyword', 'action', 'result', 'object_type', 'actor_user_id', 'object_id', 'occurred_from', 'occurred_to']
     .some((key) => Boolean(params.get(key)))
 })
 const sessionScope = computed(() => {
@@ -87,6 +91,8 @@ const actionLabels = {
 } as const
 type AuditAction = keyof typeof actionLabels
 const classifiedActions: Record<string, string> = {
+  ACCESS_DENIED: '拒绝未授权访问',
+  ACCESS_UNAVAILABLE: '访问的资源不可用',
   AUTH_LOGIN_STARTED: '发起登录',
   AUTH_LOGIN: '登录',
   AUTH_LOGIN_FAILED: '登录失败',
@@ -186,6 +192,9 @@ const directoryReasons: Record<string, string> = {
 }
 
 const objectTypeLabels: Record<string, string> = {
+  ADMIN_RESOURCE: '管理员资源',
+  VM_SNAPSHOT: '虚拟机快照',
+  COLLABORATION: '协作',
   HTTPS_SETTINGS: '访问与证书',
   WORKSPACE_LEASE: '工作空间租约',
   WORKSPACE_INSTANCE: '工作空间实例',
@@ -301,13 +310,15 @@ function accessChangeDetails(log: AdminAuditLog): [string, string][] {
 
 function readUrlState(): void {
   if (typeof window === 'undefined') return
-  const params = new URLSearchParams(window.location.search)
+  const params = readFilters(props.user.id)
   auditSearch.value = params.toString()
   const view = params.get('view')
   auditView.value =
     auditViewGroups.flatMap((group) => [...group.items]).find((item) => item.id === view)?.id ?? 'all'
   timelineLeaseId.value = params.get('audit_lease_id') ?? ''
   action.value = params.get('action') ?? ''
+  keyword.value = params.get('keyword') ?? ''
+  sort.value = params.get('sort') === 'oldest' ? 'oldest' : 'newest'
   result.value = params.get('result') ?? ''
   objectType.value = params.get('object_type') ?? ''
   actorUserId.value = params.get('actor_user_id') ?? ''
@@ -325,6 +336,8 @@ function writeUrlState(nextOffset: number): void {
   const params = new URLSearchParams()
   if (auditView.value !== 'all') params.set('view', auditView.value)
   const values: Record<string, string> = {
+    keyword: keyword.value.trim(),
+    sort: sort.value === 'oldest' ? 'oldest' : '',
     action: action.value.trim(),
     result: result.value,
     object_type: objectType.value.trim(),
@@ -339,11 +352,7 @@ function writeUrlState(nextOffset: number): void {
   if (nextOffset > 0) params.set('offset', String(nextOffset))
   const search = params.toString()
   auditSearch.value = search
-  window.history.pushState(
-    {},
-    '',
-    `${window.location.pathname}${search ? `?${search}` : ''}`,
-  )
+  writeFilters(window.location.pathname, params, props.user.id, true)
 }
 
 async function load(requestedOffset = offset.value) {
@@ -367,6 +376,8 @@ async function load(requestedOffset = offset.value) {
   try {
     const [page, userItems] = await Promise.all([
       props.api.listAdminAuditLogs({
+        keyword: keyword.value.trim() || undefined,
+        sort: sort.value,
         category: logCategories[auditView.value],
         action: action.value.trim() || undefined,
         result: result.value || undefined,
@@ -389,6 +400,7 @@ async function load(requestedOffset = offset.value) {
     if (!stillCurrent()) return
     offset.value = page.offset
     total.value = page.total
+    resultCounts.value = page.result_counts ?? {}
     logs.value = page.items
     users.value = userItems
     state.value = 'ready'
@@ -446,12 +458,15 @@ function search() {
 function changePage(next: number) {
   if (requestInFlight.value || next === offset.value || next < 0 || next > maxOffset) return
   if (next > 0 && next >= total.value) return
+  readUrlState()
   writeUrlState(next)
   void load(next)
 }
 
 function clearFilters(): void {
   if (requestInFlight.value) return
+  keyword.value = ''
+  sort.value = 'newest'
   action.value = ''
   result.value = ''
   objectType.value = ''
@@ -466,6 +481,11 @@ function clearFilters(): void {
 
 function handlePopState() {
   if (window.location.pathname.replace(/\/+$/, '') !== '/admin/audit') return
+  if (!canViewAudit.value) {
+    loadGeneration += 1
+    state.value = 'forbidden'
+    return
+  }
   const priorView = auditView.value
   const wasLeasePanel = showLeasePanel.value
   readUrlState()
@@ -480,11 +500,7 @@ function handlePopState() {
 }
 
 function applySearch(params: URLSearchParams): void {
-  window.history.pushState(
-    {},
-    '',
-    `/admin/audit${params.size ? `?${params}` : ''}`,
-  )
+  writeFilters('/admin/audit', params, props.user.id, true)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
@@ -547,7 +563,7 @@ onBeforeUnmount(() => {
         class="ghost-button"
         type="button"
         :disabled="requestInFlight"
-        @click="() => load()"
+        @click="readUrlState(); load()"
       >
         {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
@@ -650,9 +666,26 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <label class="control-field">
+          <span>关键词</span>
+          <input
+            v-model="keyword"
+            data-testid="audit-keyword"
+            maxlength="320"
+            placeholder="姓名、账号、对象名称或动作码"
+          />
+        </label>
+        <label class="control-field">
+          <span>时间排序</span>
+          <select v-model="sort" data-testid="audit-sort">
+            <option value="newest">最新在前</option>
+            <option value="oldest">最早在前</option>
+          </select>
+        </label>
+        <label class="control-field">
           <span>动作</span>
           <input
             v-model="action"
+            maxlength="128"
             data-testid="audit-action-filter"
             list="audit-action-options"
             placeholder="全部动作或输入完整动作名"
@@ -723,6 +756,12 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </form>
+      <div class="audit-counts" role="status" aria-label="筛选结果统计">
+        <strong>共 {{ total }} 条</strong>
+        <span v-for="(count, code) in resultCounts" :key="code">
+          {{ Object.hasOwn(resultLabels, code) ? resultLabels[code] : '其他' }} {{ count }}
+        </span>
+      </div>
       <StatePanel
         v-if="logs.length === 0"
         title="暂无审计记录"
@@ -832,6 +871,10 @@ onBeforeUnmount(() => {
                         }}
                       </dd>
                     </div>
+                    <div v-if="log.login_ref && /^[a-f0-9]{24}$/.test(log.login_ref)">
+                      <dt>失败尝试关联码</dt>
+                      <dd>{{ log.login_ref }}</dd>
+                    </div>
                     <div v-if="auditView === 'login' || log.reason_code">
                       <dt>原因</dt>
                       <dd>
@@ -898,6 +941,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.audit-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-block: var(--space-3);
+  font-variant-numeric: tabular-nums;
+  color: var(--fe-muted);
+}
 .audit-navigation,
 .audit-view-actions {
   display: flex;

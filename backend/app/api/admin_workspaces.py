@@ -7,6 +7,7 @@ addresses, request bodies and general audit JSON are never returned.
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Any, Literal
@@ -24,13 +25,18 @@ from app.api.auth import require_admin
 from app.api.collaboration import Gateway
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import SearchName, SearchPage, body_only
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
+from app.api.security_audit import DENIAL_REASONS, source_ip
+from app.api.text_input import SingleLine
 from app.collaboration.service import recheck_release_closure, remove_guest_by_admin
 from app.core.config import Settings, get_settings
 from app.db.models import (
+    AccessGroup,
     AuditLog,
     GuacamoleRevokeOutbox,
     Hospital,
+    HospitalGrantRule,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteSession,
@@ -77,6 +83,11 @@ AUDIT_CATEGORY_ACTIONS: dict[AuditCategory, tuple[str, ...]] = {
     "LOGIN": ("AUTH_LOGIN", "AUTH_LOGIN_FAILED", "AUTH_LOGIN_STARTED", "AUTH_LOGOUT"),
     "PASSWORD": ("AUTH_PASSWORD_CHANGED", "USER_PASSWORD_RESET"),
     "OPERATION": (
+        "ACCESS_DENIED",
+        "ACCESS_UNAVAILABLE",
+        "FEISHU_SYNC_INTERVAL_UPDATED",
+        "WORKSPACE_DURATION_POLICY_UPDATED",
+        "FEISHU_SYNC_REQUESTED",
         "HTTPS_DRAFT",
         "HTTPS_CHECK",
         "HTTPS_DISCARD",
@@ -296,7 +307,7 @@ class AdminWorkspaceLeaseListResponse(ApiModel):
 class AdminReleaseRetryRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: SingleLine = Field(min_length=1, max_length=128)
 
     @field_validator("idempotency_key")
     @classmethod
@@ -392,6 +403,7 @@ class AdminAuditLogResponse(ApiModel):
     occurred_at: datetime
     object_name: str | None = None
     auth_method: AuditAuthMethod | None = None
+    login_ref: str | None = None
     reason_code: str | None = None
     detail_fields: list[str] = Field(default_factory=list)
     access_change: AccessAuditTransfer | AccessAuditReschedule | AccessAuditChange | None = None
@@ -404,6 +416,7 @@ class AdminAuditLogListResponse(ApiModel):
     offset: int
     limit: int
     total: int
+    result_counts: dict[str, int]
 
 
 def _snapshot_state(
@@ -1033,14 +1046,13 @@ def retry_release_recovery(
 ) -> AdminReleaseRecoveryResponse:
     """Re-arm eligible current-fence rows for the revoke worker."""
 
-    source_ip = request.client.host if request.client is not None else None
     return AdminReleaseRecoveryResponse(
         **retry_release_revokes(
             session,
             lease_id=lease_id,
             admin_user_id=admin.id,
             idempotency_key=payload.idempotency_key,
-            source_ip=source_ip,
+            source_ip=source_ip(request),
         )
     )
 
@@ -1096,6 +1108,10 @@ def _audit_log_details(audit: AuditLog) -> tuple[AuditAuthMethod | None, str | N
             code = reason.upper()
             if code in AUDIT_LOGIN_REASONS:
                 reason_code = code
+    elif audit.action in {"ACCESS_DENIED", "ACCESS_UNAVAILABLE"}:
+        reason = summary.get("reason")
+        if isinstance(reason, str) and reason in DENIAL_REASONS:
+            reason_code = reason
     elif audit.action == "LEASE_ACQUIRE_FAILED" and audit.object_type == "REMOTE_ENVIRONMENT":
         acquisition_code = summary.get("error_code")
         if isinstance(acquisition_code, str) and acquisition_code in ACQUISITION_ERROR_MESSAGES:
@@ -1262,6 +1278,26 @@ def _access_audit_change(audit: AuditLog) -> AccessAuditChange | None:
     return None
 
 
+class AuditSearch(SearchPage):
+    category: AuditCategory | None = None
+    actor_user_id: UUID | None = None
+    action: str | None = Field(None, max_length=128)
+    result: str | None = Field(None, max_length=32)
+    object_type: str | None = Field(None, max_length=128)
+    object_id: UUID | None = None
+    occurred_from: datetime | None = None
+    occurred_to: datetime | None = None
+    keyword: str | None = Field(None, max_length=320)
+    sort: Literal["newest", "oldest"] = "newest"
+
+
+@router.post("/audit-logs/search", dependencies=[Depends(body_only)])
+def search_audit_logs(
+    session: DBSession, _admin: AdminUser, response: Response, filters: AuditSearch
+) -> AdminAuditLogListResponse:
+    return _query_audit_logs(session, response, **filters.model_dump())
+
+
 @router.get("/audit-logs", response_model=AdminAuditLogListResponse)
 def list_audit_logs(
     session: DBSession,
@@ -1277,6 +1313,20 @@ def list_audit_logs(
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     category: AuditCategory | None = None,
+) -> AdminAuditLogListResponse:
+    return _query_audit_logs(
+        session, response, actor_user_id=actor_user_id, action=action, result=result,
+        object_type=object_type, object_id=object_id, occurred_from=occurred_from,
+        occurred_to=occurred_to, offset=offset, limit=limit, category=category,
+    )
+
+
+def _query_audit_logs(
+    session: Session, response: Response, *, actor_user_id: UUID | None, action: str | None,
+    result: str | None, object_type: str | None, object_id: UUID | None,
+    occurred_from: datetime | None, occurred_to: datetime | None,
+    offset: int, limit: int, category: AuditCategory | None,
+    keyword: str | None = None, sort: str = "newest",
 ) -> AdminAuditLogListResponse:
     response.headers["Cache-Control"] = "no-store"
     conditions: list[ColumnElement[bool]] = []
@@ -1296,23 +1346,13 @@ def list_audit_logs(
         conditions.append(AuditLog.occurred_at >= _utc_query_time(occurred_from))
     if occurred_to is not None:
         conditions.append(AuditLog.occurred_at < _utc_query_time(occurred_to))
-    base = select(AuditLog.id).select_from(AuditLog)
-    if conditions:
-        base = base.where(and_(*conditions))
-    total = int(session.scalar(select(func.count()).select_from(base.subquery())) or 0)
     target_user = aliased(User)
+    target_name = func.coalesce(
+        target_user.name, RemoteEnvironment.name, WorkspaceInstance.vm_name,
+        WorkspacePool.name, Hospital.name, AccessGroup.name, HospitalGrantRule.name,
+    )
     statement = (
-        select(
-            AuditLog,
-            User.name,
-            func.coalesce(
-                target_user.name,
-                RemoteEnvironment.name,
-                WorkspaceInstance.vm_name,
-                WorkspacePool.name,
-                Hospital.name,
-            ),
-        )
+        select(AuditLog, User.name, target_name)
         .select_from(AuditLog)
         .outerjoin(User, User.id == AuditLog.actor_user_id)
         .outerjoin(
@@ -1339,17 +1379,50 @@ def list_audit_logs(
         .outerjoin(
             Hospital, and_(AuditLog.object_type == "HOSPITAL", AuditLog.object_id == Hospital.id)
         )
+        .outerjoin(
+            AccessGroup,
+            and_(AuditLog.object_type == "ACCESS_GROUP", AuditLog.object_id == AccessGroup.id),
+        )
+        .outerjoin(
+            HospitalGrantRule,
+            and_(AuditLog.object_type == "HOSPITAL_GRANT_RULE",
+                 AuditLog.object_id == HospitalGrantRule.id),
+        )
     )
+    if text := (keyword or "").strip():
+        # Search only approved display fields and account names. Never search raw audit JSON.
+        conditions.append(or_(
+            lease_search.user_match(text),
+            target_name.icontains(text, autoescape=True),
+            AuditLog.action.icontains(text, autoescape=True),
+            AuditLog.object_type.icontains(text, autoescape=True),
+        ))
     if conditions:
         statement = statement.where(and_(*conditions))
+    # All joins are to primary keys. Aggregate the same filtered statement before
+    # pagination, including when a stale page is empty.
+    result_counts = {
+        result_code: count for result_code, count in session.execute(
+            statement.with_only_columns(AuditLog.result, func.count()).group_by(AuditLog.result)
+        )
+    }
+    order = (
+        (AuditLog.occurred_at.asc(), AuditLog.id.asc())
+        if sort == "oldest" else (AuditLog.occurred_at.desc(), AuditLog.id.desc())
+    )
     rows = session.execute(
-        statement.order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
+        statement.order_by(*order)
         .offset(offset)
         .limit(limit)
     ).all()
     items = []
     for audit, actor_name, object_name in rows:
         auth_method, reason_code, detail_fields = _audit_log_details(audit)
+        reference = (
+            audit.change_summary.get("login_ref")
+            if audit.action == "AUTH_LOGIN" and audit.result == "FAILURE"
+            and isinstance(audit.change_summary, dict) else None
+        )
         items.append(
             AdminAuditLogResponse(
                 id=audit.id,
@@ -1362,6 +1435,10 @@ def list_audit_logs(
                 occurred_at=audit.occurred_at,
                 object_name=object_name,
                 auth_method=auth_method,
+                login_ref=(
+                    reference if isinstance(reference, str)
+                    and re.fullmatch(r"[a-f0-9]{24}", reference) else None
+                ),
                 reason_code=reason_code,
                 detail_fields=detail_fields,
                 access_change=_access_audit_change(audit),
@@ -1374,7 +1451,53 @@ def list_audit_logs(
                 ),
             )
         )
-    return AdminAuditLogListResponse(items=items, offset=offset, limit=limit, total=total)
+    return AdminAuditLogListResponse(
+        items=items, offset=offset, limit=limit,
+        total=sum(result_counts.values()), result_counts=result_counts,
+    )
+
+
+class LeaseSearchBase(SearchPage):
+    hospital_id: UUID | None = None
+    hospital_name: SearchName | None = None
+    remote_environment_id: UUID | None = None
+    environment_name: SearchName | None = None
+    user_id: UUID | None = None
+
+
+class LeaseOptionsSearch(LeaseSearchBase):
+    kind: lease_search.FieldName
+    scope: LeaseScope
+    q: str = Field("", max_length=320)
+    limit: int = Field(20, ge=1, le=50)
+
+
+class LeaseSearch(LeaseSearchBase):
+    scope: LeaseScope | None = None
+    lease_id: UUID | None = None
+    status: WorkspaceLeaseStatus | None = None
+    user_name: str | None = Field(None, max_length=320)
+    asset: SearchName | None = None
+    workspace_instance_id: UUID | None = None
+    started_from: datetime | None = None
+    started_to: datetime | None = None
+    current_only: bool = False
+    occupied_on: date | None = None
+    sort: Literal["due_asc", "due_desc"] | None = None
+
+
+@router.post("/workspace-lease-options/search", dependencies=[Depends(body_only)])
+def search_lease_options(
+    session: DBSession, admin: AdminUser, filters: LeaseOptionsSearch
+) -> LeaseOptions:
+    return lease_options(session, admin, **filters.model_dump())
+
+
+@router.post("/workspace-leases/search", dependencies=[Depends(body_only)])
+def search_workspace_leases(
+    session: DBSession, admin: AdminUser, settings: SettingsDependency, filters: LeaseSearch
+) -> AdminWorkspaceLeaseListResponse:
+    return list_workspace_leases(session, admin, settings, **filters.model_dump())
 
 
 __all__ = ["router"]

@@ -257,6 +257,29 @@ describe('WorkspaceRequestModal', () => {
     wrapper.unmount()
   })
 
+  it('rejects pasted control characters before a handoff but accepts Chinese and newlines', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceRequestModal, { props: { api, environment, userId } })
+    await flushPromises()
+    const reason = wrapper.get('textarea')
+    const ticket = wrapper.get('input[maxlength="128"]')
+    await reason.setValue('检查\u0000环境')
+    await wrapper.get('form').trigger('submit.prevent')
+    expect(reason.attributes('aria-invalid')).toBe('true')
+    await reason.setValue('检查「设备」\n二次确认')
+    await ticket.setValue('编号\u0085A')
+    await wrapper.get('form').trigger('submit.prevent')
+    expect(ticket.attributes('aria-invalid')).toBe('true')
+    expect(api.acquireLease).not.toHaveBeenCalled()
+    expect(window.open).not.toHaveBeenCalled()
+    await ticket.setValue('编号-A')
+    await wrapper.get('form').trigger('submit.prevent')
+    expect(api.acquireLease).toHaveBeenCalledWith(environment.id, expect.objectContaining({
+      reason: '检查「设备」\n二次确认', ticket_no: '编号-A',
+    }))
+    wrapper.unmount()
+  })
+
   it('associates an allowlisted validation failure without displaying raw server details', async () => {
     const api = apiWith({
       acquireLease: vi.fn().mockRejectedValue(new ApiError(422, 'VALIDATION_ERROR', 'private-validation-detail', [

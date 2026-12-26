@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
@@ -26,6 +27,7 @@ final class AssetConnectionStore {
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int NONCE_BYTES = 12;
     private static final int TAG_BYTES = 16;
+    static final String SEALED = "remoteops-sealed-v1.";
     private static final Pattern CONNECTION_ID = Pattern.compile("[A-Za-z0-9._-]{1,255}");
     private static final Pattern INDEX_ENTRY = Pattern.compile("[a-f0-9]{64}=[a-f0-9-]{36}");
     private final Path directory;
@@ -60,6 +62,22 @@ final class AssetConnectionStore {
             if (key.length != 32)
                 throw invalid();
             String hash = connectionHash(connectionId);
+            String prefix = "connection." + connectionId + ".parameter.";
+            String sealed = base.getProperty(prefix + "password", "");
+            if (!sealed.startsWith(SEALED) || sealed.length() > MAX_BYTES)
+                throw invalid();
+            byte[] bytes = Base64.getDecoder().decode(sealed.substring(SEALED.length()));
+            if (!sealed.equals(SEALED + Base64.getEncoder().encodeToString(bytes)))
+                throw invalid();
+            Properties original = decryptBytes(bytes, key, "remoteops-base-v1:" + hash, false);
+            validate(base, original, connectionId);
+            for (String field : Arrays.asList("hostname", "port", "username", "domain")) {
+                String value = original.getProperty(prefix + field);
+                if (value != null && (field.equals("username") || field.equals("domain")))
+                    value = SEALED;
+                if (!Objects.equals(base.getProperty(prefix + field), value))
+                    throw invalid();
+            }
             Properties index = decrypt("index.bin", key, "remoteops-index-v1", true);
             String published = index.getProperty(hash);
             if (expected != null && (!canonical(expected) || (!candidate && !expected.equals(published))))
@@ -68,7 +86,7 @@ final class AssetConnectionStore {
                 throw invalid();
             String version = candidate ? expected : published;
             if (version == null)
-                return base;
+                return original;
             Properties record = decrypt(version + ".bin", key,
                     "remoteops-asset-v1:" + hash + ":" + version, false);
             validate(base, record, connectionId);
@@ -116,7 +134,11 @@ final class AssetConnectionStore {
 
     private Properties decrypt(String filename, byte[] key, String aad, boolean index)
             throws IOException, GeneralSecurityException {
-        byte[] bytes = read(directory.resolve(filename), MAX_BYTES);
+        return decryptBytes(read(directory.resolve(filename), MAX_BYTES), key, aad, index);
+    }
+
+    private static Properties decryptBytes(byte[] bytes, byte[] key, String aad, boolean index)
+            throws IOException, GeneralSecurityException {
         if (bytes.length < NONCE_BYTES + TAG_BYTES)
             throw invalid();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");

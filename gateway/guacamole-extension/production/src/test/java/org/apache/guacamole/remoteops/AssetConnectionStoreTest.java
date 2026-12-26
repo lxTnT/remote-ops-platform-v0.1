@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
@@ -49,7 +50,7 @@ public class AssetConnectionStoreTest {
         random.nextBytes(key);
         secret = Files.write(temporary.newFile("key").toPath(), key);
         original = Files.write(temporary.newFile("catalog").toPath(),
-                (record("one", "first.invalid", true) + record("two", "second.invalid", true))
+                (protectedRecord("one", "first.invalid") + protectedRecord("two", "second.invalid"))
                         .getBytes(StandardCharsets.ISO_8859_1));
         catalog = ConnectionCatalog.from(original).withStore(
                 AssetConnectionStore.configured(root.toString(), secret.toString()));
@@ -64,14 +65,46 @@ public class AssetConnectionStoreTest {
     }
 
     private void seal(String filename, String aad, String text) throws Exception {
+        Files.write(root.resolve(filename), encrypt(aad, text));
+    }
+
+    private byte[] encrypt(String aad, String text) throws Exception {
         byte[] nonce = new byte[12];
         random.nextBytes(nonce);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
         cipher.updateAAD(aad.getBytes(StandardCharsets.UTF_8));
         byte[] encrypted = cipher.doFinal(text.getBytes(StandardCharsets.ISO_8859_1));
-        Files.write(root.resolve(filename), ByteBuffer.allocate(nonce.length + encrypted.length)
-                .put(nonce).put(encrypted).array());
+        return ByteBuffer.allocate(nonce.length + encrypted.length).put(nonce).put(encrypted).array();
+    }
+
+    private String protectedRecord(String id, String host) throws Exception {
+        String plain = record(id, host, true);
+        String sealed = Base64.getEncoder().encodeToString(encrypt("remoteops-base-v1:" + hash(id), plain));
+        return plain.replace("username=synthetic", "username=remoteops-sealed-v1.")
+                .replace("domain=sample", "domain=remoteops-sealed-v1.")
+                .replace("password=synthetic\\=\\u6d4b\\u8bd5", "password=remoteops-sealed-v1." + sealed);
+    }
+
+    @Test
+    public void rejectsMissingKeyPlaintextAndTamperedBaseEvenWhenOverridden() throws Exception {
+        assertEquals("synthetic=测试", catalog.configurationFor("one").getParameter("password"));
+        assertEquals("sample", catalog.configurationFor("one").getParameter("domain"));
+        assertNull(ConnectionCatalog.from(original).configurationFor("one"));
+        stage("one", operation, record("one", "updated.invalid", false));
+        index(hash("one") + "=" + operation + "\n");
+        String valid = protectedRecord("one", "first.invalid");
+        for (String invalid : new String[] {
+                record("one", "first.invalid", true),
+                valid.replace("first.invalid", "other.invalid"),
+                valid.replace("password=remoteops-sealed-v1.", "password=remoteops-sealed-v1.X"),
+                protectedRecord("other", "first.invalid").replace("connection.other.", "connection.one.")
+        }) {
+            Files.write(original, invalid.getBytes(StandardCharsets.ISO_8859_1));
+            ConnectionCatalog damaged = ConnectionCatalog.from(original).withStore(
+                    AssetConnectionStore.configured(root.toString(), secret.toString()));
+            assertNull(damaged.configurationFor("one"));
+        }
     }
 
     private void stage(String id, String version, String text) throws Exception {

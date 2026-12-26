@@ -60,7 +60,7 @@ try:
         runtime_modules=tuple(name for name in runtime_modules if name!='off_worker')
     elif version['static_materials_profile']=='flat-v2-asset-store-v1':
         runtime_modules+=('asset_store',)
-    elif version['static_materials_profile']=='flat-v2-https-v1':
+    elif version['static_materials_profile'] in ('flat-v2-https-v1','flat-v2-sealed-v1'):
         runtime_modules+=('asset_store','https_store','https_ingress','https_service')
     elif version['static_materials_profile'] not in ('flat-v2-off-worker-v1', 'flat-v2-vm-power-v1'):
         reject()

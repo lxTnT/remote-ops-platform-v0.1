@@ -23,7 +23,6 @@ import os
 import re
 import secrets
 import select
-import shutil
 import socket
 import stat
 import struct
@@ -894,8 +893,8 @@ class JobStore:
                 or frozen_policy is not None
             ):
                 raise _error("PROTOCOL_INVALID")
-            dynamic = self.asset_store is not None and "revision" in credentials
-            pending = self.root / (".input-" + uuid.uuid4().hex) if dynamic else directory
+            protected = self.asset_store is not None
+            pending = self.root / (".input-" + uuid.uuid4().hex) if protected else directory
             try:
                 pending.mkdir(mode=0o700)
                 self._secure_directory(pending)
@@ -921,13 +920,15 @@ class JobStore:
             }
             if rejected_edit is None:
                 raw = canonical_bytes(dict(credentials))
-                if dynamic:
+                if protected:
                     from .asset_store import seal
-                    job["asset_edit"] = True
+                    job["sealed_input"] = True
+                    if "revision" in credentials:
+                        job["asset_edit"] = True
                     raw = seal(self.asset_store._key(), raw, ("job:" + operation_id).encode())
                 self._atomic_write(pending / "credentials.json", raw)
             self._atomic_write(pending / "job.json", canonical_bytes(job))
-            if dynamic:
+            if protected:
                 from .asset_store import _sync
                 _sync(pending)
                 pending.rename(directory)
@@ -1011,7 +1012,7 @@ class JobStore:
             ):
                 raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
             job = self.load_job(operation_id)
-            if job.get("asset_edit") is True:
+            if job.get("asset_edit") is True or job.get("sealed_input") is True:
                 from .asset_store import unseal
                 if self.asset_store is None:
                     raise OnboardingSecurityError("HOST_SOURCE_MISMATCH")
@@ -2911,19 +2912,33 @@ class ProductionOnboardingAdapter:
         )
         if not base_catalog.is_file() or base_catalog.is_symlink():
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
-        shutil.copyfile(base_catalog, candidate)
-        candidate.chmod(0o600)
+        original = base_catalog.read_bytes()
+        store = getattr(self, "asset_store", None)
+        if store is not None:
+            from .asset_store import identity, merged_catalog
+            merged_catalog(store, original, sealed=True)
+            if identity(connection_id) in store.index():
+                raise OnboardingEffectUnknown("SOURCE_CHANGED")
         policy = target.get("certificate_policy", "STRICT")
         if policy not in CERTIFICATE_POLICIES:
             raise OnboardingEffectUnknown("SOURCE_CHANGED")
         generator = self._official_generator()
         if mode == OnboardingMode.CREDENTIAL_UPDATE.value:
             updated = self._update_catalog_credentials(
-                candidate.read_bytes(),
+                original if store is None else store.base_record(original, connection_id, sealed=True),
                 connection_id=connection_id,
                 credentials=credentials,
                 properties_escape=generator.properties_escape,
             )
+            if store is not None:
+                from .c2_shared import catalog
+                from .asset_store import record_bytes
+                replacement = store.seal_record(updated, connection_id)
+                updated = b"".join(
+                    replacement if name == connection_id else record_bytes(original, name)
+                    for name in catalog.parse_catalog_inventory(original).records
+                )
+                merged_catalog(store, updated, sealed=True)
             JobStore._atomic_write(candidate, updated)
             return candidate, connection_id
         hostname = credentials["hostname"]
@@ -2945,14 +2960,18 @@ class ProductionOnboardingAdapter:
         # CLI; onboarding must retain the old catalog's bytes and only replace
         # the selected connection rows.
         encoded_rows = [row.encode("iso-8859-1") for row in generator._record_rows(record)]
-        original = candidate.read_bytes()
+        if store is not None:
+            encoded_rows = store.seal_record(b"\n".join(encoded_rows) + b"\n", connection_id).splitlines()
         prefix = f"connection.{connection_id}.".encode("ascii")
-        kept = [line for line in original.splitlines(keepends=True) if not line.startswith(prefix)]
+        kept = [line for line in original.splitlines(keepends=True)
+                if not line.lstrip().startswith((prefix + b"parameter.", prefix + b"protocol="))]
         newline = b"\r\n" if b"\r\n" in original else b"\n"
         base = b"".join(kept)
         if base and not base.endswith((b"\n", b"\r")):
             base += newline
         updated = base + newline.join(encoded_rows) + newline
+        if store is not None:
+            merged_catalog(store, updated, sealed=True)
         JobStore._atomic_write(candidate, updated)
         return candidate, connection_id
 

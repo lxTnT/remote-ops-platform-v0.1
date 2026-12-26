@@ -95,11 +95,15 @@ class Nginx:
         self.config, self.ca_file = Path(config), ca_file
         self.port, self.run = port, runner or nginx_command
 
-    def probe(self, host, *, health=False, expected_status=200):
-        context = ssl.create_default_context()
+    def probe(self, host, *, health=False, expected_status=200, trusted_pem=None):
+        if trusted_pem is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cadata=trusted_pem)
+        else:
+            context = ssl.create_default_context()
+            if self.ca_file:
+                context.load_verify_locations(cafile=str(self.ca_file))
         context.hostname_checks_common_name = False
-        if self.ca_file:
-            context.load_verify_locations(cafile=str(self.ca_file))
         with socket.create_connection(("127.0.0.1", self.port), timeout=3) as conn:
             with context.wrap_socket(conn, server_hostname=host) as tls:
                 fingerprint = sha256(tls.getpeercert(binary_form=True))

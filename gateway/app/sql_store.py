@@ -59,7 +59,7 @@ class SqlAlchemyStore:
     """
 
     def __init__(self, database_url: str) -> None:
-        self.engine = create_engine(database_url, pool_pre_ping=True)
+        self.engine = create_engine(database_url, pool_pre_ping=True, hide_parameters=True)
         self.sessions = sessionmaker(bind=self.engine, class_=Session, expire_on_commit=False)
         # MySQL waits only briefly for the per-tunnel advisory lock.  A
         # caller that receives the explicit 503 can retry with its own bounded

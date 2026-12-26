@@ -23,9 +23,9 @@ def main() -> int:
             try:
                 poll_feishu_schedule(stop_requested=stopping.is_set)
             except Exception:  # noqa: BLE001 - scheduler must survive one failed run.
-                logger.exception("scheduled Feishu sync failed; retaining last successful cache")
+                logger.error("scheduled Feishu sync failed; retaining last successful cache")
                 if stopping.is_set():
-                    raise
+                    return 1
         return 0
     finally:
         for sig, handler in previous.items():
@@ -33,4 +33,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception:
+        logger.error("Feishu scheduler stopped unexpectedly")
+        raise SystemExit(1) from None

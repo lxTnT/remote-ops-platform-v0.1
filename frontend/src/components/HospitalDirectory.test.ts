@@ -443,7 +443,9 @@ describe('HospitalDirectory', () => {
     expect(detailLink.attributes('href')).toBe(`/hospitals/${first.id}`)
     await detailLink.trigger('click')
     expect(window.location.pathname).toBe(`/hospitals/${first.id}`)
-    expect(window.history.state.directorySearch).toBe('?view=favorites&q=%E5%90%88%E6%88%90')
+    expect(window.history.state.directorySearch).toBe('?view=favorites')
+    expect(window.history.state.directoryFilters).toBeTruthy()
+    expect(JSON.stringify(window.history.state)).not.toContain('合成')
     reopened.unmount()
   })
 

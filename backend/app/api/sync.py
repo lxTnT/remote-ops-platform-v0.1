@@ -16,6 +16,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.private_search import SearchPage, body_only
 from app.api.remote_environments import (
     EnvironmentAccessResponse,
     build_occupancy_summaries,
@@ -159,6 +160,20 @@ def _hospital_response(
         source_updated_at=hospital.source_updated_at,
         last_synced_at=hospital.last_synced_at,
     )
+
+
+class HospitalSearch(SearchPage):
+    q: str | None = Field(None, max_length=128)
+    enabled: bool | None = None
+    remote_status: DirectoryRemoteStatus | None = None
+    hospital_id: list[UUID] | None = Field(None, min_length=1, max_length=50)
+
+
+@router.post("/hospitals/search", dependencies=[Depends(body_only)])
+def search_hospitals(
+    session: DBSession, user: CurrentUser, response: Response, filters: HospitalSearch
+) -> HospitalListResponse:
+    return list_hospitals(session, user, response, **filters.model_dump())
 
 
 @router.get("/hospitals", response_model=HospitalListResponse, summary="List cached hospitals")

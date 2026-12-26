@@ -24,6 +24,8 @@ from app.api.auth import (
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.schema import ApiModel
+from app.api.security_audit import mark_attempt
+from app.api.text_input import SingleLine
 from app.auth.admin_guard import lock_admin_guard, require_admin_survival, require_locked_admin
 from app.auth.local import hash_password, normalize_username, validate_password, verify_password
 from app.core.config import Settings, get_settings
@@ -45,7 +47,7 @@ DBSession = Annotated[Session, Depends(get_db)]
 class LocalLoginRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    username: str = Field(min_length=1, max_length=128)
+    username: SingleLine = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=512)
 
 
@@ -59,8 +61,8 @@ class ChangePasswordRequest(ApiModel):
 class CreateUserRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    username: str = Field(min_length=1, max_length=128)
-    name: str = Field(min_length=1, max_length=255)
+    username: SingleLine = Field(min_length=1, max_length=128)
+    name: SingleLine = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=512)
     role: UserRole = UserRole.OPERATOR
 
@@ -76,7 +78,7 @@ class CreateUserRequest(ApiModel):
 class UpdateUserRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, min_length=1, max_length=255)
+    name: SingleLine | None = Field(default=None, min_length=1, max_length=255)
     role: UserRole | None = None
     status: UserStatus | None = None
 
@@ -205,6 +207,7 @@ def local_login(
 ) -> LocalLoginResponse:
     _local_enabled(settings)
     username = normalize_username(payload.username)
+    mark_attempt(request, "local", username)
     subject_id = session.scalar(
         select(LocalCredential.user_id).where(LocalCredential.username == username)
     )

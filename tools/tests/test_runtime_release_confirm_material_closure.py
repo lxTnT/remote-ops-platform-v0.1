@@ -258,7 +258,7 @@ class ConfirmMaterialClosureTests(unittest.TestCase):
 
     def test_off_profile_actual_assembly_and_all_old_exact_closures(self):
         record,rows=self.record(),self.manifest()
-        self.assertEqual(record['static_materials_profile'],'flat-v2-https-v1')
+        self.assertEqual(record['static_materials_profile'],'flat-v2-sealed-v1')
         self.assertEqual((self.root/OFF).read_bytes(),(self.fixture.source_root/'tools/runtime_release/off_worker.py').read_bytes())
         for profile,removed in [('flat-v2-https-v1',()),('flat-v2-asset-store-v1',material._HTTPS_FILES),('flat-v2-vm-power-v1',('scripts/runtime_release/asset_store.py',)),('flat-v2-off-worker-v1',POWER),('flat-v2-artifacts-v2',(OFF,)),
                 ('flat-v2-deploy-confirm-v1',SUPPORT)]:

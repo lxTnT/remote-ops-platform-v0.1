@@ -96,7 +96,11 @@ def _load_generator():
     return module
 
 
-def test_catalog_generator_upsert_is_atomic_and_preserves_existing_record(tmp_path: Path) -> None:
+def test_catalog_generator_upsert_is_atomic_and_preserves_existing_record(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    from runtime_release.asset_store import AssetStore
+    store = AssetStore("test", parent=tmp_path / "store")
+    store.initialize()
     generator = _load_generator()
     output = tmp_path / "catalog.properties"
     first = generator.CatalogRecord(
@@ -117,11 +121,13 @@ def test_catalog_generator_upsert_is_atomic_and_preserves_existing_record(tmp_pa
         domain=None,
         ignore_certificate=False,
     )
-    generator.write_catalog(output, [first], mode="create")
-    generator.write_catalog(output, [second], mode="upsert")
+    generator.write_catalog(output, [first], mode="create", store=store)
+    generator.write_catalog(output, [second], mode="upsert", store=store)
     rendered = output.read_text(encoding="iso-8859-1")
     assert "connection.conn-a.protocol=rdp" in rendered
     assert "connection.conn-b.protocol=rdp" in rendered
-    assert "secret-a" in rendered
+    assert "secret-a" not in rendered and "secret-b" not in rendered
+    assert b"secret-a" in store.base_record(output.read_bytes(), "conn-a", sealed=True)
+    assert b"secret-b" in store.base_record(output.read_bytes(), "conn-b", sealed=True)
     if os.name != "nt":
         assert output.stat().st_mode & 0o077 == 0

@@ -728,7 +728,7 @@ class GatewayService:
             # write failed.  Keep the PENDING ticket/session and retry the same
             # attempt; the existing-ticket path will reconcile the claim and
             # move the ticket to READY without losing the committed digest.
-            logger.exception("Gateway local commit reconciliation pending")
+            logger.error("Gateway local commit reconciliation pending")
             raise
         self._require_hospital_access(launch, ticket_row, session)
         if not self.store.set_ticket_ready(ticket_digest):
@@ -1272,7 +1272,7 @@ class EventWorker:
                 error_http_status=409 if error_code == DISCONNECT_REVOKE_PENDING else None,
             )
         except Exception:
-            logger.exception("gateway event reviewable failure state update failed")
+            logger.error("gateway event reviewable failure state update failed")
 
     def run_once(self, *, now: datetime | None = None) -> OutboxEvent | None:
         current = now if now is not None else utcnow()
@@ -1288,7 +1288,7 @@ class EventWorker:
             # A transient database failure must not terminate the long-running
             # worker.  The next iteration will retry after the supervisor's
             # delay, while the lease on any prior row eventually expires.
-            logger.exception("gateway event claim failed")
+            logger.error("gateway event claim failed")
             return None
         if event is None:
             return None
@@ -1312,7 +1312,7 @@ class EventWorker:
                         now=send_time,
                     )
                 except Exception:
-                    logger.exception("gateway event pre-send hold failed")
+                    logger.error("gateway event pre-send hold failed")
                 return event
         scoped_start = (
             event.event_key.startswith(TRANSFER_EVENT_PREFIX)
@@ -1333,7 +1333,7 @@ class EventWorker:
                         audit_only_reason=START_PRESENT,
                     )
                 except Exception:
-                    logger.exception("gateway transfer audit presence update failed")
+                    logger.error("gateway transfer audit presence update failed")
                 return event
             retryable = exc.status_code in {408, 429} or exc.status_code >= 500
             deferred_disconnect = (
@@ -1373,7 +1373,7 @@ class EventWorker:
                         owner=self.owner,
                     )
                 except Exception:
-                    logger.exception("gateway event retry state update failed")
+                    logger.error("gateway event retry state update failed")
             else:
                 try:
                     error_class = exc.code
@@ -1398,7 +1398,7 @@ class EventWorker:
                     if marked and event.event_type == "connect":
                         self.store.invalidate_connect_context(event)
                 except Exception:
-                    logger.exception("gateway event dead-letter state update failed")
+                    logger.error("gateway event dead-letter state update failed")
         except Exception:
             # Treat an unexpected transport/provider exception like a transient
             # 503.  This keeps the worker alive and preserves retry semantics.
@@ -1432,11 +1432,11 @@ class EventWorker:
                     if marked and event.event_type == "connect":
                         self.store.invalidate_connect_context(event)
             except Exception:
-                logger.exception("gateway event unexpected failure state update failed")
+                logger.error("gateway event unexpected failure state update failed")
         else:
             try:
                 self.store.mark_delivered(event.event_id, now=current, owner=self.owner)
             except Exception:
                 # Leave the row leased; expiry recovery makes it retryable.
-                logger.exception("gateway event delivered state update failed")
+                logger.error("gateway event delivered state update failed")
         return event

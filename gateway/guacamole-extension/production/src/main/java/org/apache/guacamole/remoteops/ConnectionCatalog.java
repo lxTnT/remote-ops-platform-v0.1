@@ -61,6 +61,9 @@ public final class ConnectionCatalog {
         String protocol = trim(properties.getProperty(base + "protocol"));
         if (protocol == null)
             return null;
+        if (store == null && properties.getProperty(base + "parameter.password", "")
+                .startsWith(AssetConnectionStore.SEALED))
+            return null;
         Properties selected;
         try {
             selected = store == null ? properties : store.select(properties, connectionId, null, false);

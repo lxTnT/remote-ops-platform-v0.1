@@ -230,7 +230,7 @@ export function routePath(route: Route): string {
 export function navigate(route: Route): void {
   const state =
     route.name === 'hospital' && window.location.pathname === '/'
-      ? { directorySearch: window.location.search }
+      ? { directorySearch: window.location.search, directoryFilters: window.history.state?.privateFilters }
       : route.name === 'admin-audit' &&
           route.leaseTimelineId &&
           window.location.pathname === '/admin/workspaces'
@@ -258,7 +258,8 @@ export function directoryPathWithPreservedSearch(): string {
 
 /** Return to the directory while preserving its last query/filter context. */
 export function navigateToDirectoryPreservingSearch(): void {
-  window.history.pushState({}, '', directoryPathWithPreservedSearch())
+  const key = window.history.state?.directoryFilters
+  window.history.pushState(key ? { privateFilters: key } : {}, '', directoryPathWithPreservedSearch())
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 

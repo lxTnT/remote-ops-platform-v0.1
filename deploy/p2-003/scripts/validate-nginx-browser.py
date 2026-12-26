@@ -61,6 +61,19 @@ def validate(path: Path, *, mode: str) -> None:
 
     if "proxy_ssl_verify off" in text:
         _fail("proxy_ssl_verify off is forbidden")
+    if (lines.count("proxy_set_header X-Real-IP $remote_addr;") != 6
+            or lines.count("proxy_set_header X-Forwarded-For $remote_addr;") != 6
+            or any("$proxy_add_x_forwarded_for" in line for line in lines)):
+        _fail("browser edge must replace forwarded addresses")
+    safe_format = ("log_format remote_ops_safe '$time_iso8601 route=$remote_ops_route "
+                   "status=$status upstream=$upstream_status elapsed=$request_time "
+                   "bytes=$body_bytes_sent';")
+    if (safe_format not in lines or "return 404;" not in lines
+            or lines.count("access_log /var/log/nginx/remote-ops.access.log remote_ops_safe;")
+            != lines.count("server {")
+            or lines.count("error_log /dev/null;") != lines.count("server {")
+            or sum(line.startswith("access_log ") for line in lines) != lines.count("server {")):
+        _fail("browser edge requires sanitized status logging")
     if text.count("proxy_ssl_verify on;") != 4:
         _fail("API/Gateway browser upstreams must keep four internal TLS verification directives")
     if text.count("proxy_ssl_trusted_certificate ") != 4:
