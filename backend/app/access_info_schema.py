@@ -7,7 +7,7 @@ ACCESS_COLUMNS = {"access_vpn_entry": 512, "bastion_name": 128, "access_bastion_
 
 
 def require_access_info_schema(inspector: Inspector, revision: str) -> None:
-    if revision not in {ACCESS_INFO_REVISION, "20261224_0040"}:
+    if revision not in {ACCESS_INFO_REVISION, "20261224_0040", "20261226_0041"}:
         return
     columns = {c["name"]: c for c in inspector.get_columns("remote_environments")}
     for name, length in ACCESS_COLUMNS.items():

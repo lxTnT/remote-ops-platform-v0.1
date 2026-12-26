@@ -811,6 +811,11 @@ def serve(worker: PowerWorker, snapshots: "SnapshotWorker", stopping: threading.
 
 
 def main() -> None:
+    # The retained version is only for the initial closed maintenance window.
+    raise SystemExit("RETAINED_POWER_DISABLED")
+
+
+def _inactive_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, type=argparse.FileType("rb"))
     parser.add_argument("--recover-operation", type=UUID)

@@ -21,7 +21,7 @@ BACKEND_SCHEMA_REVISIONS = frozenset(
         "20261204_0037",
         "20261208_0038",
         "20261222_0039",
-        "20261224_0040",
+        "20261224_0040", "20261226_0041",
     }
 )
 _ONBOARDING_COLUMNS = {
@@ -87,7 +87,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
             "20261204_0037",
             "20261208_0038",
             "20261222_0039",
-            "20261224_0040",
+            "20261224_0040", "20261226_0041",
         }:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
@@ -408,3 +408,11 @@ def require_backend_control_schema(
     require_lease_allocation_schema(inspector, revision)
     require_access_info_schema(inspector, revision)
     require_vm_capacity_schema(inspector, revision)
+    require_unused_network(connection, revision)
+
+
+def require_unused_network(connection: Connection | Session, revision: str) -> None:
+    if revision == "20261226_0041" and connection.execute(text(
+        "SELECT EXISTS(SELECT 1 FROM vm_asset_networks) OR EXISTS(SELECT 1 FROM vm_network_waits)"
+    )).scalar_one():
+        raise RuntimeError("RETAINED_NETWORK_DATA_PRESENT")
