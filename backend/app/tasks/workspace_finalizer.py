@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from uuid import UUID
@@ -23,6 +24,8 @@ from app.db.models import (
     utcnow,
 )
 from app.proxmox.provider import HttpProxmoxProvider, ProxmoxProvider
+from app.workspaces.network import NetworkWait
+from app.workspaces.network_wait import recover_one
 from app.workspaces.service import (
     fail_wake_acquisition,
     finalize_registered_release,
@@ -51,11 +54,13 @@ class WorkspaceFinalizer:
     def finish_wakes(self, stop: threading.Event) -> None:
         identifier = WorkspaceLeaseAcquisition.id
         query = (
-            select(identifier, VmPowerControl.phase)
+            select(identifier, VmPowerControl.phase, NetworkWait.cold)
             .outerjoin(VmPowerControl, VmPowerControl.wake_request_id == identifier)
+            .outerjoin(NetworkWait, NetworkWait.request_id == identifier)
             .where(
                 or_(
                     VmPowerControl.phase == "READY",
+                    NetworkWait.cold.is_(False),
                     WorkspaceLeaseAcquisition.created_at <= utcnow() - timedelta(minutes=1),
                 ),
                 WorkspaceLeaseAcquisition.result_error_code == STARTING,
@@ -67,21 +72,33 @@ class WorkspaceFinalizer:
         limit = self.settings.workspace_release_finalize_batch_size
         with self.factory() as session:
             ids = session.execute(query.order_by(identifier).limit(limit)).all()
-        for request_id, phase in ids:
+
+        def resume(item: tuple[UUID, str | None, bool | None]) -> None:
+            request_id, phase, cold = item
             if stop.is_set():
                 return
-            self.wake_after = request_id
             try:
                 with self.factory() as session:
-                    if phase == "READY":
+                    if phase == "READY" or cold is False:
                         finalize_wake_acquisition(session, request_id)
                     else:
                         fail_wake_acquisition(session, request_id, expired_only=True)
             except Exception:
                 # Keep SQL parameters and file paths out of logs.
                 logger.warning("API wake finalization deferred for %s", request_id)
+
+        if ids:
+            # IO happens outside DB locks. Bound parallelism on bursts of cold starts.
+            self.wake_after = ids[-1][0]
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="wake") as workers:
+                list(workers.map(resume, (tuple(row) for row in ids)))
         if len(ids) < limit:
             self.wake_after = None
+
+    def recover_network(self, stop: threading.Event) -> None:
+        if not stop.is_set():
+            with self.factory() as session:
+                recover_one(session)
 
     def finish_releases(self, stop: threading.Event) -> None:
         identifier = WorkspaceLease.id
@@ -141,9 +158,14 @@ class WorkspaceFinalizer:
                 if op and op.id == op_id and op.state == "QUEUED" and op.created_at <= deadline:
                     change_snapshot(session, op, "FAILED", "SNAPSHOT_QUEUE_EXPIRED")
 
-    def run(self, stop: threading.Event) -> None:
+    def run(self, stop: threading.Event, *, network: bool = False) -> None:
+        tasks = (
+            (self.finish_wakes, self.recover_network)
+            if network
+            else (self.finish_releases, self.expire_snapshot_queue)
+        )
         while not stop.is_set():
-            for finish in (self.finish_wakes, self.finish_releases, self.expire_snapshot_queue):
+            for finish in tasks:
                 if stop.is_set():
                     return
                 try:
@@ -152,7 +174,7 @@ class WorkspaceFinalizer:
                     logger.warning(
                         "API workspace finalization queue unavailable: %s", finish.__name__
                     )
-            stop.wait(2)
+            stop.wait(1 if network else 2)
 
 
 def workspace_lifespan(
@@ -163,10 +185,11 @@ def workspace_lifespan(
         stop = threading.Event()
         finalizer = WorkspaceFinalizer(factory, settings, HttpProxmoxProvider(settings))
         task = asyncio.create_task(asyncio.to_thread(finalizer.run, stop))
+        network_task = asyncio.create_task(asyncio.to_thread(finalizer.run, stop, network=True))
         try:
             yield
         finally:
             stop.set()
-            await task
+            await asyncio.gather(task, network_task)
 
     return lifespan

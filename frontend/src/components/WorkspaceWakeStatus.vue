@@ -14,12 +14,31 @@ const error = ref('')
 let owner: AbortController | undefined
 const pending = computed(() => props.item.state === 'STARTING')
 const inQueue = computed(() => ['QUEUED', 'RECLAIMING'].includes(props.item.stage ?? ''))
+// Only show operator-safe categories; the network response may refer to an
+// asset which was never leased by this user.
+function networkFailure(reason: string): string {
+  switch (reason) {
+    case 'NETWORK_TIMEOUT':
+    case 'DHCP_PENDING': return '未能及时获取网络地址，请稍后重新申请或联系管理员。'
+    case 'RDP_NOT_READY': return '远程桌面尚未就绪，请稍后重新申请。'
+    case 'AGENT_DISABLED':
+    case 'AGENT_UNAVAILABLE':
+    case 'VM_OFFLINE':
+    case 'PVE_UNAVAILABLE': return '暂时无法读取虚拟机的网络状态，请稍后重试或联系管理员。'
+    case 'RETRY_PAUSED': return '自动唤醒已暂停，请联系管理员检查。'
+    default: return '工作空间网络未通过核对，请联系管理员检查。'
+  }
+}
 const title = computed(() => {
   if (props.item.state === 'CHECK_REQUIRED') return 'Windows 启动超时，结果待核对，请联系管理员。'
-  if (props.item.state === 'FAILED') return '工作空间准备未完成，请核对申请状态后重试。'
+  if (props.item.state === 'FAILED') return props.item.network_reason
+    ? networkFailure(props.item.network_reason) : '工作空间准备未完成，请核对申请状态后重试。'
   switch (props.item.stage) {
     case 'QUEUED': return '正在等待可用资源'
     case 'RECLAIMING': return '正在回收空闲资源'
+    case 'WAIT_AGENT': return '正在等待 Windows 网络服务响应'
+    case 'WAIT_DHCP': return '正在等待网络地址分配'
+    case 'SWITCHING': return '当前资产网络暂不可用，正在尝试其他可用资产'
     case 'WAIT_RDP': return '正在等待远程桌面就绪'
     default: return '正在启动 Windows，远程桌面就绪后可在此进入。'
   }
@@ -65,6 +84,7 @@ onBeforeUnmount(() => owner?.abort())
     <div role="status">
       <strong v-if="item.environment_name">{{ item.environment_name }} · </strong>
       <strong>{{ title }}</strong>
+      <p v-if="item.switched && item.stage !== 'SWITCHING'">已改用当前环境的另一台资产。</p>
       <p v-if="pending && inQueue">
         <span v-if="item.stage === 'QUEUED'">{{ reasons.get(item.reason ?? '') ?? '正在核对资源状态。' }}</span>
         <span v-if="item.ahead != null && item.ahead > 0">前方还有 {{ item.ahead }} 个申请。</span>

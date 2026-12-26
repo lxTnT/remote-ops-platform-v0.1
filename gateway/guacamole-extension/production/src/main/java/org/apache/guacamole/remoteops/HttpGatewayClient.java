@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 
-/** HTTPS client for the two fixed internal extension endpoints. */
+/** HTTPS client for the fixed internal extension endpoints. */
 public final class HttpGatewayClient implements ExtensionGateway {
 
     private static final int MAX_RESPONSE_BYTES = 64 * 1024;
@@ -68,11 +68,15 @@ public final class HttpGatewayClient implements ExtensionGateway {
         boolean tracking = response.containsKey("collaboration_tracking")
                 && booleanField(response, "collaboration_tracking");
         response.remove("collaboration_tracking");
-        requireExactKeys(response, "connection_id", "lease_id", "launch_reference",
+        // The old extension also validates exact fields; a mixed rollout fails
+        // closed both ways instead of opening a stale address from the catalog.
+        requireExactKeys(response, "endpoint_contract", "connection_id", "lease_id", "launch_reference",
                 "operation", "expires_at", "file_upload_enabled",
                 "file_download_enabled", "file_transfer_label", "file_transfer_drive_name",
                 "file_transfer_drive_path", "file_transfer_create_drive_path",
                 "file_transfer_kill_switch_enabled");
+        if (!"live-v1".equals(response.get("endpoint_contract")))
+            throw new IllegalArgumentException("RDP endpoint contract mismatch");
         String operation = response.get("operation");
         if (!"INITIAL_REDEEM".equals(operation) && !"RECONNECT".equals(operation))
             throw new IllegalArgumentException("Gateway operation is invalid");
@@ -101,6 +105,51 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 drivePolicy,
                 killSwitch,
                 tracking);
+    }
+
+    @Override
+    public String guestEndpoint(CookieClaims cookies, UUID leaseId, String connectionId,
+            String catalogDigest, String launchReference) throws Exception {
+        String nonce = UUID.randomUUID().toString();
+        String body = JsonCodec.object(
+                "request_id", nonce,
+                "launch_reference", require(launchReference, "launch reference"),
+                "browser_ticket", cookies.getTicket(),
+                "browser_session", cookies.getBrowserSession(),
+                "catalog_digest", requireDigest(catalogDigest),
+                "lease_id", leaseId.toString(),
+                "connection_id", connectionId);
+        long started = System.nanoTime();
+        Map<String, String> response = JsonCodec.parseObject(
+                postOnceRaw("/v1/extension/guest-endpoint", body, 10000));
+        requireExactKeys(response, "request_id", "lease_id", "connection_id",
+                "mode", "hostname", "expires_at");
+        if (!nonce.equals(response.get("request_id"))
+                || !leaseId.toString().equals(response.get("lease_id"))
+                || !connectionId.equals(response.get("connection_id"))
+                || !Instant.parse(response.get("expires_at")).isAfter(Instant.now())
+                || System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(10))
+            throw new IOException("Invalid endpoint decision");
+        String host = response.get("hostname");
+        if ("MANUAL".equals(response.get("mode")) && "".equals(host))
+            return host;
+        if (!"AUTO".equals(response.get("mode")) || !isGuestIPv4(host))
+            throw new IOException("Invalid endpoint address");
+        return host;
+    }
+
+    private static boolean isGuestIPv4(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4)
+            return false;
+        for (String part : parts) {
+            if (!part.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(part) > 255)
+                return false;
+        }
+        int first = Integer.parseInt(parts[0]);
+        int second = Integer.parseInt(parts[1]);
+        return first == 10 || (first == 172 && second >= 16 && second <= 31)
+                || (first == 192 && second == 168);
     }
 
     @Override

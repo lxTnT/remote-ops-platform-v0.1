@@ -14,6 +14,8 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.asset_network import NetworkView
+from app.api.asset_network import view as network_view
 from app.api.asset_operations import router as asset_operations_router
 from app.api.auth import get_current_user, get_invitation_auth, require_admin
 from app.api.dependencies import get_db
@@ -79,7 +81,6 @@ from app.workspaces.assets import (
     WINDOWS_ASSET_INVENTORY_POOL_ID,
     ensure_windows_asset_inventory,
 )
-from app.workspaces.capacity import queue_progress
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
@@ -87,6 +88,8 @@ from app.workspaces.file_transfer import (
     derive_policy_label,
     policy_path_for_lease,
 )
+from app.workspaces.network import AssetNetwork
+from app.workspaces.network_wait import progress as network_progress
 from app.workspaces.onboarding import assert_new_activity_allowed
 from app.workspaces.resource_evaluator import instance_has_active_facts
 from app.workspaces.service import (
@@ -235,6 +238,7 @@ class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
     model_config = ConfigDict(extra="forbid")
 
     workspace_instance_id: UUID
+    network: NetworkView | None = None
     collaboration_enabled: bool = Field(json_schema_extra={"deprecated": True})
     vm_power_enabled: bool
     vm_power_revision: int
@@ -684,7 +688,11 @@ class WorkspaceWakeResponse(ApiModel):
     remote_environment_id: UUID
     state: Literal["STARTING", "CHECK_REQUIRED", "FAILED"]
     environment_name: str | None = None
-    stage: Literal["QUEUED", "RECLAIMING", "STARTING", "WAIT_RDP"] | None = None
+    stage: Literal[
+        "QUEUED", "RECLAIMING", "STARTING", "WAIT_RDP", "WAIT_AGENT", "WAIT_DHCP", "SWITCHING"
+    ] | None = None
+    network_reason: str | None = None
+    switched: bool = False
     ahead: int = 0
     deadline_at: datetime | None = None
     reason: str | None = None
@@ -847,6 +855,7 @@ class GuacamoleDisconnectEvent(ApiModel):
 class GuacamoleAuthorizeRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    endpoint_contract: Literal["live-v1"] | None = None
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     redeem_attempt_id: UUID
@@ -928,6 +937,7 @@ class GuacamoleTransferStatusResponse(ApiModel):
 class GuacamoleCommitRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
+    endpoint_contract: Literal["live-v1"] | None = None
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     browser_session_digest: str = Field(pattern="^[0-9a-f]{64}$")
@@ -997,6 +1007,7 @@ def serialize_workspace_instance_admin(
     instance: WorkspaceInstance,
     *,
     linked_environment_ids: list[UUID] | None = None,
+    networks: dict[UUID, AssetNetwork] | None = None,
 ) -> WorkspaceInstanceAdminResponse:
     linked_ids = linked_environment_ids
     if linked_ids is None:
@@ -1004,6 +1015,8 @@ def serialize_workspace_instance_admin(
     return WorkspaceInstanceAdminResponse(
         **_instance_response(instance).model_dump(),
         workspace_instance_id=instance.id,
+        network=network_view(instance, networks.get(instance.id) if networks is not None
+                             else session.get(AssetNetwork, instance.id)),
         collaboration_enabled=instance.collaboration_enabled,
         vm_power_enabled=instance.vm_power_enabled,
         vm_power_revision=instance.vm_power_revision,
@@ -1842,11 +1855,12 @@ def list_windows_assets(
     )
     linked = _linked_environments(session, [item.id for item in items])
     activity = asset_activity(session, items, linked)
+    networks = {row.instance_id: row for row in session.scalars(select(AssetNetwork))}
     return WindowsAssetInventoryResponse(
         items=[
             WindowsAssetResponse(
                 **serialize_workspace_instance_admin(
-                    session, item, linked_environment_ids=linked.get(item.id, [])
+                    session, item, linked_environment_ids=linked.get(item.id, []), networks=networks
                 ).model_dump(),
                 activity=activity[item.id],
             )
@@ -1898,9 +1912,12 @@ def list_admin_workspace_instances(
         query.order_by(WorkspaceInstance.id).offset(offset).limit(limit)
     ).all()
     linked = _linked_environments(session, [item.id for item in instances])
+    networks = {row.instance_id: row for row in session.scalars(
+        select(AssetNetwork).where(AssetNetwork.instance_id.in_([i.id for i in instances]))
+    )}
     items = [
         serialize_workspace_instance_admin(
-            session, item, linked_environment_ids=linked.get(item.id, [])
+            session, item, linked_environment_ids=linked.get(item.id, []), networks=networks
         )
         for item in instances
     ]
@@ -2367,7 +2384,7 @@ def create_lease(
     except WakeQueued as pending:
         receipt = WorkspaceWakeResponse(
             request_id=pending.request_id, remote_environment_id=environment_id, state="STARTING",
-            **queue_progress(session, pending.request_id),
+            **network_progress(session, pending.request_id, True),
         )
         return JSONResponse(
             receipt.model_dump(mode="json"), status_code=202, headers={"Cache-Control": "no-store"}
@@ -2389,8 +2406,13 @@ def cancel_wake(
     ).with_for_update().execution_options(populate_existing=True))
     if record is None or record.lease_id or record.result_error_code != STARTING:
         raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
-    request = session.get(WorkspaceWakeRequest, request_id)
-    if request is None:
+    from app.workspaces.network import NetworkWait
+
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
+    wait = session.get(NetworkWait, request_id, with_for_update=True, populate_existing=True)
+    if request is None or (wait and (wait.finished or wait.instance_id != request.instance_id)):
         raise AppError("POWER_QUEUE_CONFLICT", "Request is not pending", 409)
     session.get(WorkspaceInstance, request.instance_id, with_for_update=True)
     record.result_error_code, record.result_status_code = "WORKSPACE_WAKE_CANCELLED", 409
@@ -2442,7 +2464,7 @@ def _my_wake_requests(session: Session, user_id: UUID) -> list[WorkspaceWakeResp
         result.append(WorkspaceWakeResponse(
             request_id=request_id, remote_environment_id=environment_id,
             environment_name=name, state=state,
-            **(queue_progress(session, request_id) if code == STARTING else {}),
+            **network_progress(session, request_id, code == STARTING),
         ))
     return result
 
@@ -2915,6 +2937,7 @@ def guacamole_authorize(
 ) -> GuacamoleAuthorizeResponse:
     authorization_result: GuacamoleAuthorizationResult = authorize_launch_claim(
         session,
+        endpoint_contract=payload.endpoint_contract,
         lease_id=payload.lease_id,
         launch_reference=payload.launch_reference,
         redeem_attempt_id=payload.redeem_attempt_id,
@@ -3090,6 +3113,7 @@ def guacamole_commit(
 ) -> GuacamoleCommitResponse:
     result: GuacamoleAuthorizationResult = commit_launch_claim(
         session,
+        endpoint_contract=payload.endpoint_contract,
         authorization_id=authorization_id,
         lease_id=payload.lease_id,
         launch_reference=payload.launch_reference,

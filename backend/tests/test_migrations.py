@@ -335,7 +335,7 @@ _ASSET_LIST_REVISION = "20261124_0029"
 _ACCESS_GROUP_REVISION = "20261125_0030"
 _DOMAIN_SELF_SERVICE_REVISION = "20261126_0031"
 _BACKEND_SETTINGS = "20261126_0032"
-_BACKEND_HEAD = "20261224_0040"
+_BACKEND_HEAD = "20261226_0041"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -2041,16 +2041,27 @@ def test_capacity_migration_resumes_empty_partial_and_blocks_unsafe_rollback(tmp
                 "(id,user_id,idempotency_key_hash,request_fingerprint,result_error_code) "
                 "SELECT randomblob(16),id,'key','request','WORKSPACE_STARTING' FROM users LIMIT 1"
             ))
-        with pytest.raises(RuntimeError, match="VM_CAPACITY_DOWNGRADE_BUSY"):
+        with pytest.raises(RuntimeError, match="VM_NETWORK_DOWNGRADE_BUSY"):
             command.downgrade(config, previous)
         _assert_migration_revision(engine, _BACKEND_HEAD)
         with engine.begin() as conn:
             conn.execute(text("UPDATE workspace_lease_acquisitions SET result_error_code='WORKSPACE_START_FAILED'"))
+            conn.execute(text(
+                "INSERT INTO vm_network_waits "
+                "(request_id,instance_id,first_instance_id,due_at,address_seen,budget_seconds,cold,finished) "
+                "VALUES (randomblob(16),randomblob(16),randomblob(16),CURRENT_TIMESTAMP,0,300,0,1)"
+            ))
+        with pytest.raises(RuntimeError, match="VM_NETWORK_RETAIN_WITH_COMPATIBLE_RELEASE"):
+            command.downgrade(config, previous)
+        _assert_migration_revision(engine, _BACKEND_HEAD)
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT COUNT(*) FROM vm_network_waits")) == 1
+            conn.execute(text("DELETE FROM vm_network_waits"))
             conn.execute(CapacityNode.__table__.insert().values(node="synthetic"))
         with pytest.raises(RuntimeError, match="VM_CAPACITY_RETAIN_WITH_COMPATIBLE_RELEASE"):
             command.downgrade(config, previous)
-        _assert_migration_revision(engine, _BACKEND_HEAD)
-        require_vm_capacity_schema(inspect(engine), _BACKEND_HEAD)
+        _assert_migration_revision(engine, "20261224_0040")
+        require_vm_capacity_schema(inspect(engine), "20261224_0040")
     finally:
         engine.dispose()
         get_settings.cache_clear()

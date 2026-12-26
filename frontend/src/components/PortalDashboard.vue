@@ -120,6 +120,7 @@ const issues = computed(() => {
     { label: '资产不可用', count: counts?.unavailable, route: { name: 'admin-resources', initialAssetSection: 'unavailable' } },
     { label: '连接任务异常', count: counts?.operations, route: { name: 'admin-resources', initialAssetSection: 'operations' } },
     { label: '自动启停异常', count: counts?.power, route: { name: 'admin-resources', initialAssetSection: 'power' } },
+    { label: '资产网络异常', count: counts?.network, route: { name: 'admin-resources', initialAssetSection: 'network' } },
     { label: '中转容量保护', count: capacity === 'BLOCKED' ? 1 : capacity === 'OK' || capacity === 'DISABLED' ? 0 : undefined,
       route: { name: 'admin-dashboard', showTransferSettings: true } },
   ]

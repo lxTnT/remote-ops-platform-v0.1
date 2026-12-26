@@ -181,7 +181,7 @@ class DomainTransition:
 
         app = self.app
         base = app.store.read_revision(app.store.current().revision)
-        head = "20261224_0040"
+        head = "20261226_0041"
         gateway = {"head": "0004_fe010_collaboration"}
         spec = dict(version=2, mode="retained_rollback",
                     source=dict(root=str(app.version_root), head=head), target=dict(head=head),

@@ -51,7 +51,7 @@ def snapshot_schema_definition() -> tuple[
 
 def require_vm_snapshot_schema(inspector: Inspector, revision: str) -> None:
     if revision not in {
-        "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"
+        "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"
     }:
         return
     from sqlalchemy.dialects import mysql, sqlite
@@ -121,7 +121,7 @@ def require_vm_snapshot_schema(inspector: Inspector, revision: str) -> None:
 
 
 def require_snapshot_scope_schema(inspector: Inspector, revision: str) -> None:
-    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 

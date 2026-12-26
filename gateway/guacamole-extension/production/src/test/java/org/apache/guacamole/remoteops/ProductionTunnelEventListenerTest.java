@@ -17,6 +17,7 @@ import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
@@ -265,6 +267,105 @@ public final class ProductionTunnelEventListenerTest {
         }
         finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void endpointDecisionIsFreshBoundAndNeverRetriedOrCoercedToManual() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair key = generator.generateKeyPair();
+        X509Certificate certificate = selfSigned(key);
+        KeyStore store = KeyStore.getInstance("JKS");
+        store.load(null, null);
+        store.setKeyEntry("server", key.getPrivate(), "testpass".toCharArray(),
+                new java.security.cert.Certificate[] {certificate});
+        KeyManagerFactory managers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        managers.init(store, "testpass".toCharArray());
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(managers.getKeyManagers(), null, null);
+        TrustManagerFactory trust = TrustManagerFactory.getInstance(
+                TrustManagerFactory.getDefaultAlgorithm());
+        trust.init(store);
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, trust.getTrustManagers(), null);
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(context));
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        UUID lease = UUID.randomUUID();
+        String digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        java.util.concurrent.atomic.AtomicInteger redeems = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/v1/extension/redeem", exchange -> {
+            int attempt = redeems.incrementAndGet();
+            // Same strict transfer envelope as before dynamic addressing. Neither an
+            // old Gateway nor an unknown endpoint contract may allow a catalog open.
+            String contract = attempt == 1 ? "" : attempt == 2
+                    ? "\"endpoint_contract\":\"static\"," : "\"endpoint_contract\":\"live-v1\",";
+            String payload = "{" + contract
+                    + "\"connection_id\":\"test\",\"lease_id\":\"" + lease + "\","
+                    + "\"launch_reference\":\"synthetic-launch\",\"operation\":\"INITIAL_REDEEM\","
+                    + "\"expires_at\":\"" + Instant.now().plusSeconds(60) + "\","
+                    + "\"file_upload_enabled\":false,\"file_download_enabled\":false,"
+                    + "\"file_transfer_label\":\"NO_FILE\",\"file_transfer_drive_name\":\"RemoteOps-Files\","
+                    + "\"file_transfer_drive_path\":null,\"file_transfer_create_drive_path\":true,"
+                    + "\"file_transfer_kill_switch_enabled\":false}";
+            byte[] reply = payload.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, reply.length);
+            exchange.getResponseBody().write(reply);
+            exchange.close();
+        });
+        server.createContext("/v1/extension/guest-endpoint", exchange -> {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            int next;
+            while ((next = exchange.getRequestBody().read()) != -1)
+                bytes.write(next);
+            java.util.Map<String, String> request = JsonCodec.parseObject(
+                    new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+            if (!"synthetic-key".equals(exchange.getRequestHeaders().getFirst("X-Guacamole-Extension-Key"))
+                    || !"synthetic-launch".equals(request.get("launch_reference"))
+                    || !lease.toString().equals(request.get("lease_id"))
+                    || !digest.equals(request.get("catalog_digest")) || request.containsKey("hostname")) {
+                exchange.sendResponseHeaders(401, -1);
+                exchange.close();
+                return;
+            }
+            int n = calls.incrementAndGet();
+            String host = n == 2 || n == 4 ? "" : n == 5 ? "169.254.1.2" : "172.22.41.11";
+            byte[] answer = JsonCodec.object(
+                    "request_id", n == 3 ? UUID.randomUUID().toString() : request.get("request_id"),
+                    "lease_id", lease.toString(), "connection_id", request.get("connection_id"),
+                    "mode", n == 2 || n == 6 ? "MANUAL" : "AUTO", "hostname", host,
+                    "expires_at", Instant.now().plusSeconds(n == 7 ? -60 : 60).toString()
+            ).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(n == 8 ? 503 : 200, answer.length);
+            exchange.getResponseBody().write(answer);
+            exchange.close();
+        });
+        server.start();
+        try {
+            HttpGatewayClient gateway = new HttpGatewayClient(
+                    "https://localhost:" + server.getAddress().getPort(),
+                    "synthetic-key", clientContext, 1000);
+            for (int i = 0; i < 2; i++)
+                Assert.assertThrows(IllegalArgumentException.class,
+                        () -> gateway.redeem("opaque-ticket", "opaque-session", digest));
+            Assert.assertEquals("test", gateway.redeem(
+                    "opaque-ticket", "opaque-session", digest).getConnectionId());
+            Assert.assertEquals(3, redeems.get());
+            CookieClaims cookies = CookieClaims.fromCredentials(credentials(),
+                    RuntimeSettings.DEFAULT_TICKET_COOKIE, RuntimeSettings.DEFAULT_SESSION_COOKIE);
+            Assert.assertEquals("172.22.41.11", gateway.guestEndpoint(
+                    cookies, lease, "test", digest, "synthetic-launch"));
+            Assert.assertEquals("", gateway.guestEndpoint(
+                    cookies, lease, "test", digest, "synthetic-launch"));
+            for (int i = 3; i <= 8; ++i)
+                Assert.assertThrows(IOException.class,
+                        () -> gateway.guestEndpoint(cookies, lease, "test", digest, "synthetic-launch"));
+            Assert.assertEquals(8, calls.get());
+        }
+        finally {
+            server.stop(0);
         }
     }
 

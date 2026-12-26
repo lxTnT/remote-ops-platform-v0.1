@@ -325,7 +325,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"} if role == "backend"
+expected_revisions = ({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"} if role == "backend"
                       else {"0003_fe01221_event_contract", "0004_fe010_collaboration"})
 known_reasons = {
     "TABLE_MISSING",
@@ -351,7 +351,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -446,7 +446,7 @@ def snapshot_schema_definition() -> tuple[
 
 
 def require_vm_snapshot_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -515,7 +515,7 @@ def require_vm_snapshot_schema(inspector, revision: str) -> None:
 
 
 def require_access_info_schema(inspector, revision):
-    if revision not in {"20261222_0039", "20261224_0040"}:
+    if revision not in {"20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     columns = {c["name"]: c for c in inspector.get_columns("remote_environments")}
     for name, length in (("access_vpn_entry", 512), ("bastion_name", 128), ("access_bastion_url", 2048)):
@@ -527,6 +527,27 @@ def require_access_info_schema(inspector, revision):
 
 
 CAPACITY_REVISION = "20261224_0040"
+NETWORK_REVISION = "20261226_0041"
+
+
+def network_tables() -> dict[str, dict[str, str]]:
+    return {
+        "vm_asset_networks": {
+            "instance_id": "binary(16)", "mode": "varchar(8)", "revision": "int",
+            "node": "varchar(128)", "vm_id": "int", "connection_id": "varchar(255)",
+            "vm_uuid": "binary(16)?", "mac": "varchar(17)?", "subnet": "varchar(18)?",
+            "ipv4": "varchar(15)?", "observed_at": "datetime(6)?", "agent_enabled": "tinyint(1)?",
+            "reason": "varchar(40)?", "failures": "int", "retry_at": "datetime(6)?",
+            "cooldown_until": "datetime(6)?", "reservation": "binary(16)?",
+            "recovery_start": "binary(16)?",
+        },
+        "vm_network_waits": {
+            "request_id": "binary(16)", "instance_id": "binary(16)", "first_instance_id": "binary(16)",
+            "started_at": "datetime(6)?", "due_at": "datetime(6)", "reason": "varchar(40)?",
+            "address_seen": "tinyint(1)", "budget_seconds": "int",
+            "cold": "tinyint(1)", "finished": "tinyint(1)",
+        },
+    }
 
 
 def capacity_tables() -> dict[str, dict[str, str]]:
@@ -556,13 +577,16 @@ def capacity_tables() -> dict[str, dict[str, str]]:
 
 
 def require_vm_capacity_schema(inspector, revision: str) -> None:
-    if revision != CAPACITY_REVISION:
+    if revision not in (CAPACITY_REVISION, NETWORK_REVISION):
         return
     dialect = inspector.bind.dialect
     aliases = {"integer": "int"}
     if dialect.name == "sqlite":
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    for table, expected in capacity_tables().items():
+    tables = capacity_tables()
+    if revision == NETWORK_REVISION:
+        tables.update(network_tables())
+    for table, expected in tables.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_CAPACITY_SCHEMA_INVALID")
         if dialect.name == "mysql":
@@ -593,7 +617,7 @@ def require_vm_capacity_schema(inspector, revision: str) -> None:
 
 
 def require_lease_allocation_schema(inspector, revision):
-    if revision not in {"20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     columns = {column["name"]: column for column in inspector.get_columns("workspace_leases")}
     for name, kinds in (
@@ -617,7 +641,7 @@ def require_hospital_grant_rule_schema(inspector, revision):
     RULES = 'hospital_grant_rules'
     GRANTS = 'hospital_access_grants'
     ERROR = 'HOSPITAL_GRANT_RULE_SCHEMA_INVALID'
-    if revision not in {"20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     mysql = inspector.bind.dialect.name == "mysql"
     if not inspector.has_table(RULES) or not inspector.has_table(GRANTS):
@@ -709,7 +733,7 @@ def require_hospital_grant_rule_schema(inspector, revision):
         raise RuntimeError(ERROR)
 
 def require_snapshot_scope_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -820,7 +844,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -830,7 +854,7 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         for name, specs in (
             ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
             ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
@@ -895,7 +919,7 @@ def require_preference_column(column, dialect, name, default):
 
 
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy import types
 
@@ -987,7 +1011,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -1072,7 +1096,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -1420,7 +1444,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -1436,7 +1460,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -1651,7 +1675,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"})
 _ONBOARDING_COLUMNS = {
     "resource_onboarding_operations": {
         "id",
@@ -1746,7 +1770,7 @@ def snapshot_schema_definition() -> tuple[
 
 
 def require_vm_snapshot_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -1815,7 +1839,7 @@ def require_vm_snapshot_schema(inspector, revision: str) -> None:
 
 
 def require_access_info_schema(inspector, revision):
-    if revision not in {"20261222_0039", "20261224_0040"}:
+    if revision not in {"20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     columns = {c["name"]: c for c in inspector.get_columns("remote_environments")}
     for name, length in (("access_vpn_entry", 512), ("bastion_name", 128), ("access_bastion_url", 2048)):
@@ -1827,6 +1851,27 @@ def require_access_info_schema(inspector, revision):
 
 
 CAPACITY_REVISION = "20261224_0040"
+NETWORK_REVISION = "20261226_0041"
+
+
+def network_tables() -> dict[str, dict[str, str]]:
+    return {
+        "vm_asset_networks": {
+            "instance_id": "binary(16)", "mode": "varchar(8)", "revision": "int",
+            "node": "varchar(128)", "vm_id": "int", "connection_id": "varchar(255)",
+            "vm_uuid": "binary(16)?", "mac": "varchar(17)?", "subnet": "varchar(18)?",
+            "ipv4": "varchar(15)?", "observed_at": "datetime(6)?", "agent_enabled": "tinyint(1)?",
+            "reason": "varchar(40)?", "failures": "int", "retry_at": "datetime(6)?",
+            "cooldown_until": "datetime(6)?", "reservation": "binary(16)?",
+            "recovery_start": "binary(16)?",
+        },
+        "vm_network_waits": {
+            "request_id": "binary(16)", "instance_id": "binary(16)", "first_instance_id": "binary(16)",
+            "started_at": "datetime(6)?", "due_at": "datetime(6)", "reason": "varchar(40)?",
+            "address_seen": "tinyint(1)", "budget_seconds": "int",
+            "cold": "tinyint(1)", "finished": "tinyint(1)",
+        },
+    }
 
 
 def capacity_tables() -> dict[str, dict[str, str]]:
@@ -1856,13 +1901,16 @@ def capacity_tables() -> dict[str, dict[str, str]]:
 
 
 def require_vm_capacity_schema(inspector, revision: str) -> None:
-    if revision != CAPACITY_REVISION:
+    if revision not in (CAPACITY_REVISION, NETWORK_REVISION):
         return
     dialect = inspector.bind.dialect
     aliases = {"integer": "int"}
     if dialect.name == "sqlite":
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    for table, expected in capacity_tables().items():
+    tables = capacity_tables()
+    if revision == NETWORK_REVISION:
+        tables.update(network_tables())
+    for table, expected in tables.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_CAPACITY_SCHEMA_INVALID")
         if dialect.name == "mysql":
@@ -1893,7 +1941,7 @@ def require_vm_capacity_schema(inspector, revision: str) -> None:
 
 
 def require_lease_allocation_schema(inspector, revision):
-    if revision not in {"20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     columns = {column["name"]: column for column in inspector.get_columns("workspace_leases")}
     for name, kinds in (
@@ -1917,7 +1965,7 @@ def require_hospital_grant_rule_schema(inspector, revision):
     RULES = 'hospital_grant_rules'
     GRANTS = 'hospital_access_grants'
     ERROR = 'HOSPITAL_GRANT_RULE_SCHEMA_INVALID'
-    if revision not in {"20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     mysql = inspector.bind.dialect.name == "mysql"
     if not inspector.has_table(RULES) or not inspector.has_table(GRANTS):
@@ -2009,7 +2057,7 @@ def require_hospital_grant_rule_schema(inspector, revision):
         raise RuntimeError(ERROR)
 
 def require_snapshot_scope_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -2120,7 +2168,7 @@ def power_schema_definition() -> tuple[
 
 
 def require_power_schema(inspector, revision: str) -> None:
-    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy.dialects import mysql, sqlite
 
@@ -2130,7 +2178,7 @@ def require_power_schema(inspector, revision: str) -> None:
     aliases = {"integer": "int"}
     if not is_mysql:
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         for name, specs in (
             ("workspace_instances", {"vm_power_enabled": "1", "vm_power_revision": "0"}),
             ("resource_onboarding_operations", {"vm_power_enabled": "1"}),
@@ -2195,7 +2243,7 @@ def require_preference_column(column, dialect, name, default):
 
 
 def require_settings_schema(inspector, revision):
-    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     from sqlalchemy import types
 
@@ -2287,7 +2335,7 @@ def require_ldap_schema(inspector, connection, *, revision: str = "20261029_0027
         },
         "auth_admin_guard": {"id": ("int", False)},
     }
-    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision in {"20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         expected["ldap_identity_states"]["self_enrolled_at"] = ("datetime", True)
     dialect = getattr(getattr(inspector, "bind", None), "dialect", None)
     is_mysql = getattr(dialect, "name", None) == "mysql"
@@ -2372,7 +2420,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
     reflected = {}
     dialect = getattr(getattr(getattr(inspector, "bind", None), "dialect", None), "name", "mysql")
     for table, names in _ONBOARDING_COLUMNS.items():
-        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+        if table == "resource_onboarding_operations" and revision in {"20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):
             raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
@@ -2720,7 +2768,7 @@ def _require_index(inspector, table, name, columns, unique):
 
 
 def require_asset_lists_schema(inspector, revision):
-    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}:
+    if revision not in {"20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}:
         return
     flag = {row["name"]: row for row in inspector.get_columns("remote_environments")}.get("asset_list_enabled", {})
     table = "remote_environment_assets"
@@ -2736,7 +2784,7 @@ def require_asset_lists_schema(inspector, revision):
 
 
 def require_collaboration_schema(inspector, role, revision, *, enabled):
-    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"}
+    heads = ({"20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"}
              if role == "backend" else {"0004_fe010_collaboration"})
     if revision not in heads:
         if enabled:
@@ -2811,7 +2859,7 @@ try:
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
     expected_revisions = ({"0003_fe01221_event_contract", "0004_fe010_collaboration"} if is_gateway
-                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040"})
+                          else {"20261029_0027", "20261121_0028", "20261124_0029", "20261125_0030", "20261126_0031", "20261126_0032", "20261127_0033", "20261127_0034", "20261127_0035", "20261127_0036", "20261204_0037", "20261208_0038", "20261222_0039", "20261224_0040", "20261226_0041"})
     required = (
         {
             "gateway_event_outbox": {

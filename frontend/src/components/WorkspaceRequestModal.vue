@@ -387,6 +387,15 @@ function close(): void {
   emit('close')
 }
 
+function retryPreparation(): void {
+  if (wake.value?.state !== 'FAILED' || submitting.value || lease.value) return
+  stopWaiting()
+  acquireKey = createIdempotencyKey('lease-acquire')
+  requestState.value = 'EDITING'
+  clearFailure()
+  void nextTick(() => reasonInput.value?.focus())
+}
+
 function goToSessions(): void {
   if (releaseConfirmOpen.value || submitting.value) return
   goToSessionsAfterSubmit()
@@ -488,7 +497,7 @@ onMounted(async () => {
             />
           </div>
           <p
-            v-if="requestState !== 'EDITING'"
+            v-if="requestState !== 'EDITING' && wake?.state !== 'FAILED'"
             class="notice"
             :class="{ 'error-notice': requestState === 'CONNECT_FAILED' }"
             role="status"
@@ -540,6 +549,15 @@ onMounted(async () => {
         </p>
         <div class="form-actions">
           <button class="secondary-button" type="button" @click="close">关闭窗口</button>
+          <button
+            v-if="wake.state === 'FAILED' && wake.network_reason && !wakeStale"
+            class="secondary-button"
+            type="button"
+            data-testid="network-retry"
+            @click="retryPreparation"
+          >
+            重新申请
+          </button>
           <button class="primary-button" type="button" data-testid="wake-sessions" @click="goToSessions">前往我的会话</button>
         </div>
       </div>

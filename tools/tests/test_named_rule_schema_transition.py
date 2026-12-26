@@ -27,6 +27,7 @@ from runtime_release.schema_versions import (
     BACKEND_0038,
     BACKEND_0039,
     BACKEND_0040,
+    BACKEND_0041,
     GATEWAY_0003,
     GATEWAY_0004,
     require_schema_source_commit,
@@ -78,7 +79,14 @@ def test_release_supports_only_qualified_named_rule_upgrade_and_same_head():
 
 def test_release_material_derives_current_migration_graph():
     actual = {c["service"]: c for c in material._derive_db_schema_contract(ROOT)}
-    assert actual["backend"]["heads"] == [BACKEND_0040]
+    assert actual["backend"]["heads"] == [BACKEND_0041]
+    assert actual["backend"]["revisions"][BACKEND_0041] == BACKEND_0040
+    assert _migration_graph(actual["backend"], BACKEND_0040, BACKEND_0041)
+    assert fe010_schema_mode(heads(BACKEND_0040), heads(BACKEND_0041), ["api"]) == "app_upgrade"
+    assert fe010_schema_mode(heads(BACKEND_0041), heads(BACKEND_0041), ["api"]) == "retained_rollback"
+    require_schema_source_commit(BACKEND_0040, BACKEND_0041, "4120f870099d414906fedcf2499f287aaa75c9cb")
+    with pytest.raises(ReleaseError, match="SCHEMA_SOURCE_IMAGE_MISMATCH"):
+        require_schema_source_commit(BACKEND_0040, BACKEND_0041, "1" * 40)
     assert actual["gateway"]["heads"] == [GATEWAY_0004]
     assert actual["backend"]["revisions"][BACKEND_0037] == BACKEND_0036
     assert _migration_graph(actual["backend"], BACKEND_0036, BACKEND_0037)

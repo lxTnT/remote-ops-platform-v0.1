@@ -122,7 +122,7 @@ public class AssetConnectionStoreTest {
         policy.apply(config);
         return new LeaseTransferConnection(id, id, config,
                 new LeaseTransferProtocol.Recipe(policy, UUID.randomUUID(), "test", 2000L),
-                null, null, false, catalog);
+                null, null, false, catalog, "synthetic-launch");
     }
 
     @Test

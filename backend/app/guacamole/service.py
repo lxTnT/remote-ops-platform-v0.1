@@ -32,6 +32,7 @@ from app.db.models import (
     RemoteSession,
     WorkspaceInstance,
     WorkspaceLease,
+    WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
 )
 from app.guacamole.provider import (
@@ -779,6 +780,7 @@ def _execute_provider_launch(
     session.rollback()
     scope_error: AppError | None = None
     scope_enforced = hospital_access_enforced()
+    lease_state: WorkspaceLease | None
     if scope_enforced:
         lock_hospital_access(session)
         lease_state = _locked_lease(session, lease_id)
@@ -1166,6 +1168,28 @@ def _assert_ordinary_admission(session: Session, lease_id: UUID) -> None:
         raise AppError("COLLABORATION_CONNECTION_REQUIRED", "Use the collaboration connection", 409)
 
 
+def _require_endpoint_contract(
+    session: Session, lease: WorkspaceLease, endpoint_contract: str | None
+) -> None:
+    """An old Gateway/extension pair must never receive an AUTO handoff.
+
+    The Gateway advertises its live endpoint requirement on the authenticated
+    control channel, not from a browser field. Recheck before either idempotent
+    return, including a commit of a claim created on a different Gateway.
+    """
+    from app.workspaces.network import AssetNetwork
+
+    policy = session.get(
+        AssetNetwork, lease.workspace_instance_id, with_for_update=True, populate_existing=True
+    )
+    if policy is None or policy.mode == "MANUAL":
+        return
+    if policy.mode != "AUTO" or endpoint_contract != "live-v1":
+        raise AppError(
+            "GUACAMOLE_SESSION_CONFLICT", "Live desktop address contract required", 409
+        )
+
+
 def authorize_launch_claim(
     session: Session,
     *,
@@ -1173,6 +1197,7 @@ def authorize_launch_claim(
     launch_reference: str,
     redeem_attempt_id: UUID,
     operation: str,
+    endpoint_contract: str | None = None,
 ) -> GuacamoleAuthorizationResult:
     """Issue an API-owned one-time Gateway control claim.
 
@@ -1189,6 +1214,7 @@ def authorize_launch_claim(
     require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
+    _require_endpoint_contract(session, lease, endpoint_contract)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -1291,6 +1317,7 @@ def commit_launch_claim(
     lease_id: UUID,
     launch_reference: str,
     browser_session_digest: str,
+    endpoint_contract: str | None = None,
 ) -> GuacamoleAuthorizationResult:
     """Commit exactly one Gateway-created browser session digest."""
 
@@ -1300,6 +1327,7 @@ def commit_launch_claim(
     require_lease_hospital_access(session, lease, locked=True)
     _assert_ordinary_admission(session, lease.id)
     _ensure_lease_not_expired(lease)
+    _require_endpoint_contract(session, lease, endpoint_contract)
     environment = session.get(RemoteEnvironment, lease.remote_environment_id)
     if environment is not None and environment.asset_list_enabled:
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
@@ -1350,6 +1378,52 @@ def commit_launch_claim(
     )
     session.commit()
     return GuacamoleAuthorizationResult(claim=claim, lease=lease, intent=intent)
+
+
+def validate_open_claim(
+    session: Session, *, authorization_id: UUID, lease_id: UUID, launch_reference: str,
+    browser_session_digest: str, operation: str, connection_id: str, catalog_digest: str,
+) -> tuple[UUID, datetime]:
+    """Only an exact committed, unused claim may open a new physical RDP tunnel."""
+    lock_hospital_access(session)
+    assert_new_activity_allowed(session)
+    lease = _locked_lease(session, lease_id)
+    require_lease_hospital_access(session, lease, locked=True)
+    _assert_ordinary_admission(session, lease.id)
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    slot = session.get(WorkspaceLeaseSlot, lease.workspace_instance_id, with_for_update=True)
+    intent = session.scalar(select(GuacamoleLaunchIntent).where(
+        GuacamoleLaunchIntent.lease_id == lease_id,
+        GuacamoleLaunchIntent.launch_reference == launch_reference,
+    ).with_for_update())
+    claim = session.get(GuacamoleLaunchClaim, authorization_id, with_for_update=True)
+    if (
+        instance is None or slot is None or slot.lease_id != lease_id
+        or instance.guacamole_connection_id != connection_id
+        or (lease.allocated_proxmox_vm_id is not None
+            and lease.allocated_proxmox_vm_id != instance.proxmox_vm_id)
+        or lease.disconnect_requested_at is not None
+        or lease.status not in {WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.DISCONNECTED}
+        or claim is None or claim.state != "COMMITTED" or claim.operation != operation
+        or claim.browser_session_digest != browser_session_digest
+        or claim.lease_id != lease_id or claim.launch_reference != launch_reference
+        or intent is None or intent.connection_id != connection_id
+        or (intent.catalog_digest is not None and intent.catalog_digest != catalog_digest)
+        or not (
+            (operation == "INITIAL_REDEEM" and intent.status == GuacamoleLaunchIntentStatus.PENDING)
+            or (operation == "RECONNECT" and intent.status == GuacamoleLaunchIntentStatus.CONNECTED
+                and lease.status == WorkspaceLeaseStatus.DISCONNECTED)
+        )
+        or session.scalar(select(RemoteSession.id).where(
+            RemoteSession.lease_id == lease_id, RemoteSession.disconnected_at.is_(None)
+        ).with_for_update()) is not None
+    ):
+        raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    _validate_lease_mapping(session, lease=lease, instance=instance)
+    deadline = min(lease.expected_end_at, claim.claim_expires_at, intent.expires_at)
+    if deadline <= _now():
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+    return instance.id, deadline
 
 
 def record_connect_event(

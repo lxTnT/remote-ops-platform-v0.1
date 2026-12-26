@@ -26,6 +26,7 @@ from app.errors import GatewayError
 from app.schemas import (
     AuthorizeResponse,
     CommitResponse,
+    GuestEndpointResponse,
     Operation,
     TransferPolicyResponse,
     TransferStatusResponse,
@@ -97,7 +98,12 @@ class ControlClient:
             },
         )
         try:
-            with self._opener(request, timeout=self.settings.api_timeout_seconds) as response:
+            timeout = self.settings.api_timeout_seconds
+            if path == "/api/v1/guacamole/guest-endpoint":
+                # One live guest query, not a configuration lookup. Preserve a
+                # bounded budget below the extension's independent 10 s limit.
+                timeout = 8.0
+            with self._opener(request, timeout=timeout) as response:
                 body = json.loads(response.read(64 * 1024).decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("control API response is not an object")
@@ -264,6 +270,7 @@ class ControlClient:
         operation: Operation,
     ) -> AuthorizeResponse:
         payload = {
+            "endpoint_contract": "live-v1",
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "redeem_attempt_id": str(redeem_attempt_id),
@@ -296,6 +303,31 @@ class ControlClient:
                 "Control API transfer contract is invalid",
                 503,
             ) from exc
+
+    def guest_endpoint(
+        self, *, request_id: UUID, lease_id: UUID, connection_id: str, launch_reference: str,
+        catalog_digest: str, browser_session_digest: str, authorization_id: UUID, operation: str,
+    ) -> GuestEndpointResponse:
+        body = self._json(
+            "/api/v1/guacamole/guest-endpoint",
+            {
+                "request_id": str(request_id),
+                "lease_id": str(lease_id),
+                "connection_id": connection_id,
+                "launch_reference": launch_reference,
+                "catalog_digest": catalog_digest,
+                "browser_session_digest": browser_session_digest,
+                "authorization_id": str(authorization_id),
+                "operation": operation,
+            },
+            key="X-Guacamole-Control-Key",
+        )
+        try:
+            return GuestEndpointResponse.model_validate(body)
+        except ValidationError:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH", "Control API endpoint decision is invalid", 503
+            ) from None
 
     def transfer_policy(self, *, lease_id: UUID, launch_reference: str) -> TransferPolicyResponse:
         body = self._json(
@@ -380,6 +412,7 @@ class ControlClient:
         browser_session_digest: str,
     ) -> CommitResponse:
         payload = {
+            "endpoint_contract": "live-v1",
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "browser_session_digest": browser_session_digest,

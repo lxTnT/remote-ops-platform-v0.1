@@ -1195,13 +1195,20 @@ def acquire_lease(
             ):
                 selected = candidate
                 break
-        if selected is None:
-            if _wake is None and evaluation.wakeable_instance_ids:
+        from app.workspaces.network import AssetNetwork, NetworkWait
+        from app.workspaces.network_wait import reserve_network
+
+        automatic = session.get(AssetNetwork, selected.id) if selected else None
+        needs_network = bool(selected and automatic and automatic.mode == "AUTO")
+        if selected is None or (_wake is None and needs_network):
+            if _wake is None and (needs_network or evaluation.wakeable_instance_ids):
                 from app.workspaces.vm_power import reserve_wake
 
-                chosen = instances_by_id[evaluation.wakeable_instance_ids[0]]
+                chosen = selected or instances_by_id[evaluation.wakeable_instance_ids[0]]
                 # The same locked asset serializes both its power state and rental reservation.
-                reserve_wake(session, chosen, acquisition_record.id, now)
+                if selected is None:
+                    reserve_wake(session, chosen, acquisition_record.id, now)
+                reserve_network(session, chosen, acquisition_record.id, now, cold=selected is None)
                 session.add(
                     WorkspaceWakeRequest(
                         id=acquisition_record.id,
@@ -1235,6 +1242,14 @@ def acquire_lease(
         require_hospital_access(session, user_id, environment.hospital_id, locked=True)
         from app.workspaces.vm_power import cancel_idle, finish_wake
 
+        wait = session.get(NetworkWait, _wake.id, with_for_update=True) if _wake else None
+        if needs_network and (
+            not wait or wait.finished or wait.instance_id != selected.id or wait.reason
+            or not automatic or automatic.reservation != wait.request_id or automatic.reason
+            or not automatic.observed_at or not automatic.ipv4
+            or not now - timedelta(seconds=15) <= automatic.observed_at <= now
+        ):
+            raise AppError(FAILED, "Network reservation is not ready", 409)
         lease = WorkspaceLease(
             workspace_instance_id=selected.id,
             remote_environment_id=environment.id,
@@ -1298,7 +1313,12 @@ def acquire_lease(
                     WorkspaceLeaseSlot(workspace_instance_id=selected.id, lease_id=lease.id)
                 )
                 session.flush()
-                if _wake is None:
+                if wait:
+                    wait.finished = True
+                    if automatic:
+                        automatic.reservation = None
+                        automatic.recovery_start = None
+                if _wake is None or (wait and not wait.cold):
                     cancel_idle(session, selected)
                 else:
                     finish_wake(session, selected, _wake.id)
@@ -1315,6 +1335,10 @@ def acquire_lease(
                 ),
                 status_code,
             )
+            if _wake is not None:
+                from app.workspaces.vm_power import release_wake
+
+                release_wake(session, selected.id, _wake.id)
             acquisition_record.result_error_code = error.code
             acquisition_record.result_status_code = error.status_code
             _audit(
@@ -1440,7 +1464,9 @@ def fail_wake_acquisition(
     record = session.get(
         WorkspaceLeaseAcquisition, request_id, with_for_update=True, populate_existing=True
     )
-    request = session.get(WorkspaceWakeRequest, request_id)
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
     if (
         record is not None and request is not None and record.lease_id is None
         and record.result_error_code == STARTING
@@ -1456,13 +1482,21 @@ def fail_wake_acquisition(
                 if control.operation_id
                 else None
             )
-            if (
-                control.phase == "READY"
-                or (op and op.action == "START" and op.state in PENDING)
-                or _now() < queue_deadline(
+            if op and op.action == "START" and op.state in PENDING:
+                # A PVE task of unknown outcome remains under observation, independently
+                # of how long the person may wait for this application.
+                from app.workspaces.network import NetworkWait
+
+                wait = session.get(
+                    NetworkWait, request_id, with_for_update=True, populate_existing=True
+                )
+                limit = wait.budget_seconds if wait else 300
+                pending = _now() < op.issued_at + timedelta(seconds=limit)
+            else:
+                pending = control.phase == "READY" or _now() < queue_deadline(
                     request, record.created_at, session.get(CapacityNode, control.node)
                 )
-            ):
+            if pending:
                 session.rollback()
                 return
         record.result_error_code, record.result_status_code = FAILED, 409
@@ -1480,13 +1514,19 @@ def fail_wake_acquisition(
 
 def finalize_wake_acquisition(session: Session, request_id: UUID) -> None:
     """Issue the lease for the original owner after Windows and its RDP endpoint are ready."""
+    from app.workspaces.network_wait import prepare_network
+
+    if not prepare_network(session, request_id):
+        return
     lock_hospital_access(session)
     if lock_maintenance_fence(session).phase != "IDLE":
         fail_wake_acquisition(session, request_id)
         return
     record = session.get(WorkspaceLeaseAcquisition, request_id, with_for_update=True,
                          populate_existing=True)
-    request = session.get(WorkspaceWakeRequest, request_id)
+    request = session.get(
+        WorkspaceWakeRequest, request_id, with_for_update=True, populate_existing=True
+    )
     if record is None or request is None or record.lease_id or record.result_error_code != STARTING:
         session.rollback()
         return

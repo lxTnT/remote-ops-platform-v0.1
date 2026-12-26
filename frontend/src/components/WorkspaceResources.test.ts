@@ -720,6 +720,36 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
+  it('locates network issues from the dashboard and replaces a historical address after recheck', async () => {
+    const network = {
+      state: 'WAIT_DHCP', mode: 'AUTO', reason: 'DHCP_PENDING', ipv4: '192.0.2.100',
+      revision: 3, observed_at: '2026-11-10T10:00:00Z', failures: 1, agent_enabled: true,
+    }
+    const api = apiWith({
+      listWindowsAssets: vi.fn().mockResolvedValue({
+        items: [
+          { ...instance, network },
+          { ...secondInstance, network: { ...network, state: 'OFFLINE', reason: 'VM_OFFLINE' } },
+        ],
+        inventory_pool_id: pool.id,
+      }),
+      checkAssetNetwork: vi.fn().mockResolvedValue({ ...network, ipv4: '192.0.2.101', state: 'READY', reason: null }),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin, initialAssetSection: 'network' } })
+    await flushPromises()
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('上次 IPv4：192.0.2.100')
+    await wrapper.get('[data-testid="asset-inventory-detail"]').trigger('click')
+    const panel = wrapper.get('[aria-label="资产网络"]')
+    expect(panel.text()).toContain('暂未取得有效 IPv4')
+    await panel.get('button').trigger('click')
+    await flushPromises()
+    expect(api.checkAssetNetwork).toHaveBeenCalledExactlyOnceWith(instance.id, expect.any(AbortSignal))
+    expect(panel.text()).toContain('IPv4：192.0.2.101')
+    expect(wrapper.findAll('[data-windows-asset-id]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('retries an unavailable association and navigates using only an exactly read-back environment', async () => {
     const asset = { ...instance, linked_environment_ids: ['env-confirmed', 'env-missing'] }
     const confirmed = { ...environmentOption('env-confirmed', '测试环境'), hospital_name: '测试医院' }

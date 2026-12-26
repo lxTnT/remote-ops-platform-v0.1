@@ -21,7 +21,7 @@ BACKEND_SCHEMA_REVISIONS = frozenset(
         "20261204_0037",
         "20261208_0038",
         "20261222_0039",
-        "20261224_0040",
+        "20261224_0040", "20261226_0041",
     }
 )
 _ONBOARDING_COLUMNS = {
@@ -87,7 +87,7 @@ def require_onboarding_schema(inspector, connection, revision=None):
             "20261204_0037",
             "20261208_0038",
             "20261222_0039",
-            "20261224_0040",
+            "20261224_0040", "20261226_0041",
         }:
             names = names | {"vm_power_enabled"}
         if not inspector.has_table(table):

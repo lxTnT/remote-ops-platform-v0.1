@@ -276,6 +276,19 @@ def reserve_wake(
 
 
 def release_wake(session: Session, instance_id: UUID, request_id: UUID) -> None:
+    from app.workspaces.network import AssetNetwork, NetworkWait
+
+    session.flush()
+    waiting = session.get(NetworkWait, request_id, with_for_update=True, populate_existing=True)
+    if waiting and waiting.instance_id != instance_id:
+        raise AppError("POWER_QUEUE_CONFLICT", "Request target changed", 409)
+    if waiting and waiting.instance_id == instance_id:
+        waiting.finished = True
+        network = session.get(
+            AssetNetwork, instance_id, with_for_update=True, populate_existing=True
+        )
+        if network and network.reservation == request_id:
+            network.reservation = None
     control = power_control(session, instance_id, lock=True)
     if control is None or control.wake_request_id != request_id:
         return

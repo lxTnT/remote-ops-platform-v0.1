@@ -9,6 +9,7 @@ from app import __version__
 from app.api.access_diagnostics import router as access_diagnostics_router
 from app.api.admin_access import router as admin_access_router
 from app.api.admin_workspaces import router as admin_workspaces_router
+from app.api.asset_network import router as network_router
 from app.api.audit_timeline import router as audit_timeline_router
 from app.api.auth import router as auth_router
 from app.api.body_limit import ResourceOnboardingBodyLimitMiddleware
@@ -21,6 +22,7 @@ from app.api.file_transfer_audit import router as file_transfer_audit_router
 from app.api.file_transfers import router as file_transfers_router
 from app.api.grant_rules import router as grant_rules_router
 from app.api.grant_scope import router as grant_scope_router
+from app.api.guest_endpoint import router as guest_endpoint_router
 from app.api.health import router as health_router
 from app.api.hospital_access_control import router as hospital_access_control_router
 from app.api.https_settings import router as https_settings_router
@@ -119,6 +121,8 @@ def create_app(*, finalizer_sessions: sessionmaker[Session] | None = None) -> Fa
     application.include_router(file_transfers_router)
     application.include_router(file_transfer_audit_router)
     application.include_router(workspaces_router)
+    application.include_router(network_router)
+    application.include_router(guest_endpoint_router)
     application.include_router(workspace_duration_router)
     application.include_router(vm_power_router)
     application.include_router(vm_snapshots_router)

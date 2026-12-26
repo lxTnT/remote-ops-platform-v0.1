@@ -36,6 +36,8 @@ from app.schemas import (
     ExtensionTransferEventRequest,
     ExtensionTransferStatusRequest,
     ExtensionTransferStatusResponse,
+    GuestEndpointRequest,
+    GuestEndpointResponse,
     LaunchRequest,
     LaunchResponse,
     ReconnectRequest,
@@ -311,6 +313,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         )
         no_store(response)
         redemption = ExtensionRedeemResponse(
+            endpoint_contract="live-v1",
             connection_id=result.connection_id,
             lease_id=result.lease_id,
             launch_reference=result.launch_reference,
@@ -327,6 +330,20 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         if result.collaboration_tracking:
             redemption.collaboration_tracking = True
         return redemption
+
+    @application.post("/v1/extension/guest-endpoint", response_model=GuestEndpointResponse)
+    def extension_guest_endpoint(
+        payload: GuestEndpointRequest,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> GuestEndpointResponse:
+        require_key(
+            x_guacamole_extension_key,
+            settings.extension_key.get_secret_value() if settings.extension_key else None,
+            "GUACAMOLE_EXTENSION_UNAUTHORIZED",
+        )
+        no_store(response)
+        return service.extension_guest_endpoint(payload)
 
     @application.post("/v1/extension/events", response_model=ExtensionEventResponse)
     def extension_event(

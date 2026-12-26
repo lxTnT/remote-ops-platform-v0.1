@@ -13,6 +13,7 @@ from app.db.models import ProxmoxStatus, VmSnapshotCapability, VmSnapshotOperati
 from app.proxmox.power import PowerError, PowerProvider, PowerRejected, Target
 from app.proxmox.service import complete_locked_observation, reserve_locked_observation
 from app.proxmox.snapshots import SnapshotProvider
+from app.workspaces.network import observe_power_address
 from app.workspaces.onboarding import assert_new_activity_allowed
 from app.workspaces.snapshot_scope import scope_matches, snapshot_scope
 from app.workspaces.vm_power import matches, power_control
@@ -253,10 +254,16 @@ class SnapshotWorker:
                 raise PowerError("SNAPSHOT_IDENTITY_INVALID")
             observation = self.power.state(target)
             expected = ProxmoxStatus.RUNNING if op.original_running else ProxmoxStatus.STOPPED
-            if observation.status != expected or (
-                op.original_running and not self.power.rdp_ready(target)
-            ):
+            if observation.status != expected:
                 raise PowerError("SNAPSHOT_VM_NOT_READY")
+            if op.original_running:
+                host = observe_power_address(self.factory, self.power, target)
+                ready = (
+                    self.power.rdp_ready(target) if host is None
+                    else self.power.rdp_ready(target, host_override=host)
+                )
+                if not ready:
+                    raise PowerError("SNAPSHOT_VM_NOT_READY")
             with self.factory.begin() as db:
                 current = self._live_operation(db, target, op.id)
                 if current is None or current.task_upid != op.task_upid:

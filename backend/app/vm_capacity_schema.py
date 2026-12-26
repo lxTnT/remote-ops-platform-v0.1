@@ -3,6 +3,27 @@
 from sqlalchemy.engine.reflection import Inspector
 
 CAPACITY_REVISION = "20261224_0040"
+NETWORK_REVISION = "20261226_0041"
+
+
+def network_tables() -> dict[str, dict[str, str]]:
+    return {
+        "vm_asset_networks": {
+            "instance_id": "binary(16)", "mode": "varchar(8)", "revision": "int",
+            "node": "varchar(128)", "vm_id": "int", "connection_id": "varchar(255)",
+            "vm_uuid": "binary(16)?", "mac": "varchar(17)?", "subnet": "varchar(18)?",
+            "ipv4": "varchar(15)?", "observed_at": "datetime(6)?", "agent_enabled": "tinyint(1)?",
+            "reason": "varchar(40)?", "failures": "int", "retry_at": "datetime(6)?",
+            "cooldown_until": "datetime(6)?", "reservation": "binary(16)?",
+            "recovery_start": "binary(16)?",
+        },
+        "vm_network_waits": {
+            "request_id": "binary(16)", "instance_id": "binary(16)", "first_instance_id": "binary(16)",
+            "started_at": "datetime(6)?", "due_at": "datetime(6)", "reason": "varchar(40)?",
+            "address_seen": "tinyint(1)", "budget_seconds": "int",
+            "cold": "tinyint(1)", "finished": "tinyint(1)",
+        },
+    }
 
 
 def capacity_tables() -> dict[str, dict[str, str]]:
@@ -32,13 +53,16 @@ def capacity_tables() -> dict[str, dict[str, str]]:
 
 
 def require_vm_capacity_schema(inspector: Inspector, revision: str) -> None:
-    if revision != CAPACITY_REVISION:
+    if revision not in (CAPACITY_REVISION, NETWORK_REVISION):
         return
     dialect = inspector.bind.dialect
     aliases = {"integer": "int"}
     if dialect.name == "sqlite":
         aliases.update({"blob": "binary(16)", "datetime": "datetime(6)", "boolean": "tinyint(1)"})
-    for table, expected in capacity_tables().items():
+    tables = capacity_tables()
+    if revision == NETWORK_REVISION:
+        tables.update(network_tables())
+    for table, expected in tables.items():
         if not inspector.has_table(table):
             raise RuntimeError("VM_CAPACITY_SCHEMA_INVALID")
         if dialect.name == "mysql":

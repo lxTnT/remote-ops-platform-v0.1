@@ -173,6 +173,8 @@ export function workspaceErrorMessage(error: unknown): string {
     CONTROL_API_UNAVAILABLE: '远程桌面控制服务暂时不可用，请稍后重试。',
     BROWSER_HANDOFF_FAILED: '远程桌面浏览器交接失败，请稍后重试。',
     PROXMOX_UNAVAILABLE: '工作空间状态暂时无法确认，请稍后重试。',
+    RDP_ENDPOINT_UNAVAILABLE: '暂时无法确认工作空间的网络地址。请稍后重试或联系管理员。',
+    WORKSPACE_START_FAILED: '工作空间准备未完成，请核对当前会话后重试。',
   }
   return (
     messages[error.code] ??

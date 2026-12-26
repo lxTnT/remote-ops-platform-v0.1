@@ -25,6 +25,21 @@ from runtime_release.schema_native import (
 from runtime_release.schema_versions import BACKEND_0027
 
 
+@pytest.mark.parametrize("busy", ["vm_network_waits", "vm_asset_networks"])
+def test_unfinished_network_activity_blocks_same_schema_cutover(busy):
+    from runtime_release.schema_versions import BACKEND_0041
+
+    transition = object.__new__(NativeSchemaTransition)
+    transition.source_head = transition.target_head = BACKEND_0041
+
+    def sql(command):
+        return b"".join(b"1\n" if busy in q else b"0\n" for q in command.split(";") if q)
+
+    transition.sql = sql
+    with pytest.raises(ReleaseError, match="SCHEMA_WRITER_ACTIVITY_PRESENT"):
+        transition.assert_no_activity()
+
+
 @pytest.mark.parametrize("state", ["01", "02", "03", "04", "05", "07", "08", "09", "0B", "0C", "FE"])
 def test_physical_idleness_rejects_owned_or_unknown_socket_states(state):
     header = "sl local_address rem_address st tx_queue rx_queue"

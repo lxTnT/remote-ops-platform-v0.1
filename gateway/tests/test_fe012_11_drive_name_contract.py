@@ -91,6 +91,44 @@ def _transfer_policy_body() -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("operation", [Operation.INITIAL_REDEEM, Operation.RECONNECT])
+def test_gateway_declares_live_endpoint_in_both_authenticated_phases(operation: Operation) -> None:
+    from urllib.request import Request
+    from uuid import UUID
+
+    settings = _test_settings()
+    result = _authorize_body() | {"operation": operation.value}
+    calls = []
+
+    def opener(request: Request, **kwargs: object) -> _JsonResponse:
+        expected = settings.control_key.get_secret_value()
+        assert request.get_header("X-guacamole-control-key") == expected
+        assert isinstance(request.data, bytes)
+        body = json.loads(request.data)
+        assert body["endpoint_contract"] == "live-v1"
+        assert "hostname" not in body
+        calls.append(request.full_url)
+        if request.full_url.endswith("/commit"):
+            return _JsonResponse({
+                **{k: result[k] for k in (
+                    "lease_id", "launch_reference", "authorization_id", "expires_at"
+                )},
+                "status": "COMMITTED",
+            })
+        return _JsonResponse(result)
+
+    api = ControlClient(settings, opener=cast(Callable[..., HTTPResponse], opener))
+    claim = api.authorize(
+        lease_id=UUID(str(result["lease_id"])), launch_reference=str(result["launch_reference"]),
+        redeem_attempt_id=uuid4(), operation=operation,
+    )
+    api.commit(
+        authorization_id=claim.authorization_id, lease_id=claim.lease_id,
+        launch_reference=claim.launch_reference, browser_session_digest="1" * 64,
+    )
+    assert len(calls) == 2 and calls[1] == f"{calls[0]}/{claim.authorization_id}/commit"
+
+
 def _break_drive_name(body: dict[str, object], variant: str) -> None:
     if variant == "missing":
         body.pop("file_transfer_drive_name")
@@ -198,6 +236,7 @@ def test_gateway_production_contract_uses_the_approved_ascii_drive_name() -> Non
         claim_expires_at=now,
     )
     redeem = ExtensionRedeemResponse(
+        endpoint_contract="live-v1",
         connection_id="connection-redacted",
         lease_id=uuid4(),
         launch_reference="launch-redacted",
