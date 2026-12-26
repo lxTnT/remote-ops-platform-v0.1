@@ -8,7 +8,7 @@ import type {
 } from '@/api/settings'
 import { ApiError } from '@/api/platform'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
-import { navigate, routePath } from '@/router'
+import { helpPath, navigate, routePath } from '@/router'
 import {
   certificateStatus,
   httpsAddress,
@@ -64,6 +64,14 @@ const restoreEntry = computed(() =>
 )
 const authority = computed(() => view.value?.authority)
 const authorityStatus = computed(() => certificateStatus(authority.value ?? null))
+const canDownload = computed(() => {
+  const current = view.value?.current
+  const root = authority.value
+  return !!props.api.downloadWindowsCaPackage && !busy.value && !stale.value &&
+    !editing.value && !confirm.value && !view.value?.operation && current?.dns === 'IP' &&
+    [current, root].every((entry) => entry?.observed_at && entry.expires_at &&
+      entry.fingerprint && !entry.checks.length)
+})
 
 function closeEditor() {
   editing.value = false
@@ -271,24 +279,42 @@ function commitConfirmation() {
     })
 }
 
-function downloadAuthority() {
+async function downloadAuthority() {
   const root = authority.value
-  if (!root?.certificate_pem) return
-  const expires = root.expires_at && parseApiDateTime(root.expires_at)
-  if (!root.observed_at || root.checks.length || !expires || expires.getTime() <= Date.now()) {
-    error.value = '根证书状态已变化，请重新载入后再下载。'
+  const settings = view.value
+  if (!canDownload.value || !root?.fingerprint || !settings || !props.api.downloadWindowsCaPackage)
+    return
+  if ([root, settings.current].some(({ expires_at }) => {
+    const expires = expires_at && parseApiDateTime(expires_at)
+    return !expires || expires.getTime() <= Date.now()
+  })) {
+    stale.value = true
+    error.value = '证书状态已变化，请重新载入后再下载。'
     return
   }
-  const blob = new Blob([root.certificate_pem], {
-    type: 'application/x-pem-file',
-  })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = 'RemoteOps-Internal-CA.crt'
-  link.rel = 'noopener'
-  link.click()
-  URL.revokeObjectURL(url)
+  const signal = begin()
+  try {
+    const blob = await props.api.downloadWindowsCaPackage(settings.revision, root.fingerprint, signal)
+    if (signal.aborted) return
+    const url = URL.createObjectURL(blob)
+    try {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'RemoteOps-CA-Windows.zip'
+      link.click()
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  } catch (cause) {
+    if (!signal.aborted) {
+      stale.value = true
+      error.value = cause instanceof ApiError && cause.status === 409
+        ? '入口或根证书已更换，请重新载入并核对指纹。'
+        : '无法获取安装包，请重新载入并检查当前入口和根证书状态。'
+    }
+  } finally {
+    if (!signal.aborted) busy.value = false
+  }
 }
 </script>
 
@@ -390,7 +416,7 @@ function downloadAuthority() {
               <dl>
                 <div>
                   <dt>SHA-256 指纹</dt>
-                  <dd>{{ authority.fingerprint || '待核实' }}</dd>
+                  <dd>{{ authority.fingerprint?.toUpperCase() || '待核实' }}</dd>
                 </div>
               </dl>
             </details>
@@ -403,14 +429,17 @@ function downloadAuthority() {
               <button
                 type="button"
                 class="secondary-button"
-                :disabled="!authority.certificate_pem"
+                :disabled="!canDownload"
                 @click="downloadAuthority"
               >
-                下载公开根证书
+                下载 Windows 证书安装包
               </button>
+              <a :href="helpPath('browser-trust')" @click.left.exact.prevent="navigate({ name: 'help', chapterId: 'browser-trust' })">安装说明</a>
             </div>
+            <p v-if="view.current.dns !== 'IP'" class="muted">安装包仅适用于固定 IP 入口。</p>
             <p class="muted">
-              服务器证书继续由同一个根 CA 签发时，员工电脑可沿用已安装的根证书。
+              将 ZIP 发给员工，另行提供 SHA-256 指纹。请先全部解压，再双击「安装证书.cmd」。
+              同一根 CA 签发的服务器证书更新后无需重复安装。
             </p>
           </template>
           <p v-else class="muted">根证书状态待核实。</p>

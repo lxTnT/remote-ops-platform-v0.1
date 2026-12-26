@@ -41,6 +41,7 @@ describe('UserManual', () => {
   it.each([
     ['OPERATOR', '保存密码', 'sign-in'],
     ['OPERATOR', '安装证书', 'browser-trust'],
+    ['OPERATOR', '证书安装包 ZIP', 'browser-trust'],
     ['OPERATOR', '申请工作空间', 'request-workspace'],
     ['OPERATOR', '常用医院', 'request-workspace'],
     ['OPERATOR', '释放', 'session-lifecycle'],
@@ -59,6 +60,7 @@ describe('UserManual', () => {
     ['ADMIN', '飞书同步', 'platform-health'],
     ['ADMIN', '容量保护', 'platform-health'],
     ['ADMIN', '访问与证书', 'https-settings'],
+    ['ADMIN', '下载 Windows 证书安装包', 'https-settings'],
     ['ADMIN', '历史租约', 'audit-sessions'],
   ] as const)('%s finds the guide for %s', async (audience, query, chapterId) => {
     const wrapper = mount(UserManual, { props: { audience } })

@@ -103,12 +103,73 @@ def test_live_drift_and_reject_extra_inputs(ctrl, monkeypatch):
     monkeypatch.setattr(ctrl.nginx, "probe", lambda *_: "a" * 64)
     state = request(ctrl)
     assert state["current"]["checks"] == ["DRIFT"]
+    with pytest.raises(ReleaseError, match="HTTPS_UNAVAILABLE"):
+        request(ctrl, "windows-package")
     with pytest.raises(ReleaseError, match="HTTPS_INVALID_INPUT"):
         request(ctrl, "draft", state, key_mode="CURRENT", host=IP, path="example")
     with pytest.raises(ReleaseError, match="HTTPS_INVALID_INPUT"):
         request(ctrl, "draft", state, key_mode="CURRENT", host=IP + ":8888")
     with pytest.raises(ReleaseError, match="HTTPS_INVALID_INPUT"):
         request(ctrl, "restore", state, version="a" * 32)
+
+
+def test_package_requires_live_leaf_under_pinned_root(ctrl, lab, monkeypatch):
+    current = request(ctrl)["current"]["fingerprint"]
+    pinned = []
+
+    def probe(hostname, *, trusted_pem=None):
+        assert hostname == IP
+        if trusted_pem:
+            pinned.append(trusted_pem)
+        return current if len(pinned) < 2 else "0" * 64
+
+    monkeypatch.setattr(ctrl.nginx, "probe", probe)
+    assert request(ctrl, "windows-package")["authority"]["certificate_pem"] == lab.root.read_text()
+    assert pinned == [lab.root.read_text()]
+    with pytest.raises(ReleaseError, match="HTTPS_UNAVAILABLE"):
+        request(ctrl, "windows-package")
+    with pytest.raises(ReleaseError, match="HTTPS_INVALID_INPUT"):
+        request(ctrl, "windows-package", host="other.invalid")
+    ctrl.store.ca_digest = "0" * 64
+    assert request(ctrl)["authority"]["checks"] == ["UNAVAILABLE"]
+    with pytest.raises(ReleaseError, match="HTTPS_UNAVAILABLE"):
+        request(ctrl, "windows-package")
+    assert not ctrl.pointer.exists()
+
+
+def test_package_tls_probe_trusts_only_the_downloaded_ca(ctrl, lab, monkeypatch):
+    import socket
+    import ssl
+    from concurrent.futures import ThreadPoolExecutor
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.num_tickets = 0
+    server_context.load_cert_chain(lab.cert, lab.key)
+    nginx = host.Nginx(ctrl.nginx.config, lab.root)
+
+    def serve(server):
+        try:
+            with server_context.wrap_socket(server, server_side=True):
+                return True
+        except ssl.SSLError:
+            return False
+
+    def probe(pem):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            client, server = socket.socketpair()
+            with client, server:
+                server.settimeout(5)
+                client.settimeout(5)
+                monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: client)
+                handshake = pool.submit(serve, server)
+                result = nginx.probe(IP, trusted_pem=pem)
+                assert handshake.result()
+                return result
+
+    expected = ctrl.store.inspect(IP, lab.cert, lab.key)["fingerprint"]
+    assert probe(lab.root.read_text()) == expected
+    with pytest.raises(ssl.SSLCertVerificationError):
+        probe(lab.other)
 
 
 def test_wire_protocol_rechecks_peer_and_rejects_duplicate_fields(ctrl, monkeypatch):

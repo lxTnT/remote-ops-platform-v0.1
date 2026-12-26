@@ -1,6 +1,6 @@
 """Administrator-only browser ingress management via the fixed, private host socket.
 
-The API does not parse certificates, resolve DNS, publish files or store credentials.
+The host verifies live TLS. The API packages only the verified public CA.
 It validates the envelope, records intent before dispatch and never retries an RPC.
 """
 
@@ -9,11 +9,11 @@ import json
 import re
 import socket
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import AfterValidator, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -26,6 +26,7 @@ from app.auth.admin_guard import lock_admin_guard, require_locked_admin
 from app.core.config import Settings, get_settings
 from app.db.models import AuditLog
 from app.integration_observation import record
+from app.windows_ca_package import windows_ca_package
 
 router = APIRouter(
     prefix="/api/v1/admin/settings/https",
@@ -163,7 +164,7 @@ class Authority(StrictModel):
     expires_at: Stamp | None
     fingerprint: Revision | None
     checks: list[Check] = Field(max_length=24)
-    certificate_pem: str = Field(default="", max_length=128 * 1024)
+    certificate_pem: str = Field(default="", max_length=128 * 1024, exclude=True, repr=False)
 
 
 class HttpsView(StrictModel):
@@ -313,6 +314,48 @@ def read_settings(admin: AdminUser, session: DBSession, settings: Config) -> Htt
     actor = admin.id
     session.rollback()
     return _rpc(settings, "get", actor, None)
+
+
+@router.get("/windows-package", response_class=Response)
+def download_windows_package(
+    request: Request, admin: AdminUser, session: DBSession, settings: Config
+) -> Response:
+    actor = admin.id
+    session.rollback()
+    view = _rpc(settings, "windows-package", actor, None)
+    root = view.authority
+    if request.headers.get("If-Match") != f'"{view.revision}.{root.fingerprint}"':
+        raise _error("HTTPS_CONFLICT")
+    if (
+        view.operation
+        or view.current.dns != "IP"
+        or not root.fingerprint
+        or not root.certificate_pem
+    ):
+        raise _error()
+    now = datetime.now(timezone.utc)
+    for entry in (view.current, root):
+        if (
+            entry.checks
+            or not entry.fingerprint
+            or not entry.observed_at
+            or not entry.expires_at
+            or datetime.fromisoformat(entry.expires_at.replace("Z", "+00:00")) <= now
+        ):
+            raise _error()
+    try:
+        package = windows_ca_package(view.current.host, root.certificate_pem, root.fingerprint)
+    except (ValueError, OSError):
+        raise _error() from None
+    return Response(
+        content=package,
+        media_type="application/zip",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": 'attachment; filename="RemoteOps-CA-Windows.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _audit(

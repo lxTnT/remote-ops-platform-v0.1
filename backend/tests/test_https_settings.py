@@ -1,12 +1,19 @@
 """Isolated API/host contract, no DNS or live certificates."""
 
+import hashlib
+import io
 import json
+import os
 import socket
+import ssl
+import subprocess
+import zipfile
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
+from test_directory_transport import certificates as certificates
 from test_p2_004_admin import _client
 from test_p2_004_admin import admin_context as admin_context
 
@@ -16,6 +23,7 @@ from app.db.models import AuditLog
 from app.integration_observation import BrowserCertificateObservation
 
 URL = "/api/v1/admin/settings/https"
+PACKAGE = URL + "/windows-package"
 REV = "a" * 64
 HOST = "192.0.2.42"
 SECRET = "synthetic-secret-not-public"
@@ -94,7 +102,7 @@ def managed(admin_context, monkeypatch):
             obj = json.loads(raw[4:])
             assert set(obj) == {"action", "actor_id", "payload"}
             assert obj["actor_id"] == str(admin.id)
-            if obj["action"] != "get":
+            if obj["action"] not in {"get", "windows-package"}:
                 with factory() as db:
                     assert db.scalar(
                         select(AuditLog.id).where(
@@ -145,7 +153,9 @@ def test_read_preserves_ip_check_updates_only_verified_observation(admin_context
     client, peer, _ = managed
     response = client.get(URL)
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
-    assert response.json() == peer.view and not _logs(factory)
+    expected = dict(peer.view, authority=peer.view["authority"].copy())
+    del expected["authority"]["certificate_pem"]
+    assert response.json() == expected and not _logs(factory)
     with factory() as db:
         assert db.get(BrowserCertificateObservation, 1) is None
     peer.view["draft"] = dict(
@@ -172,6 +182,7 @@ def test_only_admin_and_same_origin_can_change(admin_context, managed):
     for user, expected in [(None, 401), (operator, 403)]:
         with _client(factory, admin=None, operator=user) as other:
             assert other.get(URL).status_code == expected
+            assert other.get(PACKAGE).status_code == expected
             assert other.post(URL + "/check", json=CHECK).status_code == expected
     assert (
         client.post(
@@ -180,6 +191,88 @@ def test_only_admin_and_same_origin_can_change(admin_context, managed):
         == 403
     )
     assert not peer.sent and not _logs(factory)
+
+
+@pytest.fixture
+def package_input(managed, certificates):
+    client, peer, _ = managed
+    pem = (certificates / "ca.pem").read_text()
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    fingerprint = hashlib.sha256(der).hexdigest()
+    peer.view["authority"].update(certificate_pem=pem, fingerprint=fingerprint)
+    for entry in (peer.view["current"], peer.view["authority"]):
+        entry["expires_at"] = "2099-01-01T00:00:00Z"
+    headers = {"If-Match": f'"{REV}.{fingerprint}"'}
+    return client, peer, headers, der
+
+
+def test_windows_package_contains_only_verified_public_root_and_fixed_files(package_input):
+    client, peer, headers, der = package_input
+    response = client.get(PACKAGE, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-type"] == "application/zip"
+    assert "RemoteOps-CA-Windows.zip" in response.headers["content-disposition"]
+    assert peer.sent[-1]["action"] == "windows-package" and not peer.sent[-1]["payload"]
+    with zipfile.ZipFile(io.BytesIO(response.content)) as package:
+        assert sorted(package.namelist()) == sorted(
+            ["安装证书.cmd", "使用说明.txt", "data/RemoteOps-Internal-CA.cer"]
+        )
+        assert package.read("data/RemoteOps-Internal-CA.cer") == der
+        script = package.read("安装证书.cmd")
+        assert script.startswith(b"@echo off\r\n") and b"\n" not in script.replace(b"\r\n", b"")
+        assert hashlib.sha256(der).hexdigest().upper().encode() in script
+        assert f"https://{HOST}/api/health".encode() in script
+        assert "全部解压" in package.read("使用说明.txt").decode("utf-8-sig")
+        assert b"PRIVATE KEY" not in script
+
+
+def test_package_rejects_changed_or_unverified_inputs(package_input):
+    client, peer, headers, _ = package_input
+    assert client.get(PACKAGE).status_code == 409
+    snapshot = peer.view
+    for section, change in [
+        ("authority", {"fingerprint": "a" * 64}),
+        ("authority", {"certificate_pem": snapshot["authority"]["certificate_pem"] + SECRET}),
+        ("authority", {"certificate_pem": "-----BEGIN PRIVATE KEY-----" + SECRET}),
+        ("authority", {"expires_at": "2001-01-01T00:00:00Z"}),
+        ("authority", {"checks": ["INVALID_USAGE"]}),
+        ("current", {"checks": ["DRIFT"]}),
+        ("current", {"host": "other.test", "dns": "MATCH"}),
+        ("current", {"host": "invalid.test"}),
+        ("current", {"host": "host&echo.invalid"}),
+    ]:
+        peer.view = {**snapshot, section: {**snapshot[section], **change}}
+        response = client.get(PACKAGE, headers=headers)
+        assert response.status_code in (409, 503)
+        assert SECRET not in response.text
+        assert "application/zip" not in response.headers["content-type"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CMD and Windows PowerShell required")
+def test_windows_package_actual_cmd_readonly_and_cancel(package_input, tmp_path):
+    client, _, headers, _ = package_input
+    target = tmp_path / "平台证书 测试 & 下载"
+    with zipfile.ZipFile(io.BytesIO(client.get(PACKAGE, headers=headers).content)) as package:
+        package.extractall(target)
+
+    def execute(arguments, expected, message):
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "安装证书.cmd", *arguments],
+            cwd=target,
+            input=b"N\r\n\r\n",
+            capture_output=True,
+            timeout=20,
+        )
+        assert result.returncode == expected and message.encode() in result.stdout, result
+
+    execute(["/check"], 6, "尚未信任")
+    execute([], 7, "已取消安装")
+    certificate = target / "data/RemoteOps-Internal-CA.cer"
+    certificate.write_bytes(b"wrong")
+    execute(["/check"], 3, "指纹不一致")
+    certificate.unlink()
+    execute(["/check"], 2, "全部解压")
 
 
 def test_draft_modes_history_and_acceptance_audit(admin_context, managed, caplog):

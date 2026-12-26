@@ -1564,6 +1564,15 @@ function adminAccessGroupPath(groupId: string): string {
 export const platformApi: PlatformApi & AdminPlatformApi & AccessManagementApi = {
   getHttpsSettings: (signal) =>
     request('/api/v1/admin/settings/https', { signal, cache: 'no-store', redirect: 'error' }),
+  downloadWindowsCaPackage: async (revision, fingerprint, signal) => {
+    const response = await requestResponse('/api/v1/admin/settings/https/windows-package', {
+      signal, cache: 'no-store', redirect: 'error',
+      headers: { Accept: 'application/zip', 'If-Match': `"${revision}.${fingerprint}"` },
+    })
+    if (response.status !== 200 || response.headers.get('Content-Type') !== 'application/zip')
+      throw new ApiError(response.status, 'HTTPS_UNAVAILABLE', '证书安装包格式错误。')
+    return response.blob()
+  },
   changeHttpsSettings: ({ action, ...payload }, signal) =>
     request(`/api/v1/admin/settings/https/${action}`, {
       method: 'POST', body: JSON.stringify(payload), signal, cache: 'no-store', redirect: 'error',

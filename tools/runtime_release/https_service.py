@@ -26,7 +26,7 @@ INVALID = "HTTPS_INVALID_INPUT"
 CONFLICT = "HTTPS_CONFLICT"
 BLOCKED = "HTTPS_APPLY_BLOCKED"
 FIELDS = {
-    "get": set(), "discard": set(), "check": set(), "apply": {"confirm_host"},
+    "get": set(), "windows-package": set(), "discard": set(), "check": set(), "apply": {"confirm_host"},
     "restore": {"version"},
     "draft": {"host", "key_mode", "private_key_pem", "preset", "certificate_pem"},
 }
@@ -39,7 +39,7 @@ def checked(request):
             and re.fullmatch("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}", actor), INVALID)
     require(type(data) is dict and all(type(v) is str for v in data.values()), INVALID)
     keys = set(data)
-    if action != "get":
+    if action not in ("get", "windows-package"):
         require(re.fullmatch("[a-f0-9]{64}", data.get("revision", "")), INVALID)
         keys.remove("revision")
     if action == "draft":
@@ -119,6 +119,14 @@ class Controller:
         observation = self.observe(state)
         view = self.view(state, observation)
         if action == "get":
+            return view
+        if action == "windows-package":
+            current, authority = view["current"], view["authority"]
+            require(not state["pending"] and current["dns"] == "IP"
+                    and current["host"] == self.address and not current["checks"]
+                    and not authority["checks"] and authority["certificate_pem"])
+            require(self.nginx.probe(current["host"], trusted_pem=authority["certificate_pem"])
+                    == current["fingerprint"])
             return view
         require(view["revision"] == data["revision"], CONFLICT)
         require(not state["pending"], BLOCKED)
@@ -275,7 +283,7 @@ def connect_runtime(root, *, initialize=False):
     ca = Path(data["anchor"])
     require(sha256(read_ordinary(ca)) == data["digest"] and _host(data["address"])[1])
     nginx = Nginx(CONF, ca)
-    ctrl = Controller(HttpsStore(ROOT, ca), nginx, data["address"], binding, permitted,
+    ctrl = Controller(HttpsStore(ROOT, ca, ca_digest=data["digest"]), nginx, data["address"], binding, permitted,
                       DomainTransition(app, ROOT, nginx))
     return ctrl, ProcPeerIdentityVerifier(identity), profile["socket_gid"]
 

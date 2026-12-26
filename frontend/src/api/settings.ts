@@ -141,7 +141,6 @@ export interface HttpsView {
     expires_at: string | null
     fingerprint: string | null
     checks: string[]
-    certificate_pem: string
   }
   draft: HttpsEntry | null
   history: HttpsEntry[]
@@ -165,6 +164,7 @@ export type HttpsChange = { revision: string } & (
 
 export interface SettingsApi {
   getHttpsSettings?(signal?: AbortSignal): Promise<HttpsView>
+  downloadWindowsCaPackage?(revision: string, fingerprint: string, signal?: AbortSignal): Promise<Blob>
   changeHttpsSettings?(change: HttpsChange, signal?: AbortSignal): Promise<HttpsView>
   getVmCapacity?(signal?: AbortSignal): Promise<{ nodes: VmCapacityNode[] }>
   updateVmCapacity?(input: VmCapacityUpdate, signal?: AbortSignal): Promise<VmCapacityNode>

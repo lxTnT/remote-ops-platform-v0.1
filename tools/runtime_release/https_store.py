@@ -185,9 +185,10 @@ def _matches(host, is_ip, names):
 class HttpsStore:
     """The caller serializes operations and owns the set of referenced versions."""
 
-    def __init__(self, root, ca_file=None, *, openssl="/usr/bin/openssl"):
+    def __init__(self, root, ca_file=None, *, openssl="/usr/bin/openssl", ca_digest=None):
         self.root = Path(root)
         self.ca_file = Path(ca_file) if ca_file else None
+        self.ca_digest = ca_digest
         self.openssl = Path(openssl)
         self.versions = self.root / "versions"
         self.preset_dir = self.root / "presets"
@@ -288,6 +289,7 @@ class HttpsStore:
         try:
             _require(self.ca_file is not None and self.ca_file.is_absolute())
             raw = _read(self.ca_file, MAX_CERT, public=True)
+            _require(self.ca_digest is None or sha256(raw) == self.ca_digest)
             parts = _blocks(raw)
             _require(len(parts) == 1)
             with tempfile.TemporaryDirectory(dir=self.root) as folder:
